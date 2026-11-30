@@ -6,6 +6,8 @@
 
 例如「修改模块边界时查阅 `architecture.md`」。若项目规定发布前必须查看 `release.md`，则将它标为「发布前必读」。
 
+- 了解模块分层、事务约束与双传输边界时，查阅 [架构说明](architecture.md)。
+- 本地搭建、启动服务或运行检查与验收测试时，查阅 [开发与验证指南](development.md)。
 - 设计、实现或验收首版 MCP 服务时，查阅 [PostPerch v0.1 规格草案](specs/postperch-v0.1.md)。
 
 ## 目录约定
