@@ -6,10 +6,10 @@ import type {
   DeliveredDelivery,
   Delivery,
   DeliveryError,
+  DeliveryReportInput,
   FailedDelivery,
   LeaseExpiredUnknownDelivery,
   PendingDelivery,
-  ReportDeliveryInput,
   SenderUnknownDelivery,
   TargetIdempotency,
 } from "./types.js"
@@ -17,6 +17,12 @@ import type {
 export const LEASE_EXPIRED_ERROR: DeliveryError = {
   code: "lease_expired",
   message: "Delivery lease expired before sender reported an outcome.",
+}
+
+export const MAX_ATTEMPTS_EXCEEDED_ERROR: DeliveryError = {
+  code: "max_attempts_exceeded",
+  message:
+    "Delivery reached max_attempts before sender reported a terminal outcome.",
 }
 
 export function isLeaseExpired(leaseExpiresAt: string, nowMs: number): boolean {
@@ -28,25 +34,37 @@ export function settleExpiredClaimedDelivery(
   nowIso: string,
   targetIdempotency: TargetIdempotency,
 ): PendingDelivery | LeaseExpiredUnknownDelivery {
-  if (targetIdempotency === "delivery_id") {
-    return {
-      id: delivery.id,
-      message_id: delivery.message_id,
-      target_id: delivery.target_id,
-      request_id: delivery.request_id,
-      status: "pending",
-      created_at: delivery.created_at,
-      updated_at: nowIso,
-    }
-  }
-  return {
+  const base = {
     id: delivery.id,
     message_id: delivery.message_id,
     target_id: delivery.target_id,
     request_id: delivery.request_id,
-    status: "unknown",
+    attempt_count: delivery.attempt_count,
+    max_attempts: delivery.max_attempts,
     created_at: delivery.created_at,
     updated_at: nowIso,
+  }
+
+  if (targetIdempotency === "delivery_id") {
+    if (delivery.attempt_count < delivery.max_attempts) {
+      return {
+        ...base,
+        status: "pending",
+      }
+    }
+    return {
+      ...base,
+      status: "unknown",
+      claim_id: delivery.claim_id,
+      lease_expires_at: delivery.lease_expires_at,
+      finalized_by: "lease_expired",
+      error: { ...MAX_ATTEMPTS_EXCEEDED_ERROR },
+    }
+  }
+
+  return {
+    ...base,
+    status: "unknown",
     claim_id: delivery.claim_id,
     lease_expires_at: delivery.lease_expires_at,
     finalized_by: "lease_expired",
@@ -69,7 +87,7 @@ export type ReportDecision =
 
 function matchesSenderTerminalPayload(
   delivery: DeliveredDelivery | FailedDelivery | SenderUnknownDelivery,
-  input: ReportDeliveryInput,
+  input: DeliveryReportInput,
 ): boolean {
   if (delivery.status === "delivered") {
     return (
@@ -87,9 +105,9 @@ function matchesSenderTerminalPayload(
   )
 }
 
-export function evaluateReportDelivery(
+export function evaluateDeliveryReport(
   record: Delivery,
-  input: ReportDeliveryInput,
+  input: DeliveryReportInput,
   now: Date,
   targetIdempotency: TargetIdempotency,
 ): ReportDecision {
@@ -107,7 +125,7 @@ export function evaluateReportDelivery(
     return {
       kind: "error",
       error: conflict(
-        `report_delivery payload conflicts with accepted report for claim_id "${input.claim_id}"`,
+        `delivery_report payload conflicts with accepted report for claim_id "${input.claim_id}"`,
       ),
     }
   }
@@ -141,6 +159,8 @@ export function evaluateReportDelivery(
       message_id: record.message_id,
       target_id: record.target_id,
       request_id: record.request_id,
+      attempt_count: record.attempt_count,
+      max_attempts: record.max_attempts,
       created_at: record.created_at,
       updated_at: nowIso,
       claim_id: record.claim_id,

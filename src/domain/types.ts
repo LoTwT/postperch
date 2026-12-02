@@ -1,5 +1,11 @@
 export type ContentType = "text/plain" | "text/markdown" | "text/html"
 
+export type ReadStatus = "unread" | "read"
+
+export type TriageStatus = "untriaged" | "triaged" | "archived" | "dismissed"
+
+export type TriageActor = "human" | "agent"
+
 export type TargetIdempotency = "delivery_id" | "unknown"
 
 export type DeliveryStatus =
@@ -13,12 +19,25 @@ export type ReportOutcome = "delivered" | "failed" | "unknown"
 
 export type FinalizedBy = "sender" | "lease_expired"
 
+export type PendingReason = "created" | "lease_expired"
+
+export type EventType =
+  | "message.received"
+  | "message.read_changed"
+  | "message.triaged"
+  | "delivery.pending"
+  | "delivery.claimed"
+  | "delivery.delivered"
+  | "delivery.failed"
+  | "delivery.unknown"
+
 export type JsonObject = Record<string, unknown>
 
 export interface DeliveryError {
   code: string
   message: string
   details?: unknown
+  [key: string]: unknown
 }
 
 export interface Message {
@@ -33,6 +52,13 @@ export interface Message {
   occurred_at?: string
   original_url?: string
   metadata?: JsonObject
+  read_status: ReadStatus
+  read_at?: string
+  triage_status: TriageStatus
+  labels: string[]
+  summary?: string
+  triaged_by?: TriageActor
+  triaged_at?: string
 }
 
 interface DeliveryBase {
@@ -40,6 +66,8 @@ interface DeliveryBase {
   message_id: string
   target_id: string
   request_id: string
+  attempt_count: number
+  max_attempts: number
   created_at: string
   updated_at: string
 }
@@ -91,7 +119,24 @@ export type TerminalDelivery =
 
 export type Delivery = PendingDelivery | ClaimedDelivery | TerminalDelivery
 
-export interface SubmitMessageInput {
+export interface DomainEvent {
+  seq: number
+  type: EventType
+  recorded_at: string
+  entity_id: string
+  source_id: string
+  target_id?: string
+  payload: JsonObject
+}
+
+export type NewDomainEvent = Omit<DomainEvent, "seq">
+
+export interface KeysetCursor {
+  ts: string
+  id: string
+}
+
+export interface MessageCreateInput {
   source_id: string
   external_id: string
   kind: string
@@ -103,40 +148,107 @@ export interface SubmitMessageInput {
   metadata?: JsonObject
 }
 
-export interface SubmitMessageOutput {
+export interface MessageCreateOutput {
   message: Message
   deduplicated: boolean
 }
 
-export interface GetMessageInput {
+export interface MessageGetInput {
   message_id: string
 }
 
-export interface GetMessageOutput {
+export interface MessageGetOutput {
   message: Message
   deliveries: Delivery[]
 }
 
-export interface CreateDeliveryInput {
+export interface MessageListInput {
+  source_id?: string
+  kind?: string
+  read_status?: ReadStatus
+  triage_status?: TriageStatus
+  triaged_by?: TriageActor
+  label?: string
+  received_after?: string
+  received_before?: string
+  limit: number
+  cursor?: KeysetCursor
+}
+
+export interface MessageListOutput {
+  messages: Message[]
+  next_cursor: string | null
+}
+
+export interface MessageSetReadInput {
+  message_id: string
+  read: boolean
+}
+
+export interface MessageSetReadOutput {
+  message: Message
+}
+
+export type SummaryUpdate =
+  | { kind: "preserve" }
+  | { kind: "clear" }
+  | { kind: "set"; value: string }
+
+export interface MessageTriageInput {
+  message_id: string
+  triage_status: TriageStatus
+  actor: TriageActor
+  summary: SummaryUpdate
+  labels?: string[]
+  override_human: boolean
+}
+
+export interface MessageTriageOutput {
+  message: Message
+}
+
+export interface DeliveryCreateInput {
   message_id: string
   target_id: string
   request_id: string
 }
 
-export interface CreateDeliveryOutput {
+export interface DeliveryCreateOutput {
   delivery: Delivery
   deduplicated: boolean
 }
 
-export interface ClaimDeliveryInput {
+export interface DeliveryGetInput {
+  delivery_id: string
+}
+
+export interface DeliveryGetOutput {
+  delivery: Delivery
+}
+
+export interface DeliveryListInput {
+  message_id?: string
+  target_id?: string
+  status?: DeliveryStatus
+  finalized_by?: FinalizedBy
+  limit: number
+  cursor?: KeysetCursor
+}
+
+export interface DeliveryListOutput {
+  deliveries: Delivery[]
+  next_cursor: string | null
+}
+
+export interface DeliveryClaimInput {
   target_id: string
 }
 
-export type ClaimDeliveryOutput =
+export type DeliveryClaimOutput =
   | { delivery: ClaimedDelivery; message: Message }
   | { delivery: null; message: null }
 
-export type ReportDeliveryInput =
+export type DeliveryReportInput =
   | {
       delivery_id: string
       claim_id: string
@@ -156,8 +268,23 @@ export type ReportDeliveryInput =
       error?: DeliveryError
     }
 
-export interface ReportDeliveryOutput {
+export interface DeliveryReportOutput {
   delivery: Delivery
+}
+
+export interface EventListInput {
+  after_seq: number
+  types?: EventType[]
+  source_id?: string
+  target_id?: string
+  limit: number
+}
+
+export interface EventListOutput {
+  events: DomainEvent[]
+  next_after_seq: number
+  has_more: boolean
+  latest_seq: number
 }
 
 export interface RequestContext {
