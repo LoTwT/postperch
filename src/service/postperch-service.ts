@@ -1,7 +1,11 @@
 import { type Clock, systemClock } from "../domain/clock.js"
 import type { PostPerchConfig } from "../domain/config.js"
 import { invalidArgument } from "../domain/errors.js"
-import { type ParsedResourceUri, parseResourceUri } from "../domain/events.js"
+import {
+  canonicalResourceUri,
+  type ParsedResourceUri,
+  parseResourceUri,
+} from "../domain/events.js"
 import type {
   DeliveryClaimOutput,
   DeliveryCreateOutput,
@@ -53,15 +57,27 @@ export class PostPerchService {
   ) {
     this.config = config
     this.store = store
-    this.clock = options.clock ?? systemClock
+    this.clock = options.clock ?? store.clock ?? systemClock
     this.timerScheduler = options.timerScheduler
 
+    // Post-COMMIT side effects must never turn an already-committed write into a tool failure.
     this.store.setCommitListener((receipt) => {
       if (receipt.events.length > 0) {
-        this.eventBus.publishEvents(receipt.events)
+        try {
+          this.eventBus.publishEvents(receipt.events)
+        } catch (error) {
+          console.error("PostPerch post-commit event publish failed:", error)
+        }
       }
       if (receipt.deliveryStateChanged) {
-        this.leaseTimer?.reschedule()
+        try {
+          this.leaseTimer?.reschedule()
+        } catch (error) {
+          console.error(
+            "PostPerch post-commit lease timer reschedule failed:",
+            error,
+          )
+        }
       }
     })
   }
@@ -112,8 +128,8 @@ export class PostPerchService {
   }
 
   subscribeResource(uri: string, listener: ResourceUpdateListener): () => void {
-    this.resolveResourceUri(uri)
-    return this.eventBus.subscribe(uri, listener)
+    const parsed = this.resolveResourceUri(uri)
+    return this.eventBus.subscribe(canonicalResourceUri(parsed), listener)
   }
 
   messageCreate(

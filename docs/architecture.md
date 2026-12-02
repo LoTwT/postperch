@@ -22,7 +22,7 @@ src/cli.ts ──▶ src/mcp/ ──▶ src/service/ ──▶ src/store/ ──
 
 - **事务、迁移与 Outbox 落盘语义**：
   - `SqliteStore` 启用 `WAL`、`synchronous = FULL`、`foreign_keys = ON` 与 `busy_timeout`，在 `BEGIN IMMEDIATE` 事务内通过 `PRAGMA user_version` 完成 v0.1 → v0.2 幂等无损迁移（遇 `user_version > 1` 拒绝启动）。
-  - 所有读写操作在 `BEGIN IMMEDIATE` 事务中执行；任何改变状态的写操作与惰性过期结算均在同一事务内写入 `events` 表，并在 `COMMIT` 成功后才触发提交监听器（事务回滚不写事件也不广播）。
+  - 所有写操作及需惰性结算的读取（`message_get`、`delivery_get`、`delivery_list`）均在 `BEGIN IMMEDIATE` 事务中执行；`event_list` 使用 `BEGIN` 延迟只读快照事务保证事件与 `latest_seq` 一致；`message_list` 与资源水位查询使用单条只读 `SELECT`。任何改变状态的写操作与惰性过期结算均在同一事务内写入 `events` 表，并在 `COMMIT` 成功后才触发提交监听器（提交后副作用异常隔离，不影响已提交结果；事务回滚不写事件也不广播）。
   - `delivery_report` 遇到已过期租约时，先提交过期结算及对应事件并触发广播，再抛出 `claim_not_active`。
 - **单进程网关与实时唤醒边界**：
   - 本地 HTTP 模式升级为有状态 Streamable HTTP（`Mcp-Session-Id` + `POST`/`GET`/`DELETE /mcp`），支持客户端通过 `resources/subscribe` 订阅 `postperch://events`、`postperch://inbox` 与 `postperch://targets/{encoded_target_id}/pending`。

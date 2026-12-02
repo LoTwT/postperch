@@ -1013,5 +1013,66 @@ describe("PostPerch v0.2 acceptance criteria (HTTP MCP + CLI)", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
     })
     expect(staleSessionRes.status).toBe(404)
+
+    // 7. Non-canonical percent-encoding subscription dedup & unsubscribe, plus 406/413 initialize guards.
+    const altSubClient = await PostPerchMcpClient.connectHttp(proc.url)
+    cleanups.push(() => altSubClient.close())
+    const lowerUri = "postperch://targets/feishu%2fops%231/pending"
+    const encodedCharUri = "postperch://targets/%66eishu%2Fops%231/pending"
+    await altSubClient.subscribeResource(lowerUri)
+    await altSubClient.subscribeResource(encodedCharUri)
+    await delay(50)
+
+    const waitAltPush = altSubClient.waitForResourceUpdate(encodedCharUri)
+    expectOk(
+      await deliveryCreateViaMcp(writerClient, {
+        message_id: msg.id,
+        target_id: specialTargetId,
+        request_id: "g6-non-canonical-sub",
+      }),
+    )
+    await waitAltPush
+    await delay(60)
+    // Both alternate encodings deduplicated into a single subscription -> exactly 1 notification.
+    expect(altSubClient.resourceUpdates).toEqual([encodedCharUri])
+
+    // Unsubscribing via canonical URI clears the deduplicated subscription.
+    await altSubClient.unsubscribeResource(specialTargetUri)
+    expectOk(
+      await deliveryCreateViaMcp(writerClient, {
+        message_id: msg.id,
+        target_id: specialTargetId,
+        request_id: "g6-after-canonical-unsub",
+      }),
+    )
+    await delay(80)
+    expect(altSubClient.resourceUpdates).toEqual([encodedCharUri])
+
+    // Missing Accept header on initialize fails cleanly with 406; > 4 MiB body returns 413.
+    const missingAcceptRes = await fetch(proc.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "bad-accept", version: "0.2" },
+        },
+      }),
+    })
+    expect(missingAcceptRes.status).toBe(406)
+
+    const oversizedRes = await fetch(proc.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+      },
+      body: "x".repeat(4 * 1024 * 1024 + 128),
+    })
+    expect(oversizedRes.status).toBe(413)
   })
 })

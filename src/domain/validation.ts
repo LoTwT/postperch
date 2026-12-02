@@ -1,4 +1,4 @@
-import { isValidRfc3339WithTimezone, parseTimestampMs } from "./clock.js"
+import { compareRfc3339Instants, isValidRfc3339WithTimezone } from "./clock.js"
 import type { PostPerchConfig } from "./config.js"
 import { decodeKeysetCursor } from "./cursor.js"
 import { invalidArgument } from "./errors.js"
@@ -300,8 +300,7 @@ export function validateMessageListInput(raw: unknown): MessageListInput {
   if (
     result.received_after !== undefined &&
     result.received_before !== undefined &&
-    parseTimestampMs(result.received_after) >
-      parseTimestampMs(result.received_before)
+    compareRfc3339Instants(result.received_after, result.received_before) > 0
   ) {
     throw invalidArgument("received_after must not be after received_before")
   }

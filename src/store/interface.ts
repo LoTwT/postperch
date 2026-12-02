@@ -1,3 +1,4 @@
+import type { Clock } from "../domain/clock.js"
 import type { ParsedResourceUri } from "../domain/events.js"
 import type {
   DeliveryClaimInput,
@@ -37,6 +38,7 @@ export type ResourceWatermark =
   | { target_id: string; latest_seq: number }
 
 export interface PostPerchStore {
+  readonly clock?: Clock
   setCommitListener(listener: StoreCommitListener | undefined): void
   recoverExpiredLeases(): number
   getNextLeaseExpirationMs(): number | null

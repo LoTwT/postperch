@@ -425,4 +425,316 @@ describe("SqliteStore v0.2 migration, atomicity, and deterministic invariants", 
       service.close()
     }
   })
+
+  it("deterministically settles expired leases on deliveryGet, deliveryList, and messageGet without a timer, and respects sub-ms received_after", () => {
+    const config = parsePostPerchConfig({
+      sources: [{ source_id: "src" }],
+      targets: [
+        { target_id: "t-idem", idempotency: "delivery_id", max_attempts: 2 },
+        { target_id: "t-unk" },
+      ],
+      lease_ttl: "10s",
+    })
+    const { clock, advanceMs } = createControllableClock(
+      "2026-12-01T08:00:00.000Z",
+    )
+    const service = new PostPerchService(
+      config,
+      new SqliteStore({ dbPath: ":memory:", config, clock }),
+    )
+
+    try {
+      const msg = service.messageCreate({
+        source_id: "src",
+        external_id: "lazy-1",
+        kind: "issue",
+        title: "Lazy Settlement",
+        content: "Body",
+        content_type: "text/plain",
+      }).message
+
+      // Sub-ms lower bound (.0009Z) must exclude message received at .000Z.
+      expect(
+        service.messageList({ received_after: "2026-12-01T08:00:00.0009Z" })
+          .messages,
+      ).toHaveLength(0)
+      expect(
+        service.messageList({ received_after: "2026-12-01T08:00:00.000000Z" })
+          .messages,
+      ).toHaveLength(1)
+
+      const dGet = service.deliveryCreate({
+        message_id: msg.id,
+        target_id: "t-idem",
+        request_id: "lazy-get",
+      }).delivery
+      const dListIdem = service.deliveryCreate({
+        message_id: msg.id,
+        target_id: "t-idem",
+        request_id: "lazy-list-idem",
+      }).delivery
+      const dListUnk = service.deliveryCreate({
+        message_id: msg.id,
+        target_id: "t-unk",
+        request_id: "lazy-list-unk",
+      }).delivery
+      const dMsgGet = service.deliveryCreate({
+        message_id: msg.id,
+        target_id: "t-unk",
+        request_id: "lazy-msg-get",
+      }).delivery
+
+      // Claim dGet, dListIdem, dListUnk at T0; claim dMsgGet at T+5s so it expires later.
+      service.deliveryClaim({ target_id: "t-idem" })
+      service.deliveryClaim({ target_id: "t-idem" })
+      service.deliveryClaim({ target_id: "t-unk" })
+      advanceMs(5_000)
+      service.deliveryClaim({ target_id: "t-unk" })
+
+      // Advance to T+10s: first 3 leases expired, dMsgGet still active.
+      advanceMs(5_000)
+      const seqBeforeLazy = service.eventList({}).latest_seq
+
+      // 1. deliveryGet directly settles dGet to pending and persists delivery.pending event.
+      const got = service.deliveryGet({ delivery_id: dGet.id }).delivery
+      expect(got.status).toBe("pending")
+      expect(got.attempt_count).toBe(1)
+      const afterGetEvents = service.eventList({
+        after_seq: seqBeforeLazy,
+      }).events
+      expect(afterGetEvents).toHaveLength(1)
+      expect(afterGetEvents[0]).toMatchObject({
+        type: "delivery.pending",
+        entity_id: dGet.id,
+      })
+
+      // 2. deliveryList with status filter settles dListIdem & dListUnk before filtering.
+      const pendingList = service.deliveryList({
+        target_id: "t-idem",
+        status: "pending",
+      })
+      expect(pendingList.deliveries.map((d) => d.id).toSorted()).toEqual(
+        [dGet.id, dListIdem.id].toSorted(),
+      )
+      const unknownList = service.deliveryList({
+        target_id: "t-unk",
+        status: "unknown",
+        finalized_by: "lease_expired",
+      })
+      expect(unknownList.deliveries.map((d) => d.id)).toEqual([dListUnk.id])
+
+      // 3. Advance to T+15s so dMsgGet expires; messageGet directly settles it and emits delivery.unknown.
+      advanceMs(5_000)
+      const seqBeforeMsgGet = service.eventList({}).latest_seq
+      const readMsg = service.messageGet({ message_id: msg.id })
+      const settledMsgDel = readMsg.deliveries.find((d) => d.id === dMsgGet.id)
+      expect(settledMsgDel?.status).toBe("unknown")
+      const msgGetEvents = service.eventList({
+        after_seq: seqBeforeMsgGet,
+      }).events
+      expect(msgGetEvents).toHaveLength(1)
+      expect(msgGetEvents[0]).toMatchObject({
+        type: "delivery.unknown",
+        entity_id: dMsgGet.id,
+      })
+    } finally {
+      service.close()
+    }
+  })
+
+  it("rolls back both business row and appended event without broadcasting when a transaction aborts mid-flight", () => {
+    const dir = mkdtempSync(join(tmpdir(), "postperch-rollback-"))
+    const dbPath = join(dir, "db.sqlite")
+    const config = parsePostPerchConfig({
+      sources: [{ source_id: "src" }],
+      targets: [{ target_id: "t1", idempotency: "delivery_id" }],
+      lease_ttl: "10s",
+    })
+    const store = new SqliteStore({ dbPath, config })
+    const service = new PostPerchService(config, store)
+    const seenUris: string[] = []
+    service.subscribeResource(RESOURCE_URI_EVENTS, (uri) => seenUris.push(uri))
+
+    try {
+      // Install a trigger that aborts AFTER an event row is inserted into events.
+      const raw = new DatabaseSync(dbPath)
+      raw.exec(`
+        CREATE TRIGGER abort_after_event_insert
+        AFTER INSERT ON events
+        WHEN NEW.entity_id IS NOT NULL
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated mid-tx failure after event insert');
+        END;
+      `)
+      raw.close()
+
+      expect(() =>
+        service.messageCreate({
+          source_id: "src",
+          external_id: "e-abort",
+          kind: "issue",
+          title: "Should Rollback",
+          content: "Body",
+          content_type: "text/plain",
+        }),
+      ).toThrow(/simulated mid-tx failure/)
+
+      expect(service.messageList({}).messages).toHaveLength(0)
+      expect(service.eventList({}).events).toHaveLength(0)
+      expect(service.eventList({}).latest_seq).toBe(0)
+      expect(seenUris).toEqual([])
+    } finally {
+      service.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("applies exponential backoff on NextDeadlineTimer errors, avoids redundant reschedule, and isolates post-commit errors", () => {
+    const { clock, advanceMs } = createControllableClock("2026-12-01T08:00:00Z")
+    const scheduledDelays: number[] = []
+    let pendingCb: (() => void) | undefined
+    const firePending = () => {
+      const cb = pendingCb
+      pendingCb = undefined
+      cb?.()
+    }
+
+    // 1. Failing onDeadlineReached backs off 100 -> 200 -> 400 -> 500ms, then resets on recovery.
+    let shouldFailSettle = true
+    let shouldFailLookup = false
+    let deadline: number | null = clock.now().getTime() + 50
+    let lookupCalls = 0
+    const timer = new NextDeadlineTimer({
+      getNextDeadlineMs: () => {
+        lookupCalls += 1
+        if (shouldFailLookup) {
+          throw new Error("simulated lookup failure")
+        }
+        return deadline
+      },
+      onDeadlineReached: () => {
+        if (shouldFailSettle) {
+          throw new Error("simulated settle failure")
+        }
+        deadline = null
+        // Simulate commitListener rescheduling inside onDeadlineReached.
+        timer.reschedule()
+      },
+      clock,
+      retryBackoffMs: 100,
+      maxRetryBackoffMs: 500,
+      scheduler: {
+        setTimeout(cb, delayMs) {
+          scheduledDelays.push(delayMs)
+          pendingCb = cb
+          return {}
+        },
+        clearTimeout() {
+          pendingCb = undefined
+        },
+      },
+    })
+
+    timer.reschedule()
+    expect(scheduledDelays).toEqual([50])
+
+    advanceMs(50)
+    firePending()
+    firePending()
+    firePending()
+    firePending()
+    expect(scheduledDelays).toEqual([50, 100, 200, 400, 500])
+
+    // Recover: settlement succeeds and clears deadline; backoff resets.
+    shouldFailSettle = false
+    firePending()
+    expect(pendingCb).toBeUndefined()
+
+    // Lookup failure does NOT escape reschedule() and starts fresh from 100ms backoff.
+    shouldFailLookup = true
+    expect(() => timer.reschedule()).not.toThrow()
+    expect(scheduledDelays.at(-1)).toBe(100)
+    firePending()
+    expect(scheduledDelays.at(-1)).toBe(200)
+
+    // Normal settlement where commitListener already armed next timer must not double-reschedule.
+    shouldFailLookup = false
+    deadline = clock.now().getTime() + 20
+    timer.reschedule()
+    lookupCalls = 0
+    advanceMs(20)
+    // Next deadline after settlement is still present so commitListener arms handle.
+    let settled = false
+    const timer2 = new NextDeadlineTimer({
+      getNextDeadlineMs: () => {
+        lookupCalls += 1
+        return settled ? clock.now().getTime() + 5000 : clock.now().getTime()
+      },
+      onDeadlineReached: () => {
+        settled = true
+        timer2.reschedule()
+      },
+      clock,
+      scheduler: {
+        setTimeout(cb) {
+          pendingCb = cb
+          return {}
+        },
+        clearTimeout() {
+          pendingCb = undefined
+        },
+      },
+    })
+    timer2.reschedule()
+    lookupCalls = 0
+    firePending()
+    expect(lookupCalls).toBe(1)
+    timer.stop()
+    timer2.stop()
+
+    // 2. Post-commit side-effect errors must not turn a committed deliveryClaim into a failure,
+    //    and non-canonical target URI subscription still receives delivery.pending events.
+    const config = parsePostPerchConfig({
+      sources: [{ source_id: "src" }],
+      targets: [{ target_id: "feishu/ops#1", idempotency: "delivery_id" }],
+      lease_ttl: "10s",
+    })
+    const store = new SqliteStore({ dbPath: ":memory:", config, clock })
+    const service = new PostPerchService(config, store)
+    const receivedNonCanonical: string[] = []
+    service.subscribeResource(
+      "postperch://targets/feishu%2fops%231/pending",
+      (uri) => receivedNonCanonical.push(uri),
+    )
+
+    try {
+      const msg = service.messageCreate({
+        source_id: "src",
+        external_id: "post-commit-1",
+        kind: "issue",
+        title: "Commit Isolation",
+        content: "Body",
+        content_type: "text/plain",
+      }).message
+      service.deliveryCreate({
+        message_id: msg.id,
+        target_id: "feishu/ops#1",
+        request_id: "post-commit-req",
+      })
+      expect(receivedNonCanonical).toEqual([
+        "postperch://targets/feishu%2Fops%231/pending",
+      ])
+
+      // Force getNextLeaseExpirationMs to throw after COMMIT during deliveryClaim.
+      store.getNextLeaseExpirationMs = () => {
+        throw new Error("simulated post-commit timer failure")
+      }
+      service.enableLeaseTimer()
+      const claimResult = service.deliveryClaim({ target_id: "feishu/ops#1" })
+      expect(claimResult.delivery?.status).toBe("claimed")
+      expect(claimResult.delivery?.attempt_count).toBe(1)
+    } finally {
+      service.close()
+    }
+  })
 })

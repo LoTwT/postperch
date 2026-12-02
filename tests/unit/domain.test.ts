@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest"
 import {
+  compareRfc3339Instants,
   formatUtcRfc3339,
   isValidRfc3339WithTimezone,
+  parseLowerBoundTimestampMs,
   parseTimestampMs,
 } from "../../src/domain/clock.js"
 import {
@@ -18,6 +20,7 @@ import {
 import { PostPerchError } from "../../src/domain/errors.js"
 import {
   buildTargetPendingUri,
+  canonicalResourceUri,
   parseResourceUri,
   RESOURCE_URI_EVENTS,
   RESOURCE_URI_INBOX,
@@ -333,5 +336,41 @@ describe("domain settlement and max_attempts state machine", () => {
         "delivery_id",
       ).kind,
     ).toBe("idempotent")
+  })
+
+  it("canonicalizes percent-encoded resource URIs and compares sub-millisecond RFC 3339 bounds accurately", () => {
+    const parsedLower = parseResourceUri(
+      "postperch://targets/feishu%2fops%231/pending",
+    )
+    expect(parsedLower).toEqual({
+      kind: "target_pending",
+      targetId: "feishu/ops#1",
+    })
+    if (parsedLower === null) {
+      throw new Error("Expected parsed resource URI")
+    }
+    expect(canonicalResourceUri(parsedLower)).toBe(
+      "postperch://targets/feishu%2Fops%231/pending",
+    )
+
+    const baseMs = parseTimestampMs("2026-12-01T08:00:00.000Z")
+    expect(parseLowerBoundTimestampMs("2026-12-01T08:00:00.000000Z")).toBe(
+      baseMs,
+    )
+    expect(parseLowerBoundTimestampMs("2026-12-01T08:00:00.0009Z")).toBe(
+      baseMs + 1,
+    )
+    expect(
+      compareRfc3339Instants(
+        "2026-12-01T08:00:00.0009Z",
+        "2026-12-01T08:00:00.0001Z",
+      ),
+    ).toBeGreaterThan(0)
+    expect(() =>
+      validateMessageListInput({
+        received_after: "2026-12-01T08:00:00.0009Z",
+        received_before: "2026-12-01T08:00:00.0001Z",
+      }),
+    ).toThrow(PostPerchError)
   })
 })

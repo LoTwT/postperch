@@ -14,7 +14,15 @@ import type { PostPerchService } from "../service/postperch-service.js"
 import { createMcpServer } from "./server.js"
 
 const DEFAULT_IDLE_SESSION_TIMEOUT_MS = 30 * 60_000
+const MAX_INIT_BODY_BYTES = 4 * 1024 * 1024
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"])
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super(`Request body exceeds maximum size of ${MAX_INIT_BODY_BYTES} bytes`)
+    this.name = "PayloadTooLargeError"
+  }
+}
 
 export interface HttpServerOptions {
   host?: string
@@ -80,10 +88,19 @@ function getSessionIdHeader(req: IncomingMessage): string | undefined {
   return undefined
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_INIT_BODY_BYTES,
+): Promise<unknown> {
   const chunks: Buffer[] = []
+  let totalBytes = 0
   for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk
+    totalBytes += buf.byteLength
+    if (totalBytes > maxBytes) {
+      throw new PayloadTooLargeError()
+    }
+    chunks.push(buf)
   }
   const text = Buffer.concat(chunks).toString("utf8")
   return JSON.parse(text)
@@ -164,7 +181,15 @@ export async function startHttpServer(
       let parsedBody: unknown
       try {
         parsedBody = await readJsonBody(req)
-      } catch {
+      } catch (error) {
+        if (error instanceof PayloadTooLargeError) {
+          sendJson(res, 413, {
+            jsonrpc: "2.0",
+            error: { code: -32000, message: error.message },
+            id: null,
+          })
+          return
+        }
         sendJson(res, 400, {
           jsonrpc: "2.0",
           error: { code: -32700, message: "Parse error: invalid JSON body" },
@@ -214,8 +239,14 @@ export async function startHttpServer(
         }
       }
 
-      await mcpServer.connect(transport)
-      await transport.handleRequest(req, res, parsedBody)
+      try {
+        await mcpServer.connect(transport)
+        await transport.handleRequest(req, res, parsedBody)
+      } finally {
+        if (assignedSessionId === undefined) {
+          await transport.close().catch(() => {})
+        }
+      }
       return
     }
 

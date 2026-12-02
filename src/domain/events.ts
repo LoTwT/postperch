@@ -43,6 +43,16 @@ export type ParsedResourceUri =
   | { kind: "inbox" }
   | { kind: "target_pending"; targetId: string }
 
+export function canonicalResourceUri(parsed: ParsedResourceUri): string {
+  if (parsed.kind === "events") {
+    return RESOURCE_URI_EVENTS
+  }
+  if (parsed.kind === "inbox") {
+    return RESOURCE_URI_INBOX
+  }
+  return buildTargetPendingUri(parsed.targetId)
+}
+
 export function parseResourceUri(uri: string): ParsedResourceUri | null {
   if (uri === RESOURCE_URI_EVENTS) {
     return { kind: "events" }

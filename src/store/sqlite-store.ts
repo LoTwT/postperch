@@ -4,6 +4,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite"
 import {
   type Clock,
   formatUtcRfc3339,
+  parseLowerBoundTimestampMs,
   parseTimestampMs,
   systemClock,
 } from "../domain/clock.js"
@@ -414,7 +415,7 @@ function compareDeliveriesForClaim(
 export class SqliteStore implements PostPerchStore {
   private readonly db: DatabaseSync
   private readonly config: PostPerchConfig
-  private readonly clock: Clock
+  readonly clock: Clock
   private readonly idGenerator: IdGenerator
   private commitListener: StoreCommitListener | undefined
 
@@ -906,7 +907,7 @@ export class SqliteStore implements PostPerchStore {
     }
     if (input.received_after !== undefined) {
       const afterUtc = formatUtcRfc3339(
-        new Date(parseTimestampMs(input.received_after)),
+        new Date(parseLowerBoundTimestampMs(input.received_after)),
       )
       conditions.push("received_at >= ?")
       params.push(afterUtc)

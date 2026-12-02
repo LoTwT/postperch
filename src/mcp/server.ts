@@ -14,6 +14,8 @@ import {
 import { PostPerchError } from "../domain/errors.js"
 import {
   buildTargetPendingUri,
+  canonicalResourceUri,
+  parseResourceUri,
   RESOURCE_TEMPLATE_TARGET_PENDING,
   RESOURCE_URI_EVENTS,
   RESOURCE_URI_INBOX,
@@ -53,7 +55,11 @@ export function createMcpServer(
   options: CreateMcpServerOptions = {},
 ): Server {
   const context = options.context ?? {}
-  const subscriptions = new Map<string, () => void>()
+  // Keyed by canonical URI so alternate percent-encodings cannot double-subscribe the same resource.
+  const subscriptions = new Map<
+    string,
+    { clientUri: string; unsubscribe: () => void }
+  >()
 
   const server = new Server(SERVER_INFO, {
     capabilities: {
@@ -65,8 +71,8 @@ export function createMcpServer(
   })
 
   const cleanupSubscriptions = () => {
-    for (const unsubscribe of subscriptions.values()) {
-      unsubscribe()
+    for (const entry of subscriptions.values()) {
+      entry.unsubscribe()
     }
     subscriptions.clear()
   }
@@ -178,8 +184,9 @@ export function createMcpServer(
 
   server.setRequestHandler(SubscribeRequestSchema, (request) => {
     const { uri } = request.params
+    let canonicalUri: string
     try {
-      service.resolveResourceUri(uri)
+      canonicalUri = canonicalResourceUri(service.resolveResourceUri(uri))
     } catch (error) {
       if (error instanceof PostPerchError) {
         throw new McpError(McpErrorCode.InvalidParams, error.message)
@@ -187,23 +194,34 @@ export function createMcpServer(
       throw error
     }
 
-    if (!subscriptions.has(uri)) {
-      const unsubscribe = service.subscribeResource(uri, (updatedUri) => {
-        void server.sendResourceUpdated({ uri: updatedUri }).catch(() => {
+    const existing = subscriptions.get(canonicalUri)
+    if (existing !== undefined) {
+      existing.clientUri = uri
+    } else {
+      const unsubscribe = service.subscribeResource(canonicalUri, () => {
+        const active = subscriptions.get(canonicalUri)
+        if (active === undefined) {
+          return
+        }
+        void server.sendResourceUpdated({ uri: active.clientUri }).catch(() => {
           // Ignore transient send errors when client SSE stream is disconnected; client catches up via event_list / delivery_claim.
         })
       })
-      subscriptions.set(uri, unsubscribe)
+      subscriptions.set(canonicalUri, { clientUri: uri, unsubscribe })
     }
     return {}
   })
 
   server.setRequestHandler(UnsubscribeRequestSchema, (request) => {
     const { uri } = request.params
-    const unsubscribe = subscriptions.get(uri)
-    if (unsubscribe !== undefined) {
-      unsubscribe()
-      subscriptions.delete(uri)
+    const parsed = parseResourceUri(uri)
+    if (parsed !== null) {
+      const canonicalUri = canonicalResourceUri(parsed)
+      const entry = subscriptions.get(canonicalUri)
+      if (entry !== undefined) {
+        entry.unsubscribe()
+        subscriptions.delete(canonicalUri)
+      }
     }
     return {}
   })
