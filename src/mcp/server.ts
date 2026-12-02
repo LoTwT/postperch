@@ -2,17 +2,35 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import {
   CallToolRequestSchema,
   type CallToolResult,
+  ErrorCode as McpErrorCode,
+  ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
   ListToolsRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
+  SubscribeRequestSchema,
+  UnsubscribeRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js"
 import { PostPerchError } from "../domain/errors.js"
+import {
+  buildTargetPendingUri,
+  RESOURCE_TEMPLATE_TARGET_PENDING,
+  RESOURCE_URI_EVENTS,
+  RESOURCE_URI_INBOX,
+} from "../domain/events.js"
 import type { RequestContext } from "../domain/types.js"
 import type { PostPerchService } from "../service/postperch-service.js"
 import { getToolDefinitions } from "./tools.js"
 
 export const SERVER_INFO = {
   name: "postperch",
-  version: "0.1.0",
+  version: "0.2.0",
 } as const
+
+export interface CreateMcpServerOptions {
+  context?: RequestContext
+  onClose?: () => void
+}
 
 function okResult(payload: object): CallToolResult {
   return {
@@ -32,13 +50,31 @@ function errorResult(code: string, message: string): CallToolResult {
 
 export function createMcpServer(
   service: PostPerchService,
-  context: RequestContext = {},
+  options: CreateMcpServerOptions = {},
 ): Server {
+  const context = options.context ?? {}
+  const subscriptions = new Map<string, () => void>()
+
   const server = new Server(SERVER_INFO, {
     capabilities: {
       tools: {},
+      resources: {
+        subscribe: true,
+      },
     },
   })
+
+  const cleanupSubscriptions = () => {
+    for (const unsubscribe of subscriptions.values()) {
+      unsubscribe()
+    }
+    subscriptions.clear()
+  }
+
+  server.onclose = () => {
+    cleanupSubscriptions()
+    options.onClose?.()
+  }
 
   server.setRequestHandler(ListToolsRequestSchema, () => ({
     tools: getToolDefinitions(context),
@@ -50,16 +86,28 @@ export function createMcpServer(
 
     try {
       switch (name) {
-        case "submit_message":
-          return okResult(service.submitMessage(args, context))
-        case "get_message":
-          return okResult(service.getMessage(args))
-        case "create_delivery":
-          return okResult(service.createDelivery(args))
-        case "claim_delivery":
-          return okResult(service.claimDelivery(args))
-        case "report_delivery":
-          return okResult(service.reportDelivery(args))
+        case "message_create":
+          return okResult(service.messageCreate(args, context))
+        case "message_get":
+          return okResult(service.messageGet(args))
+        case "message_list":
+          return okResult(service.messageList(args))
+        case "message_set_read":
+          return okResult(service.messageSetRead(args))
+        case "message_triage":
+          return okResult(service.messageTriage(args))
+        case "delivery_create":
+          return okResult(service.deliveryCreate(args))
+        case "delivery_get":
+          return okResult(service.deliveryGet(args))
+        case "delivery_list":
+          return okResult(service.deliveryList(args))
+        case "delivery_claim":
+          return okResult(service.deliveryClaim(args))
+        case "delivery_report":
+          return okResult(service.deliveryReport(args))
+        case "event_list":
+          return okResult(service.eventList(args))
         default:
           return errorResult("invalid_argument", `Unknown tool: "${name}"`)
       }
@@ -69,6 +117,95 @@ export function createMcpServer(
       }
       throw error
     }
+  })
+
+  server.setRequestHandler(ListResourcesRequestSchema, () => {
+    const resources = [
+      {
+        uri: RESOURCE_URI_EVENTS,
+        name: "events",
+        description: "Global PostPerch event watermark.",
+        mimeType: "application/json",
+      },
+      {
+        uri: RESOURCE_URI_INBOX,
+        name: "inbox",
+        description: "Message inbox event watermark (message.*).",
+        mimeType: "application/json",
+      },
+      ...[...service.config.targets.keys()].map((targetId) => ({
+        uri: buildTargetPendingUri(targetId),
+        name: `target-pending:${targetId}`,
+        description: `Pending delivery watermark for target "${targetId}".`,
+        mimeType: "application/json",
+      })),
+    ]
+    return { resources }
+  })
+
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({
+    resourceTemplates: [
+      {
+        uriTemplate: RESOURCE_TEMPLATE_TARGET_PENDING,
+        name: "target-pending",
+        description:
+          "Pending delivery watermark for a configured target (target_id must be percent-encoded).",
+        mimeType: "application/json",
+      },
+    ],
+  }))
+
+  server.setRequestHandler(ReadResourceRequestSchema, (request) => {
+    const { uri } = request.params
+    try {
+      const watermark = service.readResource(uri)
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: "application/json",
+            text: JSON.stringify(watermark),
+          },
+        ],
+      }
+    } catch (error) {
+      if (error instanceof PostPerchError) {
+        throw new McpError(McpErrorCode.InvalidParams, error.message)
+      }
+      throw error
+    }
+  })
+
+  server.setRequestHandler(SubscribeRequestSchema, (request) => {
+    const { uri } = request.params
+    try {
+      service.resolveResourceUri(uri)
+    } catch (error) {
+      if (error instanceof PostPerchError) {
+        throw new McpError(McpErrorCode.InvalidParams, error.message)
+      }
+      throw error
+    }
+
+    if (!subscriptions.has(uri)) {
+      const unsubscribe = service.subscribeResource(uri, (updatedUri) => {
+        void server.sendResourceUpdated({ uri: updatedUri }).catch(() => {
+          // Ignore transient send errors when client SSE stream is disconnected; client catches up via event_list / delivery_claim.
+        })
+      })
+      subscriptions.set(uri, unsubscribe)
+    }
+    return {}
+  })
+
+  server.setRequestHandler(UnsubscribeRequestSchema, (request) => {
+    const { uri } = request.params
+    const unsubscribe = subscriptions.get(uri)
+    if (unsubscribe !== undefined) {
+      unsubscribe()
+      subscriptions.delete(uri)
+    }
+    return {}
   })
 
   return server

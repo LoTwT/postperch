@@ -1,63 +1,184 @@
+import { type Clock, systemClock } from "../domain/clock.js"
 import type { PostPerchConfig } from "../domain/config.js"
+import { invalidArgument } from "../domain/errors.js"
+import { type ParsedResourceUri, parseResourceUri } from "../domain/events.js"
 import type {
-  ClaimDeliveryOutput,
-  CreateDeliveryOutput,
-  GetMessageOutput,
-  ReportDeliveryOutput,
+  DeliveryClaimOutput,
+  DeliveryCreateOutput,
+  DeliveryGetOutput,
+  DeliveryListOutput,
+  DeliveryReportOutput,
+  EventListOutput,
+  MessageCreateOutput,
+  MessageGetOutput,
+  MessageListOutput,
+  MessageSetReadOutput,
+  MessageTriageOutput,
   RequestContext,
-  SubmitMessageOutput,
 } from "../domain/types.js"
 import {
-  validateClaimDeliveryInput,
-  validateCreateDeliveryInput,
-  validateGetMessageInput,
-  validateReportDeliveryInput,
-  validateSubmitMessageInput,
+  validateDeliveryClaimInput,
+  validateDeliveryCreateInput,
+  validateDeliveryGetInput,
+  validateDeliveryListInput,
+  validateDeliveryReportInput,
+  validateEventListInput,
+  validateMessageCreateInput,
+  validateMessageGetInput,
+  validateMessageListInput,
+  validateMessageSetReadInput,
+  validateMessageTriageInput,
 } from "../domain/validation.js"
-import type { PostPerchStore } from "../store/interface.js"
+import type { PostPerchStore, ResourceWatermark } from "../store/interface.js"
+import { ResourceEventBus, type ResourceUpdateListener } from "./event-bus.js"
+import { NextDeadlineTimer, type TimerScheduler } from "./lease-timer.js"
+
+export interface PostPerchServiceOptions {
+  clock?: Clock
+  timerScheduler?: TimerScheduler
+}
 
 export class PostPerchService {
   readonly config: PostPerchConfig
   private readonly store: PostPerchStore
+  private readonly clock: Clock
+  private readonly timerScheduler: TimerScheduler | undefined
+  private readonly eventBus = new ResourceEventBus()
+  private leaseTimer: NextDeadlineTimer | undefined
 
-  constructor(config: PostPerchConfig, store: PostPerchStore) {
+  constructor(
+    config: PostPerchConfig,
+    store: PostPerchStore,
+    options: PostPerchServiceOptions = {},
+  ) {
     this.config = config
     this.store = store
+    this.clock = options.clock ?? systemClock
+    this.timerScheduler = options.timerScheduler
+
+    this.store.setCommitListener((receipt) => {
+      if (receipt.events.length > 0) {
+        this.eventBus.publishEvents(receipt.events)
+      }
+      if (receipt.deliveryStateChanged) {
+        this.leaseTimer?.reschedule()
+      }
+    })
   }
 
   recoverOnStartup(): number {
-    return this.store.recoverExpiredLeases()
+    const count = this.store.recoverExpiredLeases()
+    this.leaseTimer?.reschedule()
+    return count
   }
 
-  submitMessage(
+  enableLeaseTimer(): void {
+    if (this.leaseTimer !== undefined) {
+      this.leaseTimer.reschedule()
+      return
+    }
+    this.leaseTimer = new NextDeadlineTimer({
+      getNextDeadlineMs: () => this.store.getNextLeaseExpirationMs(),
+      onDeadlineReached: () => {
+        this.store.recoverExpiredLeases()
+      },
+      clock: this.clock,
+      ...(this.timerScheduler !== undefined
+        ? { scheduler: this.timerScheduler }
+        : {}),
+    })
+    this.leaseTimer.reschedule()
+  }
+
+  resolveResourceUri(uri: string): ParsedResourceUri {
+    const parsed = parseResourceUri(uri)
+    if (parsed === null) {
+      throw invalidArgument(`Unknown resource URI: "${uri}"`)
+    }
+    if (
+      parsed.kind === "target_pending" &&
+      !this.config.targets.has(parsed.targetId)
+    ) {
+      throw invalidArgument(
+        `Resource target_id "${parsed.targetId}" is not configured`,
+      )
+    }
+    return parsed
+  }
+
+  readResource(uri: string): ResourceWatermark {
+    const parsed = this.resolveResourceUri(uri)
+    return this.store.getResourceWatermark(parsed)
+  }
+
+  subscribeResource(uri: string, listener: ResourceUpdateListener): () => void {
+    this.resolveResourceUri(uri)
+    return this.eventBus.subscribe(uri, listener)
+  }
+
+  messageCreate(
     raw: unknown,
     context: RequestContext = {},
-  ): SubmitMessageOutput {
-    const input = validateSubmitMessageInput(raw, this.config, context)
-    return this.store.submitMessage(input)
+  ): MessageCreateOutput {
+    const input = validateMessageCreateInput(raw, this.config, context)
+    return this.store.messageCreate(input)
   }
 
-  getMessage(raw: unknown): GetMessageOutput {
-    const input = validateGetMessageInput(raw)
-    return this.store.getMessage(input)
+  messageGet(raw: unknown): MessageGetOutput {
+    const input = validateMessageGetInput(raw)
+    return this.store.messageGet(input)
   }
 
-  createDelivery(raw: unknown): CreateDeliveryOutput {
-    const input = validateCreateDeliveryInput(raw, this.config)
-    return this.store.createDelivery(input)
+  messageList(raw: unknown): MessageListOutput {
+    const input = validateMessageListInput(raw)
+    return this.store.messageList(input)
   }
 
-  claimDelivery(raw: unknown): ClaimDeliveryOutput {
-    const input = validateClaimDeliveryInput(raw, this.config)
-    return this.store.claimDelivery(input)
+  messageSetRead(raw: unknown): MessageSetReadOutput {
+    const input = validateMessageSetReadInput(raw)
+    return this.store.messageSetRead(input)
   }
 
-  reportDelivery(raw: unknown): ReportDeliveryOutput {
-    const input = validateReportDeliveryInput(raw)
-    return this.store.reportDelivery(input)
+  messageTriage(raw: unknown): MessageTriageOutput {
+    const input = validateMessageTriageInput(raw)
+    return this.store.messageTriage(input)
+  }
+
+  deliveryCreate(raw: unknown): DeliveryCreateOutput {
+    const input = validateDeliveryCreateInput(raw, this.config)
+    return this.store.deliveryCreate(input)
+  }
+
+  deliveryGet(raw: unknown): DeliveryGetOutput {
+    const input = validateDeliveryGetInput(raw)
+    return this.store.deliveryGet(input)
+  }
+
+  deliveryList(raw: unknown): DeliveryListOutput {
+    const input = validateDeliveryListInput(raw)
+    return this.store.deliveryList(input)
+  }
+
+  deliveryClaim(raw: unknown): DeliveryClaimOutput {
+    const input = validateDeliveryClaimInput(raw, this.config)
+    return this.store.deliveryClaim(input)
+  }
+
+  deliveryReport(raw: unknown): DeliveryReportOutput {
+    const input = validateDeliveryReportInput(raw)
+    return this.store.deliveryReport(input)
+  }
+
+  eventList(raw: unknown): EventListOutput {
+    const input = validateEventListInput(raw)
+    return this.store.eventList(input)
   }
 
   close(): void {
+    this.leaseTimer?.stop()
+    this.leaseTimer = undefined
+    this.store.setCommitListener(undefined)
+    this.eventBus.clear()
     this.store.close()
   }
 }
