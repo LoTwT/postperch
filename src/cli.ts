@@ -109,6 +109,7 @@ async function main(): Promise<void> {
   }
 
   if (options.transport === "http") {
+    service.enableLeaseTimer()
     const handle = await startHttpServer(service, {
       host: options.host,
       port: options.port,

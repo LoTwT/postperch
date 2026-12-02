@@ -54,3 +54,30 @@ export function parseTimestampMs(rfc3339: string): number {
   }
   return ms
 }
+
+function extractSubMillisecondFraction(rfc3339: string): string {
+  const match = RFC3339_PATTERN.exec(rfc3339)
+  const fraction = match?.[7]
+  if (fraction === undefined || fraction.length <= 3) {
+    return ""
+  }
+  return fraction.slice(3).replace(/0+$/, "")
+}
+
+export function parseLowerBoundTimestampMs(rfc3339: string): number {
+  const ms = parseTimestampMs(rfc3339)
+  return extractSubMillisecondFraction(rfc3339).length > 0 ? ms + 1 : ms
+}
+
+export function compareRfc3339Instants(a: string, b: string): number {
+  const msDiff = parseTimestampMs(a) - parseTimestampMs(b)
+  if (msDiff !== 0) {
+    return msDiff
+  }
+  const subA = extractSubMillisecondFraction(a)
+  const subB = extractSubMillisecondFraction(b)
+  if (subA === subB) {
+    return 0
+  }
+  return subA < subB ? -1 : 1
+}

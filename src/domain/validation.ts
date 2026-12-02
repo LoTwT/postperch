@@ -1,17 +1,32 @@
-import { isValidRfc3339WithTimezone } from "./clock.js"
+import { compareRfc3339Instants, isValidRfc3339WithTimezone } from "./clock.js"
 import type { PostPerchConfig } from "./config.js"
+import { decodeKeysetCursor } from "./cursor.js"
 import { invalidArgument } from "./errors.js"
+import { VALID_EVENT_TYPES } from "./events.js"
 import { isNonEmptyJsonObject, isPlainJsonObject } from "./json.js"
 import type {
-  ClaimDeliveryInput,
   ContentType,
-  CreateDeliveryInput,
+  DeliveryClaimInput,
+  DeliveryCreateInput,
   DeliveryError,
-  GetMessageInput,
-  ReportDeliveryInput,
+  DeliveryGetInput,
+  DeliveryListInput,
+  DeliveryReportInput,
+  DeliveryStatus,
+  EventListInput,
+  EventType,
+  FinalizedBy,
+  MessageCreateInput,
+  MessageGetInput,
+  MessageListInput,
+  MessageSetReadInput,
+  MessageTriageInput,
+  ReadStatus,
   ReportOutcome,
   RequestContext,
-  SubmitMessageInput,
+  SummaryUpdate,
+  TriageActor,
+  TriageStatus,
 } from "./types.js"
 
 const VALID_CONTENT_TYPES = new Set<ContentType>([
@@ -20,11 +35,44 @@ const VALID_CONTENT_TYPES = new Set<ContentType>([
   "text/html",
 ])
 
+const VALID_READ_STATUSES = new Set<ReadStatus>(["unread", "read"])
+
+const VALID_TRIAGE_STATUSES = new Set<TriageStatus>([
+  "untriaged",
+  "triaged",
+  "archived",
+  "dismissed",
+])
+
+const VALID_TRIAGE_ACTORS = new Set<TriageActor>(["human", "agent"])
+
+const VALID_DELIVERY_STATUSES = new Set<DeliveryStatus>([
+  "pending",
+  "claimed",
+  "delivered",
+  "failed",
+  "unknown",
+])
+
+const VALID_FINALIZED_BY = new Set<FinalizedBy>(["sender", "lease_expired"])
+
 const VALID_OUTCOMES = new Set<ReportOutcome>([
   "delivered",
   "failed",
   "unknown",
 ])
+
+const FORBIDDEN_MESSAGE_CREATE_FIELDS = [
+  "id",
+  "received_at",
+  "read_status",
+  "read_at",
+  "triage_status",
+  "labels",
+  "summary",
+  "triaged_by",
+  "triaged_at",
+] as const
 
 function requireObject(raw: unknown): Record<string, unknown> {
   if (!isPlainJsonObject(raw)) {
@@ -48,27 +96,45 @@ function hasField(obj: Record<string, unknown>, field: string): boolean {
   return Object.hasOwn(obj, field) && obj[field] !== undefined
 }
 
+function parseLimit(
+  obj: Record<string, unknown>,
+  defaultLimit: number,
+): number {
+  if (!hasField(obj, "limit")) {
+    return defaultLimit
+  }
+  const value = obj.limit
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > 100
+  ) {
+    throw invalidArgument("limit must be an integer between 1 and 100")
+  }
+  return value
+}
+
 function validateDeliveryError(value: unknown): DeliveryError {
   if (!isPlainJsonObject(value)) {
     throw invalidArgument("error must be a JSON object")
   }
   const code = requireNonEmptyString(value, "code")
   const message = requireNonEmptyString(value, "message")
-  const result: DeliveryError = { ...value, code, message }
-  return result
+  return { ...value, code, message }
 }
 
-export function validateSubmitMessageInput(
+export function validateMessageCreateInput(
   raw: unknown,
   config: PostPerchConfig,
   context: RequestContext = {},
-): SubmitMessageInput {
+): MessageCreateInput {
   const obj = requireObject(raw)
 
-  if (Object.hasOwn(obj, "id") || Object.hasOwn(obj, "received_at")) {
-    throw invalidArgument(
-      "Read-only fields id and received_at must not be provided",
-    )
+  for (const field of FORBIDDEN_MESSAGE_CREATE_FIELDS) {
+    if (Object.hasOwn(obj, field)) {
+      throw invalidArgument(`Read-only field "${field}" must not be provided`)
+    }
   }
 
   let sourceId: string
@@ -112,7 +178,7 @@ export function validateSubmitMessageInput(
   }
   const contentType = obj.content_type as ContentType
 
-  const result: SubmitMessageInput = {
+  const result: MessageCreateInput = {
     source_id: sourceId,
     external_id: externalId,
     kind,
@@ -158,17 +224,190 @@ export function validateSubmitMessageInput(
   return result
 }
 
-export function validateGetMessageInput(raw: unknown): GetMessageInput {
+export function validateMessageGetInput(raw: unknown): MessageGetInput {
   const obj = requireObject(raw)
   return {
     message_id: requireNonEmptyString(obj, "message_id"),
   }
 }
 
-export function validateCreateDeliveryInput(
+export function validateMessageListInput(raw: unknown): MessageListInput {
+  const obj = requireObject(raw)
+  const result: MessageListInput = {
+    limit: parseLimit(obj, 20),
+  }
+
+  if (hasField(obj, "source_id")) {
+    result.source_id = requireNonEmptyString(obj, "source_id")
+  }
+  if (hasField(obj, "kind")) {
+    result.kind = requireNonEmptyString(obj, "kind")
+  }
+  if (hasField(obj, "read_status")) {
+    if (
+      typeof obj.read_status !== "string" ||
+      !VALID_READ_STATUSES.has(obj.read_status as ReadStatus)
+    ) {
+      throw invalidArgument('read_status must be "unread" or "read"')
+    }
+    result.read_status = obj.read_status as ReadStatus
+  }
+  if (hasField(obj, "triage_status")) {
+    if (
+      typeof obj.triage_status !== "string" ||
+      !VALID_TRIAGE_STATUSES.has(obj.triage_status as TriageStatus)
+    ) {
+      throw invalidArgument(
+        'triage_status must be "untriaged", "triaged", "archived", or "dismissed"',
+      )
+    }
+    result.triage_status = obj.triage_status as TriageStatus
+  }
+  if (hasField(obj, "triaged_by")) {
+    if (
+      typeof obj.triaged_by !== "string" ||
+      !VALID_TRIAGE_ACTORS.has(obj.triaged_by as TriageActor)
+    ) {
+      throw invalidArgument('triaged_by must be "human" or "agent"')
+    }
+    result.triaged_by = obj.triaged_by as TriageActor
+  }
+  if (hasField(obj, "label")) {
+    result.label = requireNonEmptyString(obj, "label")
+  }
+  if (hasField(obj, "received_after")) {
+    if (
+      typeof obj.received_after !== "string" ||
+      !isValidRfc3339WithTimezone(obj.received_after)
+    ) {
+      throw invalidArgument(
+        "received_after must be an RFC 3339 timestamp with timezone",
+      )
+    }
+    result.received_after = obj.received_after
+  }
+  if (hasField(obj, "received_before")) {
+    if (
+      typeof obj.received_before !== "string" ||
+      !isValidRfc3339WithTimezone(obj.received_before)
+    ) {
+      throw invalidArgument(
+        "received_before must be an RFC 3339 timestamp with timezone",
+      )
+    }
+    result.received_before = obj.received_before
+  }
+  if (
+    result.received_after !== undefined &&
+    result.received_before !== undefined &&
+    compareRfc3339Instants(result.received_after, result.received_before) > 0
+  ) {
+    throw invalidArgument("received_after must not be after received_before")
+  }
+  if (hasField(obj, "cursor")) {
+    if (typeof obj.cursor !== "string") {
+      throw invalidArgument("cursor must be a string")
+    }
+    result.cursor = decodeKeysetCursor("message", obj.cursor)
+  }
+
+  return result
+}
+
+export function validateMessageSetReadInput(raw: unknown): MessageSetReadInput {
+  const obj = requireObject(raw)
+  const messageId = requireNonEmptyString(obj, "message_id")
+  if (typeof obj.read !== "boolean") {
+    throw invalidArgument("read must be a boolean")
+  }
+  return {
+    message_id: messageId,
+    read: obj.read,
+  }
+}
+
+export function validateMessageTriageInput(raw: unknown): MessageTriageInput {
+  const obj = requireObject(raw)
+  const messageId = requireNonEmptyString(obj, "message_id")
+
+  if (
+    typeof obj.triage_status !== "string" ||
+    !VALID_TRIAGE_STATUSES.has(obj.triage_status as TriageStatus)
+  ) {
+    throw invalidArgument(
+      'triage_status must be "untriaged", "triaged", "archived", or "dismissed"',
+    )
+  }
+  const triageStatus = obj.triage_status as TriageStatus
+
+  if (
+    typeof obj.actor !== "string" ||
+    !VALID_TRIAGE_ACTORS.has(obj.actor as TriageActor)
+  ) {
+    throw invalidArgument('actor must be "human" or "agent"')
+  }
+  const actor = obj.actor as TriageActor
+
+  let summary: SummaryUpdate = { kind: "preserve" }
+  if (hasField(obj, "summary")) {
+    if (obj.summary === null || obj.summary === "") {
+      summary = { kind: "clear" }
+    } else if (typeof obj.summary === "string") {
+      if (obj.summary.trim().length === 0) {
+        throw invalidArgument(
+          'summary must be a non-empty string, "", or null (whitespace-only is invalid)',
+        )
+      }
+      summary = { kind: "set", value: obj.summary }
+    } else {
+      throw invalidArgument("summary must be a string or null")
+    }
+  }
+
+  let labels: string[] | undefined
+  if (hasField(obj, "labels")) {
+    if (!Array.isArray(obj.labels)) {
+      throw invalidArgument("labels must be an array of non-empty strings")
+    }
+    const deduped: string[] = []
+    const seen = new Set<string>()
+    for (const item of obj.labels) {
+      if (typeof item !== "string" || item.trim().length === 0) {
+        throw invalidArgument("each label must be a non-empty string")
+      }
+      if (!seen.has(item)) {
+        seen.add(item)
+        deduped.push(item)
+      }
+    }
+    labels = deduped
+  }
+
+  let overrideHuman = false
+  if (hasField(obj, "override_human")) {
+    if (typeof obj.override_human !== "boolean") {
+      throw invalidArgument("override_human must be a boolean")
+    }
+    overrideHuman = obj.override_human
+  }
+
+  const result: MessageTriageInput = {
+    message_id: messageId,
+    triage_status: triageStatus,
+    actor,
+    summary,
+    override_human: overrideHuman,
+  }
+  if (labels !== undefined) {
+    result.labels = labels
+  }
+  return result
+}
+
+export function validateDeliveryCreateInput(
   raw: unknown,
   config: PostPerchConfig,
-): CreateDeliveryInput {
+): DeliveryCreateInput {
   const obj = requireObject(raw)
   const messageId = requireNonEmptyString(obj, "message_id")
   const targetId = requireNonEmptyString(obj, "target_id")
@@ -185,10 +424,59 @@ export function validateCreateDeliveryInput(
   }
 }
 
-export function validateClaimDeliveryInput(
+export function validateDeliveryGetInput(raw: unknown): DeliveryGetInput {
+  const obj = requireObject(raw)
+  return {
+    delivery_id: requireNonEmptyString(obj, "delivery_id"),
+  }
+}
+
+export function validateDeliveryListInput(raw: unknown): DeliveryListInput {
+  const obj = requireObject(raw)
+  const result: DeliveryListInput = {
+    limit: parseLimit(obj, 20),
+  }
+
+  if (hasField(obj, "message_id")) {
+    result.message_id = requireNonEmptyString(obj, "message_id")
+  }
+  if (hasField(obj, "target_id")) {
+    result.target_id = requireNonEmptyString(obj, "target_id")
+  }
+  if (hasField(obj, "status")) {
+    if (
+      typeof obj.status !== "string" ||
+      !VALID_DELIVERY_STATUSES.has(obj.status as DeliveryStatus)
+    ) {
+      throw invalidArgument(
+        'status must be "pending", "claimed", "delivered", "failed", or "unknown"',
+      )
+    }
+    result.status = obj.status as DeliveryStatus
+  }
+  if (hasField(obj, "finalized_by")) {
+    if (
+      typeof obj.finalized_by !== "string" ||
+      !VALID_FINALIZED_BY.has(obj.finalized_by as FinalizedBy)
+    ) {
+      throw invalidArgument('finalized_by must be "sender" or "lease_expired"')
+    }
+    result.finalized_by = obj.finalized_by as FinalizedBy
+  }
+  if (hasField(obj, "cursor")) {
+    if (typeof obj.cursor !== "string") {
+      throw invalidArgument("cursor must be a string")
+    }
+    result.cursor = decodeKeysetCursor("delivery", obj.cursor)
+  }
+
+  return result
+}
+
+export function validateDeliveryClaimInput(
   raw: unknown,
   config: PostPerchConfig,
-): ClaimDeliveryInput {
+): DeliveryClaimInput {
   const obj = requireObject(raw)
   const targetId = requireNonEmptyString(obj, "target_id")
 
@@ -201,7 +489,7 @@ export function validateClaimDeliveryInput(
   }
 }
 
-export function validateReportDeliveryInput(raw: unknown): ReportDeliveryInput {
+export function validateDeliveryReportInput(raw: unknown): DeliveryReportInput {
   const obj = requireObject(raw)
   const deliveryId = requireNonEmptyString(obj, "delivery_id")
   const claimId = requireNonEmptyString(obj, "claim_id")
@@ -254,7 +542,7 @@ export function validateReportDeliveryInput(raw: unknown): ReportDeliveryInput {
   if (hasReceipt) {
     throw invalidArgument('outcome "unknown" must not include receipt')
   }
-  const result: ReportDeliveryInput = {
+  const result: DeliveryReportInput = {
     delivery_id: deliveryId,
     claim_id: claimId,
     outcome,
@@ -262,5 +550,56 @@ export function validateReportDeliveryInput(raw: unknown): ReportDeliveryInput {
   if (hasError) {
     result.error = validateDeliveryError(obj.error)
   }
+  return result
+}
+
+export function validateEventListInput(raw: unknown): EventListInput {
+  const obj = requireObject(raw)
+  let afterSeq = 0
+  if (hasField(obj, "after_seq")) {
+    if (
+      typeof obj.after_seq !== "number" ||
+      !Number.isInteger(obj.after_seq) ||
+      obj.after_seq < 0
+    ) {
+      throw invalidArgument("after_seq must be a non-negative integer")
+    }
+    afterSeq = obj.after_seq
+  }
+
+  const result: EventListInput = {
+    after_seq: afterSeq,
+    limit: parseLimit(obj, 50),
+  }
+
+  if (hasField(obj, "types")) {
+    if (!Array.isArray(obj.types) || obj.types.length === 0) {
+      throw invalidArgument("types must be a non-empty array of event names")
+    }
+    const deduped: EventType[] = []
+    const seen = new Set<EventType>()
+    for (const item of obj.types) {
+      if (
+        typeof item !== "string" ||
+        !VALID_EVENT_TYPES.has(item as EventType)
+      ) {
+        throw invalidArgument(`Unknown event type ${JSON.stringify(item)}`)
+      }
+      const typed = item as EventType
+      if (!seen.has(typed)) {
+        seen.add(typed)
+        deduped.push(typed)
+      }
+    }
+    result.types = deduped
+  }
+
+  if (hasField(obj, "source_id")) {
+    result.source_id = requireNonEmptyString(obj, "source_id")
+  }
+  if (hasField(obj, "target_id")) {
+    result.target_id = requireNonEmptyString(obj, "target_id")
+  }
+
   return result
 }

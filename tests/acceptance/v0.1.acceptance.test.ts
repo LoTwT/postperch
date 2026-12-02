@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest"
 import type { RawPostPerchConfig } from "../../src/domain/config.js"
 import {
-  createDeliveryViaMcp,
   delay,
+  deliveryCreateViaMcp,
   expectDefined,
   expectDeliveryStatus,
   expectErr,
   expectOk,
-  getMessageViaMcp,
+  messageGetViaMcp,
   PostPerchMcpClient,
   type RunningHttpProcess,
   SimulatedSender,
@@ -25,7 +25,7 @@ const DEFAULT_CONFIG: RawPostPerchConfig = {
   lease_ttl: "400ms",
 }
 
-describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
+describe("PostPerch v0.1 regression acceptance criteria (v0.2 HTTP MCP)", () => {
   const cleanups: Array<() => Promise<void>> = []
 
   afterEach(async () => {
@@ -60,7 +60,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     const source = new SimulatedSource(client, "github-issues")
 
     const submitted = expectOk(
-      await source.submit({
+      await source.create({
         external_id: "issue-42",
         kind: "github.issue",
         title: "Support lease expiry recovery",
@@ -75,9 +75,12 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     expect(submitted.deduplicated).toBe(false)
     expect(submitted.message.id).toBeTruthy()
     expect(submitted.message.received_at.endsWith("Z")).toBe(true)
+    expect(submitted.message.read_status).toBe("unread")
+    expect(submitted.message.triage_status).toBe("untriaged")
+    expect(submitted.message.labels).toEqual([])
 
     const readback = expectOk(
-      await getMessageViaMcp(client, submitted.message.id),
+      await messageGetViaMcp(client, submitted.message.id),
     )
     expect(readback.message).toEqual(submitted.message)
     expect(readback.deliveries).toEqual([])
@@ -130,12 +133,12 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
 
     for (const badPayload of invalidCases) {
       expectErr(
-        await client.callTool("submit_message", badPayload),
+        await client.callTool("message_create", badPayload),
         "invalid_argument",
       )
     }
 
-    expectErr(await getMessageViaMcp(client, "client-supplied-id"), "not_found")
+    expectErr(await messageGetViaMcp(client, "client-supplied-id"), "not_found")
   })
 
   it("Group 2: inbound idempotency (concurrent & modified payload) and source isolation", async () => {
@@ -148,14 +151,14 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     const sourceB = new SimulatedSource(client, "feishu-inbox")
 
     const [r1, r2] = await Promise.all([
-      sourceA1.submit({
+      sourceA1.create({
         external_id: "same-ext-id",
         kind: "issue",
         title: "Original Snapshot",
         content: "Original Content",
         content_type: "text/plain",
       }),
-      sourceA2.submit({
+      sourceA2.create({
         external_id: "same-ext-id",
         kind: "issue",
         title: "Original Snapshot",
@@ -174,7 +177,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     ).toEqual([false, true])
 
     const changedRetry = expectOk(
-      await sourceA1.submit({
+      await sourceA1.create({
         external_id: "same-ext-id",
         kind: "issue",
         title: "Mutated Title",
@@ -186,7 +189,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     expect(changedRetry.message).toEqual(c1.message)
 
     const otherSource = expectOk(
-      await sourceB.submit({
+      await sourceB.create({
         external_id: "same-ext-id",
         kind: "chat",
         title: "Feishu Message",
@@ -205,7 +208,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     const target = new SimulatedTarget("target-idempotent", true)
 
     const m1 = expectOk(
-      await source.submit({
+      await source.create({
         external_id: "m-1",
         kind: "issue",
         title: "First",
@@ -214,7 +217,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
       }),
     )
     const m2 = expectOk(
-      await source.submit({
+      await source.create({
         external_id: "m-2",
         kind: "issue",
         title: "Second",
@@ -229,7 +232,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     })
 
     expectErr(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: m1.message.id,
         target_id: "missing-target",
         request_id: "req-bad",
@@ -237,12 +240,12 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
       "invalid_argument",
     )
     expectErr(
-      await client.callTool("claim_delivery", { target_id: "missing-target" }),
+      await client.callTool("delivery_claim", { target_id: "missing-target" }),
       "invalid_argument",
     )
 
     const d1 = expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: m1.message.id,
         target_id: "target-idempotent",
         request_id: "req-1",
@@ -250,9 +253,11 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     )
     expect(d1.deduplicated).toBe(false)
     expect(d1.delivery.status).toBe("pending")
+    expect(d1.delivery.attempt_count).toBe(0)
+    expect(d1.delivery.max_attempts).toBe(3)
 
     const d1Retry = expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: m1.message.id,
         target_id: "target-idempotent",
         request_id: "req-1",
@@ -262,7 +267,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     expect(d1Retry.delivery.id).toBe(d1.delivery.id)
 
     expectErr(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: m2.message.id,
         target_id: "target-idempotent",
         request_id: "req-1",
@@ -270,7 +275,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
       "conflict",
     )
     expectErr(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: m1.message.id,
         target_id: "target-unknown",
         request_id: "req-1",
@@ -279,7 +284,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     )
 
     const d2 = expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: m1.message.id,
         target_id: "target-unknown",
         request_id: "req-2",
@@ -287,10 +292,12 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     )
     expect(d2.deduplicated).toBe(false)
     expect(d2.delivery.id).not.toBe(d1.delivery.id)
+    expect(d2.delivery.max_attempts).toBe(1)
 
     const claimed = expectOk(await sender.claim())
     const claimedDelivery = expectDefined(claimed.delivery)
     expect(claimedDelivery.id).toBe(d1.delivery.id)
+    expect(claimedDelivery.attempt_count).toBe(1)
     expect(claimed.message).toEqual(m1.message)
 
     const receipt = target.deliver(
@@ -306,7 +313,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
       }),
     )
 
-    const readback = expectOk(await getMessageViaMcp(client, m1.message.id))
+    const readback = expectOk(await messageGetViaMcp(client, m1.message.id))
     const finalized = expectDeliveryStatus(
       readback.deliveries.find((item) => item.id === d1.delivery.id),
       "delivered",
@@ -365,7 +372,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     const idempotentTarget = new SimulatedTarget("target-idempotent", true)
 
     const msg = expectOk(
-      await source.submit({
+      await source.create({
         external_id: "group-4-msg",
         kind: "issue",
         title: "Concurrency and leases",
@@ -375,14 +382,14 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     ).message
 
     expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: msg.id,
         target_id: "target-idempotent",
         request_id: "g4-idem",
       }),
     )
     expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: msg.id,
         target_id: "target-unknown",
         request_id: "g4-unk",
@@ -410,7 +417,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
       "claim_not_active",
     )
 
-    const afterLate = expectOk(await getMessageViaMcp(client, msg.id))
+    const afterLate = expectOk(await messageGetViaMcp(client, msg.id))
     expectDeliveryStatus(
       afterLate.deliveries.find((item) => item.id === firstClaim.id),
       "pending",
@@ -424,6 +431,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     expect(reclaimedList).toHaveLength(1)
     const secondClaim = expectDefined(reclaimedList[0])
     expect(secondClaim.claim_id).not.toBe(firstClaim.claim_id)
+    expect(secondClaim.attempt_count).toBe(2)
 
     const secondReceipt = idempotentTarget.deliver(secondClaim.id, msg)
     expect(idempotentTarget.accepted).toHaveLength(1)
@@ -452,7 +460,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     )
     await delay(350)
 
-    const readExpiredUnk = expectOk(await getMessageViaMcp(client, msg.id))
+    const readExpiredUnk = expectOk(await messageGetViaMcp(client, msg.id))
     const settledUnk = expectDeliveryStatus(
       readExpiredUnk.deliveries.find((item) => item.id === unkClaim.id),
       "unknown",
@@ -494,7 +502,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     const unkSender = new SimulatedSender(client, "target-unknown")
 
     const submitted = expectOk(
-      await source.submit({
+      await source.create({
         external_id: "restart-msg-1",
         kind: "issue",
         title: "Survives Restart",
@@ -505,14 +513,14 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     const msgId = submitted.message.id
 
     expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: msgId,
         target_id: "target-idempotent",
         request_id: "restart-exp-idem",
       }),
     )
     expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: msgId,
         target_id: "target-unknown",
         request_id: "restart-exp-unk",
@@ -524,14 +532,14 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
 
     await delay(1200)
     expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: msgId,
         target_id: "target-idempotent",
         request_id: "restart-valid",
       }),
     )
     const dPending = expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: msgId,
         target_id: "target-unknown",
         request_id: "restart-pending",
@@ -561,7 +569,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
       }),
     )
 
-    const afterRestart = expectOk(await getMessageViaMcp(client, msgId))
+    const afterRestart = expectOk(await messageGetViaMcp(client, msgId))
     expect(afterRestart.message).toEqual(submitted.message)
 
     const byReq = new Map(afterRestart.deliveries.map((d) => [d.request_id, d]))
@@ -575,7 +583,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     expectDeliveryStatus(byReq.get("restart-pending"), "pending")
 
     const replayMsg = expectOk(
-      await sourceAfter.submit({
+      await sourceAfter.create({
         external_id: "restart-msg-1",
         kind: "issue",
         title: "Different",
@@ -587,7 +595,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     expect(replayMsg.message.id).toBe(msgId)
 
     const replayDel = expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: msgId,
         target_id: "target-unknown",
         request_id: "restart-pending",
@@ -610,14 +618,14 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
     )
 
     expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: msgId,
         target_id: "target-unknown",
         request_id: "term-failed",
       }),
     )
     expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: msgId,
         target_id: "target-unknown",
         request_id: "term-sender-unknown",
@@ -646,7 +654,7 @@ describe("PostPerch v0.1 acceptance criteria (HTTP MCP)", () => {
       }),
     )
 
-    const finalRead = expectOk(await getMessageViaMcp(client, msgId))
+    const finalRead = expectOk(await messageGetViaMcp(client, msgId))
     const finalByReq = new Map(
       finalRead.deliveries.map((d) => [d.request_id, d]),
     )

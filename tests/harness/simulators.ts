@@ -5,20 +5,28 @@ import { join, resolve } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js"
 import { expect } from "vitest"
 import type { RawPostPerchConfig } from "../../src/domain/config.js"
 import type { ErrorCode } from "../../src/domain/errors.js"
 import type {
-  ClaimDeliveryOutput,
-  CreateDeliveryOutput,
+  ClaimedDelivery,
   Delivery,
+  DeliveryClaimOutput,
+  DeliveryCreateOutput,
   DeliveryError,
-  GetMessageOutput,
+  DeliveryGetOutput,
+  DeliveryListOutput,
+  DeliveryReportOutput,
+  EventListOutput,
   JsonObject,
   Message,
-  ReportDeliveryOutput,
+  MessageCreateOutput,
+  MessageGetOutput,
+  MessageListOutput,
+  MessageSetReadOutput,
+  MessageTriageOutput,
   ReportOutcome,
-  SubmitMessageOutput,
 } from "../../src/domain/types.js"
 
 export const CLI_ENTRY = resolve("dist/cli.js")
@@ -83,6 +91,11 @@ export class PostPerchMcpClient {
   private readonly transport:
     | StreamableHTTPClientTransport
     | StdioClientTransport
+  readonly resourceUpdates: string[] = []
+  private readonly updateWaiters: Array<{
+    uri: string
+    resolve: () => void
+  }> = []
 
   private constructor(
     client: Client,
@@ -90,17 +103,31 @@ export class PostPerchMcpClient {
   ) {
     this.client = client
     this.transport = transport
+    this.client.setNotificationHandler(
+      ResourceUpdatedNotificationSchema,
+      (notification) => {
+        const uri = notification.params.uri
+        this.resourceUpdates.push(uri)
+        for (let i = this.updateWaiters.length - 1; i >= 0; i -= 1) {
+          const waiter = this.updateWaiters[i]
+          if (waiter !== undefined && waiter.uri === uri) {
+            this.updateWaiters.splice(i, 1)
+            waiter.resolve()
+          }
+        }
+      },
+    )
   }
 
   static async connectHttp(url: string): Promise<PostPerchMcpClient> {
-    const client = new Client({ name: "postperch-test-client", version: "0.1" })
+    const client = new Client({ name: "postperch-test-client", version: "0.2" })
     const transport = new StreamableHTTPClientTransport(new URL(url))
     await client.connect(transport)
     return new PostPerchMcpClient(client, transport)
   }
 
   static async connectStdio(args: string[]): Promise<PostPerchMcpClient> {
-    const client = new Client({ name: "postperch-test-client", version: "0.1" })
+    const client = new Client({ name: "postperch-test-client", version: "0.2" })
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [CLI_ENTRY, ...args],
@@ -110,9 +137,70 @@ export class PostPerchMcpClient {
     return new PostPerchMcpClient(client, transport)
   }
 
+  get sessionId(): string | undefined {
+    return this.transport instanceof StreamableHTTPClientTransport
+      ? this.transport.sessionId
+      : undefined
+  }
+
+  async terminateHttpSession(): Promise<void> {
+    if (this.transport instanceof StreamableHTTPClientTransport) {
+      await this.transport.terminateSession()
+    }
+  }
+
   async listTools(): Promise<string[]> {
     const result = await this.client.listTools()
     return result.tools.map((tool) => tool.name)
+  }
+
+  async listResources(): Promise<string[]> {
+    const result = await this.client.listResources()
+    return result.resources.map((r) => r.uri)
+  }
+
+  async listResourceTemplates(): Promise<string[]> {
+    const result = await this.client.listResourceTemplates()
+    return result.resourceTemplates.map((t) => t.uriTemplate)
+  }
+
+  async readResource<T>(uri: string): Promise<T> {
+    const result = await this.client.readResource({ uri })
+    const first = result.contents[0]
+    if (first === undefined || !("text" in first)) {
+      throw new Error(`Expected text resource content for ${uri}`)
+    }
+    return JSON.parse(first.text) as T
+  }
+
+  async subscribeResource(uri: string): Promise<void> {
+    await this.client.subscribeResource({ uri })
+  }
+
+  async unsubscribeResource(uri: string): Promise<void> {
+    await this.client.unsubscribeResource({ uri })
+  }
+
+  waitForResourceUpdate(uri: string, timeoutMs = 3000): Promise<void> {
+    return new Promise((resolveWait, rejectWait) => {
+      const timer = setTimeout(() => {
+        const idx = this.updateWaiters.findIndex((w) => w.resolve === onHit)
+        if (idx >= 0) {
+          this.updateWaiters.splice(idx, 1)
+        }
+        rejectWait(
+          new Error(
+            `Timed out after ${timeoutMs}ms waiting for resource update "${uri}" (seen: ${JSON.stringify(this.resourceUpdates)})`,
+          ),
+        )
+      }, timeoutMs)
+
+      const onHit = () => {
+        clearTimeout(timer)
+        resolveWait()
+      }
+      this.updateWaiters.push({ uri, resolve: onHit })
+    })
   }
 
   async callTool<T>(
@@ -188,10 +276,10 @@ export class SimulatedSource {
     this.sourceId = sourceId
   }
 
-  submit(
+  create(
     args: Record<string, unknown>,
-  ): Promise<ToolCallOutcome<SubmitMessageOutput>> {
-    return this.client.callTool<SubmitMessageOutput>("submit_message", {
+  ): Promise<ToolCallOutcome<MessageCreateOutput>> {
+    return this.client.callTool<MessageCreateOutput>("message_create", {
       source_id: this.sourceId,
       ...args,
     })
@@ -207,10 +295,24 @@ export class SimulatedSender {
     this.targetId = targetId
   }
 
-  claim(): Promise<ToolCallOutcome<ClaimDeliveryOutput>> {
-    return this.client.callTool<ClaimDeliveryOutput>("claim_delivery", {
+  claim(): Promise<ToolCallOutcome<DeliveryClaimOutput>> {
+    return this.client.callTool<DeliveryClaimOutput>("delivery_claim", {
       target_id: this.targetId,
     })
+  }
+
+  async drainClaims(): Promise<
+    Array<{ delivery: ClaimedDelivery; message: Message }>
+  > {
+    const claimed: Array<{ delivery: ClaimedDelivery; message: Message }> = []
+    for (;;) {
+      const res = expectOk(await this.claim())
+      if (res.delivery === null) {
+        break
+      }
+      claimed.push(res)
+    }
+    return claimed
   }
 
   report(args: {
@@ -219,25 +321,69 @@ export class SimulatedSender {
     outcome: ReportOutcome
     receipt?: JsonObject
     error?: DeliveryError
-  }): Promise<ToolCallOutcome<ReportDeliveryOutput>> {
-    return this.client.callTool<ReportDeliveryOutput>("report_delivery", args)
+  }): Promise<ToolCallOutcome<DeliveryReportOutput>> {
+    return this.client.callTool<DeliveryReportOutput>("delivery_report", args)
   }
 }
 
-export function createDeliveryViaMcp(
-  client: PostPerchMcpClient,
-  args: Record<string, unknown>,
-): Promise<ToolCallOutcome<CreateDeliveryOutput>> {
-  return client.callTool<CreateDeliveryOutput>("create_delivery", args)
-}
-
-export function getMessageViaMcp(
+export function messageGetViaMcp(
   client: PostPerchMcpClient,
   messageId: string,
-): Promise<ToolCallOutcome<GetMessageOutput>> {
-  return client.callTool<GetMessageOutput>("get_message", {
+): Promise<ToolCallOutcome<MessageGetOutput>> {
+  return client.callTool<MessageGetOutput>("message_get", {
     message_id: messageId,
   })
+}
+
+export function messageListViaMcp(
+  client: PostPerchMcpClient,
+  args: Record<string, unknown> = {},
+): Promise<ToolCallOutcome<MessageListOutput>> {
+  return client.callTool<MessageListOutput>("message_list", args)
+}
+
+export function messageSetReadViaMcp(
+  client: PostPerchMcpClient,
+  args: Record<string, unknown>,
+): Promise<ToolCallOutcome<MessageSetReadOutput>> {
+  return client.callTool<MessageSetReadOutput>("message_set_read", args)
+}
+
+export function messageTriageViaMcp(
+  client: PostPerchMcpClient,
+  args: Record<string, unknown>,
+): Promise<ToolCallOutcome<MessageTriageOutput>> {
+  return client.callTool<MessageTriageOutput>("message_triage", args)
+}
+
+export function deliveryCreateViaMcp(
+  client: PostPerchMcpClient,
+  args: Record<string, unknown>,
+): Promise<ToolCallOutcome<DeliveryCreateOutput>> {
+  return client.callTool<DeliveryCreateOutput>("delivery_create", args)
+}
+
+export function deliveryGetViaMcp(
+  client: PostPerchMcpClient,
+  deliveryId: string,
+): Promise<ToolCallOutcome<DeliveryGetOutput>> {
+  return client.callTool<DeliveryGetOutput>("delivery_get", {
+    delivery_id: deliveryId,
+  })
+}
+
+export function deliveryListViaMcp(
+  client: PostPerchMcpClient,
+  args: Record<string, unknown> = {},
+): Promise<ToolCallOutcome<DeliveryListOutput>> {
+  return client.callTool<DeliveryListOutput>("delivery_list", args)
+}
+
+export function eventListViaMcp(
+  client: PostPerchMcpClient,
+  args: Record<string, unknown> = {},
+): Promise<ToolCallOutcome<EventListOutput>> {
+  return client.callTool<EventListOutput>("event_list", args)
 }
 
 export interface RunningHttpProcess {

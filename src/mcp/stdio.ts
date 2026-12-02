@@ -16,11 +16,11 @@ export async function startStdioServer(
   service: PostPerchService,
   options: StdioServerOptions = {},
 ): Promise<StdioServerHandle> {
-  const server = createMcpServer(service, options.context ?? {})
+  const server = createMcpServer(service, {
+    ...(options.context !== undefined ? { context: options.context } : {}),
+    ...(options.onClose !== undefined ? { onClose: options.onClose } : {}),
+  })
   const transport = new StdioServerTransport()
-  if (options.onClose) {
-    server.onclose = options.onClose
-  }
   await server.connect(transport)
 
   return {
