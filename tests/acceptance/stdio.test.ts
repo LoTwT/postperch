@@ -1,17 +1,18 @@
 import { afterEach, describe, expect, it } from "vitest"
+import { RESOURCE_URI_INBOX } from "../../src/domain/events.js"
 import {
-  createDeliveryViaMcp,
+  deliveryCreateViaMcp,
   expectDefined,
   expectErr,
   expectOk,
-  getMessageViaMcp,
+  messageGetViaMcp,
   PostPerchMcpClient,
   SimulatedSender,
   SimulatedTarget,
   TestWorkspace,
 } from "../harness/simulators.js"
 
-describe("PostPerch v0.1 stdio transport smoke & trusted source binding", () => {
+describe("PostPerch v0.2 stdio transport smoke, trusted source binding, and subscription", () => {
   const cleanups: Array<() => Promise<void>> = []
 
   afterEach(async () => {
@@ -23,7 +24,7 @@ describe("PostPerch v0.1 stdio transport smoke & trusted source binding", () => 
     }
   })
 
-  it("exposes all 5 tools, enforces bound source_id, and runs full relay flow over stdio", async () => {
+  it("exposes all 11 tools, enforces bound source_id, pushes inbox updates, and runs full relay flow over stdio", async () => {
     const workspace = new TestWorkspace({
       sources: [{ source_id: "github-issues" }, { source_id: "feishu-inbox" }],
       targets: [{ target_id: "target-idem", idempotency: "delivery_id" }],
@@ -46,18 +47,31 @@ describe("PostPerch v0.1 stdio transport smoke & trusted source binding", () => 
 
     const tools = await client.listTools()
     expect(tools).toEqual([
-      "submit_message",
-      "get_message",
-      "create_delivery",
-      "claim_delivery",
-      "report_delivery",
+      "message_create",
+      "message_get",
+      "message_list",
+      "message_set_read",
+      "message_triage",
+      "delivery_create",
+      "delivery_get",
+      "delivery_list",
+      "delivery_claim",
+      "delivery_report",
+      "event_list",
     ])
 
+    await client.subscribeResource(RESOURCE_URI_INBOX)
+    const inboxBefore = await client.readResource<{ latest_seq: number }>(
+      RESOURCE_URI_INBOX,
+    )
+    expect(inboxBefore).toEqual({ latest_seq: 0 })
+
+    const waitInboxPush = client.waitForResourceUpdate(RESOURCE_URI_INBOX)
     const submitted = expectOk(
       await client.callTool<{
         message: { id: string; source_id: string }
         deduplicated: boolean
-      }>("submit_message", {
+      }>("message_create", {
         external_id: "stdio-1",
         kind: "issue",
         title: "Stdio end-to-end",
@@ -68,8 +82,14 @@ describe("PostPerch v0.1 stdio transport smoke & trusted source binding", () => 
     expect(submitted.deduplicated).toBe(false)
     expect(submitted.message.source_id).toBe("github-issues")
 
+    await waitInboxPush
+    const inboxAfter = await client.readResource<{ latest_seq: number }>(
+      RESOURCE_URI_INBOX,
+    )
+    expect(inboxAfter.latest_seq).toBeGreaterThan(0)
+
     expectErr(
-      await client.callTool("submit_message", {
+      await client.callTool("message_create", {
         source_id: "feishu-inbox",
         external_id: "stdio-2",
         kind: "issue",
@@ -81,7 +101,7 @@ describe("PostPerch v0.1 stdio transport smoke & trusted source binding", () => 
     )
 
     expectOk(
-      await createDeliveryViaMcp(client, {
+      await deliveryCreateViaMcp(client, {
         message_id: submitted.message.id,
         target_id: "target-idem",
         request_id: "stdio-req-1",
@@ -107,7 +127,7 @@ describe("PostPerch v0.1 stdio transport smoke & trusted source binding", () => 
     )
 
     const readback = expectOk(
-      await getMessageViaMcp(client, submitted.message.id),
+      await messageGetViaMcp(client, submitted.message.id),
     )
     expect(readback.deliveries).toHaveLength(1)
     expect(readback.deliveries[0]?.status).toBe("delivered")
