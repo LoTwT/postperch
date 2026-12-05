@@ -1,0 +1,349 @@
+import { type ChildProcess, spawn } from "node:child_process"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createServer, type Server as HttpServer } from "node:http"
+import type { AddressInfo } from "node:net"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { afterEach, describe, expect, it } from "vitest"
+import {
+  buildNamespacedExternalId,
+  parseFeedXml,
+  parseRssCliOptions,
+  RssSourceSyncer,
+  stripHtmlToPlainText,
+  truncatePlainTextUtf8,
+} from "../src/index.js"
+
+const CORE_CLI = resolve(import.meta.dirname, "../../../dist/cli.js")
+
+const SAMPLE_RSS_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Example Tech Feed</title>
+    <item>
+      <guid>item-1</guid>
+      <title>PostPerch &amp; RSS</title>
+      <link>https://example.com/articles/1</link>
+      <pubDate>Fri, 05 Dec 2026 08:00:00 GMT</pubDate>
+      <description><![CDATA[<p>Hello <b>world</b>!<script>alert(1)</script></p><p>Second line.</p>]]></description>
+      <category>engineering</category>
+      <category>rss</category>
+    </item>
+    <item>
+      <guid>item-2</guid>
+      <title>Long Content Item</title>
+      <link>https://example.com/articles/2</link>
+      <description>${"A".repeat(300)}</description>
+    </item>
+    <item>
+      <guid>item-3</guid>
+      <title>Capped Out Item</title>
+      <link>https://example.com/articles/3</link>
+      <description>Should be omitted when maxItems=2</description>
+    </item>
+  </channel>
+</rss>`
+
+const SAMPLE_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Example Atom Releases</title>
+  <entry>
+    <id>item-1</id>
+    <title>Release v1.0.0</title>
+    <link rel="alternate" href="https://example.com/releases/v1.0.0" />
+    <published>2026-12-05T09:30:00Z</published>
+    <author><name>Alice</name></author>
+    <summary type="html">&lt;div&gt;Important &lt;em&gt;security&lt;/em&gt; patch&lt;/div&gt;</summary>
+    <category term="release" />
+  </entry>
+</feed>`
+
+function startCoreGateway(
+  configPath: string,
+  dbPath: string,
+): Promise<{ url: string; stop(): Promise<void> }> {
+  return new Promise((resolveReady, rejectReady) => {
+    const child: ChildProcess = spawn(
+      process.execPath,
+      [
+        CORE_CLI,
+        "--config",
+        configPath,
+        "--db",
+        dbPath,
+        "--transport",
+        "http",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    )
+    let stderr = ""
+    let settled = false
+    const onData = (chunk: Buffer) => {
+      stderr += chunk.toString("utf8")
+      for (const line of stderr.split("\n")) {
+        if (!line.trim().startsWith("{")) {
+          continue
+        }
+        try {
+          const parsed = JSON.parse(line) as { event?: string; url?: string }
+          if (parsed.event === "postperch_ready" && parsed.url) {
+            settled = true
+            child.stderr?.off("data", onData)
+            resolveReady({
+              url: parsed.url,
+              stop() {
+                return new Promise<void>((resolveStop) => {
+                  if (child.exitCode !== null || child.signalCode !== null) {
+                    resolveStop()
+                    return
+                  }
+                  child.once("exit", () => resolveStop())
+                  child.kill("SIGTERM")
+                })
+              },
+            })
+            return
+          }
+        } catch {
+          // Wait for complete JSON line.
+        }
+      }
+    }
+    child.stderr?.on("data", onData)
+    child.once("exit", (code) => {
+      if (!settled) {
+        rejectReady(
+          new Error(`Core gateway exited early (${String(code)}): ${stderr}`),
+        )
+      }
+    })
+  })
+}
+
+describe("@postperch/rss-source parser and CLI", () => {
+  it("parses RSS 2.0 and Atom 1.0 with namespaced external_id, HTML stripping, truncation, and maxItems", () => {
+    const rssItems = parseFeedXml(SAMPLE_RSS_XML, {
+      feedUrl: "https://feed-a.example/rss.xml",
+      maxItems: 2,
+      maxContentBytes: 100,
+    })
+    expect(rssItems).toHaveLength(2)
+    expect(rssItems[0]).toMatchObject({
+      kind: "rss.item",
+      title: "PostPerch & RSS",
+      content: "Hello world! Second line.",
+      content_type: "text/plain",
+      occurred_at: "2026-12-05T08:00:00.000Z",
+      original_url: "https://example.com/articles/1",
+      metadata: {
+        feed_url: "https://feed-a.example/rss.xml",
+        feed_title: "Example Tech Feed",
+        categories: ["engineering", "rss"],
+      },
+    })
+    expect(rssItems[1]?.content.endsWith("...")).toBe(true)
+    expect(
+      Buffer.byteLength(rssItems[1]?.content ?? "", "utf8"),
+    ).toBeLessThanOrEqual(100)
+
+    const atomItems = parseFeedXml(SAMPLE_ATOM_XML, {
+      feedUrl: "https://feed-b.example/atom.xml",
+    })
+    expect(atomItems).toHaveLength(1)
+    expect(atomItems[0]).toMatchObject({
+      kind: "atom.entry",
+      title: "Release v1.0.0",
+      content: "Important security patch",
+      content_type: "text/plain",
+      occurred_at: "2026-12-05T09:30:00.000Z",
+      original_url: "https://example.com/releases/v1.0.0",
+      metadata: {
+        feed_url: "https://feed-b.example/atom.xml",
+        feed_title: "Example Atom Releases",
+        author: "Alice",
+        categories: ["release"],
+      },
+    })
+
+    // Same local guid ("item-1") across two different feed URLs must produce distinct namespaced external_ids.
+    expect(rssItems[0]?.external_id).not.toBe(atomItems[0]?.external_id)
+    expect(
+      buildNamespacedExternalId("https://a.example", "1", "T", undefined),
+    ).not.toBe(
+      buildNamespacedExternalId("https://b.example", "1", "T", undefined),
+    )
+
+    expect(
+      stripHtmlToPlainText("<style>.x{}</style><p>Hi &quot;there&quot;</p>"),
+    ).toBe('Hi "there"')
+    expect(truncatePlainTextUtf8("hello world", 8)).toBe("hello...")
+
+    const cli = parseRssCliOptions([
+      "--postperch-url",
+      "http://127.0.0.1:3721/mcp",
+      "--source-id",
+      "rss-main",
+      "--feed",
+      "https://example.com/rss.xml",
+      "--max-items",
+      "10",
+    ])
+    expect(cli.maxItems).toBe(10)
+    expect(cli.pollIntervalMs).toBeUndefined()
+    expect(() =>
+      parseRssCliOptions([
+        "--postperch-url",
+        "http://127.0.0.1:3721/mcp",
+        "--source-id",
+        "rss-main",
+        "--feed",
+        "https://example.com/rss.xml",
+        "--once",
+        "--poll",
+        "1m",
+      ]),
+    ).toThrow(/Cannot combine --once and --poll/)
+  })
+})
+
+describe("@postperch/rss-source integration against PostPerch HTTP gateway", () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()
+      if (fn) {
+        await fn()
+      }
+    }
+  })
+
+  it("ingests RSS + Atom, skips on in-memory 304 ETag, and deduplicates statelessly after restart", async () => {
+    let rssHits = 0
+    const feedServer: HttpServer = createServer((req, res) => {
+      if (req.url === "/rss.xml") {
+        rssHits += 1
+        if (req.headers["if-none-match"] === '"rss-etag-v1"') {
+          res.writeHead(304)
+          res.end()
+          return
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/rss+xml; charset=utf-8",
+          "ETag": '"rss-etag-v1"',
+        })
+        res.end(SAMPLE_RSS_XML)
+        return
+      }
+      if (req.url === "/atom.xml") {
+        res.writeHead(200, {
+          "Content-Type": "application/atom+xml; charset=utf-8",
+        })
+        res.end(SAMPLE_ATOM_XML)
+        return
+      }
+      res.writeHead(404)
+      res.end("not found")
+    })
+    await new Promise<void>((resolveListen) =>
+      feedServer.listen(0, "127.0.0.1", () => resolveListen()),
+    )
+    const feedPort = (feedServer.address() as AddressInfo).port
+    const rssUrl = `http://127.0.0.1:${feedPort}/rss.xml`
+    const atomUrl = `http://127.0.0.1:${feedPort}/atom.xml`
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          feedServer.close(() => resolveClose())
+          feedServer.closeAllConnections()
+        }),
+    )
+
+    const dir = mkdtempSync(join(tmpdir(), "postperch-rss-test-"))
+    const dbPath = join(dir, "db.sqlite")
+    const configPath = join(dir, "config.json")
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        sources: [{ source_id: "rss-feeds" }],
+        targets: [],
+        lease_ttl: "10s",
+      }),
+    )
+
+    const gateway = await startCoreGateway(configPath, dbPath)
+    cleanups.push(async () => {
+      await gateway.stop()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const syncer = new RssSourceSyncer({
+      postperchUrl: gateway.url,
+      sourceId: "rss-feeds",
+      feeds: [rssUrl, atomUrl],
+      maxItems: 2,
+      logger: () => {},
+    })
+
+    // 1. First run creates 2 RSS items + 1 Atom entry = 3 messages.
+    const first = await syncer.syncOnce()
+    expect(first).toEqual({
+      feedsChecked: 2,
+      skippedNotModified: 0,
+      created: 3,
+      deduplicated: 0,
+      errors: 0,
+    })
+
+    // 2. Second run on same instance gets 304 for RSS (in-memory ETag) and deduplicates Atom.
+    const second = await syncer.syncOnce()
+    expect(second).toEqual({
+      feedsChecked: 2,
+      skippedNotModified: 1,
+      created: 0,
+      deduplicated: 1,
+      errors: 0,
+    })
+    expect(rssHits).toBe(2)
+
+    // 3. Fresh stateless syncer (simulating process restart without local state file) deduplicates all 3 cleanly.
+    const restartedSyncer = new RssSourceSyncer({
+      postperchUrl: gateway.url,
+      sourceId: "rss-feeds",
+      feeds: [rssUrl, atomUrl],
+      maxItems: 2,
+      logger: () => {},
+    })
+    const third = await restartedSyncer.syncOnce()
+    expect(third).toEqual({
+      feedsChecked: 2,
+      skippedNotModified: 0,
+      created: 0,
+      deduplicated: 3,
+      errors: 0,
+    })
+
+    // Confirm exact 3 messages stored in PostPerch.
+    const client = new Client({ name: "rss-verify", version: "0.3.0" })
+    const transport = new StreamableHTTPClientTransport(new URL(gateway.url))
+    await client.connect(transport)
+    cleanups.push(async () => {
+      await client.close()
+      await transport.close()
+    })
+    const listRes = await client.callTool({
+      name: "message_list",
+      arguments: { source_id: "rss-feeds", limit: 20 },
+    })
+    const parsed = listRes.structuredContent as {
+      messages: Array<{ id: string }>
+    }
+    expect(parsed.messages).toHaveLength(3)
+  })
+})
