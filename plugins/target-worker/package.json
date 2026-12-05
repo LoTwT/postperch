@@ -1,0 +1,21 @@
+{
+  "name": "@postperch/target-worker",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Reusable MCP target delivery worker runtime for PostPerch plugins",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  }
+}

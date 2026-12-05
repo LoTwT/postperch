@@ -1,3 +1,6 @@
+packages:
+  - "plugins/*"
+
 shellEmulator: true
 
 trustPolicy: no-downgrade
