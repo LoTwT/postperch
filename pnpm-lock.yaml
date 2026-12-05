@@ -214,6 +214,16 @@ importers:
         specifier: ^1.32.2
         version: 1.32.2(zod@4.6.7)
 
+  plugins/webhook-target:
+    dependencies:
+      '@postperch/target-worker':
+        specifier: workspace:*
+        version: link:../target-worker
+    devDependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.32.2
+        version: 1.32.2(zod@4.6.7)
+
 packages:
 
   '@hono/node-server@2.1.11':
