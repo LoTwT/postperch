@@ -23,8 +23,8 @@ const LOOP_RSS_FIXTURE = `<?xml version="1.0" encoding="UTF-8"?>
     <title>PostPerch Loop Fixture</title>
     <item>
       <guid>cve-2026-9999</guid>
-      <title>Critical: Security Advisory CVE-2026-9999</title>
-      <link>https://security.example/advisories/cve-2026-9999</link>
+      <title>紧急告警：Security Advisory CVE-2026-9999</title>
+      <link>/advisories/cve-2026-9999</link>
       <pubDate>Sat, 05 Dec 2026 06:00:00 GMT</pubDate>
       <description><![CDATA[<p>Upgrade <strong>immediately</strong> to patch remote code execution.</p>]]></description>
       <category>security</category>
@@ -139,7 +139,7 @@ describe("PostPerch v0.3 deterministic E2E closed loop (no LLM)", () => {
     }
   })
 
-  it("runs local RSS fixture -> rss-source CLI -> deterministic triage -> webhook-target CLI (envelope & ntfy) -> local sink", async () => {
+  it("runs local RSS fixture -> rss-source CLI -> deterministic triage -> webhook-target CLI (pure SSE push, envelope & UTF-8 ntfy) -> local sink", async () => {
     const sinkHits: Array<{
       path: string
       headers: Record<string, string | string[] | undefined>
@@ -197,15 +197,15 @@ describe("PostPerch v0.3 deterministic E2E closed loop (no LLM)", () => {
       ],
       lease_ttl: "2s",
     })
-    const gateway = await workspace.startHttpProcess()
-    const client = await PostPerchMcpClient.connectHttp(gateway.url)
     cleanups.push(async () => {
-      await client.close()
-      await gateway.stop()
       workspace.cleanup()
     })
+    const gateway = await workspace.startHttpProcess()
+    cleanups.push(() => gateway.stop())
+    const client = await PostPerchMcpClient.connectHttp(gateway.url)
+    cleanups.push(() => client.close())
 
-    // Start two independent webhook-target plugin processes (envelope + ntfy).
+    // Disable fallback polling (--fallback-poll 0) so delivery proves pure SSE push wakeup.
     const envelopePlugin = await startWebhookPluginProcess([
       "--postperch-url",
       gateway.url,
@@ -220,8 +220,10 @@ describe("PostPerch v0.3 deterministic E2E closed loop (no LLM)", () => {
       "--timeout",
       "600ms",
       "--fallback-poll",
-      "5s",
+      "0",
     ])
+    cleanups.push(() => envelopePlugin.stop())
+
     const ntfyPlugin = await startWebhookPluginProcess([
       "--postperch-url",
       gateway.url,
@@ -238,12 +240,9 @@ describe("PostPerch v0.3 deterministic E2E closed loop (no LLM)", () => {
       "--timeout",
       "600ms",
       "--fallback-poll",
-      "5s",
+      "0",
     ])
-    cleanups.push(async () => {
-      await envelopePlugin.stop()
-      await ntfyPlugin.stop()
-    })
+    cleanups.push(() => ntfyPlugin.stop())
 
     // 1. Ingest via real rss-source CLI (--once).
     const rssRun1 = await runCliOnce(RSS_SOURCE_CLI, [
@@ -271,6 +270,7 @@ describe("PostPerch v0.3 deterministic E2E closed loop (no LLM)", () => {
     if (securityMsg === undefined || noiseMsg === undefined) {
       throw new Error("Expected both security and noise messages in inbox")
     }
+    expect(securityMsg.original_url).toBe(`${baseUrl}/advisories/cve-2026-9999`)
 
     expectOk(
       await messageTriageViaMcp(client, {
@@ -287,7 +287,7 @@ describe("PostPerch v0.3 deterministic E2E closed loop (no LLM)", () => {
         message_id: securityMsg.id,
         actor: "agent",
         triage_status: "triaged",
-        labels: ["security", "urgent"],
+        labels: ["严重", "urgent"],
         summary: "Patch CVE-2026-9999 immediately.",
       }),
     )
@@ -307,7 +307,7 @@ describe("PostPerch v0.3 deterministic E2E closed loop (no LLM)", () => {
       }),
     ).delivery
 
-    // 3. Wait for both plugin processes to claim, deliver, and report delivered.
+    // 3. Wait for both plugin processes to claim (pure SSE push), deliver, and report delivered.
     await waitFor(async () => {
       const r1 = expectOk(await deliveryGetViaMcp(client, dEnvelope.id))
       const r2 = expectOk(await deliveryGetViaMcp(client, dNtfy.id))
@@ -323,7 +323,6 @@ describe("PostPerch v0.3 deterministic E2E closed loop (no LLM)", () => {
     expect(finalEnvelope.attempt_count).toBe(1)
     expect(finalEnvelope.receipt).toMatchObject({ status: 200 })
 
-    // Verify local sink received exact expected envelope & ntfy requests, and zero noise deliveries.
     const envHit = sinkHits.find((h) => h.path === "/sink")
     const ntfyHit = sinkHits.find((h) => h.path === "/ntfy")
     expect(sinkHits).toHaveLength(2)
@@ -345,16 +344,14 @@ describe("PostPerch v0.3 deterministic E2E closed loop (no LLM)", () => {
         id: securityMsg.id,
         triage_status: "triaged",
         summary: "Patch CVE-2026-9999 immediately.",
-        labels: ["security", "urgent"],
+        labels: ["严重", "urgent"],
       },
     })
 
     expect(ntfyHit?.headers["x-postperch-delivery-id"]).toBe(dNtfy.id)
-    expect(ntfyHit?.headers.title).toBe(securityMsg.title)
-    expect(ntfyHit?.headers.tags).toBe("security,urgent")
-    expect(ntfyHit?.headers.click).toBe(
-      "https://security.example/advisories/cve-2026-9999",
-    )
+    expect(String(ntfyHit?.headers.title)).toMatch(/^=\?UTF-8\?B\?.+\?=$/)
+    expect(String(ntfyHit?.headers.tags)).toMatch(/^=\?UTF-8\?B\?.+\?=,urgent$/)
+    expect(ntfyHit?.headers.click).toBe(`${baseUrl}/advisories/cve-2026-9999`)
     expect(ntfyHit?.body).toBe("Patch CVE-2026-9999 immediately.")
 
     // 4. Re-running rss-source --once deduplicates cleanly without altering triage states.

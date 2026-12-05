@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -36,6 +36,8 @@ const { values } = parseArgs({
     "port": { type: "string", default: "3721" },
     "feed": { type: "string" },
     "webhook-url": { type: "string" },
+    "webhook-idempotent": { type: "boolean", default: false },
+    "reset-config": { type: "boolean", default: false },
   },
 })
 
@@ -43,27 +45,43 @@ const demoDir = resolve(values.dir)
 mkdirSync(demoDir, { recursive: true })
 const configPath = join(demoDir, "config.json")
 const dbPath = join(demoDir, "postperch.sqlite")
-writeFileSync(
-  configPath,
-  JSON.stringify(
-    {
-      sources: [{ source_id: "rss-demo" }],
-      targets: [
-        {
-          target_id: "webhook-local",
-          idempotency: "delivery_id",
-          max_attempts: 3,
-        },
-      ],
-      lease_ttl: "30s",
-    },
-    null,
-    2,
-  ),
-  "utf8",
-)
 
-// Built-in local sample RSS feed + webhook sink so the demo runs with zero external setup.
+// External webhook URLs default to "unknown" unless explicitly opted into delivery_id idempotency.
+const isExternalWebhook = values["webhook-url"] !== undefined
+const webhookIdempotency =
+  !isExternalWebhook || values["webhook-idempotent"] ? "delivery_id" : "unknown"
+
+if (!existsSync(configPath) || values["reset-config"]) {
+  writeFileSync(
+    configPath,
+    JSON.stringify(
+      {
+        sources: [{ source_id: "rss-demo" }],
+        targets: [
+          webhookIdempotency === "delivery_id"
+            ? {
+                target_id: "webhook-local",
+                idempotency: "delivery_id",
+                max_attempts: 3,
+              }
+            : {
+                target_id: "webhook-local",
+                idempotency: "unknown",
+              },
+        ],
+        lease_ttl: "30s",
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  )
+} else {
+  console.error(
+    `[demo] Reusing existing ${configPath} (pass --reset-config to overwrite).`,
+  )
+}
+
 const demoServer = createServer((req, res) => {
   const chunks = []
   req.on("data", (c) => chunks.push(c))
@@ -100,18 +118,56 @@ const coreCli = resolve("dist/cli.js")
 const rssCli = resolve("plugins/rss-source/dist/cli.js")
 const webhookCli = resolve("plugins/webhook-target/dist/cli.js")
 
-const children = []
-const shutdown = () => {
-  for (const child of children) {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGTERM")
-    }
+let shuttingDown = false
+const procs = {
+  gateway: undefined,
+  webhookWorker: undefined,
+  rssOnce: undefined,
+}
+
+function stopChild(child, timeoutMs = 3000) {
+  if (
+    child === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  ) {
+    return Promise.resolve()
   }
+  return new Promise((resolveStop) => {
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL")
+      }
+      resolveStop(undefined)
+    }, timeoutMs)
+    child.once("exit", () => {
+      clearTimeout(timer)
+      resolveStop(undefined)
+    })
+    child.kill("SIGTERM")
+  })
+}
+
+async function shutdown(exitCode = 0) {
+  if (shuttingDown) {
+    return
+  }
+  shuttingDown = true
+  // Stop worker first so in-flight delivery_report can reach the gateway before gateway/sink close.
+  await stopChild(procs.rssOnce, 1000)
+  await stopChild(procs.webhookWorker, 3000)
+  await stopChild(procs.gateway, 3000)
   demoServer.close()
   demoServer.closeAllConnections()
+  process.exit(exitCode)
 }
-process.once("SIGINT", shutdown)
-process.once("SIGTERM", shutdown)
+
+process.once("SIGINT", () => {
+  void shutdown(0)
+})
+process.once("SIGTERM", () => {
+  void shutdown(0)
+})
 
 const gateway = spawn(
   process.execPath,
@@ -130,13 +186,17 @@ const gateway = spawn(
   ],
   { stdio: ["ignore", "inherit", "pipe"] },
 )
-children.push(gateway)
+procs.gateway = gateway
 
 const postperchUrl = await new Promise((resolveUrl, rejectUrl) => {
   let buf = ""
+  let ready = false
   gateway.stderr.on("data", (chunk) => {
     const text = chunk.toString("utf8")
     process.stderr.write(`[gateway] ${text}`)
+    if (ready) {
+      return
+    }
     buf += text
     for (const line of buf.split("\n")) {
       if (!line.trim().startsWith("{")) {
@@ -148,7 +208,10 @@ const postperchUrl = await new Promise((resolveUrl, rejectUrl) => {
           parsed.event === "postperch_ready" &&
           typeof parsed.url === "string"
         ) {
+          ready = true
+          buf = ""
           resolveUrl(parsed.url)
+          return
         }
       } catch {
         // Wait for complete JSON line.
@@ -156,7 +219,11 @@ const postperchUrl = await new Promise((resolveUrl, rejectUrl) => {
     }
   })
   gateway.once("exit", (code) => {
-    rejectUrl(new Error(`Gateway exited early with code ${String(code)}`))
+    if (!ready) {
+      rejectUrl(new Error(`Gateway exited early with code ${String(code)}`))
+    } else if (!shuttingDown) {
+      console.error(`[demo] Gateway exited unexpectedly (code=${String(code)})`)
+    }
   })
 })
 
@@ -171,13 +238,20 @@ const webhookWorker = spawn(
     "--webhook-url",
     webhookUrl,
     "--idempotency",
-    "delivery_id",
+    webhookIdempotency,
     "--lease-ttl",
     "30s",
   ],
   { stdio: ["ignore", "inherit", "inherit"] },
 )
-children.push(webhookWorker)
+procs.webhookWorker = webhookWorker
+webhookWorker.once("exit", (code) => {
+  if (!shuttingDown) {
+    console.error(
+      `[demo] webhook-target exited unexpectedly (code=${String(code)})`,
+    )
+  }
+})
 
 const rssOnce = spawn(
   process.execPath,
@@ -193,13 +267,20 @@ const rssOnce = spawn(
   ],
   { stdio: ["ignore", "inherit", "inherit"] },
 )
-await new Promise((r) => rssOnce.once("exit", () => r(undefined)))
+procs.rssOnce = rssOnce
+const rssExitCode = await new Promise((resolveExit) => {
+  rssOnce.once("exit", (code) => resolveExit(code ?? 1))
+})
+if (rssExitCode !== 0) {
+  console.error(`[demo] Initial RSS sync failed (exit code ${rssExitCode})`)
+  await shutdown(1)
+}
 
 console.error(`
 === PostPerch v0.3 Local Demo Ready ===
 MCP Gateway URL : ${postperchUrl}
 RSS Feed Synced : ${feedUrl} (source_id=rss-demo)
-Webhook Target  : ${webhookUrl} (target_id=webhook-local)
+Webhook Target  : ${webhookUrl} (target_id=webhook-local, idempotency=${webhookIdempotency})
 Demo Directory  : ${demoDir}
 
 Connect your MCP Agent to ${postperchUrl} and try:

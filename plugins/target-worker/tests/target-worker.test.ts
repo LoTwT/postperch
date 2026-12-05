@@ -149,9 +149,10 @@ async function waitFor(
 }
 
 describe("@postperch/target-worker validation", () => {
-  it("enforces sendTimeoutMs < leaseTtlMs * 0.5 and parses durations", () => {
+  it("enforces integer timeouts strictly below leaseTtlMs * 0.5 and parses durations", () => {
     expect(parseDurationMs("30s")).toBe(30_000)
     expect(parseDurationMs("500ms")).toBe(500)
+    expect(parseDurationMs("5000")).toBe(5000)
     expect(parseDurationMs("0", "poll", true)).toBe(0)
     expect(buildTargetPendingUri("feishu/ops#1")).toBe(
       "postperch://targets/feishu%2Fops%231/pending",
@@ -167,6 +168,17 @@ describe("@postperch/target-worker validation", () => {
           Promise.resolve({ kind: "delivered", receipt: { ok: true } }),
       }),
     ).toThrow(/strictly less than leaseTtlMs \* 0\.5/)
+
+    expect(() =>
+      validateTargetWorkerOptions({
+        postperchUrl: "http://127.0.0.1:3721/mcp",
+        targetId: "t1",
+        leaseTtlMs: 10,
+        sendTimeoutMs: 4.9,
+        deliver: () =>
+          Promise.resolve({ kind: "delivered", receipt: { ok: true } }),
+      }),
+    ).toThrow(/positive integer/)
 
     expect(() =>
       validateTargetWorkerOptions({
@@ -193,8 +205,42 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
     }
   })
 
-  it("drains startup backlog, handles SSE push, abandon-and-retry, late claim_not_active, gateway restart (404 rebuild), and graceful stop", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "postperch-worker-test-"))
+  it("fails fast when target_id is not configured on the gateway", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "postperch-worker-invalid-"))
+    const dbPath = join(dir, "db.sqlite")
+    const configPath = join(dir, "config.json")
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        sources: [{ source_id: "src-1" }],
+        targets: [{ target_id: "configured-only" }],
+        lease_ttl: "2s",
+      }),
+    )
+
+    const port = await getFreePort()
+    const gateway = await startCoreGateway(configPath, dbPath, port)
+    cleanups.push(async () => {
+      await gateway.stop()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const worker = new TargetWorker({
+      postperchUrl: gateway.url,
+      targetId: "missing-target",
+      leaseTtlMs: 2000,
+      sendTimeoutMs: 500,
+      fallbackPollIntervalMs: 0,
+      logger: () => {},
+      deliver: () =>
+        Promise.resolve({ kind: "delivered", receipt: { ok: true } }),
+    })
+
+    await expect(worker.start()).rejects.toThrow(/missing-target|configured/i)
+  })
+
+  it("drains startup backlog, handles SSE push (with fallback disabled), abandon-and-retry, and late claim_not_active", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "postperch-worker-core-"))
     const dbPath = join(dir, "db.sqlite")
     const configPath = join(dir, "config.json")
     writeFileSync(
@@ -209,8 +255,8 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
     )
 
     const port = await getFreePort()
-    let gateway = await startCoreGateway(configPath, dbPath, port)
-    let admin = await connectClient(gateway.url)
+    const gateway = await startCoreGateway(configPath, dbPath, port)
+    const admin = await connectClient(gateway.url)
     cleanups.push(async () => {
       await admin.close().catch(() => {})
       await gateway.stop()
@@ -222,13 +268,12 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
         source_id: "src-1",
         external_id: "m-1",
         kind: "test",
-        title: "Worker test",
+        title: "Worker core test",
         content: "Hello",
         content_type: "text/plain",
       })
     ).message
 
-    // 1. Pre-existing pending delivery BEFORE worker starts.
     const dStartup = (
       await admin.call<{ delivery: { id: string } }>("delivery_create", {
         message_id: msg.id,
@@ -238,27 +283,17 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
     ).delivery
 
     const logs: WorkerLogRecord[] = []
-    const deliveredRequests: Array<{ requestId: string; attempt: number }> = []
-    let releaseGracefulGate: (() => void) | undefined
-    let gracefulStartedResolve: (() => void) | undefined
-    const gracefulStarted = new Promise<void>((resolveStarted) => {
-      gracefulStartedResolve = resolveStarted
-    })
-
     const worker = new TargetWorker({
       postperchUrl: gateway.url,
       targetId: "t-idem",
-      leaseTtlMs: 400,
-      sendTimeoutMs: 150,
-      fallbackPollIntervalMs: 150,
-      reconnectBaseDelayMs: 60,
-      reconnectMaxDelayMs: 250,
+      // Intentionally slightly larger than server lease_ttl (400ms) so req-late finishes
+      // before sendTimeoutMs (450ms) and exercises real claim_not_active handling.
+      leaseTtlMs: 1000,
+      sendTimeoutMs: 490,
+      // Disable fallback polling so SSE push wakeup is exercised directly.
+      fallbackPollIntervalMs: 0,
       logger: (rec) => logs.push(rec),
       deliver: async (delivery) => {
-        deliveredRequests.push({
-          requestId: delivery.request_id,
-          attempt: delivery.attempt_count,
-        })
         if (
           delivery.request_id === "req-abandon" &&
           delivery.attempt_count === 1
@@ -269,16 +304,8 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
           delivery.request_id === "req-late" &&
           delivery.attempt_count === 1
         ) {
-          // Exceed lease_ttl so report returns claim_not_active.
-          await new Promise((r) => setTimeout(r, 460))
+          await new Promise((r) => setTimeout(r, 440))
           return { kind: "delivered", receipt: { late: true } }
-        }
-        if (delivery.request_id === "req-graceful") {
-          gracefulStartedResolve?.()
-          await new Promise<void>((resolveGate) => {
-            releaseGracefulGate = resolveGate
-          })
-          return { kind: "delivered", receipt: { graceful: true } }
         }
         return {
           kind: "delivered",
@@ -301,8 +328,13 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
       )
       return res.delivery.status === "delivered"
     })
+    const startupFinal = await admin.call<{ delivery: { status: string } }>(
+      "delivery_get",
+      { delivery_id: dStartup.id },
+    )
+    expect(startupFinal.delivery.status).toBe("delivered")
 
-    // 2. Abandon attempt 1 -> lease expires -> reclaimed attempt 2 -> delivered.
+    // Abandon attempt 1 -> Next-Deadline Timer settles expired lease -> SSE push wakes worker for attempt 2 -> delivered!
     const dAbandon = (
       await admin.call<{ delivery: { id: string } }>("delivery_create", {
         message_id: msg.id,
@@ -318,8 +350,15 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
         res.delivery.status === "delivered" && res.delivery.attempt_count === 2
       )
     })
+    const abandonFinal = await admin.call<{
+      delivery: { status: string; attempt_count: number }
+    }>("delivery_get", { delivery_id: dAbandon.id })
+    expect(abandonFinal.delivery).toMatchObject({
+      status: "delivered",
+      attempt_count: 2,
+    })
 
-    // 3. Late report returns claim_not_active -> worker logs and stays healthy for attempt 2.
+    // Late report receives claim_not_active, logs warning, and worker cleanly handles attempt 2.
     const dLate = (
       await admin.call<{ delivery: { id: string } }>("delivery_create", {
         message_id: msg.id,
@@ -338,8 +377,100 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
     expect(logs.some((l) => l.event === "late_report_claim_not_active")).toBe(
       true,
     )
+  })
 
-    // 4. Gateway restart invalidates session (404) -> worker rebuilds client and drains new delivery.
+  it("recovers from live 404 session invalidation, retries in-flight report across reconnect, and drains gracefully on stop", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "postperch-worker-reconnect-"))
+    const dbPath = join(dir, "db.sqlite")
+    const configPath = join(dir, "config.json")
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        sources: [{ source_id: "src-1" }],
+        targets: [{ target_id: "t-unk", idempotency: "unknown" }],
+        lease_ttl: "2s",
+      }),
+    )
+
+    const port = await getFreePort()
+    let gateway = await startCoreGateway(configPath, dbPath, port)
+    let admin = await connectClient(gateway.url)
+    cleanups.push(async () => {
+      await admin.close().catch(() => {})
+      await gateway.stop()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const msg = (
+      await admin.call<{ message: { id: string } }>("message_create", {
+        source_id: "src-1",
+        external_id: "m-rec",
+        kind: "test",
+        title: "Reconnect test",
+        content: "Body",
+        content_type: "text/plain",
+      })
+    ).message
+
+    let releaseGracefulGate: (() => void) | undefined
+    let gracefulStartedResolve: (() => void) | undefined
+    const gracefulStarted = new Promise<void>((r) => {
+      gracefulStartedResolve = r
+    })
+
+    const worker = new TargetWorker({
+      postperchUrl: gateway.url,
+      targetId: "t-unk",
+      leaseTtlMs: 2000,
+      sendTimeoutMs: 800,
+      fallbackPollIntervalMs: 150,
+      reconnectBaseDelayMs: 50,
+      reconnectMaxDelayMs: 200,
+      logger: () => {},
+      deliver: async (delivery) => {
+        if (delivery.request_id === "req-inflight-404") {
+          // Invalidate the worker's live HTTP session while deliver() is in flight!
+          const sid = worker.activeSessionId
+          if (sid !== undefined) {
+            await fetch(gateway.url, {
+              method: "DELETE",
+              headers: { "Mcp-Session-Id": sid },
+            })
+          }
+          return { kind: "delivered", receipt: { survived_404: true } }
+        }
+        if (delivery.request_id === "req-graceful") {
+          gracefulStartedResolve?.()
+          await new Promise<void>((resolveGate) => {
+            releaseGracefulGate = resolveGate
+          })
+          return { kind: "delivered", receipt: { graceful: true } }
+        }
+        return { kind: "delivered", receipt: { req: delivery.request_id } }
+      },
+    })
+    cleanups.push(() => worker.stop())
+
+    await worker.start()
+
+    // 1. Session deleted via DELETE /mcp during in-flight unknown delivery:
+    //    worker MUST rebuild session and retry delivery_report so it lands as delivered (NOT lease_expired unknown!).
+    const dInflight = (
+      await admin.call<{ delivery: { id: string } }>("delivery_create", {
+        message_id: msg.id,
+        target_id: "t-unk",
+        request_id: "req-inflight-404",
+      })
+    ).delivery
+    await waitFor(async () => {
+      const res = await admin.call<{ delivery: { status: string } }>(
+        "delivery_get",
+        { delivery_id: dInflight.id },
+      )
+      return res.delivery.status === "delivered"
+    })
+
+    // 2. Gateway restart invalidates session -> worker reconnects and processes new delivery.
     await admin.close()
     await gateway.stop()
     gateway = await startCoreGateway(configPath, dbPath, port)
@@ -348,7 +479,7 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
     const dAfterRestart = (
       await admin.call<{ delivery: { id: string } }>("delivery_create", {
         message_id: msg.id,
-        target_id: "t-idem",
+        target_id: "t-unk",
         request_id: "req-after-restart",
       })
     ).delivery
@@ -360,21 +491,20 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
       return res.delivery.status === "delivered"
     })
 
-    // 5. Graceful stop waits for in-flight delivery to finish and report before exiting.
+    // 3. Graceful stop waits for in-flight delivery and does not claim new items.
     const dGraceful = (
       await admin.call<{ delivery: { id: string } }>("delivery_create", {
         message_id: msg.id,
-        target_id: "t-idem",
+        target_id: "t-unk",
         request_id: "req-graceful",
       })
     ).delivery
     await gracefulStarted
     const stopPromise = worker.stop()
-    // Enqueue another delivery while stopping; worker must NOT claim it.
     const dNotClaimed = (
       await admin.call<{ delivery: { id: string } }>("delivery_create", {
         message_id: msg.id,
-        target_id: "t-idem",
+        target_id: "t-unk",
         request_id: "req-while-stopping",
       })
     ).delivery

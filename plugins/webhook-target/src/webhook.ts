@@ -38,14 +38,53 @@ const DEFINITE_NOT_SENT_ERRNO = new Set([
   "ECONNREFUSED",
   "EHOSTUNREACH",
   "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
 ])
+
+const RESERVED_HEADERS_COMMON = new Set([
+  "x-postperch-delivery-id",
+  "content-type",
+])
+
+const RESERVED_HEADERS_NTFY = new Set(["title", "tags", "click"])
+
+function stripControlChars(value: string): string {
+  // Strip all ASCII control characters (0x00-0x1F and 0x7F) to keep HTTP headers valid.
+  let out = ""
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) {
+      out += " "
+    } else {
+      out += value[i]
+    }
+  }
+  return out.replace(/\s+/g, " ").trim()
+}
+
+function isPurePrintableAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code > 0x7e) {
+      return false
+    }
+  }
+  return true
+}
+
+export function encodeHeaderUtf8Rfc2047(value: string): string {
+  const cleaned = stripControlChars(value)
+  if (cleaned.length === 0 || isPurePrintableAscii(cleaned)) {
+    return cleaned
+  }
+  return `=?UTF-8?B?${Buffer.from(cleaned, "utf8").toString("base64")}?=`
+}
 
 export function truncateUtf8(input: string, maxBytes: number): string {
   const buf = Buffer.from(input, "utf8")
   if (buf.byteLength <= maxBytes) {
     return input
   }
-  // Slice byte buffer and decode; replace any trailing incomplete surrogate/replacement char.
   return buf
     .subarray(0, maxBytes)
     .toString("utf8")
@@ -70,8 +109,53 @@ export function buildWebhookEnvelope(
   }
 }
 
-function sanitizeHeaderValue(value: string): string {
-  return value.replace(/[\r\n]+/g, " ").trim()
+export function validateCustomHeaders(
+  headers: Record<string, string>,
+  format: WebhookFormat = "envelope",
+): Record<string, string> {
+  const probe = new Headers()
+  const validated: Record<string, string> = {}
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase()
+    if (
+      RESERVED_HEADERS_COMMON.has(lower) ||
+      (format === "ntfy" && RESERVED_HEADERS_NTFY.has(lower))
+    ) {
+      throw new Error(
+        `Header "${key}" is reserved by webhook-target and cannot be overridden`,
+      )
+    }
+    try {
+      probe.set(key, value)
+    } catch (error) {
+      throw new Error(
+        `Invalid header "${key}": ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      )
+    }
+    validated[key] = value
+  }
+  return validated
+}
+
+export function parseHeaderSpecs(
+  rawHeaders: readonly string[],
+  format: WebhookFormat = "envelope",
+): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const raw of rawHeaders) {
+    const idx = raw.indexOf(":")
+    if (idx <= 0) {
+      throw new Error(`Invalid header "${raw}": expected "Key: Value"`)
+    }
+    const key = raw.slice(0, idx).trim()
+    const value = raw.slice(idx + 1).trim()
+    if (key.length === 0) {
+      throw new Error(`Invalid header "${raw}": empty header name`)
+    }
+    result[key] = value
+  }
+  return validateCustomHeaders(result, format)
 }
 
 export function buildWebhookRequest(
@@ -79,27 +163,40 @@ export function buildWebhookRequest(
   message: PostPerchMessage,
   format: WebhookFormat,
   extraHeaders: Record<string, string> = {},
-): { headers: Record<string, string>; body: string } {
-  const headers: Record<string, string> = { ...extraHeaders }
+): { headers: Headers; body: string } {
+  const headers = new Headers()
+  for (const [key, value] of Object.entries(extraHeaders)) {
+    headers.set(key, value)
+  }
 
   if (format === "ntfy") {
-    headers["Content-Type"] = "text/plain; charset=utf-8"
-    headers["Title"] = sanitizeHeaderValue(message.title)
+    headers.set("Content-Type", "text/plain; charset=utf-8")
+    headers.set("Title", encodeHeaderUtf8Rfc2047(message.title))
     if (message.labels.length > 0) {
-      headers["Tags"] = sanitizeHeaderValue(message.labels.join(","))
+      const encodedTags = message.labels
+        .map((label) => encodeHeaderUtf8Rfc2047(label))
+        .filter((tag) => tag.length > 0)
+        .join(",")
+      if (encodedTags.length > 0) {
+        headers.set("Tags", encodedTags)
+      }
     }
     if (message.original_url !== undefined) {
-      headers["Click"] = sanitizeHeaderValue(message.original_url)
+      try {
+        headers.set("Click", new URL(message.original_url).toString())
+      } catch {
+        headers.set("Click", encodeHeaderUtf8Rfc2047(message.original_url))
+      }
     }
-    headers["X-PostPerch-Delivery-Id"] = delivery.id
+    headers.set("X-PostPerch-Delivery-Id", delivery.id)
     return {
       headers,
       body: message.summary ?? message.content,
     }
   }
 
-  headers["Content-Type"] = "application/json; charset=utf-8"
-  headers["X-PostPerch-Delivery-Id"] = delivery.id
+  headers.set("Content-Type", "application/json; charset=utf-8")
+  headers.set("X-PostPerch-Delivery-Id", delivery.id)
   return {
     headers,
     body: JSON.stringify(buildWebhookEnvelope(delivery, message)),
@@ -227,23 +324,38 @@ export function classifyNetworkError(
   }
 }
 
-export function parseHeaderSpecs(
-  rawHeaders: readonly string[],
-): Record<string, string> {
-  const result: Record<string, string> = {}
-  for (const raw of rawHeaders) {
-    const idx = raw.indexOf(":")
-    if (idx <= 0) {
-      throw new Error(`Invalid header "${raw}": expected "Key: Value"`)
-    }
-    const key = raw.slice(0, idx).trim()
-    const value = raw.slice(idx + 1).trim()
-    if (key.length === 0) {
-      throw new Error(`Invalid header "${raw}": empty header name`)
-    }
-    result[key] = value
+async function readResponsePreview(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  if (response.body === null) {
+    return ""
   }
-  return result
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let collected = 0
+  try {
+    while (collected < maxBytes) {
+      const { done, value } = await reader.read()
+      if (done) {
+        break
+      }
+      if (value !== undefined && value.byteLength > 0) {
+        const remaining = maxBytes - collected
+        const slice =
+          value.byteLength > remaining ? value.subarray(0, remaining) : value
+        chunks.push(slice)
+        collected += slice.byteLength
+      }
+    }
+  } catch {
+    // Ignore body read failures after headers were already received.
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  return Buffer.concat(chunks)
+    .toString("utf8")
+    .replace(/\uFFFD+$/, "")
 }
 
 export function createWebhookDeliverHandler(
@@ -256,11 +368,23 @@ export function createWebhookDeliverHandler(
     )
   }
   const format: WebhookFormat = options.format ?? "envelope"
-  const extraHeaders = options.headers ?? {}
+  const extraHeaders = validateCustomHeaders(options.headers ?? {}, format)
   const fetchFn = options.fetchImpl ?? fetch
 
   return async (delivery, message, signal) => {
-    const req = buildWebhookRequest(delivery, message, format, extraHeaders)
+    let req: { headers: Headers; body: string }
+    try {
+      req = buildWebhookRequest(delivery, message, format, extraHeaders)
+    } catch (error) {
+      return {
+        kind: "failed",
+        error: {
+          code: "invalid_request",
+          message: `Failed to construct webhook request: ${error instanceof Error ? error.message : String(error)}`,
+        },
+      }
+    }
+
     try {
       const response = await fetchFn(parsedUrl, {
         method: "POST",
@@ -269,10 +393,13 @@ export function createWebhookDeliverHandler(
         redirect: "manual",
         signal,
       })
-      const bodyText = await response.text().catch(() => "")
+      const bodyPreview = await readResponsePreview(
+        response,
+        MAX_RECEIPT_BODY_PREVIEW_BYTES,
+      )
       return classifyHttpResponse(
         response.status,
-        bodyText,
+        bodyPreview,
         response.headers.get("location"),
         options.idempotency,
       )

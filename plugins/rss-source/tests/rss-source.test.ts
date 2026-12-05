@@ -23,11 +23,11 @@ const SAMPLE_RSS_XML = `<?xml version="1.0" encoding="UTF-8"?>
   <channel>
     <title>Example Tech Feed</title>
     <item>
-      <guid>item-1</guid>
+      <guid isPermaLink="false">item-1</guid>
       <title>PostPerch &amp; RSS</title>
-      <link>https://example.com/articles/1</link>
+      <link>/articles/1</link>
       <pubDate>Fri, 05 Dec 2026 08:00:00 GMT</pubDate>
-      <description><![CDATA[<p>Hello <b>world</b>!<script>alert(1)</script></p><p>Second line.</p>]]></description>
+      <description>pre <![CDATA[<p>Hello <b>world</b>!<script>alert(1)</script></p><p>Second line.</p>]]> post</description>
       <category>engineering</category>
       <category>rss</category>
     </item>
@@ -35,27 +35,56 @@ const SAMPLE_RSS_XML = `<?xml version="1.0" encoding="UTF-8"?>
       <guid>item-2</guid>
       <title>Long Content Item</title>
       <link>https://example.com/articles/2</link>
+      <pubDate>Fri, 05 Dec 2026 07:00:00 GMT</pubDate>
       <description>${"A".repeat(300)}</description>
     </item>
     <item>
       <guid>item-3</guid>
-      <title>Capped Out Item</title>
+      <title>Oldest Capped Out Item</title>
       <link>https://example.com/articles/3</link>
+      <pubDate>Thu, 04 Dec 2026 01:00:00 GMT</pubDate>
       <description>Should be omitted when maxItems=2</description>
     </item>
   </channel>
 </rss>`
 
+const OLDEST_FIRST_RSS_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Oldest First Feed</title>
+    <item>
+      <guid>old-1</guid>
+      <title>Old 1</title>
+      <pubDate>Mon, 01 Dec 2025 00:00:00 GMT</pubDate>
+      <description>oldest</description>
+    </item>
+    <item>
+      <guid>mid-2</guid>
+      <title>Mid 2</title>
+      <pubDate>Thu, 04 Dec 2026 00:00:00 GMT</pubDate>
+      <description>middle</description>
+    </item>
+    <item>
+      <guid>new-3</guid>
+      <title>New 3</title>
+      <pubDate>Fri, 05 Dec 2026 12:00:00 GMT</pubDate>
+      <description>newest</description>
+    </item>
+  </channel>
+</rss>`
+
 const SAMPLE_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom">
+<feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://atom-base.example/blog/">
   <title>Example Atom Releases</title>
   <entry>
     <id>item-1</id>
     <title>Release v1.0.0</title>
-    <link rel="alternate" href="https://example.com/releases/v1.0.0" />
+    <link rel="alternate" href="releases/v1.0.0" />
     <published>2026-12-05T09:30:00Z</published>
     <author><name>Alice</name></author>
-    <summary type="html">&lt;div&gt;Important &lt;em&gt;security&lt;/em&gt; patch&lt;/div&gt;</summary>
+    <content type="xhtml">
+      <div xmlns="http://www.w3.org/1999/xhtml"><p>Important <em>security</em> patch</p><p>Upgrade now.</p></div>
+    </content>
     <category term="release" />
   </entry>
 </feed>`
@@ -127,9 +156,9 @@ function startCoreGateway(
 }
 
 describe("@postperch/rss-source parser and CLI", () => {
-  it("parses RSS 2.0 and Atom 1.0 with namespaced external_id, HTML stripping, truncation, and maxItems", () => {
+  it("parses RSS 2.0 and Atom 1.0 with relative links, XHTML content, mixed CDATA spacing, namespaced IDs, and newest-first capping", () => {
     const rssItems = parseFeedXml(SAMPLE_RSS_XML, {
-      feedUrl: "https://feed-a.example/rss.xml",
+      feedUrl: "https://feed-a.example/sub/rss.xml",
       maxItems: 2,
       maxContentBytes: 100,
     })
@@ -137,12 +166,12 @@ describe("@postperch/rss-source parser and CLI", () => {
     expect(rssItems[0]).toMatchObject({
       kind: "rss.item",
       title: "PostPerch & RSS",
-      content: "Hello world! Second line.",
+      content: "pre Hello world! Second line. post",
       content_type: "text/plain",
       occurred_at: "2026-12-05T08:00:00.000Z",
-      original_url: "https://example.com/articles/1",
+      original_url: "https://feed-a.example/articles/1",
       metadata: {
-        feed_url: "https://feed-a.example/rss.xml",
+        feed_url: "https://feed-a.example/sub/rss.xml",
         feed_title: "Example Tech Feed",
         categories: ["engineering", "rss"],
       },
@@ -152,6 +181,14 @@ describe("@postperch/rss-source parser and CLI", () => {
       Buffer.byteLength(rssItems[1]?.content ?? "", "utf8"),
     ).toBeLessThanOrEqual(100)
 
+    // Oldest-first feed selects the 2 newest entries when maxItems=2.
+    const newestTwo = parseFeedXml(OLDEST_FIRST_RSS_XML, {
+      feedUrl: "https://oldest.example/rss.xml",
+      maxItems: 2,
+    })
+    expect(newestTwo.map((i) => i.title)).toEqual(["New 3", "Mid 2"])
+
+    // Atom xml:base relative link and type="xhtml" body extraction.
     const atomItems = parseFeedXml(SAMPLE_ATOM_XML, {
       feedUrl: "https://feed-b.example/atom.xml",
     })
@@ -159,10 +196,10 @@ describe("@postperch/rss-source parser and CLI", () => {
     expect(atomItems[0]).toMatchObject({
       kind: "atom.entry",
       title: "Release v1.0.0",
-      content: "Important security patch",
+      content: "Important security patch Upgrade now.",
       content_type: "text/plain",
       occurred_at: "2026-12-05T09:30:00.000Z",
-      original_url: "https://example.com/releases/v1.0.0",
+      original_url: "https://atom-base.example/blog/releases/v1.0.0",
       metadata: {
         feed_url: "https://feed-b.example/atom.xml",
         feed_title: "Example Atom Releases",
@@ -224,7 +261,7 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
     }
   })
 
-  it("ingests RSS + Atom, skips on in-memory 304 ETag, and deduplicates statelessly after restart", async () => {
+  it("ingests RSS + Atom, skips on 304 after full success, does not cache ETag on failure, and tolerates transient gateway outage", async () => {
     let rssHits = 0
     const feedServer: HttpServer = createServer((req, res) => {
       if (req.url === "/rss.xml") {
@@ -283,6 +320,24 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
       rmSync(dir, { recursive: true, force: true })
     })
 
+    // 1. Failing ingest (unconfigured source_id) MUST NOT cache ETag!
+    const failingSyncer = new RssSourceSyncer({
+      postperchUrl: gateway.url,
+      sourceId: "not-configured",
+      feeds: [rssUrl],
+      maxItems: 2,
+      logger: () => {},
+    })
+    const failRun1 = await failingSyncer.syncOnce()
+    expect(failRun1.errors).toBe(2)
+    expect(failRun1.skippedNotModified).toBe(0)
+    const failRun2 = await failingSyncer.syncOnce()
+    // If ETag had been cached prematurely, run 2 would have gotten 304 and errors=0!
+    expect(failRun2.skippedNotModified).toBe(0)
+    expect(failRun2.errors).toBe(2)
+
+    // 2. Valid syncer ingests 2 RSS + 1 Atom = 3 messages, then gets 304 on 2nd run.
+    rssHits = 0
     const syncer = new RssSourceSyncer({
       postperchUrl: gateway.url,
       sourceId: "rss-feeds",
@@ -291,7 +346,6 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
       logger: () => {},
     })
 
-    // 1. First run creates 2 RSS items + 1 Atom entry = 3 messages.
     const first = await syncer.syncOnce()
     expect(first).toEqual({
       feedsChecked: 2,
@@ -301,7 +355,6 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
       errors: 0,
     })
 
-    // 2. Second run on same instance gets 304 for RSS (in-memory ETag) and deduplicates Atom.
     const second = await syncer.syncOnce()
     expect(second).toEqual({
       feedsChecked: 2,
@@ -312,7 +365,7 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
     })
     expect(rssHits).toBe(2)
 
-    // 3. Fresh stateless syncer (simulating process restart without local state file) deduplicates all 3 cleanly.
+    // 3. Fresh stateless syncer deduplicates all 3 cleanly.
     const restartedSyncer = new RssSourceSyncer({
       postperchUrl: gateway.url,
       sourceId: "rss-feeds",
@@ -329,7 +382,16 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
       errors: 0,
     })
 
-    // Confirm exact 3 messages stored in PostPerch.
+    // 4. Transient gateway outage returns errors > 0 without throwing (so --poll stays alive).
+    const downSyncer = new RssSourceSyncer({
+      postperchUrl: "http://127.0.0.1:1/mcp",
+      sourceId: "rss-feeds",
+      feeds: [rssUrl],
+      logger: () => {},
+    })
+    const downSummary = await downSyncer.syncOnce()
+    expect(downSummary.errors).toBeGreaterThan(0)
+
     const client = new Client({ name: "rss-verify", version: "0.3.0" })
     const transport = new StreamableHTTPClientTransport(new URL(gateway.url))
     await client.connect(transport)

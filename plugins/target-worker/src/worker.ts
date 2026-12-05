@@ -1,6 +1,10 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js"
+import {
+  ErrorCode as McpErrorCode,
+  McpError,
+  ResourceUpdatedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js"
 import {
   type ClaimedDelivery,
   defaultStderrLogger,
@@ -15,6 +19,7 @@ import {
 const DEFAULT_FALLBACK_POLL_INTERVAL_MS = 60_000
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 500
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 30_000
+const BEST_EFFORT_TERMINATE_MS = 1_000
 
 interface NormalizedWorkerConfig {
   postperchUrl: URL
@@ -30,6 +35,7 @@ interface NormalizedWorkerConfig {
   reconnectMaxDelayMs: number
   shutdownGraceMs: number
   logger: WorkerLogger
+  onFatalError?: (error: Error) => void
 }
 
 interface ToolErrorPayload {
@@ -75,18 +81,18 @@ export function validateTargetWorkerOptions(
 
   if (
     typeof options.leaseTtlMs !== "number" ||
-    !Number.isFinite(options.leaseTtlMs) ||
+    !Number.isInteger(options.leaseTtlMs) ||
     options.leaseTtlMs <= 0
   ) {
-    throw new Error("Invalid leaseTtlMs: must be a positive number")
+    throw new Error("Invalid leaseTtlMs: must be a positive integer")
   }
 
   if (
     typeof options.sendTimeoutMs !== "number" ||
-    !Number.isFinite(options.sendTimeoutMs) ||
+    !Number.isInteger(options.sendTimeoutMs) ||
     options.sendTimeoutMs <= 0
   ) {
-    throw new Error("Invalid sendTimeoutMs: must be a positive number")
+    throw new Error("Invalid sendTimeoutMs: must be a positive integer")
   }
 
   // v0.2 has no lease renewal/release tool; require strict headroom below half the lease TTL.
@@ -98,9 +104,9 @@ export function validateTargetWorkerOptions(
 
   const fallbackPollIntervalMs =
     options.fallbackPollIntervalMs ?? DEFAULT_FALLBACK_POLL_INTERVAL_MS
-  if (!Number.isFinite(fallbackPollIntervalMs) || fallbackPollIntervalMs < 0) {
+  if (!Number.isInteger(fallbackPollIntervalMs) || fallbackPollIntervalMs < 0) {
     throw new Error(
-      "Invalid fallbackPollIntervalMs: must be a non-negative number",
+      "Invalid fallbackPollIntervalMs: must be a non-negative integer",
     )
   }
 
@@ -109,9 +115,9 @@ export function validateTargetWorkerOptions(
   const reconnectMaxDelayMs =
     options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS
   if (
-    !Number.isFinite(reconnectBaseDelayMs) ||
+    !Number.isInteger(reconnectBaseDelayMs) ||
     reconnectBaseDelayMs <= 0 ||
-    !Number.isFinite(reconnectMaxDelayMs) ||
+    !Number.isInteger(reconnectMaxDelayMs) ||
     reconnectMaxDelayMs < reconnectBaseDelayMs
   ) {
     throw new Error("Invalid reconnect backoff delays")
@@ -120,25 +126,29 @@ export function validateTargetWorkerOptions(
   const shutdownGraceMs =
     options.shutdownGraceMs ??
     Math.min(options.leaseTtlMs, options.sendTimeoutMs + 5_000)
-  if (!Number.isFinite(shutdownGraceMs) || shutdownGraceMs < 0) {
-    throw new Error("Invalid shutdownGraceMs: must be a non-negative number")
+  if (!Number.isInteger(shutdownGraceMs) || shutdownGraceMs < 0) {
+    throw new Error("Invalid shutdownGraceMs: must be a non-negative integer")
   }
 
-  return {
+  const cfg: NormalizedWorkerConfig = {
     postperchUrl,
     targetId,
     targetPendingUri: buildTargetPendingUri(targetId),
-    leaseTtlMs: Math.round(options.leaseTtlMs),
-    sendTimeoutMs: Math.round(options.sendTimeoutMs),
+    leaseTtlMs: options.leaseTtlMs,
+    sendTimeoutMs: options.sendTimeoutMs,
     deliver: options.deliver,
     clientName: options.clientName ?? "postperch-target-worker",
     clientVersion: options.clientVersion ?? "0.3.0",
-    fallbackPollIntervalMs: Math.round(fallbackPollIntervalMs),
-    reconnectBaseDelayMs: Math.round(reconnectBaseDelayMs),
-    reconnectMaxDelayMs: Math.round(reconnectMaxDelayMs),
-    shutdownGraceMs: Math.round(shutdownGraceMs),
+    fallbackPollIntervalMs,
+    reconnectBaseDelayMs,
+    reconnectMaxDelayMs,
+    shutdownGraceMs,
     logger: options.logger ?? defaultStderrLogger,
   }
+  if (options.onFatalError !== undefined) {
+    cfg.onFatalError = options.onFatalError
+  }
+  return cfg
 }
 
 async function callMcpTool<T>(
@@ -166,11 +176,52 @@ async function callMcpTool<T>(
   return { ok: true, data: parsed as T }
 }
 
+function isFatalInvalidParamsError(error: unknown): boolean {
+  if (error instanceof McpError && error.code === McpErrorCode.InvalidParams) {
+    return true
+  }
+  if (typeof error === "object" && error !== null && "code" in error) {
+    return (error as { code?: unknown }).code === McpErrorCode.InvalidParams
+  }
+  return false
+}
+
+function isSessionNotFoundError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error)
+  return /\b404\b|session not found/i.test(text)
+}
+
+async function raceWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => T,
+): Promise<T> {
+  if (timeoutMs <= 0) {
+    return onTimeout()
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(onTimeout())
+        }, timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+  }
+}
+
 export class TargetWorker {
   private readonly cfg: NormalizedWorkerConfig
   private connection: ActiveConnection | undefined
   private started = false
   private stopping = false
+  private stopDeadlineMs: number | undefined
   private draining = false
   private drainRequested = false
   private activeDrainPromise: Promise<void> | undefined
@@ -178,6 +229,7 @@ export class TargetWorker {
   private fallbackTimer: ReturnType<typeof setInterval> | undefined
   private reconnectAttempts = 0
   private connecting = false
+  private connectWaiters: Array<() => void> = []
 
   constructor(options: TargetWorkerOptions) {
     this.cfg = validateTargetWorkerOptions(options)
@@ -191,12 +243,19 @@ export class TargetWorker {
     return this.cfg.targetPendingUri
   }
 
+  get activeSessionId(): string | undefined {
+    return this.connection?.closed === false
+      ? this.connection.transport.sessionId
+      : undefined
+  }
+
   async start(): Promise<void> {
     if (this.started) {
       return
     }
     this.started = true
     this.stopping = false
+    this.stopDeadlineMs = undefined
 
     if (this.cfg.fallbackPollIntervalMs > 0) {
       this.fallbackTimer = setInterval(() => {
@@ -209,10 +268,9 @@ export class TargetWorker {
           this.scheduleReconnect("fallback_disconnected")
         }
       }, this.cfg.fallbackPollIntervalMs)
-      this.fallbackTimer.unref()
     }
 
-    await this.connectAndSubscribe()
+    await this.connectAndSubscribe(true)
   }
 
   async stop(): Promise<void> {
@@ -220,33 +278,25 @@ export class TargetWorker {
       return
     }
     this.stopping = true
+    const deadlineMs = Date.now() + this.cfg.shutdownGraceMs
+    this.stopDeadlineMs = deadlineMs
     this.clearTimers()
+    this.notifyConnectWaiters()
 
     if (this.activeDrainPromise !== undefined) {
-      let graceTimer: ReturnType<typeof setTimeout> | undefined
-      try {
-        await Promise.race([
-          this.activeDrainPromise,
-          new Promise<void>((resolve) => {
-            graceTimer = setTimeout(() => {
-              this.cfg.logger({
-                level: "warn",
-                event: "shutdown_grace_elapsed",
-                target_id: this.cfg.targetId,
-                grace_ms: this.cfg.shutdownGraceMs,
-              })
-              resolve()
-            }, this.cfg.shutdownGraceMs)
-          }),
-        ])
-      } finally {
-        if (graceTimer !== undefined) {
-          clearTimeout(graceTimer)
-        }
-      }
+      const remaining = Math.max(0, deadlineMs - Date.now())
+      await raceWithTimeout(this.activeDrainPromise, remaining, () => {
+        this.cfg.logger({
+          level: "warn",
+          event: "shutdown_grace_elapsed",
+          target_id: this.cfg.targetId,
+          grace_ms: this.cfg.shutdownGraceMs,
+        })
+      })
     }
 
-    await this.teardownConnection(this.connection, true)
+    const terminateBudget = Math.max(0, deadlineMs - Date.now())
+    await this.teardownConnection(this.connection, true, terminateBudget)
     this.connection = undefined
     this.cfg.logger({
       level: "info",
@@ -266,9 +316,42 @@ export class TargetWorker {
     }
   }
 
+  private notifyConnectWaiters(): void {
+    const waiters = this.connectWaiters
+    this.connectWaiters = []
+    for (const resolve of waiters) {
+      resolve()
+    }
+  }
+
+  private waitForConnectionUntil(deadlineMs: number): Promise<boolean> {
+    if (this.connection !== undefined && !this.connection.closed) {
+      return Promise.resolve(true)
+    }
+    const remaining = deadlineMs - Date.now()
+    if (remaining <= 0 || this.stopping) {
+      return Promise.resolve(false)
+    }
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        const idx = this.connectWaiters.indexOf(onChange)
+        if (idx >= 0) {
+          this.connectWaiters.splice(idx, 1)
+        }
+        resolve(this.connection !== undefined && !this.connection.closed)
+      }, remaining)
+      const onChange = () => {
+        clearTimeout(timer)
+        resolve(this.connection !== undefined && !this.connection.closed)
+      }
+      this.connectWaiters.push(onChange)
+    })
+  }
+
   private async teardownConnection(
     conn: ActiveConnection | undefined,
     terminateSession: boolean,
+    terminateTimeoutMs = BEST_EFFORT_TERMINATE_MS,
   ): Promise<void> {
     if (conn === undefined || conn.closed) {
       return
@@ -277,17 +360,17 @@ export class TargetWorker {
     if (this.connection === conn) {
       this.connection = undefined
     }
-    if (terminateSession) {
-      try {
-        await conn.transport.terminateSession()
-      } catch {
-        // Best-effort session cleanup during shutdown.
-      }
+    if (terminateSession && terminateTimeoutMs > 0) {
+      await raceWithTimeout(
+        conn.transport.terminateSession().catch(() => {}),
+        terminateTimeoutMs,
+        () => undefined,
+      )
     }
     await Promise.allSettled([conn.client.close(), conn.transport.close()])
   }
 
-  private async connectAndSubscribe(): Promise<void> {
+  private async connectAndSubscribe(isInitialConnect = false): Promise<void> {
     if (this.stopping || this.connecting) {
       return
     }
@@ -318,7 +401,7 @@ export class TargetWorker {
         if (conn.closed || this.stopping) {
           return
         }
-        void this.handleConnectionLost(conn, "transport_closed")
+        void this.handleConnectionLost(conn, "transport_closed", false)
       }
 
       transport.onerror = (error) => {
@@ -331,7 +414,11 @@ export class TargetWorker {
           target_id: this.cfg.targetId,
           error: error instanceof Error ? error.message : String(error),
         })
-        void this.handleConnectionLost(conn, "transport_error")
+        void this.handleConnectionLost(
+          conn,
+          "transport_error",
+          !isSessionNotFoundError(error),
+        )
       }
 
       await client.connect(transport)
@@ -343,7 +430,7 @@ export class TargetWorker {
       }
 
       this.connection = conn
-      this.reconnectAttempts = 0
+      this.notifyConnectWaiters()
       this.cfg.logger({
         level: "info",
         event: "worker_connected",
@@ -354,7 +441,29 @@ export class TargetWorker {
 
       this.triggerDrain()
     } catch (error) {
-      await this.teardownConnection(candidate, false)
+      const shouldTerminate =
+        candidate?.transport.sessionId !== undefined &&
+        !isSessionNotFoundError(error)
+      await this.teardownConnection(candidate, shouldTerminate)
+
+      if (isFatalInvalidParamsError(error)) {
+        const fatal = error instanceof Error ? error : new Error(String(error))
+        this.cfg.logger({
+          level: "error",
+          event: "fatal_configuration_error",
+          target_id: this.cfg.targetId,
+          error: fatal.message,
+        })
+        this.stopping = true
+        this.clearTimers()
+        this.notifyConnectWaiters()
+        if (isInitialConnect) {
+          throw fatal
+        }
+        this.cfg.onFatalError?.(fatal)
+        return
+      }
+
       this.cfg.logger({
         level: "warn",
         event: "connect_failed",
@@ -370,6 +479,7 @@ export class TargetWorker {
   private async handleConnectionLost(
     conn: ActiveConnection,
     reason: string,
+    tryTerminateSession: boolean,
   ): Promise<void> {
     if (conn.closed || this.stopping) {
       return
@@ -380,7 +490,7 @@ export class TargetWorker {
       target_id: this.cfg.targetId,
       reason,
     })
-    await this.teardownConnection(conn, false)
+    await this.teardownConnection(conn, tryTerminateSession)
     this.scheduleReconnect(reason)
   }
 
@@ -393,10 +503,10 @@ export class TargetWorker {
       this.cfg.reconnectBaseDelayMs * 2 ** (this.reconnectAttempts - 1),
       this.cfg.reconnectMaxDelayMs,
     )
-    // Jitter in [0.75, 1.25] avoids synchronized thundering-herd reconnects.
-    const delayMs = Math.max(
-      1,
-      Math.round(exponential * (0.75 + Math.random() * 0.5)),
+    // Jitter in [0.75, 1.25], strictly capped at reconnectMaxDelayMs.
+    const delayMs = Math.min(
+      this.cfg.reconnectMaxDelayMs,
+      Math.max(1, Math.round(exponential * (0.75 + Math.random() * 0.5))),
     )
     this.cfg.logger({
       level: "info",
@@ -406,13 +516,13 @@ export class TargetWorker {
       attempt: this.reconnectAttempts,
       delay_ms: delayMs,
     })
+    // Do NOT unref() so standalone CLI workers stay alive while waiting to reconnect.
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined
       if (!this.stopping) {
-        void this.connectAndSubscribe()
+        void this.connectAndSubscribe(false)
       }
     }, delayMs)
-    this.reconnectTimer.unref()
   }
 
   private triggerDrain(): void {
@@ -464,7 +574,11 @@ export class TargetWorker {
           target_id: this.cfg.targetId,
           error: error instanceof Error ? error.message : String(error),
         })
-        await this.handleConnectionLost(conn, "claim_transport_error")
+        await this.handleConnectionLost(
+          conn,
+          "claim_transport_error",
+          !isSessionNotFoundError(error),
+        )
         return
       }
 
@@ -479,6 +593,8 @@ export class TargetWorker {
         return
       }
 
+      this.reconnectAttempts = 0
+
       if (claimRes.data.delivery === null) {
         if (this.drainRequested) {
           continue
@@ -487,7 +603,6 @@ export class TargetWorker {
       }
 
       await this.processClaimedDelivery(
-        conn,
         claimRes.data.delivery,
         claimRes.data.message,
       )
@@ -495,32 +610,65 @@ export class TargetWorker {
   }
 
   private async processClaimedDelivery(
-    conn: ActiveConnection,
     delivery: ClaimedDelivery,
     message: PostPerchMessage,
   ): Promise<void> {
     const controller = new AbortController()
-    const timeoutId = setTimeout(() => {
+    const abortTimer = setTimeout(() => {
       controller.abort()
     }, this.cfg.sendTimeoutMs)
+    let hardTimedOut = false
 
+    const deliverPromise = (async (): Promise<DeliverOutcome> => {
+      try {
+        return await this.cfg.deliver(delivery, message, controller.signal)
+      } catch (error) {
+        this.cfg.logger({
+          level: "error",
+          event: "deliver_handler_threw",
+          target_id: this.cfg.targetId,
+          delivery_id: delivery.id,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return {
+          kind: "abandon",
+          reason: "unhandled_deliver_exception",
+        }
+      }
+    })()
+
+    // Soft abort fires at sendTimeoutMs; hard deadline gives well-behaved handlers a brief
+    // window to classify AbortError while still preventing a wedged handler from blocking drainLoop.
+    const hardGraceMs = Math.max(
+      50,
+      Math.min(500, Math.floor(this.cfg.leaseTtlMs * 0.1)),
+    )
     let outcome: DeliverOutcome
     try {
-      outcome = await this.cfg.deliver(delivery, message, controller.signal)
-    } catch (error) {
+      outcome = await raceWithTimeout(
+        deliverPromise,
+        this.cfg.sendTimeoutMs + hardGraceMs,
+        () => {
+          hardTimedOut = true
+          controller.abort()
+          return {
+            kind: "abandon" as const,
+            reason: "deliver_hard_timeout",
+          }
+        },
+      )
+    } finally {
+      clearTimeout(abortTimer)
+    }
+
+    if (hardTimedOut) {
       this.cfg.logger({
-        level: "error",
-        event: "deliver_handler_threw",
+        level: "warn",
+        event: "deliver_hard_timeout",
         target_id: this.cfg.targetId,
         delivery_id: delivery.id,
-        error: error instanceof Error ? error.message : String(error),
+        send_timeout_ms: this.cfg.sendTimeoutMs,
       })
-      outcome = {
-        kind: "abandon",
-        reason: "unhandled_deliver_exception",
-      }
-    } finally {
-      clearTimeout(timeoutId)
     }
 
     if (outcome.kind === "abandon") {
@@ -537,6 +685,13 @@ export class TargetWorker {
       return
     }
 
+    await this.reportWithReconnectRetry(delivery, outcome)
+  }
+
+  private async reportWithReconnectRetry(
+    delivery: ClaimedDelivery,
+    outcome: Exclude<DeliverOutcome, { kind: "abandon" }>,
+  ): Promise<void> {
     const reportArgs: Record<string, unknown> = {
       delivery_id: delivery.id,
       claim_id: delivery.claim_id,
@@ -550,17 +705,24 @@ export class TargetWorker {
       reportArgs.error = outcome.error
     }
 
-    try {
-      const reportRes = await callMcpTool<Record<string, unknown>>(
-        conn.client,
-        "delivery_report",
-        reportArgs,
-      )
-      if (!reportRes.ok) {
-        if (reportRes.code === "claim_not_active") {
+    const leaseDeadlineMs = Date.parse(delivery.lease_expires_at)
+    const fallbackDeadlineMs = Date.now() + this.cfg.leaseTtlMs
+    const baseDeadlineMs = Number.isNaN(leaseDeadlineMs)
+      ? fallbackDeadlineMs
+      : leaseDeadlineMs
+
+    for (;;) {
+      const effectiveDeadlineMs =
+        this.stopDeadlineMs !== undefined
+          ? Math.min(baseDeadlineMs, this.stopDeadlineMs)
+          : baseDeadlineMs
+
+      let conn = this.connection
+      if (conn === undefined || conn.closed) {
+        if (this.stopping || Date.now() >= effectiveDeadlineMs) {
           this.cfg.logger({
             level: "warn",
-            event: "late_report_claim_not_active",
+            event: "report_abandoned_no_connection",
             target_id: this.cfg.targetId,
             delivery_id: delivery.id,
             claim_id: delivery.claim_id,
@@ -568,33 +730,82 @@ export class TargetWorker {
           })
           return
         }
+        if (!this.connecting && this.reconnectTimer === undefined) {
+          this.scheduleReconnect("report_needs_connection")
+        }
+        const reconnected =
+          await this.waitForConnectionUntil(effectiveDeadlineMs)
+        if (!reconnected) {
+          this.cfg.logger({
+            level: "warn",
+            event: "report_retry_deadline_exceeded",
+            target_id: this.cfg.targetId,
+            delivery_id: delivery.id,
+            claim_id: delivery.claim_id,
+            outcome: outcome.kind,
+          })
+          return
+        }
+        conn = this.connection
+        if (conn === undefined || conn.closed) {
+          continue
+        }
+      }
+
+      try {
+        const reportRes = await callMcpTool<Record<string, unknown>>(
+          conn.client,
+          "delivery_report",
+          reportArgs,
+        )
+        if (!reportRes.ok) {
+          if (reportRes.code === "claim_not_active") {
+            this.cfg.logger({
+              level: "warn",
+              event: "late_report_claim_not_active",
+              target_id: this.cfg.targetId,
+              delivery_id: delivery.id,
+              claim_id: delivery.claim_id,
+              outcome: outcome.kind,
+            })
+            return
+          }
+          this.cfg.logger({
+            level: "error",
+            event: "report_tool_error",
+            target_id: this.cfg.targetId,
+            delivery_id: delivery.id,
+            code: reportRes.code,
+            message: reportRes.message,
+          })
+          return
+        }
         this.cfg.logger({
-          level: "error",
-          event: "report_tool_error",
+          level: "info",
+          event: "delivery_reported",
           target_id: this.cfg.targetId,
           delivery_id: delivery.id,
-          code: reportRes.code,
-          message: reportRes.message,
+          outcome: outcome.kind,
+          attempt_count: delivery.attempt_count,
         })
         return
+      } catch (error) {
+        this.cfg.logger({
+          level: "warn",
+          event: "report_transport_error",
+          target_id: this.cfg.targetId,
+          delivery_id: delivery.id,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        await this.handleConnectionLost(
+          conn,
+          "report_transport_error",
+          !isSessionNotFoundError(error),
+        )
+        if (this.stopping || Date.now() >= effectiveDeadlineMs) {
+          return
+        }
       }
-      this.cfg.logger({
-        level: "info",
-        event: "delivery_reported",
-        target_id: this.cfg.targetId,
-        delivery_id: delivery.id,
-        outcome: outcome.kind,
-        attempt_count: delivery.attempt_count,
-      })
-    } catch (error) {
-      this.cfg.logger({
-        level: "warn",
-        event: "report_transport_error",
-        target_id: this.cfg.targetId,
-        delivery_id: delivery.id,
-        error: error instanceof Error ? error.message : String(error),
-      })
-      await this.handleConnectionLost(conn, "report_transport_error")
     }
   }
 }
@@ -602,7 +813,13 @@ export class TargetWorker {
 export async function runTargetWorker(
   options: TargetWorkerOptions,
 ): Promise<TargetWorker> {
-  const worker = new TargetWorker(options)
+  const worker = new TargetWorker({
+    ...options,
+    onFatalError: (error) => {
+      options.onFatalError?.(error)
+      process.exit(1)
+    },
+  })
   const onSignal = () => {
     void worker.stop().finally(() => {
       process.exit(0)

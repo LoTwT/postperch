@@ -6,6 +6,8 @@ import {
   parseFeedXml,
 } from "./parser.js"
 
+export const DEFAULT_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
 export interface RssLogRecord {
   level: "info" | "warn" | "error"
   event: string
@@ -20,6 +22,7 @@ export interface RssSyncerOptions {
   feeds: string[]
   maxItems?: number
   maxContentBytes?: number
+  maxResponseBytes?: number
   fetchTimeoutMs?: number
   fetchImpl?: typeof fetch
   logger?: RssLogger
@@ -42,12 +45,62 @@ function defaultLogger(record: RssLogRecord): void {
   console.error(JSON.stringify({ ts: new Date().toISOString(), ...record }))
 }
 
+function extractCharset(contentType: string | null): string {
+  if (contentType === null) {
+    return "utf-8"
+  }
+  const match = /charset\s*=\s*"?([a-zA-Z0-9._-]+)"?/i.exec(contentType)
+  return match?.[1] ?? "utf-8"
+}
+
+function decodeTextWithCharset(bytes: Uint8Array, charset: string): string {
+  try {
+    return new TextDecoder(charset).decode(bytes)
+  } catch {
+    return new TextDecoder("utf-8").decode(bytes)
+  }
+}
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  const charset = extractCharset(response.headers.get("content-type"))
+  if (response.body === null) {
+    return ""
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        break
+      }
+      if (value !== undefined && value.byteLength > 0) {
+        total += value.byteLength
+        if (total > maxBytes) {
+          throw new Error(
+            `Feed response exceeded max size of ${maxBytes} bytes`,
+          )
+        }
+        chunks.push(value)
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  return decodeTextWithCharset(Buffer.concat(chunks), charset)
+}
+
 export class RssSourceSyncer {
   private readonly postperchUrl: URL
   private readonly sourceId: string
   private readonly feeds: string[]
   private readonly maxItems: number
   private readonly maxContentBytes: number
+  private readonly maxResponseBytes: number
   private readonly fetchTimeoutMs: number
   private readonly fetchImpl: typeof fetch
   private readonly logger: RssLogger
@@ -84,18 +137,24 @@ export class RssSourceSyncer {
     this.feeds = [...options.feeds]
     this.maxItems = options.maxItems ?? DEFAULT_MAX_ITEMS
     this.maxContentBytes = options.maxContentBytes ?? DEFAULT_MAX_CONTENT_BYTES
+    this.maxResponseBytes =
+      options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
     this.fetchTimeoutMs = options.fetchTimeoutMs ?? 15_000
     this.fetchImpl = options.fetchImpl ?? fetch
     this.logger = options.logger ?? defaultLogger
   }
 
-  async syncOnce(): Promise<RssSyncSummary> {
+  async syncOnce(signal?: AbortSignal): Promise<RssSyncSummary> {
     const summary: RssSyncSummary = {
       feedsChecked: this.feeds.length,
       skippedNotModified: 0,
       created: 0,
       deduplicated: 0,
       errors: 0,
+    }
+
+    if (signal?.aborted) {
+      return summary
     }
 
     const client = new Client({
@@ -105,9 +164,23 @@ export class RssSourceSyncer {
     const transport = new StreamableHTTPClientTransport(this.postperchUrl)
 
     try {
-      await client.connect(transport)
+      try {
+        await client.connect(transport)
+      } catch (error) {
+        summary.errors += 1
+        this.logger({
+          level: "error",
+          event: "gateway_connect_error",
+          source_id: this.sourceId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return summary
+      }
 
       for (const feedUrl of this.feeds) {
+        if (signal?.aborted) {
+          break
+        }
         try {
           const cached = this.validators.get(feedUrl)
           const headers: Record<string, string> = {
@@ -122,10 +195,18 @@ export class RssSourceSyncer {
             headers["If-Modified-Since"] = cached.lastModified
           }
 
+          const fetchSignal =
+            signal !== undefined
+              ? AbortSignal.any([
+                  signal,
+                  AbortSignal.timeout(this.fetchTimeoutMs),
+                ])
+              : AbortSignal.timeout(this.fetchTimeoutMs)
+
           const response = await this.fetchImpl(feedUrl, {
             method: "GET",
             headers,
-            signal: AbortSignal.timeout(this.fetchTimeoutMs),
+            signal: fetchSignal,
           })
 
           if (response.status === 304) {
@@ -143,30 +224,22 @@ export class RssSourceSyncer {
             throw new Error(`HTTP ${response.status} fetching feed`)
           }
 
-          const xml = await response.text()
-          const nextValidators: FeedHttpValidators = {}
-          const etag = response.headers.get("etag")
-          const lastModified = response.headers.get("last-modified")
-          if (etag !== null && etag.length > 0) {
-            nextValidators.etag = etag
-          }
-          if (lastModified !== null && lastModified.length > 0) {
-            nextValidators.lastModified = lastModified
-          }
-          if (
-            nextValidators.etag !== undefined ||
-            nextValidators.lastModified !== undefined
-          ) {
-            this.validators.set(feedUrl, nextValidators)
-          }
-
+          const xml = await readBoundedResponseText(
+            response,
+            this.maxResponseBytes,
+          )
           const items = parseFeedXml(xml, {
             feedUrl,
             maxItems: this.maxItems,
             maxContentBytes: this.maxContentBytes,
           })
 
+          let feedItemErrors = 0
           for (const item of items) {
+            if (signal?.aborted) {
+              feedItemErrors += 1
+              break
+            }
             const args: Record<string, unknown> = {
               source_id: this.sourceId,
               external_id: item.external_id,
@@ -183,30 +256,67 @@ export class RssSourceSyncer {
               args.original_url = item.original_url
             }
 
-            const res = await client.callTool({
-              name: "message_create",
-              arguments: args,
-            })
-            const contentList = Array.isArray(res.content) ? res.content : []
-            const first = contentList[0] as
-              | { type?: string; text?: string }
-              | undefined
-            const payload: unknown =
-              res.structuredContent ??
-              (first?.type === "text" && typeof first.text === "string"
-                ? JSON.parse(first.text)
-                : undefined)
+            try {
+              const res = await client.callTool({
+                name: "message_create",
+                arguments: args,
+              })
+              const contentList = Array.isArray(res.content) ? res.content : []
+              const first = contentList[0] as
+                | { type?: string; text?: string }
+                | undefined
+              const payload: unknown =
+                res.structuredContent ??
+                (first?.type === "text" && typeof first.text === "string"
+                  ? JSON.parse(first.text)
+                  : undefined)
 
-            if (res.isError) {
-              throw new Error(
-                `message_create failed for "${item.external_id}": ${JSON.stringify(payload)}`,
-              )
+              if (res.isError) {
+                throw new Error(
+                  `message_create failed for "${item.external_id}": ${JSON.stringify(payload)}`,
+                )
+              }
+              const parsed = payload as { deduplicated?: boolean }
+              if (parsed.deduplicated) {
+                summary.deduplicated += 1
+              } else {
+                summary.created += 1
+              }
+            } catch (itemError) {
+              feedItemErrors += 1
+              summary.errors += 1
+              this.logger({
+                level: "error",
+                event: "item_ingest_error",
+                source_id: this.sourceId,
+                feed_url: feedUrl,
+                external_id: item.external_id,
+                error:
+                  itemError instanceof Error
+                    ? itemError.message
+                    : String(itemError),
+              })
             }
-            const parsed = payload as { deduplicated?: boolean }
-            if (parsed.deduplicated) {
-              summary.deduplicated += 1
+          }
+
+          // Commit ETag/Last-Modified only after the entire feed parsed and ingested with zero errors.
+          if (feedItemErrors === 0) {
+            const nextValidators: FeedHttpValidators = {}
+            const etag = response.headers.get("etag")
+            const lastModified = response.headers.get("last-modified")
+            if (etag !== null && etag.length > 0) {
+              nextValidators.etag = etag
+            }
+            if (lastModified !== null && lastModified.length > 0) {
+              nextValidators.lastModified = lastModified
+            }
+            if (
+              nextValidators.etag !== undefined ||
+              nextValidators.lastModified !== undefined
+            ) {
+              this.validators.set(feedUrl, nextValidators)
             } else {
-              summary.created += 1
+              this.validators.delete(feedUrl)
             }
           }
         } catch (error) {

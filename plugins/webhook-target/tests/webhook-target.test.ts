@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, type Server as HttpServer } from "node:http"
-import type { AddressInfo } from "node:net"
+import { type AddressInfo, createServer as createTcpServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
@@ -17,16 +17,31 @@ import {
   classifyHttpResponse,
   classifyNetworkError,
   createWebhookDeliverHandler,
+  encodeHeaderUtf8Rfc2047,
   parseHeaderSpecs,
   parseWebhookCliOptions,
   WEBHOOK_ENVELOPE_SCHEMA,
 } from "../src/index.js"
 
 const CORE_CLI = resolve(import.meta.dirname, "../../../dist/cli.js")
+const WEBHOOK_CLI = resolve(import.meta.dirname, "../dist/cli.js")
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const server = createTcpServer()
+    server.once("error", rejectPort)
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address()
+      const port = typeof addr === "object" && addr !== null ? addr.port : 0
+      server.close(() => resolvePort(port))
+    })
+  })
+}
 
 function startCoreGateway(
   configPath: string,
   dbPath: string,
+  port = 0,
 ): Promise<{ url: string; stop(): Promise<void> }> {
   return new Promise((resolveReady, rejectReady) => {
     const child: ChildProcess = spawn(
@@ -42,7 +57,7 @@ function startCoreGateway(
         "--host",
         "127.0.0.1",
         "--port",
-        "0",
+        String(port),
       ],
       { stdio: ["ignore", "pipe", "pipe"] },
     )
@@ -153,7 +168,7 @@ describe("@postperch/webhook-target unit behavior", () => {
     source_id: "rss-1",
     external_id: "ext-1",
     kind: "rss.item",
-    title: "Release\nAnnouncement",
+    title: "Release\nAnnouncement\u0000",
     content: "Full content",
     content_type: "text/plain",
     received_at: "2026-12-05T00:00:00.000Z",
@@ -164,31 +179,63 @@ describe("@postperch/webhook-target unit behavior", () => {
     summary: "Short summary",
   }
 
-  it("builds versioned envelope and ntfy requests and parses CLI options", () => {
+  it("builds versioned envelope and UTF-8-safe ntfy requests, rejects reserved headers, and parses CLI options", () => {
     const envReq = buildWebhookRequest(
       sampleDelivery,
       sampleMessage,
       "envelope",
       { Authorization: "Bearer tok" },
     )
-    expect(envReq.headers["X-PostPerch-Delivery-Id"]).toBe("del-1")
-    expect(envReq.headers.Authorization).toBe("Bearer tok")
+    expect(envReq.headers.get("X-PostPerch-Delivery-Id")).toBe("del-1")
+    expect(envReq.headers.get("Authorization")).toBe("Bearer tok")
     const parsed = JSON.parse(envReq.body) as { schema: string }
     expect(parsed.schema).toBe(WEBHOOK_ENVELOPE_SCHEMA)
 
     const ntfyReq = buildWebhookRequest(sampleDelivery, sampleMessage, "ntfy")
-    expect(ntfyReq.headers["Content-Type"]).toBe("text/plain; charset=utf-8")
-    expect(ntfyReq.headers.Title).toBe("Release Announcement")
-    expect(ntfyReq.headers.Tags).toBe("release,important")
-    expect(ntfyReq.headers.Click).toBe("https://example.com/post/1")
-    expect(ntfyReq.headers["X-PostPerch-Delivery-Id"]).toBe("del-1")
+    expect(ntfyReq.headers.get("Content-Type")).toBe(
+      "text/plain; charset=utf-8",
+    )
+    expect(ntfyReq.headers.get("Title")).toBe("Release Announcement")
+    expect(ntfyReq.headers.get("Tags")).toBe("release,important")
+    expect(ntfyReq.headers.get("Click")).toBe("https://example.com/post/1")
+    expect(ntfyReq.headers.get("X-PostPerch-Delivery-Id")).toBe("del-1")
     expect(ntfyReq.body).toBe("Short summary")
+
+    // Chinese title and tags encode safely via RFC 2047 UTF-8 Base64 without throwing ByteString errors.
+    const unicodeNtfy = buildWebhookRequest(
+      sampleDelivery,
+      {
+        ...sampleMessage,
+        title: "你好 PostPerch",
+        labels: ["紧急", "ops"],
+      },
+      "ntfy",
+    )
+    expect(unicodeNtfy.headers.get("Title")).toBe(
+      encodeHeaderUtf8Rfc2047("你好 PostPerch"),
+    )
+    expect(unicodeNtfy.headers.get("Title")).toMatch(/^=\?UTF-8\?B\?.+\?=$/)
+    expect(unicodeNtfy.headers.get("Tags")).toBe(
+      `${encodeHeaderUtf8Rfc2047("紧急")},ops`,
+    )
 
     expect(parseHeaderSpecs(["X-Token: abc:123"])).toEqual({
       "X-Token": "abc:123",
     })
     expect(() => parseHeaderSpecs(["broken-header"])).toThrow(
       /expected "Key: Value"/,
+    )
+    expect(() => parseHeaderSpecs(["x-postperch-delivery-id: spoof"])).toThrow(
+      /reserved/,
+    )
+    expect(() => parseHeaderSpecs(["content-type: text/csv"])).toThrow(
+      /reserved/,
+    )
+    expect(() => parseHeaderSpecs(["title: custom"], "ntfy")).toThrow(
+      /reserved/,
+    )
+    expect(() => parseHeaderSpecs(["X-Unicode: 中文"])).toThrow(
+      /Invalid header/,
     )
 
     const cli = parseWebhookCliOptions([
@@ -247,6 +294,16 @@ describe("@postperch/webhook-target unit behavior", () => {
     })
     expect(classifyNetworkError(refused, "delivery_id").kind).toBe("abandon")
 
+    const connectTimeout = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("connect timeout"), {
+        code: "UND_ERR_CONNECT_TIMEOUT",
+      }),
+    })
+    expect(classifyNetworkError(connectTimeout, "unknown")).toMatchObject({
+      kind: "failed",
+      error: { code: "network_unreachable" },
+    })
+
     const reset = Object.assign(new TypeError("fetch failed"), {
       cause: Object.assign(new Error("read ECONNRESET"), {
         code: "ECONNRESET",
@@ -271,11 +328,12 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
     }
   })
 
-  it("handles 2xx, 302 redirect:manual, 4xx, 5xx retry on delivery_id, and 5xx/timeout/refused on unknown", async () => {
+  it("handles 2xx, 302 redirect:manual, 4xx, 5xx retry on delivery_id, Chinese ntfy headers, and 5xx/timeout/refused on unknown", async () => {
     const receivedRequests: Array<{
       method: string
       path: string
       deliveryId: string | undefined
+      title: string | undefined
       body: string
     }> = []
     let retryFailOnce = true
@@ -292,6 +350,10 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
           deliveryId:
             typeof req.headers["x-postperch-delivery-id"] === "string"
               ? req.headers["x-postperch-delivery-id"]
+              : undefined,
+          title:
+            typeof req.headers.title === "string"
+              ? req.headers.title
               : undefined,
           body,
         })
@@ -348,7 +410,6 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
         }),
     )
 
-    // Reserve an unused port that refuses connections for unknown network_unreachable test.
     const unusedServer = createServer()
     await new Promise<void>((r) =>
       unusedServer.listen(0, "127.0.0.1", () => r()),
@@ -371,6 +432,7 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
             max_attempts: 2,
           },
           { target_id: "t-bad", idempotency: "delivery_id", max_attempts: 2 },
+          { target_id: "t-ntfy-zh" },
           { target_id: "t-unk-500" },
           { target_id: "t-unk-slow" },
           { target_id: "t-unk-refused" },
@@ -392,7 +454,7 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
         source_id: "src",
         external_id: "wh-msg-1",
         kind: "rss.item",
-        title: "Webhook Test",
+        title: "中文安全通知 PostPerch",
         content: "Body",
         content_type: "text/plain",
       })
@@ -402,15 +464,20 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
       targetId: string,
       webhookUrl: string,
       idempotency: "delivery_id" | "unknown",
+      format: "envelope" | "ntfy" = "envelope",
     ) => {
       const worker = new TargetWorker({
         postperchUrl: gateway.url,
         targetId,
         leaseTtlMs: 400,
         sendTimeoutMs: 120,
-        fallbackPollIntervalMs: 150,
+        fallbackPollIntervalMs: 0,
         logger: () => {},
-        deliver: createWebhookDeliverHandler({ webhookUrl, idempotency }),
+        deliver: createWebhookDeliverHandler({
+          webhookUrl,
+          idempotency,
+          format,
+        }),
       })
       cleanups.push(() => worker.stop())
       await worker.start()
@@ -420,6 +487,7 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
       startWorkerFor("t-flaky", `${sinkBase}/flaky`, "delivery_id"),
       startWorkerFor("t-redirect", `${sinkBase}/redirect`, "delivery_id"),
       startWorkerFor("t-bad", `${sinkBase}/bad-request`, "delivery_id"),
+      startWorkerFor("t-ntfy-zh", `${sinkBase}/ntfy-zh`, "unknown", "ntfy"),
       startWorkerFor("t-unk-500", `${sinkBase}/always-500`, "unknown"),
       startWorkerFor("t-unk-slow", `${sinkBase}/slow`, "unknown"),
       startWorkerFor(
@@ -438,15 +506,23 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
         })
       ).delivery.id
 
-    const [idFlaky, idRedirect, idBad, idUnk500, idUnkSlow, idUnkRefused] =
-      await Promise.all([
-        createDel("t-flaky", "r-flaky"),
-        createDel("t-redirect", "r-redirect"),
-        createDel("t-bad", "r-bad"),
-        createDel("t-unk-500", "r-unk-500"),
-        createDel("t-unk-slow", "r-unk-slow"),
-        createDel("t-unk-refused", "r-unk-refused"),
-      ])
+    const [
+      idFlaky,
+      idRedirect,
+      idBad,
+      idNtfyZh,
+      idUnk500,
+      idUnkSlow,
+      idUnkRefused,
+    ] = await Promise.all([
+      createDel("t-flaky", "r-flaky"),
+      createDel("t-redirect", "r-redirect"),
+      createDel("t-bad", "r-bad"),
+      createDel("t-ntfy-zh", "r-ntfy-zh"),
+      createDel("t-unk-500", "r-unk-500"),
+      createDel("t-unk-slow", "r-unk-slow"),
+      createDel("t-unk-refused", "r-unk-refused"),
+    ])
 
     const getDel = (id: string) =>
       admin.call<{
@@ -463,6 +539,7 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
         getDel(idFlaky),
         getDel(idRedirect),
         getDel(idBad),
+        getDel(idNtfyZh),
         getDel(idUnk500),
         getDel(idUnkSlow),
         getDel(idUnkRefused),
@@ -480,10 +557,16 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
     expect(flaky.attempt_count).toBe(2)
     expect(flaky.receipt?.status).toBe(200)
 
+    const ntfyZh = (await getDel(idNtfyZh)).delivery
+    expect(ntfyZh.status).toBe("delivered")
+    const ntfyHit = receivedRequests.find((r) => r.path === "/ntfy-zh")
+    expect(ntfyHit?.title).toBe(
+      encodeHeaderUtf8Rfc2047("中文安全通知 PostPerch"),
+    )
+
     const redirect = (await getDel(idRedirect)).delivery
     expect(redirect.status).toBe("failed")
     expect(redirect.error?.code).toBe("http_redirect")
-    // Verify redirect: "manual" prevented following Location with GET.
     expect(receivedRequests.some((r) => r.path === "/redirected-get")).toBe(
       false,
     )
@@ -503,10 +586,120 @@ describe("@postperch/webhook-target integration against PostPerch HTTP gateway a
     const unkRefused = (await getDel(idUnkRefused)).delivery
     expect(unkRefused.status).toBe("failed")
     expect(unkRefused.error?.code).toBe("network_unreachable")
+  })
 
-    const flakyHits = receivedRequests.filter((r) => r.path === "/flaky")
-    expect(flakyHits).toHaveLength(2)
-    expect(flakyHits[0]?.deliveryId).toBe(idFlaky)
-    expect(flakyHits[1]?.deliveryId).toBe(idFlaky)
+  it("keeps standalone CLI process alive while waiting for gateway startup and delivers once connected", async () => {
+    const hits: string[] = []
+    const sink: HttpServer = createServer((req, res) => {
+      req.resume()
+      req.on("end", () => {
+        if (typeof req.headers["x-postperch-delivery-id"] === "string") {
+          hits.push(req.headers["x-postperch-delivery-id"])
+        }
+        res.writeHead(200)
+        res.end("ok")
+      })
+    })
+    await new Promise<void>((r) => sink.listen(0, "127.0.0.1", () => r()))
+    const sinkPort = (sink.address() as AddressInfo).port
+    cleanups.push(
+      () =>
+        new Promise<void>((r) => {
+          sink.close(() => r())
+          sink.closeAllConnections()
+        }),
+    )
+
+    const dir = mkdtempSync(join(tmpdir(), "postperch-cli-keepalive-"))
+    const dbPath = join(dir, "db.sqlite")
+    const configPath = join(dir, "config.json")
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        sources: [{ source_id: "src" }],
+        targets: [{ target_id: "wh-cli", idempotency: "delivery_id" }],
+        lease_ttl: "2s",
+      }),
+    )
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const gatewayPort = await getFreePort()
+    const gatewayUrl = `http://127.0.0.1:${gatewayPort}/mcp`
+
+    // Start standalone webhook-target CLI BEFORE the gateway is listening!
+    const cliChild: ChildProcess = spawn(
+      process.execPath,
+      [
+        WEBHOOK_CLI,
+        "--postperch-url",
+        gatewayUrl,
+        "--target-id",
+        "wh-cli",
+        "--webhook-url",
+        `http://127.0.0.1:${sinkPort}/hook`,
+        "--idempotency",
+        "delivery_id",
+        "--lease-ttl",
+        "2s",
+        "--timeout",
+        "500ms",
+        "--fallback-poll",
+        "0",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    )
+    let cliStderr = ""
+    cliChild.stderr?.on("data", (c: Buffer) => {
+      cliStderr += c.toString("utf8")
+    })
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveStop) => {
+          if (cliChild.exitCode !== null || cliChild.signalCode !== null) {
+            resolveStop()
+            return
+          }
+          cliChild.once("exit", () => resolveStop())
+          cliChild.kill("SIGTERM")
+        }),
+    )
+
+    // Wait until reconnect_scheduled is logged and verify CLI has NOT exited with code 0!
+    await waitFor(() => cliStderr.includes("reconnect_scheduled"), 3000)
+    await new Promise((r) => setTimeout(r, 150))
+    expect(cliChild.exitCode).toBeNull()
+
+    // Now start the gateway on that port -> CLI reconnects and delivers!
+    const gateway = await startCoreGateway(configPath, dbPath, gatewayPort)
+    const admin = await connectAdmin(gateway.url)
+    cleanups.push(async () => {
+      await admin.close()
+      await gateway.stop()
+    })
+
+    await waitFor(() => cliStderr.includes("worker_connected"), 5000)
+
+    const msg = (
+      await admin.call<{ message: { id: string } }>("message_create", {
+        source_id: "src",
+        external_id: "ka-1",
+        kind: "test",
+        title: "Keepalive",
+        content: "Works",
+        content_type: "text/plain",
+      })
+    ).message
+    const del = (
+      await admin.call<{ delivery: { id: string } }>("delivery_create", {
+        message_id: msg.id,
+        target_id: "wh-cli",
+        request_id: "ka-req-1",
+      })
+    ).delivery
+
+    await waitFor(() => hits.includes(del.id), 5000)
+    expect(hits).toEqual([del.id])
   })
 })

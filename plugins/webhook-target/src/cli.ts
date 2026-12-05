@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs"
+import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 import {
   parseDurationMs,
@@ -88,7 +90,7 @@ export function parseWebhookCliOptions(
     )
   }
 
-  const headers = parseHeaderSpecs(values.header ?? [])
+  const headers = parseHeaderSpecs(values.header ?? [], rawFormat)
   const rawFallback = values["fallback-poll"] ?? "60s"
   const fallbackPollIntervalMs = parseDurationMs(
     rawFallback,
@@ -129,11 +131,19 @@ async function main(): Promise<void> {
   })
 }
 
-const isEntrypoint =
-  process.argv[1] !== undefined &&
-  (process.argv[1].endsWith("/cli.js") || process.argv[1].endsWith("\\cli.js"))
+function isDirectEntrypoint(): boolean {
+  const entry = process.argv[1]
+  if (entry === undefined || entry.length === 0) {
+    return false
+  }
+  try {
+    return pathToFileURL(realpathSync(entry)).href === import.meta.url
+  } catch {
+    return false
+  }
+}
 
-if (isEntrypoint) {
+if (isDirectEntrypoint()) {
   main().catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error))
     process.exit(1)

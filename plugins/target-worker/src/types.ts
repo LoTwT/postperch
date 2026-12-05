@@ -81,9 +81,11 @@ export interface TargetWorkerOptions {
   reconnectMaxDelayMs?: number
   shutdownGraceMs?: number
   logger?: WorkerLogger
+  onFatalError?: (error: Error) => void
 }
 
 const DURATION_PATTERN = /^(\d+(?:\.\d+)?)(ms|s|m|h)$/
+const INTEGER_MS_PATTERN = /^\d+$/
 
 const DURATION_MULTIPLIERS: Record<string, number> = {
   ms: 1,
@@ -98,21 +100,32 @@ export function parseDurationMs(
   allowZero = false,
 ): number {
   if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw < 0 || (!allowZero && raw === 0)) {
+    if (
+      !Number.isFinite(raw) ||
+      !Number.isInteger(raw) ||
+      raw < 0 ||
+      (!allowZero && raw === 0)
+    ) {
       throw new Error(
-        `Invalid ${fieldName}: must be a ${allowZero ? "non-negative" : "positive"} number`,
+        `Invalid ${fieldName}: must be a ${allowZero ? "non-negative" : "positive"} integer (ms)`,
       )
     }
-    return Math.round(raw)
+    return raw
   }
   const trimmed = raw.trim()
-  if (allowZero && trimmed === "0") {
-    return 0
+  if (INTEGER_MS_PATTERN.test(trimmed)) {
+    const ms = Number(trimmed)
+    if (!Number.isSafeInteger(ms) || (!allowZero && ms === 0)) {
+      throw new Error(
+        `Invalid ${fieldName} "${raw}": must be a ${allowZero ? "non-negative" : "positive"} integer (ms)`,
+      )
+    }
+    return ms
   }
   const match = DURATION_PATTERN.exec(trimmed)
   if (!match) {
     throw new Error(
-      `Invalid ${fieldName} "${raw}": expected duration like "30s", "500ms", or milliseconds`,
+      `Invalid ${fieldName} "${raw}": expected duration like "30s", "500ms", or integer milliseconds`,
     )
   }
   const amount = Number(match[1])

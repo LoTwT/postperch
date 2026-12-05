@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs"
+import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 import { DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_ITEMS } from "./parser.js"
 import { RssSourceSyncer } from "./sync.js"
@@ -133,18 +135,10 @@ async function main(): Promise<void> {
     fetchTimeoutMs: options.fetchTimeoutMs,
   })
 
-  if (options.pollIntervalMs === undefined) {
-    const summary = await syncer.syncOnce()
-    if (summary.errors > 0) {
-      process.exitCode = 1
-    }
-    return
-  }
-
-  let stopping = false
+  const stopController = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   const onSignal = () => {
-    stopping = true
+    stopController.abort()
     if (timer !== undefined) {
       clearTimeout(timer)
       timer = undefined
@@ -153,25 +147,62 @@ async function main(): Promise<void> {
   process.once("SIGINT", onSignal)
   process.once("SIGTERM", onSignal)
 
-  while (!stopping) {
-    await syncer.syncOnce()
-    if (stopping) {
+  if (options.pollIntervalMs === undefined) {
+    const summary = await syncer.syncOnce(stopController.signal)
+    if (summary.errors > 0) {
+      process.exitCode = 1
+    }
+    return
+  }
+
+  while (!stopController.signal.aborted) {
+    try {
+      await syncer.syncOnce(stopController.signal)
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: "error",
+          event: "poll_cycle_failed",
+          source_id: options.sourceId,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      )
+    }
+    if (stopController.signal.aborted) {
       break
     }
     await new Promise<void>((resolveWait) => {
+      const onAbort = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        resolveWait()
+      }
+      stopController.signal.addEventListener("abort", onAbort, { once: true })
       timer = setTimeout(() => {
         timer = undefined
+        stopController.signal.removeEventListener("abort", onAbort)
         resolveWait()
       }, options.pollIntervalMs)
     })
   }
 }
 
-const isEntrypoint =
-  process.argv[1] !== undefined &&
-  (process.argv[1].endsWith("/cli.js") || process.argv[1].endsWith("\\cli.js"))
+function isDirectEntrypoint(): boolean {
+  const entry = process.argv[1]
+  if (entry === undefined || entry.length === 0) {
+    return false
+  }
+  try {
+    return pathToFileURL(realpathSync(entry)).href === import.meta.url
+  } catch {
+    return false
+  }
+}
 
-if (isEntrypoint) {
+if (isDirectEntrypoint()) {
   main().catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error))
     process.exit(1)

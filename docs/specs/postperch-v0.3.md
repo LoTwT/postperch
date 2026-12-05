@@ -58,8 +58,8 @@
   - 必填：`--postperch-url`（`POSTPERCH_URL`）、`--target-id`（`POSTPERCH_TARGET_ID`）、`--webhook-url`（`WEBHOOK_URL`）、`--lease-ttl`（与核心配置一致，默认 `"30s"`）。
   - 可选：`--idempotency <delivery_id|unknown>`（默认 `unknown`）、`--timeout`（默认 `Math.min(10s, floor(lease_ttl * 0.4))`，须满足 `< lease_ttl * 0.5`）、`--format <envelope|ntfy>`（默认 `envelope`）、`--header "Key: Value"`（可重复）、`--fallback-poll`（默认 `"60s"`）。
 - **请求格式与安全约束**：
-  - 所有请求强制设置 `redirect: "manual"`（防止 301/302 将 `POST` 悄悄改为 `GET`），并附带 `X-PostPerch-Delivery-Id: <delivery.id>` 请求头。
-  - `--format envelope`（默认）：`Content-Type: application/json`，Body 为：
+  - 所有请求强制设置 `redirect: "manual"`（防止 301/302 将 `POST` 悄悄改为 `GET`），使用 `Headers` 实例大小写不敏感地写入 `X-PostPerch-Delivery-Id: <delivery.id>` 与 `Content-Type`；CLI 启动阶段即校验自定义 `--header` 合法性并拒绝覆盖保留头名。
+  - `--format envelope`（默认）：`Content-Type: application/json; charset=utf-8`，Body 为：
     ```json
     {
       "schema": "postperch.delivery.v1",
@@ -85,21 +85,22 @@
       }
     }
     ```
-  - `--format ntfy`（零鉴权真实推送预设）：`Content-Type: text/plain; charset=utf-8`，`Title` / `Tags` / `Click`（若存在 `original_url`）映射至 ntfy 请求头，Body 为 `summary ?? content`。
+  - `--format ntfy`（零鉴权真实推送预设）：`Content-Type: text/plain; charset=utf-8`，`Title` / `Tags` 对非 ASCII 字符按 RFC 2047 UTF-8 Base64（`=?UTF-8?B?...?=`）编码、`Click`（若存在 `original_url`）映射至 ntfy 请求头，Body 为 `summary ?? content`。
 - **HTTP 与网络错误映射**：
-  - **2xx**：均回报 `delivered`，`receipt` 含 `{ status, body_preview }`（`body_preview` 截断至 512 字节）。
+  - **请求构造失败**（如非法头值）：直接回报 `failed`（`code: "invalid_request"`），绝不误归为 `unknown` 或 `abandon`。
+  - **2xx**：均回报 `delivered`，`receipt` 含 `{ status, body_preview }`（流式仅读取前 512 字节）。
   - **3xx**（因 `redirect: "manual"` 拦截）：均回报 `failed`（`code: "http_redirect"`）。
   - **`idempotency = "delivery_id"`**：
     - `4xx`（`408`、`429` 除外）→ `failed`（`code: "http_4xx"`）；
     - `408`、`429`、`5xx`、超时、连接中断/拒绝 → `abandon`（不回报，待租约过期自动重领）。
   - **`idempotency = "unknown"`**：
     - `4xx`（含 `408`/`429`）→ `failed`；
-    - 明确未发出/未建立连接的错误（如 `ENOTFOUND`、`EAI_AGAIN`、`ECONNREFUSED`）→ `failed`（`code: "network_unreachable"`）；
+    - 明确未发出/未建立连接的错误（如 `ENOTFOUND`、`EAI_AGAIN`、`ECONNREFUSED`、`UND_ERR_CONNECT_TIMEOUT`）→ `failed`（`code: "network_unreachable"`）；
     - 请求可能已发出（`5xx`、超时、`ECONNRESET`、其他网络错误）→ `unknown`（`code: "http_5xx"` / `"delivery_uncertain"`）。
 
 ### 3. `@postperch/rss-source`（`plugins/rss-source`）
 
-完全无状态、零鉴权，使用零传递依赖的 `fast-xml-parser`（仅声明在 `plugins/rss-source/package.json`）：
+完全无状态、零鉴权，使用轻量级 `fast-xml-parser`（仅声明在 `plugins/rss-source/package.json`，不污染核心依赖）：
 
 - **CLI / 环境变量**：
   - 必填：`--postperch-url`（`POSTPERCH_URL`）、`--source-id`（`POSTPERCH_SOURCE_ID`）、`--feed <url>`（可重复）。
