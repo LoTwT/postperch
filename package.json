@@ -10,6 +10,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm build && pnpm --filter \"./plugins/*\" build && pnpm --filter \"./plugins/*\" typecheck && pnpm test && pnpm --filter \"./plugins/*\" test",
+    "demo:loop": "node ./scripts/demo-loop.mjs",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
     "lint": "oxlint",

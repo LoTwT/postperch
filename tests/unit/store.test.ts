@@ -478,13 +478,14 @@ describe("SqliteStore v0.2 migration, atomicity, and deterministic invariants", 
         target_id: "t-unk",
         request_id: "lazy-list-unk",
       }).delivery
+      advanceMs(1)
       const dMsgGet = service.deliveryCreate({
         message_id: msg.id,
         target_id: "t-unk",
         request_id: "lazy-msg-get",
       }).delivery
 
-      // Claim dGet, dListIdem, dListUnk at T0; claim dMsgGet at T+5s so it expires later.
+      // Claim dGet, dListIdem, dListUnk at T0+1ms; claim dMsgGet at T+5s so it expires later.
       service.deliveryClaim({ target_id: "t-idem" })
       service.deliveryClaim({ target_id: "t-idem" })
       service.deliveryClaim({ target_id: "t-unk" })
