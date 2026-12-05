@@ -10,6 +10,7 @@
 - 本地搭建、启动服务或运行检查与验收测试时，查阅 [开发与验证指南](development.md)。
 - 设计、实现或验收首版 MCP 服务时，查阅 [PostPerch v0.1 规格草案](specs/postperch-v0.1.md)。
 - 评审、设计或实现 v0.2 检索、站内消费（Triage）、重领上限与事件驱动推送时，查阅 [PostPerch v0.2 规格草案](specs/postperch-v0.2.md)。
+- 了解、实现或验收 v0.3 最小闭环、进程外插件契约与参考插件（`target-worker` / `webhook-target` / `rss-source`）时，查阅 [PostPerch v0.3 规格](specs/postperch-v0.3.md)。
 
 ## 目录约定
 
