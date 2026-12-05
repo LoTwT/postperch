@@ -523,4 +523,109 @@ describe("@postperch/target-worker integration against PostPerch HTTP gateway", 
     )
     expect(notClaimedRead.delivery.status).toBe("pending")
   })
+
+  it("still reports in-flight outcome via report-only reconnect when stop() overlaps with 404 session loss", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "postperch-worker-stop-404-"))
+    const dbPath = join(dir, "db.sqlite")
+    const configPath = join(dir, "config.json")
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        sources: [{ source_id: "src-1" }],
+        targets: [{ target_id: "t-unk", idempotency: "unknown" }],
+        lease_ttl: "3s",
+      }),
+    )
+
+    const port = await getFreePort()
+    const gateway = await startCoreGateway(configPath, dbPath, port)
+    const admin = await connectClient(gateway.url)
+    cleanups.push(async () => {
+      await admin.close().catch(() => {})
+      await gateway.stop()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const msg = (
+      await admin.call<{ message: { id: string } }>("message_create", {
+        source_id: "src-1",
+        external_id: "m-stop-404",
+        kind: "test",
+        title: "Stop+404 overlap",
+        content: "Body",
+        content_type: "text/plain",
+      })
+    ).message
+
+    let releaseDeliver: (() => void) | undefined
+    let deliverStartedResolve: (() => void) | undefined
+    const deliverStarted = new Promise<void>((r) => {
+      deliverStartedResolve = r
+    })
+
+    const worker = new TargetWorker({
+      postperchUrl: gateway.url,
+      targetId: "t-unk",
+      leaseTtlMs: 3000,
+      sendTimeoutMs: 1200,
+      fallbackPollIntervalMs: 0,
+      shutdownGraceMs: 2500,
+      logger: () => {},
+      deliver: async () => {
+        deliverStartedResolve?.()
+        await new Promise<void>((resolveGate) => {
+          releaseDeliver = resolveGate
+        })
+        return { kind: "delivered", receipt: { survived_stop_404: true } }
+      },
+    })
+    cleanups.push(() => worker.stop())
+    await worker.start()
+
+    const dOverlap = (
+      await admin.call<{ delivery: { id: string } }>("delivery_create", {
+        message_id: msg.id,
+        target_id: "t-unk",
+        request_id: "req-stop-404",
+      })
+    ).delivery
+    await deliverStarted
+
+    // Delete the worker's live MCP session (simulating 404 session loss) AND trigger stop() simultaneously.
+    const sid = worker.activeSessionId
+    expect(sid).toBeDefined()
+    if (sid !== undefined) {
+      await fetch(gateway.url, {
+        method: "DELETE",
+        headers: { "Mcp-Session-Id": sid },
+      })
+    }
+    const stopPromise = worker.stop()
+
+    // Enqueue a second delivery while stopping: the report-only reconnect MUST NOT claim it!
+    const dPending = (
+      await admin.call<{ delivery: { id: string } }>("delivery_create", {
+        message_id: msg.id,
+        target_id: "t-unk",
+        request_id: "req-must-stay-pending",
+      })
+    ).delivery
+
+    releaseDeliver?.()
+    await stopPromise
+
+    const overlapFinal = await admin.call<{
+      delivery: { status: string; receipt?: { survived_stop_404?: boolean } }
+    }>("delivery_get", { delivery_id: dOverlap.id })
+    expect(overlapFinal.delivery).toMatchObject({
+      status: "delivered",
+      receipt: { survived_stop_404: true },
+    })
+
+    const pendingFinal = await admin.call<{ delivery: { status: string } }>(
+      "delivery_get",
+      { delivery_id: dPending.id },
+    )
+    expect(pendingFinal.delivery.status).toBe("pending")
+  })
 })

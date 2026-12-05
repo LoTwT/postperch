@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -77,6 +77,37 @@ if (!existsSync(configPath) || values["reset-config"]) {
     "utf8",
   )
 } else {
+  let existingConfig
+  try {
+    existingConfig = JSON.parse(readFileSync(configPath, "utf8"))
+  } catch (error) {
+    console.error(
+      `[demo] Failed to read existing ${configPath}: ${error instanceof Error ? error.message : String(error)}. Pass --reset-config to recreate it.`,
+    )
+    process.exit(1)
+  }
+  const existingTargets = Array.isArray(existingConfig?.targets)
+    ? existingConfig.targets
+    : []
+  const existingWebhookTarget = existingTargets.find(
+    (t) => t && typeof t === "object" && t.target_id === "webhook-local",
+  )
+  if (existingWebhookTarget === undefined) {
+    console.error(
+      `[demo] Existing ${configPath} does not define target "webhook-local". Pass --reset-config to overwrite it.`,
+    )
+    process.exit(1)
+  }
+  const configuredIdempotency =
+    existingWebhookTarget.idempotency === "delivery_id"
+      ? "delivery_id"
+      : "unknown"
+  if (configuredIdempotency !== webhookIdempotency) {
+    console.error(
+      `[demo] Idempotency mismatch for target "webhook-local": ${configPath} has "${configuredIdempotency}" but current flags expect "${webhookIdempotency}". Pass --reset-config or matching --webhook-url / --webhook-idempotent flags.`,
+    )
+    process.exit(1)
+  }
   console.error(
     `[demo] Reusing existing ${configPath} (pass --reset-config to overwrite).`,
   )
@@ -154,8 +185,9 @@ async function shutdown(exitCode = 0) {
   }
   shuttingDown = true
   // Stop worker first so in-flight delivery_report can reach the gateway before gateway/sink close.
+  // Allow 16s to cover the worker's default 15s graceful shutdown window (min(30s, 10s + 5s)).
   await stopChild(procs.rssOnce, 1000)
-  await stopChild(procs.webhookWorker, 3000)
+  await stopChild(procs.webhookWorker, 16_000)
   await stopChild(procs.gateway, 3000)
   demoServer.close()
   demoServer.closeAllConnections()

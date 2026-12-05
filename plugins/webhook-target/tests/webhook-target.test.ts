@@ -313,6 +313,36 @@ describe("@postperch/webhook-target unit behavior", () => {
       kind: "unknown",
       error: { code: "delivery_uncertain" },
     })
+
+    // Embedded credentials in webhookUrl fail fast without leaking secrets, and network errors redact URL userinfo.
+    expect(() =>
+      createWebhookDeliverHandler({
+        webhookUrl: "https://alice:s3cr3t@example.com/hook",
+        idempotency: "unknown",
+      }),
+    ).toThrow(/embedded credentials/i)
+    expect(() =>
+      parseWebhookCliOptions([
+        "--postperch-url",
+        "http://127.0.0.1:3721/mcp",
+        "--target-id",
+        "wh-1",
+        "--webhook-url",
+        "https://alice:s3cr3t@example.com/hook",
+      ]),
+    ).toThrow(/embedded credentials/i)
+    const redacted = classifyNetworkError(
+      new Error("Request to https://alice:s3cr3t@example.com/hook failed"),
+      "unknown",
+    )
+    expect(redacted).toMatchObject({
+      kind: "unknown",
+      error: {
+        code: "delivery_uncertain",
+        message:
+          "Webhook delivery outcome uncertain: Request to https://***@example.com/hook failed",
+      },
+    })
   })
 })
 

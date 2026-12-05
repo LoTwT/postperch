@@ -82,10 +82,23 @@ const SAMPLE_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
     <link rel="alternate" href="releases/v1.0.0" />
     <published>2026-12-05T09:30:00Z</published>
     <author><name>Alice</name></author>
+    <summary />
     <content type="xhtml">
-      <div xmlns="http://www.w3.org/1999/xhtml"><p>Important <em>security</em> patch</p><p>Upgrade now.</p></div>
+      <div xmlns="http://www.w3.org/1999/xhtml"><p>Important <em>security</em> patch: use &lt;b&gt; for bold</p><p>Upgrade now.</p></div>
     </content>
     <category term="release" />
+  </entry>
+</feed>`
+
+const ATOM_TEXT_AND_REDIRECT_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Text &amp; Redirect Feed</title>
+  <entry>
+    <id>text-1</id>
+    <title>Condition: if a &lt; b and c &gt; d</title>
+    <link rel="alternate" href="posts/1" />
+    <published>2026-12-05T10:00:00Z</published>
+    <summary type="text">if a &lt; b and c &gt; d then ok</summary>
   </entry>
 </feed>`
 
@@ -188,7 +201,7 @@ describe("@postperch/rss-source parser and CLI", () => {
     })
     expect(newestTwo.map((i) => i.title)).toEqual(["New 3", "Mid 2"])
 
-    // Atom xml:base relative link and type="xhtml" body extraction.
+    // Atom xml:base relative link, empty <summary/> fallback to <content>, and type="xhtml" preserving &lt;b&gt;.
     const atomItems = parseFeedXml(SAMPLE_ATOM_XML, {
       feedUrl: "https://feed-b.example/atom.xml",
     })
@@ -196,7 +209,7 @@ describe("@postperch/rss-source parser and CLI", () => {
     expect(atomItems[0]).toMatchObject({
       kind: "atom.entry",
       title: "Release v1.0.0",
-      content: "Important security patch Upgrade now.",
+      content: "Important security patch: use <b> for bold Upgrade now.",
       content_type: "text/plain",
       occurred_at: "2026-12-05T09:30:00.000Z",
       original_url: "https://atom-base.example/blog/releases/v1.0.0",
@@ -205,6 +218,28 @@ describe("@postperch/rss-source parser and CLI", () => {
         feed_title: "Example Atom Releases",
         author: "Alice",
         categories: ["release"],
+      },
+    })
+
+    // Atom type="text" preserves literal `<...>` and documentBaseUrl resolves relative links after HTTP redirects
+    // while keeping external_id and metadata.feed_url anchored to the configured feedUrl.
+    const redirectedAtom = parseFeedXml(ATOM_TEXT_AND_REDIRECT_XML, {
+      feedUrl: "https://short.example/feed",
+      documentBaseUrl: "https://canonical.example/news/atom.xml",
+    })
+    expect(redirectedAtom).toHaveLength(1)
+    expect(redirectedAtom[0]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        "https://short.example/feed",
+        "text-1",
+        "Condition: if a < b and c > d",
+        "2026-12-05T10:00:00Z",
+      ),
+      title: "Condition: if a < b and c > d",
+      content: "if a < b and c > d then ok",
+      original_url: "https://canonical.example/news/posts/1",
+      metadata: {
+        feed_url: "https://short.example/feed",
       },
     })
 
@@ -283,6 +318,18 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
           "Content-Type": "application/atom+xml; charset=utf-8",
         })
         res.end(SAMPLE_ATOM_XML)
+        return
+      }
+      if (req.url === "/redirect-feed") {
+        res.writeHead(302, { Location: "/nested/atom-text.xml" })
+        res.end()
+        return
+      }
+      if (req.url === "/nested/atom-text.xml") {
+        res.writeHead(200, {
+          "Content-Type": "application/atom+xml; charset=utf-8",
+        })
+        res.end(ATOM_TEXT_AND_REDIRECT_XML)
         return
       }
       res.writeHead(404)
@@ -392,6 +439,23 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
     const downSummary = await downSyncer.syncOnce()
     expect(downSummary.errors).toBeGreaterThan(0)
 
+    // 5. Redirected feed resolves relative links against final response.url while preserving configured feedUrl namespace.
+    const redirectUrl = `http://127.0.0.1:${feedPort}/redirect-feed`
+    const redirectSyncer = new RssSourceSyncer({
+      postperchUrl: gateway.url,
+      sourceId: "rss-feeds",
+      feeds: [redirectUrl],
+      logger: () => {},
+    })
+    const redirectSummary = await redirectSyncer.syncOnce()
+    expect(redirectSummary).toEqual({
+      feedsChecked: 1,
+      skippedNotModified: 0,
+      created: 1,
+      deduplicated: 0,
+      errors: 0,
+    })
+
     const client = new Client({ name: "rss-verify", version: "0.3.0" })
     const transport = new StreamableHTTPClientTransport(new URL(gateway.url))
     await client.connect(transport)
@@ -404,8 +468,20 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
       arguments: { source_id: "rss-feeds", limit: 20 },
     })
     const parsed = listRes.structuredContent as {
-      messages: Array<{ id: string }>
+      messages: Array<{
+        id: string
+        title: string
+        original_url?: string
+        metadata?: { feed_url?: string }
+      }>
     }
-    expect(parsed.messages).toHaveLength(3)
+    expect(parsed.messages).toHaveLength(4)
+    const redirectedMsg = parsed.messages.find(
+      (m) => m.title === "Condition: if a < b and c > d",
+    )
+    expect(redirectedMsg).toMatchObject({
+      original_url: `http://127.0.0.1:${feedPort}/nested/posts/1`,
+      metadata: { feed_url: redirectUrl },
+    })
   })
 })

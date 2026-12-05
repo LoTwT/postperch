@@ -17,11 +17,13 @@ export interface ParsedFeedMessage {
 
 export interface ParseFeedOptions {
   feedUrl: string
+  documentBaseUrl?: string
   maxItems?: number
   maxContentBytes?: number
 }
 
-// Keep stopNodes on body fields so XHTML and mixed text+CDATA preserve exact document order.
+// Keep stopNodes on body and Atom text-construct fields so XHTML, type="text",
+// and mixed text+CDATA preserve exact document order and escaping semantics.
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: "@_",
@@ -33,35 +35,12 @@ const xmlParser = new XMLParser({
   stopNodes: [
     "rss.channel.item.description",
     "rss.channel.item.content:encoded",
+    "feed.title",
+    "feed.entry.title",
     "feed.entry.summary",
     "feed.entry.content",
   ],
 })
-
-const BLOCK_ELEMENT_NAMES = new Set([
-  "p",
-  "div",
-  "br",
-  "li",
-  "ul",
-  "ol",
-  "tr",
-  "td",
-  "th",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "h5",
-  "h6",
-  "blockquote",
-  "section",
-  "article",
-  "header",
-  "footer",
-  "hr",
-  "pre",
-])
 
 function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex")
@@ -92,48 +71,51 @@ function extractInlineText(value: unknown): string | undefined {
   return undefined
 }
 
-function collectXhtmlText(node: unknown, parts: string[]): void {
-  if (node === undefined || node === null) {
-    return
-  }
-  if (typeof node === "string") {
-    parts.push(node)
-    return
-  }
-  if (typeof node === "number" || typeof node === "boolean") {
-    parts.push(String(node))
-    return
-  }
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      collectXhtmlText(item, parts)
-    }
-    return
-  }
-  if (typeof node === "object") {
-    const rec = node as Record<string, unknown>
-    for (const [key, val] of Object.entries(rec)) {
-      if (key.startsWith("@_")) {
-        continue
+function decodeEntitiesSinglePass(input: string, includeNbsp: boolean): string {
+  return input.replace(
+    /&(?:(nbsp|amp|lt|gt|quot|apos)|#(\d+)|#x([0-9a-f]+));/gi,
+    (match, named?: string, dec?: string, hex?: string) => {
+      if (named !== undefined) {
+        switch (named.toLowerCase()) {
+          case "amp":
+            return "&"
+          case "lt":
+            return "<"
+          case "gt":
+            return ">"
+          case "quot":
+            return '"'
+          case "apos":
+            return "'"
+          case "nbsp":
+            return includeNbsp ? " " : match
+          default:
+            return match
+        }
       }
-      if (key === "#text") {
-        collectXhtmlText(val, parts)
-        continue
+      if (dec !== undefined) {
+        const code = Number(dec)
+        return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : ""
       }
-      const lowerKey = key.toLowerCase()
-      if (lowerKey === "script" || lowerKey === "style") {
-        continue
+      if (hex !== undefined) {
+        const code = Number.parseInt(hex, 16)
+        return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : ""
       }
-      const isBlock = BLOCK_ELEMENT_NAMES.has(lowerKey)
-      if (isBlock) {
-        parts.push(" ")
-      }
-      collectXhtmlText(val, parts)
-      if (isBlock) {
-        parts.push(" ")
-      }
-    }
-  }
+      return match
+    },
+  )
+}
+
+function decodeXmlEntities(input: string): string {
+  return decodeEntitiesSinglePass(input, false)
+}
+
+function decodeHtmlEntities(input: string): string {
+  return decodeEntitiesSinglePass(input, true)
 }
 
 function unwrapStopNodeRawXml(raw: string): string {
@@ -145,57 +127,71 @@ function unwrapStopNodeRawXml(raw: string): string {
   let match: RegExpExecArray | null
   while ((match = cdataRe.exec(raw)) !== null) {
     if (match.index > lastIndex) {
-      parts.push(decodeHtmlEntities(raw.slice(lastIndex, match.index)))
+      parts.push(decodeXmlEntities(raw.slice(lastIndex, match.index)))
     }
     parts.push(match[1] ?? "")
     lastIndex = match.index + match[0].length
   }
   if (lastIndex < raw.length) {
-    parts.push(decodeHtmlEntities(raw.slice(lastIndex)))
+    parts.push(decodeXmlEntities(raw.slice(lastIndex)))
   }
   return parts.join("")
 }
 
-function extractBodyText(value: unknown): string | undefined {
+function escapeCdataForXhtml(raw: string): string {
+  // Turn CDATA sections into XML-escaped text before stripping XHTML tags so literal `<` inside CDATA is preserved.
+  return raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_m, inner: string) =>
+    inner.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+  )
+}
+
+function extractRawStopNode(value: unknown): {
+  raw: string | undefined
+  type: string | undefined
+} {
   if (value === undefined || value === null) {
-    return undefined
+    return { raw: undefined, type: undefined }
   }
   if (typeof value === "string") {
-    return unwrapStopNodeRawXml(value)
+    return { raw: value, type: undefined }
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return { raw: String(value), type: undefined }
   }
   if (typeof value === "object") {
     const rec = value as Record<string, unknown>
-    if (typeof rec["#text"] === "string") {
-      return unwrapStopNodeRawXml(rec["#text"])
-    }
-    const parts: string[] = []
-    collectXhtmlText(rec, parts)
-    const joined = parts.join("")
-    return joined.trim().length > 0 ? joined : undefined
+    const raw = typeof rec["#text"] === "string" ? rec["#text"] : undefined
+    const type = extractInlineText(rec["@_type"])?.toLowerCase()
+    return { raw, type }
   }
-  return extractInlineText(value)
+  return { raw: undefined, type: undefined }
 }
 
-function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const code = Number(dec)
-      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : ""
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
-      const code = Number.parseInt(hex, 16)
-      return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : ""
-    })
+function extractRssHtmlText(value: unknown): string | undefined {
+  const { raw } = extractRawStopNode(value)
+  if (raw === undefined) {
+    return undefined
+  }
+  const plain = stripHtmlToPlainText(unwrapStopNodeRawXml(raw))
+  return plain.length > 0 ? plain : undefined
+}
+
+function extractAtomTextConstruct(value: unknown): string | undefined {
+  const { raw, type } = extractRawStopNode(value)
+  if (raw === undefined) {
+    return undefined
+  }
+  let plain: string
+  if (type === "xhtml" || type === "application/xhtml+xml") {
+    // Strip actual XHTML markup on raw XML first, then decode entities once so `&lt;b&gt;` becomes literal `<b>`.
+    plain = stripHtmlToPlainText(escapeCdataForXhtml(raw))
+  } else if (type === "html" || type === "text/html") {
+    plain = stripHtmlToPlainText(unwrapStopNodeRawXml(raw))
+  } else {
+    // Atom default type is "text" (plain text): decode XML entities / CDATA without stripping `<...>`.
+    plain = unwrapStopNodeRawXml(raw).replace(/\s+/g, " ").trim()
+  }
+  return plain.length > 0 ? plain : undefined
 }
 
 export function stripHtmlToPlainText(raw: string): string {
@@ -386,6 +382,7 @@ export function parseFeedXml(
 ): ParsedFeedMessage[] {
   const maxItems = options.maxItems ?? DEFAULT_MAX_ITEMS
   const maxContentBytes = options.maxContentBytes ?? DEFAULT_MAX_CONTENT_BYTES
+  const initialBaseUrl = options.documentBaseUrl ?? options.feedUrl
 
   const parsed: unknown = xmlParser.parse(xml)
   if (typeof parsed !== "object" || parsed === null) {
@@ -396,7 +393,7 @@ export function parseFeedXml(
   // RSS 2.0: <rss><channel><item>...
   if (typeof root.rss === "object" && root.rss !== null) {
     const rss = root.rss as Record<string, unknown>
-    const rssBase = resolveXmlBase(rss, options.feedUrl)
+    const rssBase = resolveXmlBase(rss, initialBaseUrl)
     const channel =
       typeof rss.channel === "object" && rss.channel !== null
         ? (rss.channel as Record<string, unknown>)
@@ -415,21 +412,18 @@ export function parseFeedXml(
       }
       const item = rawItem as Record<string, unknown>
       const itemBase = resolveXmlBase(item, channelBase)
-      const rawTitle = extractBodyText(item.title) ?? "Untitled"
+      const rawTitle = extractInlineText(item.title) ?? "Untitled"
       const title = stripHtmlToPlainText(rawTitle) || "Untitled"
       const link = resolveHttpUrl(extractInlineText(item.link), itemBase)
       const guid = extractInlineText(item.guid)
       const pubDateRaw =
         extractInlineText(item.pubDate) ?? extractInlineText(item["dc:date"])
       const occurredAt = toUtcRfc3339(pubDateRaw)
-      const rawBody =
-        extractBodyText(item.description) ??
-        extractBodyText(item["content:encoded"]) ??
+      const plainBody =
+        extractRssHtmlText(item.description) ??
+        extractRssHtmlText(item["content:encoded"]) ??
         ""
-      const content = truncatePlainTextUtf8(
-        stripHtmlToPlainText(rawBody),
-        maxContentBytes,
-      )
+      const content = truncatePlainTextUtf8(plainBody, maxContentBytes)
       const author =
         extractAuthor(item.author) ?? extractInlineText(item["dc:creator"])
       const categories = extractCategories(item.category)
@@ -472,9 +466,8 @@ export function parseFeedXml(
   // Atom 1.0: <feed><entry>...
   if (typeof root.feed === "object" && root.feed !== null) {
     const feed = root.feed as Record<string, unknown>
-    const feedBase = resolveXmlBase(feed, options.feedUrl)
-    const feedTitle =
-      stripHtmlToPlainText(extractBodyText(feed.title) ?? "") || options.feedUrl
+    const feedBase = resolveXmlBase(feed, initialBaseUrl)
+    const feedTitle = extractAtomTextConstruct(feed.title) ?? options.feedUrl
     const entries = asArray(feed.entry)
     const results: ParsedFeedMessage[] = []
 
@@ -484,19 +477,17 @@ export function parseFeedXml(
       }
       const entry = rawEntry as Record<string, unknown>
       const entryBase = resolveXmlBase(entry, feedBase)
-      const rawTitle = extractBodyText(entry.title) ?? "Untitled"
-      const title = stripHtmlToPlainText(rawTitle) || "Untitled"
+      const title = extractAtomTextConstruct(entry.title) ?? "Untitled"
       const link = extractAtomLink(entry.link, entryBase)
       const entryId = extractInlineText(entry.id)
       const publishedRaw =
         extractInlineText(entry.published) ?? extractInlineText(entry.updated)
       const occurredAt = toUtcRfc3339(publishedRaw)
-      const rawBody =
-        extractBodyText(entry.summary) ?? extractBodyText(entry.content) ?? ""
-      const content = truncatePlainTextUtf8(
-        stripHtmlToPlainText(rawBody),
-        maxContentBytes,
-      )
+      const plainBody =
+        extractAtomTextConstruct(entry.summary) ??
+        extractAtomTextConstruct(entry.content) ??
+        ""
+      const content = truncatePlainTextUtf8(plainBody, maxContentBytes)
       const author = extractAuthor(entry.author)
       const categories = extractCategories(entry.category)
 

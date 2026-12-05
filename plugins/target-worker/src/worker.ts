@@ -230,6 +230,7 @@ export class TargetWorker {
   private reconnectAttempts = 0
   private connecting = false
   private connectWaiters: Array<() => void> = []
+  private wedgedDeliverPromise: Promise<unknown> | undefined
 
   constructor(options: TargetWorkerOptions) {
     this.cfg = validateTargetWorkerOptions(options)
@@ -371,7 +372,11 @@ export class TargetWorker {
   }
 
   private async connectAndSubscribe(isInitialConnect = false): Promise<void> {
-    if (this.stopping || this.connecting) {
+    if (
+      this.stopping ||
+      this.connecting ||
+      (this.connection !== undefined && !this.connection.closed)
+    ) {
       return
     }
     this.connecting = true
@@ -491,11 +496,17 @@ export class TargetWorker {
       reason,
     })
     await this.teardownConnection(conn, tryTerminateSession)
-    this.scheduleReconnect(reason)
+    if (this.connection === undefined || this.connection.closed) {
+      this.scheduleReconnect(reason)
+    }
   }
 
   private scheduleReconnect(reason: string): void {
-    if (this.stopping || this.reconnectTimer !== undefined) {
+    if (
+      this.stopping ||
+      this.reconnectTimer !== undefined ||
+      (this.connection !== undefined && !this.connection.closed)
+    ) {
       return
     }
     this.reconnectAttempts += 1
@@ -526,7 +537,7 @@ export class TargetWorker {
   }
 
   private triggerDrain(): void {
-    if (this.stopping) {
+    if (this.stopping || this.wedgedDeliverPromise !== undefined) {
       return
     }
     if (this.draining) {
@@ -542,6 +553,7 @@ export class TargetWorker {
       if (
         this.drainRequested &&
         !this.stopping &&
+        this.wedgedDeliverPromise === undefined &&
         this.connection !== undefined &&
         !this.connection.closed
       ) {
@@ -553,7 +565,7 @@ export class TargetWorker {
   }
 
   private async runDrainLoop(): Promise<void> {
-    while (!this.stopping) {
+    while (!this.stopping && this.wedgedDeliverPromise === undefined) {
       this.drainRequested = false
       const conn = this.connection
       if (conn === undefined || conn.closed) {
@@ -662,6 +674,16 @@ export class TargetWorker {
     }
 
     if (hardTimedOut) {
+      // Do not claim further deliveries until the wedged handler finishes so concurrency=1 holds.
+      const tracked = deliverPromise.finally(() => {
+        if (this.wedgedDeliverPromise === tracked) {
+          this.wedgedDeliverPromise = undefined
+          if (!this.stopping) {
+            this.triggerDrain()
+          }
+        }
+      })
+      this.wedgedDeliverPromise = tracked
       this.cfg.logger({
         level: "warn",
         event: "deliver_hard_timeout",
@@ -719,7 +741,7 @@ export class TargetWorker {
 
       let conn = this.connection
       if (conn === undefined || conn.closed) {
-        if (this.stopping || Date.now() >= effectiveDeadlineMs) {
+        if (Date.now() >= effectiveDeadlineMs) {
           this.cfg.logger({
             level: "warn",
             event: "report_abandoned_no_connection",
@@ -730,12 +752,30 @@ export class TargetWorker {
           })
           return
         }
+        if (this.stopping) {
+          await this.reportViaEphemeralConnection(
+            delivery,
+            outcome,
+            reportArgs,
+            effectiveDeadlineMs,
+          )
+          return
+        }
         if (!this.connecting && this.reconnectTimer === undefined) {
           this.scheduleReconnect("report_needs_connection")
         }
         const reconnected =
           await this.waitForConnectionUntil(effectiveDeadlineMs)
         if (!reconnected) {
+          if (this.stopping && Date.now() < effectiveDeadlineMs) {
+            await this.reportViaEphemeralConnection(
+              delivery,
+              outcome,
+              reportArgs,
+              effectiveDeadlineMs,
+            )
+            return
+          }
           this.cfg.logger({
             level: "warn",
             event: "report_retry_deadline_exceeded",
@@ -758,36 +798,7 @@ export class TargetWorker {
           "delivery_report",
           reportArgs,
         )
-        if (!reportRes.ok) {
-          if (reportRes.code === "claim_not_active") {
-            this.cfg.logger({
-              level: "warn",
-              event: "late_report_claim_not_active",
-              target_id: this.cfg.targetId,
-              delivery_id: delivery.id,
-              claim_id: delivery.claim_id,
-              outcome: outcome.kind,
-            })
-            return
-          }
-          this.cfg.logger({
-            level: "error",
-            event: "report_tool_error",
-            target_id: this.cfg.targetId,
-            delivery_id: delivery.id,
-            code: reportRes.code,
-            message: reportRes.message,
-          })
-          return
-        }
-        this.cfg.logger({
-          level: "info",
-          event: "delivery_reported",
-          target_id: this.cfg.targetId,
-          delivery_id: delivery.id,
-          outcome: outcome.kind,
-          attempt_count: delivery.attempt_count,
-        })
+        this.handleReportToolResult(delivery, outcome, reportRes)
         return
       } catch (error) {
         this.cfg.logger({
@@ -797,16 +808,149 @@ export class TargetWorker {
           delivery_id: delivery.id,
           error: error instanceof Error ? error.message : String(error),
         })
+        if (this.stopping) {
+          const remaining = Math.max(0, effectiveDeadlineMs - Date.now())
+          await this.teardownConnection(
+            conn,
+            !isSessionNotFoundError(error),
+            Math.min(BEST_EFFORT_TERMINATE_MS, remaining),
+          )
+          if (Date.now() < effectiveDeadlineMs) {
+            await this.reportViaEphemeralConnection(
+              delivery,
+              outcome,
+              reportArgs,
+              effectiveDeadlineMs,
+            )
+          }
+          return
+        }
         await this.handleConnectionLost(
           conn,
           "report_transport_error",
           !isSessionNotFoundError(error),
         )
-        if (this.stopping || Date.now() >= effectiveDeadlineMs) {
+        if (Date.now() >= effectiveDeadlineMs) {
           return
         }
       }
     }
+  }
+
+  private handleReportToolResult(
+    delivery: ClaimedDelivery,
+    outcome: Exclude<DeliverOutcome, { kind: "abandon" }>,
+    reportRes: ToolCallResult<Record<string, unknown>>,
+  ): void {
+    if (!reportRes.ok) {
+      if (reportRes.code === "claim_not_active") {
+        this.cfg.logger({
+          level: "warn",
+          event: "late_report_claim_not_active",
+          target_id: this.cfg.targetId,
+          delivery_id: delivery.id,
+          claim_id: delivery.claim_id,
+          outcome: outcome.kind,
+        })
+        return
+      }
+      this.cfg.logger({
+        level: "error",
+        event: "report_tool_error",
+        target_id: this.cfg.targetId,
+        delivery_id: delivery.id,
+        code: reportRes.code,
+        message: reportRes.message,
+      })
+      return
+    }
+    this.cfg.logger({
+      level: "info",
+      event: "delivery_reported",
+      target_id: this.cfg.targetId,
+      delivery_id: delivery.id,
+      outcome: outcome.kind,
+      attempt_count: delivery.attempt_count,
+    })
+  }
+
+  private async reportViaEphemeralConnection(
+    delivery: ClaimedDelivery,
+    outcome: Exclude<DeliverOutcome, { kind: "abandon" }>,
+    reportArgs: Record<string, unknown>,
+    deadlineMs: number,
+  ): Promise<void> {
+    // Report-only one-shot session used during graceful shutdown when the main session died
+    // (e.g., SIGTERM + 404 overlap): never subscribes and never triggers new claims.
+    const TIMED_OUT = Symbol("ephemeral_report_timeout")
+    while (Date.now() < deadlineMs) {
+      const client = new Client({
+        name: this.cfg.clientName,
+        version: this.cfg.clientVersion,
+      })
+      const transport = new StreamableHTTPClientTransport(this.cfg.postperchUrl)
+      try {
+        const remaining = deadlineMs - Date.now()
+        if (remaining <= 0) {
+          break
+        }
+        const result = await raceWithTimeout<
+          ToolCallResult<Record<string, unknown>> | typeof TIMED_OUT
+        >(
+          (async () => {
+            await client.connect(transport)
+            return callMcpTool<Record<string, unknown>>(
+              client,
+              "delivery_report",
+              reportArgs,
+            )
+          })(),
+          remaining,
+          () => TIMED_OUT,
+        )
+        if (result === TIMED_OUT) {
+          break
+        }
+        this.handleReportToolResult(delivery, outcome, result)
+        return
+      } catch (error) {
+        this.cfg.logger({
+          level: "warn",
+          event: "shutdown_report_retry_error",
+          target_id: this.cfg.targetId,
+          delivery_id: delivery.id,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      } finally {
+        const cleanupBudget = Math.min(
+          BEST_EFFORT_TERMINATE_MS,
+          Math.max(0, deadlineMs - Date.now()),
+        )
+        if (transport.sessionId !== undefined && cleanupBudget > 0) {
+          await raceWithTimeout(
+            transport.terminateSession().catch(() => {}),
+            cleanupBudget,
+            () => undefined,
+          )
+        }
+        await Promise.allSettled([client.close(), transport.close()])
+      }
+
+      const retryDelay = Math.min(200, Math.max(0, deadlineMs - Date.now()))
+      if (retryDelay <= 0) {
+        break
+      }
+      await new Promise((r) => setTimeout(r, retryDelay))
+    }
+
+    this.cfg.logger({
+      level: "warn",
+      event: "report_retry_deadline_exceeded",
+      target_id: this.cfg.targetId,
+      delivery_id: delivery.id,
+      claim_id: delivery.claim_id,
+      outcome: outcome.kind,
+    })
   }
 }
 

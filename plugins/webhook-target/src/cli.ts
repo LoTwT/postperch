@@ -10,6 +10,7 @@ import {
 import {
   createWebhookDeliverHandler,
   parseHeaderSpecs,
+  validateWebhookUrl,
   type WebhookFormat,
 } from "./webhook.js"
 
@@ -61,6 +62,7 @@ export function parseWebhookCliOptions(
   if (!webhookUrl || webhookUrl.trim().length === 0) {
     throw new Error("Missing required --webhook-url <url> (or WEBHOOK_URL)")
   }
+  validateWebhookUrl(webhookUrl)
 
   const rawLeaseTtl = values["lease-ttl"] ?? env.POSTPERCH_LEASE_TTL ?? "30s"
   const leaseTtlMs = parseDurationMs(rawLeaseTtl, "lease-ttl")

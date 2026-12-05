@@ -289,12 +289,37 @@ function extractErrnoCode(error: unknown): string | undefined {
   return undefined
 }
 
+export function redactUrlCredentials(text: string): string {
+  return text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, "$1***@")
+}
+
+export function validateWebhookUrl(rawUrl: string): URL {
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(rawUrl)
+  } catch {
+    throw new Error(`Invalid webhookUrl "${redactUrlCredentials(rawUrl)}"`)
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error(
+      `Invalid webhookUrl "${redactUrlCredentials(rawUrl)}": expected http or https`,
+    )
+  }
+  if (parsedUrl.username.length > 0 || parsedUrl.password.length > 0) {
+    throw new Error(
+      "Invalid webhookUrl: embedded credentials in URL are not supported; pass credentials via --header Authorization",
+    )
+  }
+  return parsedUrl
+}
+
 export function classifyNetworkError(
   error: unknown,
   idempotency: TargetIdempotency,
 ): DeliverOutcome {
   const code = extractErrnoCode(error)
-  const message = error instanceof Error ? error.message : String(error)
+  const rawMessage = error instanceof Error ? error.message : String(error)
+  const message = redactUrlCredentials(rawMessage)
 
   if (idempotency === "delivery_id") {
     return {
@@ -361,12 +386,7 @@ async function readResponsePreview(
 export function createWebhookDeliverHandler(
   options: WebhookTargetHandlerOptions,
 ): DeliverHandler {
-  const parsedUrl = new URL(options.webhookUrl)
-  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-    throw new Error(
-      `Invalid webhookUrl "${options.webhookUrl}": expected http or https`,
-    )
-  }
+  const parsedUrl = validateWebhookUrl(options.webhookUrl)
   const format: WebhookFormat = options.format ?? "envelope"
   const extraHeaders = validateCustomHeaders(options.headers ?? {}, format)
   const fetchFn = options.fetchImpl ?? fetch

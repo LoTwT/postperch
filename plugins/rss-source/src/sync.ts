@@ -228,8 +228,11 @@ export class RssSourceSyncer {
             response,
             this.maxResponseBytes,
           )
+          const documentBaseUrl =
+            response.url.length > 0 ? response.url : feedUrl
           const items = parseFeedXml(xml, {
             feedUrl,
+            documentBaseUrl,
             maxItems: this.maxItems,
             maxContentBytes: this.maxContentBytes,
           })
