@@ -9,7 +9,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm build && pnpm --filter \"./plugins/*\" build && pnpm --filter \"./plugins/*\" typecheck && pnpm test && pnpm --filter \"./plugins/*\" test",
+    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm build && pnpm --filter \"./plugins/*\" build && pnpm --filter \"./plugins/*\" typecheck && pnpm --filter \"./apps/*\" build && pnpm --filter \"./apps/*\" typecheck && pnpm test && pnpm --filter \"./plugins/*\" test && pnpm --filter \"./apps/*\" test",
     "demo:loop": "node ./scripts/demo-loop.mjs",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
