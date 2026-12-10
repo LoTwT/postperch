@@ -1,0 +1,57 @@
+/*
+ * Paper · Sky design tokens derived from @ayingott/theme v0.4.0.
+ * Zero external font/stylesheet CDN requests to satisfy strict CSP (default-src 'self').
+ */
+:root {
+  --font-display:
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono:
+    ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+
+  --surface-canvas: #f8f8f7;
+  --surface-panel: #f3f2f1;
+  --surface-elevated: #fdfcfb;
+  --surface-subtle: #eeeeed;
+  --surface-hover: #eaeae8;
+
+  --text-primary: #161615;
+  --text-secondary: #4e4d4b;
+  --text-muted: #646361;
+
+  --border-subtle: rgb(22 22 21 / 0.1);
+  --border-default: rgb(22 22 21 / 0.16);
+  --border-strong: #85837f;
+
+  /* Sky primary accent (zero purple) */
+  --accent-primary: #1d65bd;
+  --accent-hover: #19519a;
+  --accent-soft: #ddecff;
+  --accent-contrast: #fdfcfb;
+  --text-accent: #19519a;
+
+  /* Neutral Ink slate for Agent badges */
+  --agent-bg: #e9ecef;
+  --agent-fg: #303642;
+
+  /* Semantic delivery statuses */
+  --status-success-bg: #edfdf4;
+  --status-success-fg: #16764f;
+  --status-success-dot: #1f9d68;
+
+  --status-warning-bg: #fff8e8;
+  --status-warning-fg: #a76107;
+  --status-warning-dot: #d98218;
+
+  --status-danger-bg: #fff0f3;
+  --status-danger-fg: #9f2443;
+  --status-danger-dot: #d1385b;
+
+  --shadow-card: 0 1px 2px rgb(22 22 21 / 0.06);
+  --shadow-dialog:
+    0 16px 40px rgb(22 22 21 / 0.14), 0 2px 6px rgb(22 22 21 / 0.06);
+}

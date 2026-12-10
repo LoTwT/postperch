@@ -1,13 +1,15 @@
 # 架构说明
 
-本文档说明 PostPerch 的模块分层、依赖边界、进程外插件契约与关键实现约束。功能规格与验收标准见 [PostPerch v0.2 规格](specs/postperch-v0.2.md) 与 [PostPerch v0.3 规格](specs/postperch-v0.3.md)（v0.1 基线见 [PostPerch v0.1 规格草案](specs/postperch-v0.1.md)）。
+本文档说明 PostPerch 的模块分层、依赖边界、进程外插件与一等客户端契约及关键实现约束。功能规格与验收标准见 [PostPerch v0.2 规格](specs/postperch-v0.2.md)、[PostPerch v0.3 规格](specs/postperch-v0.3.md) 与 [PostPerch v0.4 规格](specs/postperch-v0.4.md)（v0.1 基线见 [PostPerch v0.1 规格草案](specs/postperch-v0.1.md)）。
 
 ## 分层与依赖方向
 
 ```text
-plugins/* (独立进程外 MCP Client)
-    │  仅通过 HTTP MCP (+ SSE) 通信，禁止 import 核心 src/
-    ▼
+apps/* (一等人类客户端，如 apps/web-inbox)    plugins/* (独立进程外适配器)
+    │                                              │
+    └────────── 仅通过 HTTP MCP (+ SSE) 通信，禁止 import 核心 src/ ──────────┘
+                                │
+                                ▼
 src/cli.ts ──▶ src/mcp/ ──▶ src/service/ ──▶ src/store/ ──▶ src/domain/
                    │              │
                    └──────────────┴────────────────────────▶ src/domain/
@@ -23,6 +25,7 @@ src/cli.ts ──▶ src/mcp/ ──▶ src/service/ ──▶ src/store/ ──
 | `plugins/target-worker`| `@postperch/target-worker` 发送端通用骨架（仅依赖 `@modelcontextprotocol/sdk`）                                                                  | 封装订阅唤醒、404 会话重建、兜底领空、`< lease_ttl * 0.5` 超时校验、串行执行与优雅退出；禁止 import 核心 `src/`          |
 | `plugins/webhook-target`| `@postperch/webhook-target` 通用 HTTP Webhook 参考目标插件                                                                                      | 基于 `target-worker` 与内置 `fetch`，发送 `postperch.delivery.v1` 信封或 `--format ntfy`，`redirect: "manual"`           |
 | `plugins/rss-source`   | `@postperch/rss-source` 无状态 RSS 2.0 / Atom 1.0 参考来源插件                                                                                   | 仅在插件自身引入 `fast-xml-parser`；带 feed 命名空间的 `external_id`、HTML 去标签截断与内存条件 GET                      |
+| `apps/web-inbox`       | `@postperch/web-inbox` 一等本地 Web 收件箱客户端（Node `node:http` 薄 BFF + Preact/Vite 静态前端）                                               | 仅通过常驻 HTTP MCP Client + SSE 连接核心网关，禁止 `import` 核心 `src/` 或直连 SQLite / `config.json`；前端依赖隔离在包内 |
 
 ## 关键约束
 
