@@ -1,8 +1,10 @@
 import type { Message } from "../../shared/types.js"
 import { formatTimestamp, triageStatusLabel } from "../format.js"
+import type { TriageSubmissionAction } from "../triage-draft.js"
 
 export interface TriageConflictModalProps {
   currentMessage: Message
+  action: TriageSubmissionAction
   submitting: boolean
   onAdoptLatest: () => void
   onForceOverwrite: () => void
@@ -11,6 +13,7 @@ export interface TriageConflictModalProps {
 
 export function TriageConflictModal({
   currentMessage,
+  action,
   submitting,
   onAdoptLatest,
   onForceOverwrite,
@@ -29,7 +32,9 @@ export function TriageConflictModal({
         </h2>
 
         <p class="modal-text">
-          在你保存前，这条消息的分拣状态已发生变化。你可以先载入最新状态，或用当前草稿强制覆盖。
+          {action === "return_untriaged"
+            ? "在你保存前，这条消息的分拣状态已发生变化。你可以先载入最新状态，或按上次提交强制退回待分拣；未提交的草稿及之后的编辑仍需另行保存。"
+            : "在你保存前，这条消息的分拣状态已发生变化。你可以先载入最新状态，或按上次提交的内容强制覆盖；之后的编辑仍需另行保存。"}
         </p>
 
         <dl class="kv-list">
@@ -49,9 +54,17 @@ export function TriageConflictModal({
           <dd>{currentMessage.summary ?? "（无）"}</dd>
           <dt>最新标签</dt>
           <dd>
-            {currentMessage.labels.length > 0
-              ? currentMessage.labels.join(", ")
-              : "（无）"}
+            {currentMessage.labels.length > 0 ? (
+              <div class="label-chip-list">
+                {currentMessage.labels.map((label) => (
+                  <span key={label} class="chip chip-multiline">
+                    <span class="label-chip-text">{label}</span>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              "（无）"
+            )}
           </dd>
         </dl>
 

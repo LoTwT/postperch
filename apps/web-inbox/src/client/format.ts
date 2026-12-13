@@ -48,6 +48,25 @@ export function parseLabelsInput(raw: string): string[] {
   return result
 }
 
+export function mergeLabelsWithInput(
+  existingLabels: readonly string[],
+  rawInput: string,
+): string[] {
+  const added = parseLabelsInput(rawInput)
+  if (added.length === 0) {
+    return [...existingLabels]
+  }
+  const seen = new Set(existingLabels)
+  const result = [...existingLabels]
+  for (const label of added) {
+    if (!seen.has(label)) {
+      seen.add(label)
+      result.push(label)
+    }
+  }
+  return result
+}
+
 export function labelsEqual(
   left: readonly string[],
   right: readonly string[],
@@ -61,6 +80,55 @@ export function labelsEqual(
     }
   }
   return true
+}
+
+export type MessageUpdateScope = "full" | "read" | "triage"
+
+export function hasReadFieldsChanged(
+  baseline: Message,
+  incoming: Message,
+): boolean {
+  return (
+    baseline.read_status !== incoming.read_status ||
+    (baseline.read_at ?? null) !== (incoming.read_at ?? null)
+  )
+}
+
+export function mergeReadFields(base: Message, source: Message): Message {
+  const next: Message = {
+    ...base,
+    read_status: source.read_status,
+  }
+  if (source.read_at !== undefined) {
+    next.read_at = source.read_at
+  } else {
+    delete next.read_at
+  }
+  return next
+}
+
+export function mergeTriageFields(base: Message, source: Message): Message {
+  const next: Message = {
+    ...base,
+    triage_status: source.triage_status,
+    labels: [...source.labels],
+  }
+  if (source.summary !== undefined) {
+    next.summary = source.summary
+  } else {
+    delete next.summary
+  }
+  if (source.triaged_by !== undefined) {
+    next.triaged_by = source.triaged_by
+  } else {
+    delete next.triaged_by
+  }
+  if (source.triaged_at !== undefined) {
+    next.triaged_at = source.triaged_at
+  } else {
+    delete next.triaged_at
+  }
+  return next
 }
 
 export function hasTriageBaselineChanged(
@@ -88,7 +156,8 @@ export function hasTriageBaselineChanged(
 export interface TriageDraftState {
   triageStatus: TriageStatus
   summary: string
-  labelsInput: string
+  labels: readonly string[]
+  labelDraftInput?: string
 }
 
 export function hasUnsavedTriageDraft(
@@ -101,7 +170,11 @@ export function hasUnsavedTriageDraft(
   if (draft.summary !== (baseline.summary ?? "")) {
     return true
   }
-  if (!labelsEqual(parseLabelsInput(draft.labelsInput), baseline.labels)) {
+  const effectiveLabels = mergeLabelsWithInput(
+    draft.labels,
+    draft.labelDraftInput ?? "",
+  )
+  if (!labelsEqual(effectiveLabels, baseline.labels)) {
     return true
   }
   return false

@@ -13,7 +13,7 @@ import {
   type RecoveredDeliveryRef,
   UNCERTAIN_DISPATCH_TEXT,
 } from "../dispatch.js"
-import { formatTimestamp } from "../format.js"
+import { formatTimestamp, type MessageUpdateScope } from "../format.js"
 import {
   type PendingDispatchRecord,
   removePendingDispatch,
@@ -59,7 +59,7 @@ export interface InboxViewProps {
   onReconcileAllPending: () => Promise<ReconcileAllResult>
   onExecuteDeliveryIntent: ExecuteTrackedDeliveryIntent
   onDismissRecoveredDelivery: (deliveryId: string) => void
-  onMessageUpdated: (updated: Message) => void
+  onMessageUpdated: (updated: Message, scope?: MessageUpdateScope) => void
   onPendingChanged: () => void
   onInspectDelivery: (deliveryId: string) => void
   onBackMobile: () => void

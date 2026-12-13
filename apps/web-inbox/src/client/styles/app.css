@@ -629,9 +629,98 @@ body,
 
 .triage-inputs {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 240px;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 320px);
   gap: 12px;
   align-items: start;
+}
+
+.label-editor {
+  display: flex;
+  flex-direction: column;
+}
+
+.label-input-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.label-input-row .input {
+  flex: 1;
+}
+
+.label-input {
+  height: auto;
+  min-height: 36px;
+  max-height: 96px;
+  padding: 7px 12px;
+  resize: none;
+  overflow-y: auto;
+}
+
+.btn-label-add {
+  padding: 0 12px;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.label-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.label-editor .label-chip-list {
+  margin-top: 8px;
+}
+
+.chip-multiline {
+  height: auto;
+  min-height: 24px;
+  padding: 4px 8px;
+  max-width: 100%;
+}
+
+.chip-editable {
+  height: auto;
+  min-height: 24px;
+  padding: 2px 4px 2px 8px;
+  max-width: 100%;
+}
+
+.label-chip-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 16px;
+}
+
+.chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.chip-remove:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.chip-remove:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -1px;
 }
 
 .field-label {
