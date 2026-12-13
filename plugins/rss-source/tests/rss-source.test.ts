@@ -308,7 +308,7 @@ describe("@postperch/rss-source parser and CLI", () => {
     </item>
     <item>
       <guid isPermaLink="false">rss-ext-2</guid>
-      <title>pre <![CDATA[Fix <T> &amp;]]> &amp;amp; &lt;U&gt;</title>
+      <title>pre <![CDATA[Fix <T> &amp; &#65;]]> &#38;amp; &#x3C;U&#x3E; &amp;#65;</title>
       <link>https://ext.example/posts/2</link>
       <pubDate>Fri, 05 Dec 2026 10:00:00 GMT</pubDate>
       <description>&lt;p&gt;Escaped &lt;em&gt;summary&lt;/em&gt;&lt;/p&gt;</description>
@@ -342,10 +342,10 @@ describe("@postperch/rss-source parser and CLI", () => {
       external_id: buildNamespacedExternalId(
         feedUrl,
         "rss-ext-2",
-        "pre Fix <T> &amp; &amp; <U>",
+        "pre Fix <T> &amp; &#65; &amp; <U> &#65;",
         "Fri, 05 Dec 2026 10:00:00 GMT",
       ),
-      title: "pre Fix <T> &amp; &amp; <U>",
+      title: "pre Fix <T> &amp; &#65; &amp; <U> &#65;",
       content: "Escaped summary",
       original_url: "https://ext.example/posts/2",
     })
@@ -358,8 +358,8 @@ describe("@postperch/rss-source parser and CLI", () => {
         ? `xmlns:${prefix}="http://www.w3.org/2005/Atom"`
         : `xmlns="http://www.w3.org/2005/Atom"`
       const xhtmlDivOpen = prefix
-        ? `<xhtml:div xmlns:xhtml="http://www.w3.org/1999/xhtml"><xhtml:script>alert(1)</xhtml:script><xhtml:p>Important <xhtml:em>security</xhtml:em> patch: use &lt;b&gt; &amp;amp; <![CDATA[<raw> &amp;]]></xhtml:p><xhtml:p>Upgrade now.</xhtml:p></xhtml:div>`
-        : `<div xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script><p>Important <em>security</em> patch: use &lt;b&gt; &amp;amp; <![CDATA[<raw> &amp;]]></p><p>Upgrade now.</p></div>`
+        ? `<xhtml:div xmlns:xhtml="http://www.w3.org/1999/xhtml"><xhtml:script>alert(1)</xhtml:script><xhtml:p>&#20013; &#x1F600; &amp;#65; &nbsp; &amp;nbsp; Important <xhtml:em>security</xhtml:em> patch: use &lt;b&gt; &amp;amp; <![CDATA[<raw> &amp; &#65;]]></xhtml:p><xhtml:p>Upgrade now.</xhtml:p></xhtml:div>`
+        : `<div xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script><p>&#20013; &#x1F600; &amp;#65; &nbsp; &amp;nbsp; Important <em>security</em> patch: use &lt;b&gt; &amp;amp; <![CDATA[<raw> &amp; &#65;]]></p><p>Upgrade now.</p></div>`
 
       return `<?xml version="1.0" encoding="UTF-8"?>
 <${p}feed ${atomXmlns} xmlns:media="http://search.yahoo.com/mrss/" xml:base="https://atom-base.example/blog/">
@@ -386,10 +386,24 @@ describe("@postperch/rss-source parser and CLI", () => {
   </${p}entry>
   <${p}entry>
     <${p}id>urn:entry:&#45;3</${p}id>
-    <${p}title>XML Content Entry</${p}title>
+    <${p}title>&#20013; &#x1F600; &amp;#65;</${p}title>
     <${p}link href="reports/3" />
     <${p}published>2026-12-05T07:00:00Z</${p}published>
-    <${p}content type="application/xml"><report xmlns="urn:reports"><name>Alice</name></report></${p}content>
+    <${p}content type="application/xml"><report xmlns="urn:reports"><name>&#20013;</name></report></${p}content>
+  </${p}entry>
+  <${p}entry>
+    <${p}id>urn:entry:4</${p}id>
+    <${p}title>Numeric Text &amp; HTML</${p}title>
+    <${p}link href="posts/4" />
+    <${p}published>2026-12-05T06:00:00Z</${p}published>
+    <${p}summary type="text">&#20013; &#x1F600; &amp;#65;</${p}summary>
+  </${p}entry>
+  <${p}entry>
+    <${p}id>urn:entry:5</${p}id>
+    <${p}title>Numeric HTML Tags</${p}title>
+    <${p}link href="posts/5" />
+    <${p}published>2026-12-05T05:00:00Z</${p}published>
+    <${p}summary type="html">&#60;b&#62;hello&#60;/b&#62;</${p}summary>
   </${p}entry>
 </${p}feed>`
     }
@@ -401,7 +415,7 @@ describe("@postperch/rss-source parser and CLI", () => {
       feedUrl,
     })
 
-    expect(defaultParsed).toHaveLength(3)
+    expect(defaultParsed).toHaveLength(5)
     expect(defaultParsed[0]).toEqual({
       external_id: buildNamespacedExternalId(
         feedUrl,
@@ -412,7 +426,7 @@ describe("@postperch/rss-source parser and CLI", () => {
       kind: "atom.entry",
       title: "Fix <T> &amp; <vector> &amp;",
       content:
-        "Important security patch: use <b> &amp; <raw> &amp; Upgrade now.",
+        "中 😀 &#65; &nbsp; Important security patch: use <b> &amp; <raw> &amp; &#65; Upgrade now.",
       content_type: "text/plain",
       occurred_at: "2026-12-05T09:30:00.000Z",
       original_url:
@@ -445,13 +459,21 @@ describe("@postperch/rss-source parser and CLI", () => {
       external_id: buildNamespacedExternalId(
         feedUrl,
         "urn:entry:&#45;3",
-        "XML Content Entry",
+        "中 😀 &#65;",
         "2026-12-05T07:00:00Z",
       ),
-      title: "XML Content Entry",
-      content: '<report xmlns="urn:reports"><name>Alice</name></report>',
+      title: "中 😀 &#65;",
+      content: '<report xmlns="urn:reports"><name>中</name></report>',
       occurred_at: "2026-12-05T07:00:00.000Z",
       original_url: "https://atom-base.example/blog/reports/3",
+    })
+    expect(defaultParsed[3]).toMatchObject({
+      title: "Numeric Text & HTML",
+      content: "中 😀 &#65;",
+    })
+    expect(defaultParsed[4]).toMatchObject({
+      title: "Numeric HTML Tags",
+      content: "hello",
     })
 
     expect(atomPrefixed).toEqual(defaultParsed)
@@ -528,13 +550,47 @@ describe("@postperch/rss-source parser and CLI", () => {
       original_url: "https://doctype.example/a&#45;3",
     })
 
-    // Built-in fast-xml-parser entity expansion limits must stay enforced.
+    // Built-in fast-xml-parser entity size limit and expanded-length budget must stay enforced.
     const oversizedEntityRss = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE rss [<!ENTITY bomb "${"x".repeat(20_000)}">]>
 <rss version="2.0"><channel><item><title>&bomb;</title></item></channel></rss>`
     expect(() => parseFeedXml(oversizedEntityRss, { feedUrl })).toThrow(
       /exceeds maximum allowed size/i,
     )
+
+    const expandedBombRss = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [<!ENTITY chunk "${"x".repeat(5_000)}">]>
+<rss version="2.0"><channel><item><title>${"&chunk;".repeat(25)}</title></item></channel></rss>`
+    expect(() => parseFeedXml(expandedBombRss, { feedUrl })).toThrow(
+      /Expanded entity length exceeded limit/i,
+    )
+
+    // RSS <link> must keep resolving against itemBase (ignoring xml:base on <link>) to preserve dedup keys.
+    const rssLinkXmlBaseFeedUrl = "https://e.org/rss"
+    const rssLinkXmlBaseItems = parseFeedXml(
+      `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>RSS Base Compat</title>
+    <item>
+      <title>Link Base Item</title>
+      <link xml:base="https://other.org/">article</link>
+      <description>body</description>
+    </item>
+  </channel>
+</rss>`,
+      { feedUrl: rssLinkXmlBaseFeedUrl },
+    )
+    expect(rssLinkXmlBaseItems).toHaveLength(1)
+    expect(rssLinkXmlBaseItems[0]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        rssLinkXmlBaseFeedUrl,
+        "https://e.org/article",
+        "Link Base Item",
+        undefined,
+      ),
+      original_url: "https://e.org/article",
+    })
   })
 })
 
