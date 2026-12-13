@@ -74,9 +74,10 @@ const ROOT_NAMESPACE_SCOPE: NamespaceScope = {
   prefixes: new Map(),
 }
 
-// Parse in document order with raw entities and CDATA intact so XML namespace
-// scoping, XHTML subtrees, and single-pass entity decoding work without
-// stripping prefixes globally.
+// Parse in document order with fast-xml-parser's native entity processing
+// (including bounded internal DOCTYPE entities) and intact CDATA so XML
+// namespace scoping, XHTML/XML subtrees, single-pass entity decoding, and
+// legacy explicit-ID deduplication work without global prefix stripping.
 const xmlParser = new XMLParser({
   preserveOrder: true,
   ignoreAttributes: false,
@@ -84,7 +85,7 @@ const xmlParser = new XMLParser({
   textNodeName: "#text",
   cdataPropName: "#cdata",
   trimValues: false,
-  processEntities: false,
+  processEntities: true,
   parseTagValue: false,
   parseAttributeValue: false,
 })
@@ -93,7 +94,7 @@ function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex")
 }
 
-function decodeEntitiesSinglePass(input: string, includeNbsp: boolean): string {
+function decodeHtmlEntities(input: string): string {
   return input.replace(
     /&(?:(nbsp|amp|lt|gt|quot|apos)|#(\d+)|#x([0-9a-f]+));/gi,
     (match, named?: string, dec?: string, hex?: string) => {
@@ -110,7 +111,7 @@ function decodeEntitiesSinglePass(input: string, includeNbsp: boolean): string {
           case "apos":
             return "'"
           case "nbsp":
-            return includeNbsp ? " " : match
+            return " "
           default:
             return match
         }
@@ -132,12 +133,15 @@ function decodeEntitiesSinglePass(input: string, includeNbsp: boolean): string {
   )
 }
 
-function decodeXmlEntities(input: string): string {
-  return decodeEntitiesSinglePass(input, false)
+function escapeXmlText(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
 }
 
-function decodeHtmlEntities(input: string): string {
-  return decodeEntitiesSinglePass(input, true)
+function escapeXmlAttr(value: string): string {
+  return escapeXmlText(value).replace(/"/g, "&quot;")
 }
 
 function parseAttributes(rawAttrs: unknown): Map<string, string> {
@@ -152,7 +156,7 @@ function parseAttributes(rawAttrs: unknown): Map<string, string> {
       continue
     }
     if (typeof value === "string") {
-      attrs.set(key.slice(2), decodeXmlEntities(value))
+      attrs.set(key.slice(2), value)
     }
   }
   return attrs
@@ -319,7 +323,7 @@ function extractTextAndCdata(nodes: OrderedXmlNode[]): string {
   const parts: string[] = []
   for (const node of nodes) {
     if (typeof node["#text"] === "string") {
-      parts.push(decodeXmlEntities(node["#text"]))
+      parts.push(node["#text"])
     } else if (node["#cdata"] !== undefined) {
       parts.push(extractCdataText(node["#cdata"]))
     }
@@ -368,7 +372,7 @@ function collectXhtmlText(
 ): void {
   for (const node of nodes) {
     if (typeof node["#text"] === "string") {
-      parts.push(decodeHtmlEntities(node["#text"]))
+      parts.push(node["#text"])
       continue
     }
     if (node["#cdata"] !== undefined) {
@@ -402,6 +406,38 @@ function extractXhtmlPlainText(el: XmlElement): string | undefined {
   return plain.length > 0 ? plain : undefined
 }
 
+function serializeOrderedXmlNodes(
+  nodes: OrderedXmlNode[],
+  scope: NamespaceScope,
+): string {
+  const parts: string[] = []
+  for (const node of nodes) {
+    if (typeof node["#text"] === "string") {
+      parts.push(escapeXmlText(node["#text"]))
+      continue
+    }
+    if (node["#cdata"] !== undefined) {
+      parts.push(`<![CDATA[${extractCdataText(node["#cdata"])}]]>`)
+      continue
+    }
+    const child = toXmlElement(node, scope)
+    if (child === undefined) {
+      continue
+    }
+    let attrStr = ""
+    for (const [name, value] of child.attrs) {
+      attrStr += ` ${name}="${escapeXmlAttr(value)}"`
+    }
+    if (child.children.length === 0) {
+      parts.push(`<${child.tagName}${attrStr}/>`)
+    } else {
+      const inner = serializeOrderedXmlNodes(child.children, child.scope)
+      parts.push(`<${child.tagName}${attrStr}>${inner}</${child.tagName}>`)
+    }
+  }
+  return parts.join("")
+}
+
 function collectHtmlConstructNodes(
   nodes: OrderedXmlNode[],
   scope: NamespaceScope,
@@ -409,7 +445,7 @@ function collectHtmlConstructNodes(
 ): void {
   for (const node of nodes) {
     if (typeof node["#text"] === "string") {
-      parts.push(stripHtmlMarkup(decodeXmlEntities(node["#text"])))
+      parts.push(stripHtmlMarkup(node["#text"]))
       continue
     }
     if (node["#cdata"] !== undefined) {
@@ -468,7 +504,16 @@ function extractAtomTextConstruct(
   if (mediaType === "html" || mediaType === "text/html") {
     return extractHtmlConstructText(el)
   }
-  // Atom default type is "text" (plain text): decode XML entities / CDATA without stripping `<...>`.
+  const hasChildElements = el.children.some(
+    (node) => toXmlElement(node, el.scope) !== undefined,
+  )
+  if (hasChildElements) {
+    const serialized = serializeOrderedXmlNodes(el.children, el.scope)
+      .replace(/\s+/g, " ")
+      .trim()
+    return serialized.length > 0 ? serialized : undefined
+  }
+  // Atom default type is "text" (plain text): preserve XML-decoded text / CDATA without stripping `<...>`.
   return extractPlainText(el)
 }
 

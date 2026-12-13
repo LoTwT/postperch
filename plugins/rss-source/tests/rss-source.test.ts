@@ -308,7 +308,7 @@ describe("@postperch/rss-source parser and CLI", () => {
     </item>
     <item>
       <guid isPermaLink="false">rss-ext-2</guid>
-      <title>pre <![CDATA[Fix <T> &amp;]]> &#38;amp; &#x3C;U&#x3E;</title>
+      <title>pre <![CDATA[Fix <T> &amp;]]> &amp;amp; &lt;U&gt;</title>
       <link>https://ext.example/posts/2</link>
       <pubDate>Fri, 05 Dec 2026 10:00:00 GMT</pubDate>
       <description>&lt;p&gt;Escaped &lt;em&gt;summary&lt;/em&gt;&lt;/p&gt;</description>
@@ -384,6 +384,13 @@ describe("@postperch/rss-source parser and CLI", () => {
     <${p}author><${p}email>bob@example.com</${p}email></${p}author>
     <${p}summary type="html">pre <![CDATA[<p>Hello <b>Atom</b> &amp; world</p>]]> &lt;p&gt;post&lt;/p&gt;</${p}summary>
   </${p}entry>
+  <${p}entry>
+    <${p}id>urn:entry:&#45;3</${p}id>
+    <${p}title>XML Content Entry</${p}title>
+    <${p}link href="reports/3" />
+    <${p}published>2026-12-05T07:00:00Z</${p}published>
+    <${p}content type="application/xml"><report xmlns="urn:reports"><name>Alice</name></report></${p}content>
+  </${p}entry>
 </${p}feed>`
     }
 
@@ -394,7 +401,7 @@ describe("@postperch/rss-source parser and CLI", () => {
       feedUrl,
     })
 
-    expect(defaultParsed).toHaveLength(2)
+    expect(defaultParsed).toHaveLength(3)
     expect(defaultParsed[0]).toEqual({
       external_id: buildNamespacedExternalId(
         feedUrl,
@@ -434,6 +441,18 @@ describe("@postperch/rss-source parser and CLI", () => {
         author: "bob@example.com",
       },
     })
+    expect(defaultParsed[2]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "urn:entry:&#45;3",
+        "XML Content Entry",
+        "2026-12-05T07:00:00Z",
+      ),
+      title: "XML Content Entry",
+      content: '<report xmlns="urn:reports"><name>Alice</name></report>',
+      occurred_at: "2026-12-05T07:00:00.000Z",
+      original_url: "https://atom-base.example/blog/reports/3",
+    })
 
     expect(atomPrefixed).toEqual(defaultParsed)
     expect(arbitraryPrefixed).toEqual(defaultParsed)
@@ -445,6 +464,77 @@ describe("@postperch/rss-source parser and CLI", () => {
         { feedUrl },
       ),
     ).toThrow(/Unsupported feed XML format/)
+  })
+
+  it("preserves legacy explicit-ID deduplication and bounded DOCTYPE internal entities", () => {
+    const feedUrl = "https://doctype.example/rss.xml"
+    const rssWithDoctypeAndLegacyIds = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [<!ENTITY demo "PostPerch">]>
+<rss version="2.0">
+  <channel>
+    <title>&demo; Feed</title>
+    <item>
+      <guid>abc&#45;1</guid>
+      <title>&demo;</title>
+      <link>https://doctype.example/items/1</link>
+      <description>&lt;p&gt;&demo; body&lt;/p&gt;</description>
+    </item>
+    <item>
+      <guid>&demo;-2</guid>
+      <title>&demo; <![CDATA[&demo;]]></title>
+      <link>https://doctype.example/items/2</link>
+      <description>plain</description>
+    </item>
+    <item>
+      <title>Link fallback ID</title>
+      <link>https://doctype.example/a&#45;3</link>
+      <description>no guid</description>
+    </item>
+  </channel>
+</rss>`
+
+    const items = parseFeedXml(rssWithDoctypeAndLegacyIds, { feedUrl })
+    expect(items).toHaveLength(3)
+    expect(items[0]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "abc&#45;1",
+        "PostPerch",
+        undefined,
+      ),
+      title: "PostPerch",
+      content: "PostPerch body",
+      metadata: {
+        feed_url: feedUrl,
+        feed_title: "PostPerch Feed",
+      },
+    })
+    expect(items[1]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "PostPerch-2",
+        "PostPerch &demo;",
+        undefined,
+      ),
+      title: "PostPerch &demo;",
+    })
+    expect(items[2]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "https://doctype.example/a&#45;3",
+        "Link fallback ID",
+        undefined,
+      ),
+      original_url: "https://doctype.example/a&#45;3",
+    })
+
+    // Built-in fast-xml-parser entity expansion limits must stay enforced.
+    const oversizedEntityRss = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [<!ENTITY bomb "${"x".repeat(20_000)}">]>
+<rss version="2.0"><channel><item><title>&bomb;</title></item></channel></rss>`
+    expect(() => parseFeedXml(oversizedEntityRss, { feedUrl })).toThrow(
+      /exceeds maximum allowed size/i,
+    )
   })
 })
 
