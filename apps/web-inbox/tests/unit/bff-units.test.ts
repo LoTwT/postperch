@@ -25,7 +25,10 @@ import { createRequestTracker } from "../../src/client/request-guard.js"
 import {
   buildTriageSubmission,
   createTriageDraft,
+  isStaleRelativeToConflict,
+  reconcileConflictAdoptLatest,
   reconcileTriageSaveSuccess,
+  selectNewerTriageSnapshot,
   updateDraftLabelInput,
   updateDraftSummary,
   updateDraftTriageStatus,
@@ -426,6 +429,38 @@ describe("client format and safety helpers", () => {
     expect("summary" in afterTriageMerge).toBe(false)
     expect(afterTriageMerge.labels).toEqual(["a,b", "done"])
     expect(afterTriageMerge.triaged_at).toBe("2026-12-01T00:04:00Z")
+
+    // 5. Conflict snapshot guards reject stale pre-conflict reads and prefer newer snapshots
+    expect(isStaleRelativeToConflict(initial, olderExternal, initial)).toBe(
+      true,
+    )
+    expect(
+      isStaleRelativeToConflict(olderExternal, newerExternal, initial),
+    ).toBe(true)
+    expect(
+      isStaleRelativeToConflict(newerExternal, olderExternal, initial),
+    ).toBe(false)
+    expect(selectNewerTriageSnapshot(olderExternal, newerExternal)).toEqual(
+      newerExternal,
+    )
+    expect(selectNewerTriageSnapshot(newerExternal, olderExternal)).toEqual(
+      newerExternal,
+    )
+
+    // 6. Adopting latest from a conflict modal preserves in-flight edited fields while adopting unedited fields
+    const adoptedFromConflict = reconcileConflictAdoptLatest({
+      updated: {
+        ...newerExternal,
+        triage_status: "archived",
+        labels: ["a,b", "server-tag"],
+      },
+      currentDraft: draft,
+      snapshot: saveSnapshot,
+    })
+    expect(adoptedFromConflict.nextDraft.summary).toBe("second")
+    expect(adoptedFromConflict.nextDraft.triageStatus).toBe("archived")
+    expect(adoptedFromConflict.nextDraft.labels).toEqual(["a,b", "server-tag"])
+    expect(adoptedFromConflict.stillDirty).toBe(true)
   })
 })
 

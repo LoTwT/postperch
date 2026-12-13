@@ -48,6 +48,12 @@ export interface TriageSaveSuccessResult {
   nextExternalLatest: ExternalLatestRecord | null
 }
 
+export interface ConflictAdoptResult {
+  nextBaseline: Message
+  nextDraft: TriageDraft
+  stillDirty: boolean
+}
+
 export function createEmptyTriageDraft(): TriageDraft {
   return {
     triageStatus: "untriaged",
@@ -203,23 +209,44 @@ export function isStrictlyOlderTriageSnapshot(
   return candidateMs < referenceMs
 }
 
-export function reconcileTriageSaveSuccess(params: {
-  updated: Message
-  currentDraft: TriageDraft
-  snapshot: TriageSubmissionSnapshot
-  currentExternalLatest: ExternalLatestRecord | null
-  observedExternalSeqAtSubmit: number
-  overwrittenMessage?: Message | undefined
-}): TriageSaveSuccessResult {
-  const {
-    updated,
-    currentDraft,
-    snapshot,
-    currentExternalLatest,
-    observedExternalSeqAtSubmit,
-    overwrittenMessage,
-  } = params
+export function isStaleRelativeToConflict(
+  incoming: Message,
+  conflictCurrent: Message,
+  submittedBaseline: Message,
+): boolean {
+  if (isStrictlyOlderTriageSnapshot(incoming, conflictCurrent)) {
+    return true
+  }
+  if (
+    hasTriageBaselineChanged(conflictCurrent, submittedBaseline) &&
+    !hasTriageBaselineChanged(incoming, submittedBaseline)
+  ) {
+    return true
+  }
+  return false
+}
 
+export function selectNewerTriageSnapshot(
+  primary: Message,
+  candidate: Message | null | undefined,
+): Message {
+  if (candidate === null || candidate === undefined) {
+    return primary
+  }
+  if (!hasTriageBaselineChanged(primary, candidate)) {
+    return primary
+  }
+  if (isStrictlyOlderTriageSnapshot(primary, candidate)) {
+    return candidate
+  }
+  return primary
+}
+
+function mergeDraftWithServerSnapshot(
+  updated: Message,
+  currentDraft: TriageDraft,
+  snapshot: TriageSubmissionSnapshot,
+): TriageDraft {
   const statusChangedInFlight =
     currentDraft.statusRev !== snapshot.sentStatusRev
   const nextTriageStatus = statusChangedInFlight
@@ -251,7 +278,7 @@ export function reconcileTriageSaveSuccess(params: {
     : [...updated.labels]
   const nextLabelDraftInput = preserveLabels ? currentDraft.labelDraftInput : ""
 
-  const nextDraft: TriageDraft = {
+  return {
     triageStatus: nextTriageStatus,
     summary: nextSummary,
     labels: nextLabels,
@@ -260,6 +287,49 @@ export function reconcileTriageSaveSuccess(params: {
     summaryRev: currentDraft.summaryRev,
     labelsRev: currentDraft.labelsRev,
   }
+}
+
+export function reconcileConflictAdoptLatest(params: {
+  updated: Message
+  currentDraft: TriageDraft
+  snapshot: TriageSubmissionSnapshot
+}): ConflictAdoptResult {
+  const { updated, currentDraft, snapshot } = params
+  const nextDraft = mergeDraftWithServerSnapshot(
+    updated,
+    currentDraft,
+    snapshot,
+  )
+  const stillDirty = hasUnsavedTriageDraft(updated, nextDraft)
+  return {
+    nextBaseline: updated,
+    nextDraft,
+    stillDirty,
+  }
+}
+
+export function reconcileTriageSaveSuccess(params: {
+  updated: Message
+  currentDraft: TriageDraft
+  snapshot: TriageSubmissionSnapshot
+  currentExternalLatest: ExternalLatestRecord | null
+  observedExternalSeqAtSubmit: number
+  overwrittenMessage?: Message | undefined
+}): TriageSaveSuccessResult {
+  const {
+    updated,
+    currentDraft,
+    snapshot,
+    currentExternalLatest,
+    observedExternalSeqAtSubmit,
+    overwrittenMessage,
+  } = params
+
+  const nextDraft = mergeDraftWithServerSnapshot(
+    updated,
+    currentDraft,
+    snapshot,
+  )
 
   const stillDirty = hasUnsavedTriageDraft(updated, nextDraft)
   const feedbackKind: "ok" | "warn" = stillDirty ? "warn" : "ok"

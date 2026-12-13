@@ -45,6 +45,7 @@ export interface InboxViewProps {
   configuredTargets: readonly string[]
   gatewayConnected: boolean
   loadingDetail: boolean
+  detailError: string | null
   mobileShowDetail: boolean
   onToggleUnreadOnly: () => void
   onChangeSourceFilter: (value: string) => void
@@ -87,6 +88,7 @@ export function InboxView({
   configuredTargets,
   gatewayConnected,
   loadingDetail,
+  detailError,
   mobileShowDetail,
   onToggleUnreadOnly,
   onChangeSourceFilter,
@@ -444,6 +446,7 @@ export function InboxView({
         configuredTargets={configuredTargets}
         gatewayConnected={gatewayConnected}
         loading={loadingDetail}
+        detailError={detailError}
         mobileHidden={!mobileShowDetail}
         onRefreshMessage={onRefreshMessage}
         onReconcilePendingMessage={onReconcilePendingMessage}
