@@ -1,6 +1,6 @@
 {
   "name": "@postperch/rss-source",
-  "version": "0.3.0",
+  "version": "0.0.1-dev.0",
   "private": true,
   "description": "Stateless RSS 2.0 and Atom 1.0 source plugin for PostPerch",
   "bin": {

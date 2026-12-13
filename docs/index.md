@@ -8,10 +8,11 @@
 
 - 了解模块分层、事务约束与双传输边界时，查阅 [架构说明](architecture.md)。
 - 本地搭建、启动服务或运行检查与验收测试时，查阅 [开发与验证指南](development.md)。
-- 设计、实现或验收首版 MCP 服务时，查阅 [PostPerch v0.1 规格草案](specs/postperch-v0.1.md)。
-- 评审、设计或实现 v0.2 检索、站内消费（Triage）、重领上限与事件驱动推送时，查阅 [PostPerch v0.2 规格草案](specs/postperch-v0.2.md)。
-- 了解、实现或验收 v0.3 最小闭环、进程外插件契约与参考插件（`target-worker` / `webhook-target` / `rss-source`）时，查阅 [PostPerch v0.3 规格](specs/postperch-v0.3.md)。
-- 设计、实现或验收 v0.4 本地 Web 收件箱（`apps/web-inbox`）、薄 BFF 安全边界与 Paper · Sky 视觉定稿时，查阅 [PostPerch v0.4 规格](specs/postperch-v0.4.md)。
+- 修改版本号、排查版本漂移或准备发布时，查阅 [版本管理与发布说明](release.md)（版本变更与发布前必读）。
+- 设计、实现或验收首版 MCP 服务（历史开发里程碑 `v0.1`，非已发布版本）时，查阅 [PostPerch v0.1 规格草案](specs/postperch-v0.1.md)。
+- 评审、设计或实现 `v0.2` 里程碑的检索、站内消费（Triage）、重领上限与事件驱动推送（历史开发里程碑，非已发布版本）时，查阅 [PostPerch v0.2 规格草案](specs/postperch-v0.2.md)。
+- 了解、实现或验收 `v0.3` 里程碑的最小闭环、进程外插件契约与参考插件（`target-worker` / `webhook-target` / `rss-source`，历史开发里程碑，非已发布版本）时，查阅 [PostPerch v0.3 规格](specs/postperch-v0.3.md)。
+- 设计、实现或验收 `v0.4` 里程碑的本地 Web 收件箱（`apps/web-inbox`）、薄 BFF 安全边界与 Paper · Sky 视觉定稿（历史开发里程碑，非已发布版本）时，查阅 [PostPerch v0.4 规格](specs/postperch-v0.4.md)。
 
 ## 目录约定
 
@@ -36,3 +37,4 @@
 - 简短的设计理由直接写在相关规格中；需要独立追溯决策时再创建 `decisions/` 中的记录，由当前规格引用。
 - 较长的文档在开头给出概要或章节结构，便于按章节查阅。
 - 草案与尚未确认的内容明确标注；被替代的决策指向后续决定，保留必要的历史背景。
+- 历史规格 `docs/specs/postperch-v0.1.md`～`postperch-v0.4.md` 保留原路径与引用以维持追溯；后续新增规格与设计文档统一使用功能名或里程碑编号（如 `docs/specs/<feature>.md` 或 `docs/specs/milestone-<n>-<topic>.md`），不使用伪发布号 `v0.x`。

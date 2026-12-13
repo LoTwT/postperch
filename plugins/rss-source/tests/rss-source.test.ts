@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, type Server as HttpServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
@@ -1021,7 +1021,11 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
 
   it("ingests RSS + Atom, skips on 304 after full success, does not cache ETag on failure, and tolerates transient gateway outage", async () => {
     let rssHits = 0
+    const seenUserAgents = new Set<string>()
     const feedServer: HttpServer = createServer((req, res) => {
+      if (typeof req.headers["user-agent"] === "string") {
+        seenUserAgents.add(req.headers["user-agent"])
+      }
       if (req.url === "/rss.xml") {
         rssHits += 1
         if (req.headers["if-none-match"] === '"rss-etag-v1"') {
@@ -1134,6 +1138,10 @@ describe("@postperch/rss-source integration against PostPerch HTTP gateway", () 
       errors: 0,
     })
     expect(rssHits).toBe(2)
+    const pkg = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { version: string }
+    expect([...seenUserAgents]).toEqual([`PostPerch-RSS-Source/${pkg.version}`])
 
     // 3. Fresh stateless syncer deduplicates all 3 cleanly.
     const restartedSyncer = new RssSourceSyncer({

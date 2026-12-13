@@ -1,6 +1,6 @@
 {
   "name": "@postperch/web-inbox",
-  "version": "0.4.0",
+  "version": "0.0.1-dev.0",
   "private": true,
   "description": "First-party local Web Inbox client for PostPerch",
   "bin": {

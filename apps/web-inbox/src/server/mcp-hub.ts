@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import {
@@ -10,6 +11,23 @@ import { BffHttpError, mapCoreErrorToHttp } from "./errors.js"
 import { extractConfiguredTargets } from "./targets.js"
 
 export const RESOURCE_URI_EVENTS = "postperch://events"
+
+function readPackageVersion(): string {
+  const raw = readFileSync(
+    new URL("../../package.json", import.meta.url),
+    "utf8",
+  )
+  const parsed = JSON.parse(raw) as { version?: unknown }
+  if (
+    typeof parsed.version !== "string" ||
+    parsed.version.trim().length === 0
+  ) {
+    throw new Error("Invalid package.json: missing non-empty version")
+  }
+  return parsed.version
+}
+
+const WEB_INBOX_VERSION = readPackageVersion()
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 const DEFAULT_DEBOUNCE_MS = 300
@@ -327,7 +345,7 @@ export class McpHub {
     try {
       const client = new Client({
         name: "postperch-web-inbox",
-        version: "0.4.0",
+        version: WEB_INBOX_VERSION,
       })
       const transport = new StreamableHTTPClientTransport(this.postperchUrl)
       candidate = { client, transport, closed: false }

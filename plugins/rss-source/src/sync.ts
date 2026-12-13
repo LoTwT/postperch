@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import {
@@ -7,6 +8,20 @@ import {
 } from "./parser.js"
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
+function readPackageVersion(): string {
+  const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8")
+  const parsed = JSON.parse(raw) as { version?: unknown }
+  if (
+    typeof parsed.version !== "string" ||
+    parsed.version.trim().length === 0
+  ) {
+    throw new Error("Invalid package.json: missing non-empty version")
+  }
+  return parsed.version
+}
+
+const RSS_SOURCE_VERSION = readPackageVersion()
 
 export interface RssLogRecord {
   level: "info" | "warn" | "error"
@@ -159,7 +174,7 @@ export class RssSourceSyncer {
 
     const client = new Client({
       name: "postperch-rss-source",
-      version: "0.3.0",
+      version: RSS_SOURCE_VERSION,
     })
     const transport = new StreamableHTTPClientTransport(this.postperchUrl)
 
@@ -186,7 +201,7 @@ export class RssSourceSyncer {
           const headers: Record<string, string> = {
             "Accept":
               "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
-            "User-Agent": "PostPerch-RSS-Source/0.3.0",
+            "User-Agent": `PostPerch-RSS-Source/${RSS_SOURCE_VERSION}`,
           }
           if (cached?.etag !== undefined) {
             headers["If-None-Match"] = cached.etag

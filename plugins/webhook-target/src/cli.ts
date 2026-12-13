@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs"
+import { readFileSync, realpathSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 import {
@@ -13,6 +13,20 @@ import {
   validateWebhookUrl,
   type WebhookFormat,
 } from "./webhook.js"
+
+function readPackageVersion(): string {
+  const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8")
+  const parsed = JSON.parse(raw) as { version?: unknown }
+  if (
+    typeof parsed.version !== "string" ||
+    parsed.version.trim().length === 0
+  ) {
+    throw new Error("Invalid package.json: missing non-empty version")
+  }
+  return parsed.version
+}
+
+const WEBHOOK_TARGET_VERSION = readPackageVersion()
 
 export interface WebhookCliOptions {
   postperchUrl: string
@@ -128,7 +142,7 @@ async function main(): Promise<void> {
     sendTimeoutMs: options.sendTimeoutMs,
     fallbackPollIntervalMs: options.fallbackPollIntervalMs,
     clientName: "postperch-webhook-target",
-    clientVersion: "0.3.0",
+    clientVersion: WEBHOOK_TARGET_VERSION,
     deliver,
   })
 }
