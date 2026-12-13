@@ -546,7 +546,7 @@ export function MessageDetail({
           if (adopted.stillDirty) {
             return {
               kind: "warn",
-              text: "已采用服务端最新基线，原提交之后的本地编辑已保留",
+              text: "已采用服务端最新基线，未保存的本地更改已保留",
               source: "triage",
             }
           }

@@ -2511,7 +2511,7 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
     expect(findButtonByText(container, "标为未读")).not.toBeNull()
     expect(container.textContent).toContain("有未保存更改")
     expect(container.textContent).toContain(
-      "已采用服务端最新基线，原提交之后的本地编辑已保留",
+      "已采用服务端最新基线，未保存的本地更改已保留",
     )
 
     // Next save submits preserved "second" against v3's expected baseline without 409
@@ -2531,5 +2531,38 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
     })
     expect(backend.messages.get("msg-adopt")?.labels).toEqual(["tag-3"])
     expect(findButtonByText(container, "标为未读")).not.toBeNull()
+
+    // Return-to-untriaged conflict with pre-existing unsaved draft (no post-submit edits) uses accurate copy
+    const beforeReturnMsg = backend.messages.get("msg-adopt")
+    expect(beforeReturnMsg).toBeDefined()
+    if (beforeReturnMsg === undefined) {
+      throw new Error("Expected saved triaged message")
+    }
+    setControlValue(summaryInput, "before-return")
+    await waitForCondition(
+      () => container.textContent?.includes("有未保存更改") === true,
+    )
+    backend.messages.set("msg-adopt", {
+      ...beforeReturnMsg,
+      summary: "server-4",
+      triaged_by: "agent",
+      triaged_at: "2026-12-10T00:03:04Z",
+    })
+    findButtonByText(container, "退回待分拣")?.click()
+    await waitForCondition(
+      () =>
+        container
+          .querySelector('[role="dialog"]')
+          ?.textContent?.includes("server-4") === true,
+    )
+    findButtonByText(container, "采用服务端最新")?.click()
+    await waitForCondition(
+      () => container.querySelector('[role="dialog"]') === null,
+    )
+    expect(summaryEl()?.value).toBe("before-return")
+    expect(container.textContent).toContain(
+      "已采用服务端最新基线，未保存的本地更改已保留",
+    )
+    expect(container.textContent).not.toContain("原提交之后的本地编辑已保留")
   })
 })
