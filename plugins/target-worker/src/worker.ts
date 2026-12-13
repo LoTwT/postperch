@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import {
@@ -20,6 +21,20 @@ const DEFAULT_FALLBACK_POLL_INTERVAL_MS = 60_000
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 500
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 30_000
 const BEST_EFFORT_TERMINATE_MS = 1_000
+
+function readPackageVersion(): string {
+  const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8")
+  const parsed = JSON.parse(raw) as { version?: unknown }
+  if (
+    typeof parsed.version !== "string" ||
+    parsed.version.trim().length === 0
+  ) {
+    throw new Error("Invalid package.json: missing non-empty version")
+  }
+  return parsed.version
+}
+
+const DEFAULT_CLIENT_VERSION = readPackageVersion()
 
 interface NormalizedWorkerConfig {
   postperchUrl: URL
@@ -138,7 +153,7 @@ export function validateTargetWorkerOptions(
     sendTimeoutMs: options.sendTimeoutMs,
     deliver: options.deliver,
     clientName: options.clientName ?? "postperch-target-worker",
-    clientVersion: options.clientVersion ?? "0.3.0",
+    clientVersion: options.clientVersion ?? DEFAULT_CLIENT_VERSION,
     fallbackPollIntervalMs,
     reconnectBaseDelayMs,
     reconnectMaxDelayMs,

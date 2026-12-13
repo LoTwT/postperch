@@ -1,6 +1,6 @@
 {
   "name": "postperch",
-  "version": "0.2.0",
+  "version": "0.0.1-dev.0",
   "private": true,
   "description": "Personal message relay MCP server",
   "bin": {
@@ -9,7 +9,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm build && pnpm --filter \"./plugins/*\" build && pnpm --filter \"./plugins/*\" typecheck && pnpm --filter \"./apps/*\" build && pnpm --filter \"./apps/*\" typecheck && pnpm test && pnpm --filter \"./plugins/*\" test && pnpm --filter \"./apps/*\" test",
+    "check": "pnpm version:check && pnpm lint && pnpm format:check && pnpm typecheck && pnpm build && pnpm --filter \"./plugins/*\" build && pnpm --filter \"./plugins/*\" typecheck && pnpm --filter \"./apps/*\" build && pnpm --filter \"./apps/*\" typecheck && pnpm test && pnpm --filter \"./plugins/*\" test && pnpm --filter \"./apps/*\" test",
     "demo:loop": "node ./scripts/demo-loop.mjs",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
@@ -17,7 +17,10 @@
     "start": "node ./dist/cli.js",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "version:check": "node ./scripts/version.mjs check",
+    "version:set": "node ./scripts/version.mjs set",
+    "version:sync": "node ./scripts/version.mjs sync"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2"

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { afterEach, describe, expect, it } from "vitest"
 import { RESOURCE_URI_INBOX } from "../../src/domain/events.js"
 import {
@@ -43,6 +44,14 @@ describe("PostPerch v0.2 stdio transport smoke, trusted source binding, and subs
     cleanups.push(async () => {
       await client.close()
       workspace.cleanup()
+    })
+
+    const rootPkg = JSON.parse(
+      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    ) as { version: string }
+    expect(client.serverVersion).toEqual({
+      name: "postperch",
+      version: rootPkg.version,
     })
 
     const tools = await client.listTools()

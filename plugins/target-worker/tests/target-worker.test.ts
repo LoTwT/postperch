@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -190,6 +190,30 @@ describe("@postperch/target-worker validation", () => {
           Promise.resolve({ kind: "delivered", receipt: { ok: true } }),
       }),
     ).toThrow(/http or https/)
+
+    const pkg = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { version: string }
+    const defaultCfg = validateTargetWorkerOptions({
+      postperchUrl: "http://127.0.0.1:3721/mcp",
+      targetId: "t1",
+      leaseTtlMs: 1000,
+      sendTimeoutMs: 200,
+      deliver: () =>
+        Promise.resolve({ kind: "delivered", receipt: { ok: true } }),
+    })
+    expect(defaultCfg.clientVersion).toBe(pkg.version)
+
+    const customCfg = validateTargetWorkerOptions({
+      postperchUrl: "http://127.0.0.1:3721/mcp",
+      targetId: "t1",
+      leaseTtlMs: 1000,
+      sendTimeoutMs: 200,
+      clientVersion: "9.9.9-custom",
+      deliver: () =>
+        Promise.resolve({ kind: "delivered", receipt: { ok: true } }),
+    })
+    expect(customCfg.clientVersion).toBe("9.9.9-custom")
   })
 })
 

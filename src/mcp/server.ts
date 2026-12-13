@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import {
   CallToolRequestSchema,
@@ -24,9 +25,24 @@ import type { RequestContext } from "../domain/types.js"
 import type { PostPerchService } from "../service/postperch-service.js"
 import { getToolDefinitions } from "./tools.js"
 
+function readPackageVersion(): string {
+  const raw = readFileSync(
+    new URL("../../package.json", import.meta.url),
+    "utf8",
+  )
+  const parsed = JSON.parse(raw) as { version?: unknown }
+  if (
+    typeof parsed.version !== "string" ||
+    parsed.version.trim().length === 0
+  ) {
+    throw new Error("Invalid package.json: missing non-empty version")
+  }
+  return parsed.version
+}
+
 export const SERVER_INFO = {
   name: "postperch",
-  version: "0.2.0",
+  version: readPackageVersion(),
 } as const
 
 export interface CreateMcpServerOptions {

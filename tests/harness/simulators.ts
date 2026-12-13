@@ -143,6 +143,10 @@ export class PostPerchMcpClient {
       : undefined
   }
 
+  get serverVersion(): { name: string; version: string } | undefined {
+    return this.client.getServerVersion()
+  }
+
   async terminateHttpSession(): Promise<void> {
     if (this.transport instanceof StreamableHTTPClientTransport) {
       await this.transport.terminateSession()
