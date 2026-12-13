@@ -738,4 +738,253 @@ describe("SqliteStore v0.2 migration, atomicity, and deterministic invariants", 
       service.close()
     }
   })
+
+  it("orders deliveryClaim deterministically by (updated_at, created_at, id) across same-ms ties and settles expired leases", () => {
+    const config = parsePostPerchConfig({
+      sources: [{ source_id: "src" }],
+      targets: [
+        { target_id: "t-idem", idempotency: "delivery_id", max_attempts: 2 },
+      ],
+      lease_ttl: "10s",
+    })
+    const { clock, advanceMs } = createControllableClock(
+      "2026-12-01T08:00:00.000Z",
+    )
+    const ids = [
+      "msg-1",
+      "del-b",
+      "del-a",
+      "del-c",
+      "claim-1",
+      "claim-2",
+      "claim-3",
+      "del-0",
+      "claim-4",
+      "claim-5",
+    ]
+    let idx = 0
+    const service = new PostPerchService(
+      config,
+      new SqliteStore({
+        dbPath: ":memory:",
+        config,
+        clock,
+        idGenerator: {
+          nextId: () => {
+            const next = ids[idx]
+            idx += 1
+            if (next === undefined) {
+              throw new Error("Unexpected extra ID request")
+            }
+            return next
+          },
+        },
+      }),
+      { clock },
+    )
+
+    try {
+      const { message } = service.messageCreate({
+        source_id: "src",
+        external_id: "tie-1",
+        kind: "issue",
+        title: "Same-ms ordering",
+        content: "Body",
+        content_type: "text/plain",
+      })
+
+      // Three deliveries created at exact same millisecond with out-of-order IDs -> claimed in id ASC order.
+      service.deliveryCreate({
+        message_id: message.id,
+        target_id: "t-idem",
+        request_id: "req-b",
+      })
+      service.deliveryCreate({
+        message_id: message.id,
+        target_id: "t-idem",
+        request_id: "req-a",
+      })
+      service.deliveryCreate({
+        message_id: message.id,
+        target_id: "t-idem",
+        request_id: "req-c",
+      })
+
+      const first = service.deliveryClaim({ target_id: "t-idem" })
+      expect(first.delivery?.id).toBe("del-a")
+
+      const second = service.deliveryClaim({ target_id: "t-idem" })
+      expect(second.delivery?.id).toBe("del-b")
+      service.deliveryReport({
+        delivery_id: "del-b",
+        claim_id: second.delivery?.claim_id ?? "",
+        outcome: "delivered",
+        receipt: { ok: true },
+      })
+
+      const third = service.deliveryClaim({ target_id: "t-idem" })
+      expect(third.delivery?.id).toBe("del-c")
+      service.deliveryReport({
+        delivery_id: "del-c",
+        claim_id: third.delivery?.claim_id ?? "",
+        outcome: "delivered",
+        receipt: { ok: true },
+      })
+
+      // Advance to exact lease expiration of del-a (T0 + 10s) and create del-0 at that same ms.
+      // Both share updated_at = T0 + 10s, and del-0.id < del-a.id, but del-a.created_at < del-0.created_at -> del-a wins.
+      advanceMs(10_000)
+      service.deliveryCreate({
+        message_id: message.id,
+        target_id: "t-idem",
+        request_id: "req-0",
+      })
+
+      const seqBeforeTieClaim = service.eventList({}).latest_seq
+      const tieClaim1 = service.deliveryClaim({ target_id: "t-idem" })
+      expect(tieClaim1.delivery?.id).toBe("del-a")
+      expect(tieClaim1.delivery?.attempt_count).toBe(2)
+
+      const tieEvents = service.eventList({
+        after_seq: seqBeforeTieClaim,
+      }).events
+      expect(tieEvents.map((e) => [e.type, e.entity_id])).toEqual([
+        ["delivery.pending", "del-a"],
+        ["delivery.claimed", "del-a"],
+      ])
+      expect(tieEvents[0]?.payload).toMatchObject({
+        reason: "lease_expired",
+        attempt_count: 1,
+        max_attempts: 2,
+      })
+
+      const tieClaim2 = service.deliveryClaim({ target_id: "t-idem" })
+      expect(tieClaim2.delivery?.id).toBe("del-0")
+      service.deliveryReport({
+        delivery_id: "del-0",
+        claim_id: tieClaim2.delivery?.claim_id ?? "",
+        outcome: "delivered",
+        receipt: { ok: true },
+      })
+
+      // Expire del-a on its final attempt -> deliveryClaim settles it to unknown and returns null.
+      advanceMs(10_000)
+      const seqBeforeFinalSettle = service.eventList({}).latest_seq
+      const emptyClaim = service.deliveryClaim({ target_id: "t-idem" })
+      expect(emptyClaim).toEqual({ delivery: null, message: null })
+
+      const finalDelivery = service.deliveryGet({
+        delivery_id: "del-a",
+      }).delivery
+      expect(finalDelivery).toMatchObject({
+        id: "del-a",
+        status: "unknown",
+        finalized_by: "lease_expired",
+        error: { code: "max_attempts_exceeded" },
+      })
+      const settleEvents = service.eventList({
+        after_seq: seqBeforeFinalSettle,
+      }).events
+      expect(settleEvents).toHaveLength(1)
+      expect(settleEvents[0]).toMatchObject({
+        type: "delivery.unknown",
+        entity_id: "del-a",
+      })
+    } finally {
+      service.close()
+    }
+  })
+
+  it("rolls back expired-lease settlement, claim update, and events atomically when deliveryClaim aborts mid-tx", () => {
+    const dir = mkdtempSync(join(tmpdir(), "postperch-claim-rollback-"))
+    const dbPath = join(dir, "db.sqlite")
+    const config = parsePostPerchConfig({
+      sources: [{ source_id: "src" }],
+      targets: [
+        { target_id: "t-idem", idempotency: "delivery_id", max_attempts: 2 },
+      ],
+      lease_ttl: "10s",
+    })
+    const { clock, advanceMs } = createControllableClock(
+      "2026-12-01T08:00:00.000Z",
+    )
+    const store = new SqliteStore({ dbPath, config, clock })
+    const service = new PostPerchService(config, store, { clock })
+    const seenUris: string[] = []
+    service.subscribeResource(RESOURCE_URI_EVENTS, (uri) => seenUris.push(uri))
+    service.subscribeResource(buildTargetPendingUri("t-idem"), (uri) =>
+      seenUris.push(uri),
+    )
+
+    try {
+      const { message } = service.messageCreate({
+        source_id: "src",
+        external_id: "claim-abort-1",
+        kind: "issue",
+        title: "Claim Atomicity",
+        content: "Body",
+        content_type: "text/plain",
+      })
+      const d1 = service.deliveryCreate({
+        message_id: message.id,
+        target_id: "t-idem",
+        request_id: "claim-abort-r1",
+      }).delivery
+      service.deliveryClaim({ target_id: "t-idem" })
+
+      advanceMs(1000)
+      const d2 = service.deliveryCreate({
+        message_id: message.id,
+        target_id: "t-idem",
+        request_id: "claim-abort-r2",
+      }).delivery
+
+      advanceMs(9000)
+      seenUris.length = 0
+      const seqBeforeAbort = service.eventList({}).latest_seq
+
+      // Abort inside deliveryClaim AFTER expired d1 settles and d2 updates to claimed.
+      const raw = new DatabaseSync(dbPath)
+      raw.exec(`
+        CREATE TRIGGER abort_on_delivery_claimed
+        AFTER INSERT ON events
+        WHEN NEW.type = 'delivery.claimed'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated deliveryClaim mid-tx failure');
+        END;
+      `)
+      raw.close()
+
+      expect(() => service.deliveryClaim({ target_id: "t-idem" })).toThrow(
+        /simulated deliveryClaim mid-tx failure/,
+      )
+
+      expect(service.eventList({ after_seq: seqBeforeAbort }).events).toEqual(
+        [],
+      )
+      expect(seenUris).toEqual([])
+
+      // Verify raw rows directly without triggering another lazy settlement.
+      const inspectDb = new DatabaseSync(dbPath)
+      const rows = inspectDb
+        .prepare("SELECT id, status, attempt_count FROM deliveries ORDER BY id")
+        .all() as Array<{ id: string; status: string; attempt_count: number }>
+      inspectDb.close()
+
+      const byId = new Map(rows.map((r) => [r.id, r]))
+      expect(byId.get(d1.id)).toEqual({
+        id: d1.id,
+        status: "claimed",
+        attempt_count: 1,
+      })
+      expect(byId.get(d2.id)).toEqual({
+        id: d2.id,
+        status: "pending",
+        attempt_count: 0,
+      })
+    } finally {
+      service.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
