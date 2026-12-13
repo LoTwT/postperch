@@ -282,6 +282,371 @@ describe("@postperch/rss-source parser and CLI", () => {
       ]),
     ).toThrow(/Cannot combine --once and --poll/)
   })
+
+  it("decodes RSS titles once while preserving angle brackets, literal &amp;, CDATA, RSS extensions, and dedup IDs", () => {
+    const rssWithEntitiesAndExtensions = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+     xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/"
+     xmlns:media="http://search.yahoo.com/mrss/"
+     xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>C++ &lt;Templates&gt; &amp;amp; RSS</title>
+    <atom:link href="https://ext.example/rss.xml" rel="self" type="application/rss+xml" />
+    <item>
+      <guid isPermaLink="false">rss-ext-1</guid>
+      <media:title>Thumbnail Title Must Not Override</media:title>
+      <title>Fix &lt;T&gt; and C++ &lt;vector&gt; &amp;amp; a &lt; b &gt; c</title>
+      <atom:link rel="enclosure" href="https://cdn.example/preview.png" />
+      <link>/posts/1?a=1&amp;b=2</link>
+      <pubDate />
+      <dc:date>2026-12-05T11:00:00Z</dc:date>
+      <dc:creator>Bob &amp; Carol</dc:creator>
+      <media:description>Media description ignored</media:description>
+      <description />
+      <content:encoded><![CDATA[<p>Encoded <b>HTML</b> &amp; body</p>]]></content:encoded>
+    </item>
+    <item>
+      <guid isPermaLink="false">rss-ext-2</guid>
+      <title>pre <![CDATA[Fix <T> &amp; &#65;]]> &#38;amp; &#x3C;U&#x3E; &amp;#65;</title>
+      <link>https://ext.example/posts/2</link>
+      <pubDate>Fri, 05 Dec 2026 10:00:00 GMT</pubDate>
+      <description>&lt;p&gt;Escaped &lt;em&gt;summary&lt;/em&gt;&lt;/p&gt;</description>
+    </item>
+  </channel>
+</rss>`
+
+    const feedUrl = "https://ext.example/rss.xml"
+    const items = parseFeedXml(rssWithEntitiesAndExtensions, { feedUrl })
+    expect(items).toHaveLength(2)
+    expect(items[0]).toEqual({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "rss-ext-1",
+        "Fix <T> and C++ <vector> &amp; a < b > c",
+        "2026-12-05T11:00:00Z",
+      ),
+      kind: "rss.item",
+      title: "Fix <T> and C++ <vector> &amp; a < b > c",
+      content: "Encoded HTML & body",
+      content_type: "text/plain",
+      occurred_at: "2026-12-05T11:00:00.000Z",
+      original_url: "https://ext.example/posts/1?a=1&b=2",
+      metadata: {
+        feed_url: feedUrl,
+        feed_title: "C++ <Templates> &amp; RSS",
+        author: "Bob & Carol",
+      },
+    })
+    expect(items[1]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "rss-ext-2",
+        "pre Fix <T> &amp; &#65; &amp; <U> &#65;",
+        "Fri, 05 Dec 2026 10:00:00 GMT",
+      ),
+      title: "pre Fix <T> &amp; &#65; &amp; <U> &#65;",
+      content: "Escaped summary",
+      original_url: "https://ext.example/posts/2",
+    })
+  })
+
+  it("parses default and arbitrary explicit namespace-prefixed Atom 1.0 feeds identically across XHTML/CDATA, links, and xml:base", () => {
+    const buildAtomFeed = (prefix?: string): string => {
+      const p = prefix ? `${prefix}:` : ""
+      const atomXmlns = prefix
+        ? `xmlns:${prefix}="http://www.w3.org/2005/Atom"`
+        : `xmlns="http://www.w3.org/2005/Atom"`
+      const xhtmlDivOpen = prefix
+        ? `<xhtml:div xmlns:xhtml="http://www.w3.org/1999/xhtml"><xhtml:script>alert(1)</xhtml:script><xhtml:p>&#20013; &#x1F600; &amp;#65; &nbsp; &amp;nbsp; Important <xhtml:em>security</xhtml:em> patch: use &lt;b&gt; &amp;amp; <![CDATA[<raw> &amp; &#65;]]></xhtml:p><xhtml:p>Upgrade now.</xhtml:p></xhtml:div>`
+        : `<div xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script><p>&#20013; &#x1F600; &amp;#65; &nbsp; &amp;nbsp; Important <em>security</em> patch: use &lt;b&gt; &amp;amp; <![CDATA[<raw> &amp; &#65;]]></p><p>Upgrade now.</p></div>`
+
+      return `<?xml version="1.0" encoding="UTF-8"?>
+<${p}feed ${atomXmlns} xmlns:media="http://search.yahoo.com/mrss/" xml:base="https://atom-base.example/blog/">
+  <${p}title>Atom &lt;Releases&gt; &amp;amp; Notes</${p}title>
+  <${p}entry xml:base="2026/">
+    <${p}id>urn:entry:1</${p}id>
+    <media:title>Media Title Ignored</media:title>
+    <${p}title type="text">Fix &lt;T&gt; &amp;amp; <![CDATA[<vector> &amp;]]></${p}title>
+    <${p}link rel="self" href="self/1" />
+    <${p}link rel="alternate" xml:base="releases/" href="v1.0.0?ref=feed&amp;lang=en" />
+    <${p}published>2026-12-05T09:30:00Z</${p}published>
+    <${p}author><${p}name>Alice</${p}name></${p}author>
+    <${p}summary />
+    <${p}content type="xhtml">${xhtmlDivOpen}</${p}content>
+    <${p}category term="release" />
+  </${p}entry>
+  <${p}entry>
+    <${p}id>urn:entry:2</${p}id>
+    <${p}title>HTML Summary Entry</${p}title>
+    <${p}link href="posts/2" />
+    <${p}updated>2026-12-05T08:00:00Z</${p}updated>
+    <${p}author><${p}email>bob@example.com</${p}email></${p}author>
+    <${p}summary type="html">pre <![CDATA[<p>Hello <b>Atom</b> &amp; world</p>]]> &lt;p&gt;post&lt;/p&gt;</${p}summary>
+  </${p}entry>
+  <${p}entry>
+    <${p}id>urn:entry:&#45;3</${p}id>
+    <${p}title>&#20013; &#x1F600; &amp;#65;</${p}title>
+    <${p}link href="reports/3" />
+    <${p}published>2026-12-05T07:00:00Z</${p}published>
+    <${p}content type="application/xml"><report xmlns="urn:reports"><name>&#20013;</name></report></${p}content>
+  </${p}entry>
+  <${p}entry>
+    <${p}id>urn:entry:4</${p}id>
+    <${p}title>Numeric Text &amp; HTML</${p}title>
+    <${p}link href="posts/4" />
+    <${p}published>2026-12-05T06:00:00Z</${p}published>
+    <${p}summary type="text">&#20013; &#x1F600; &amp;#65;</${p}summary>
+  </${p}entry>
+  <${p}entry>
+    <${p}id>urn:entry:5</${p}id>
+    <${p}title>Numeric HTML Tags</${p}title>
+    <${p}link href="posts/5" />
+    <${p}published>2026-12-05T05:00:00Z</${p}published>
+    <${p}summary type="html">&#60;b&#62;hello&#60;/b&#62;</${p}summary>
+  </${p}entry>
+</${p}feed>`
+    }
+
+    const feedUrl = "https://feeds.example/atom.xml"
+    const defaultParsed = parseFeedXml(buildAtomFeed(), { feedUrl })
+    const atomPrefixed = parseFeedXml(buildAtomFeed("atom"), { feedUrl })
+    const arbitraryPrefixed = parseFeedXml(buildAtomFeed("custom_ns"), {
+      feedUrl,
+    })
+
+    expect(defaultParsed).toHaveLength(5)
+    expect(defaultParsed[0]).toEqual({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "urn:entry:1",
+        "Fix <T> &amp; <vector> &amp;",
+        "2026-12-05T09:30:00Z",
+      ),
+      kind: "atom.entry",
+      title: "Fix <T> &amp; <vector> &amp;",
+      content:
+        "中 😀 &#65; &nbsp; Important security patch: use <b> &amp; <raw> &amp; &#65; Upgrade now.",
+      content_type: "text/plain",
+      occurred_at: "2026-12-05T09:30:00.000Z",
+      original_url:
+        "https://atom-base.example/blog/2026/releases/v1.0.0?ref=feed&lang=en",
+      metadata: {
+        feed_url: feedUrl,
+        feed_title: "Atom <Releases> &amp; Notes",
+        author: "Alice",
+        categories: ["release"],
+      },
+    })
+    expect(defaultParsed[1]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "urn:entry:2",
+        "HTML Summary Entry",
+        "2026-12-05T08:00:00Z",
+      ),
+      title: "HTML Summary Entry",
+      content: "pre Hello Atom & world post",
+      occurred_at: "2026-12-05T08:00:00.000Z",
+      original_url: "https://atom-base.example/blog/posts/2",
+      metadata: {
+        feed_url: feedUrl,
+        feed_title: "Atom <Releases> &amp; Notes",
+        author: "bob@example.com",
+      },
+    })
+    expect(defaultParsed[2]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "urn:entry:&#45;3",
+        "中 😀 &#65;",
+        "2026-12-05T07:00:00Z",
+      ),
+      title: "中 😀 &#65;",
+      content: '<report xmlns="urn:reports"><name>中</name></report>',
+      occurred_at: "2026-12-05T07:00:00.000Z",
+      original_url: "https://atom-base.example/blog/reports/3",
+    })
+    expect(defaultParsed[3]).toMatchObject({
+      title: "Numeric Text & HTML",
+      content: "中 😀 &#65;",
+    })
+    expect(defaultParsed[4]).toMatchObject({
+      title: "Numeric HTML Tags",
+      content: "hello",
+    })
+
+    expect(atomPrefixed).toEqual(defaultParsed)
+    expect(arbitraryPrefixed).toEqual(defaultParsed)
+
+    // Non-Atom namespace bound to a prefixed <feed> must be rejected.
+    expect(() =>
+      parseFeedXml(
+        `<x:feed xmlns:x="http://example.com/not-atom"><x:entry><x:title>Nope</x:title></x:entry></x:feed>`,
+        { feedUrl },
+      ),
+    ).toThrow(/Unsupported feed XML format/)
+  })
+
+  it("expands Unicode entity names in both titles and stable RSS identifiers", () => {
+    const feedUrl = "https://example.org/rss"
+    const [item] = parseFeedXml(
+      `<!DOCTYPE rss [<!ENTITY 中文 "Post"><!ENTITY café "Perch">]>
+      <rss version="2.0"><channel><item><guid>&中文;&café;-1</guid>
+      <title>&中文;&café;</title></item></channel></rss>`,
+      { feedUrl },
+    )
+    expect(item).toMatchObject({
+      title: "PostPerch",
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "PostPerch-1",
+        "PostPerch",
+        undefined,
+      ),
+    })
+  })
+
+  it.each([
+    [501, 1],
+    [500, 101],
+  ])("budgets only growth for %i items with entity size %i", (count, size) => {
+    const value = "x".repeat(size)
+    const items = Array.from(
+      { length: count },
+      (_, i) => `<item><guid>&demo;-${i}</guid><title>&demo;</title></item>`,
+    ).join("")
+    const feed = `<!DOCTYPE rss [<!ENTITY demo "${value}">]>
+    <rss version="2.0"><channel>${items}</channel></rss>`
+    const parsed = parseFeedXml(feed, {
+      feedUrl: "https://example.org/rss",
+      maxItems: count,
+    })
+    expect(parsed).toHaveLength(count)
+    expect(parsed.at(-1)?.title).toBe(value)
+  })
+
+  it("derives repeatable fallback IDs from distinct corrected titles on the same date", () => {
+    const items = ["T", "U"]
+      .map(
+        (name) =>
+          `<item><title>Fix &lt;${name}&gt;</title><pubDate>Sun, 13 Dec 2026 00:00:00 GMT</pubDate></item>`,
+      )
+      .join("")
+    const feed = `<rss version="2.0"><channel>${items}</channel></rss>`
+    const ids = () =>
+      parseFeedXml(feed, { feedUrl: "https://example.org/rss" }).map(
+        (item) => item.external_id,
+      )
+    const first = ids()
+    expect(new Set(first).size).toBe(2)
+    expect(ids()).toEqual(first)
+  })
+
+  it("preserves legacy explicit-ID deduplication and bounded DOCTYPE internal entities", () => {
+    const feedUrl = "https://doctype.example/rss.xml"
+    const rssWithDoctypeAndLegacyIds = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [<!ENTITY demo "PostPerch">]>
+<rss version="2.0">
+  <channel>
+    <title>&demo; Feed</title>
+    <item>
+      <guid>abc&#45;1</guid>
+      <title>&demo;</title>
+      <link>https://doctype.example/items/1</link>
+      <description>&lt;p&gt;&demo; body&lt;/p&gt;</description>
+    </item>
+    <item>
+      <guid>&demo;-2</guid>
+      <title>&demo; <![CDATA[&demo;]]></title>
+      <link>https://doctype.example/items/2</link>
+      <description>plain</description>
+    </item>
+    <item>
+      <title>Link fallback ID</title>
+      <link>https://doctype.example/a&#45;3</link>
+      <description>no guid</description>
+    </item>
+  </channel>
+</rss>`
+
+    const items = parseFeedXml(rssWithDoctypeAndLegacyIds, { feedUrl })
+    expect(items).toHaveLength(3)
+    expect(items[0]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "abc&#45;1",
+        "PostPerch",
+        undefined,
+      ),
+      title: "PostPerch",
+      content: "PostPerch body",
+      metadata: {
+        feed_url: feedUrl,
+        feed_title: "PostPerch Feed",
+      },
+    })
+    expect(items[1]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "PostPerch-2",
+        "PostPerch &demo;",
+        undefined,
+      ),
+      title: "PostPerch &demo;",
+    })
+    expect(items[2]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "https://doctype.example/a&#45;3",
+        "Link fallback ID",
+        undefined,
+      ),
+      original_url: "https://doctype.example/a&#45;3",
+    })
+
+    // Built-in fast-xml-parser entity size limit and expanded-length budget must stay enforced.
+    const oversizedEntityRss = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [<!ENTITY bomb "${"x".repeat(20_000)}">]>
+<rss version="2.0"><channel><item><title>&bomb;</title></item></channel></rss>`
+    expect(() => parseFeedXml(oversizedEntityRss, { feedUrl })).toThrow(
+      /exceeds maximum allowed size/i,
+    )
+
+    const expandedBombRss = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [<!ENTITY chunk "${"x".repeat(5_000)}">]>
+<rss version="2.0"><channel><item><title>${"&chunk;".repeat(25)}</title></item></channel></rss>`
+    expect(() => parseFeedXml(expandedBombRss, { feedUrl })).toThrow(
+      /Expanded entity length exceeded limit/i,
+    )
+
+    // RSS <link> must keep resolving against itemBase (ignoring xml:base on <link>) to preserve dedup keys.
+    const rssLinkXmlBaseFeedUrl = "https://e.org/rss"
+    const rssLinkXmlBaseItems = parseFeedXml(
+      `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>RSS Base Compat</title>
+    <item>
+      <title>Link Base Item</title>
+      <link xml:base="https://other.org/">article</link>
+      <description>body</description>
+    </item>
+  </channel>
+</rss>`,
+      { feedUrl: rssLinkXmlBaseFeedUrl },
+    )
+    expect(rssLinkXmlBaseItems).toHaveLength(1)
+    expect(rssLinkXmlBaseItems[0]).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        rssLinkXmlBaseFeedUrl,
+        "https://e.org/article",
+        "Link Base Item",
+        undefined,
+      ),
+      original_url: "https://e.org/article",
+    })
+  })
 })
 
 describe("@postperch/rss-source integration against PostPerch HTTP gateway", () => {
