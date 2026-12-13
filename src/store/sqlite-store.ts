@@ -400,18 +400,6 @@ function compareDeliveriesByCreatedAsc(a: Delivery, b: Delivery): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
 
-function compareDeliveriesForClaim(
-  a: PendingDelivery,
-  b: PendingDelivery,
-): number {
-  const updatedDiff =
-    parseTimestampMs(a.updated_at) - parseTimestampMs(b.updated_at)
-  if (updatedDiff !== 0) {
-    return updatedDiff
-  }
-  return compareDeliveriesByCreatedAsc(a, b)
-}
-
 export class SqliteStore implements PostPerchStore {
   private readonly db: DatabaseSync
   private readonly config: PostPerchConfig
@@ -1292,29 +1280,20 @@ export class SqliteStore implements PostPerchStore {
         .all(input.target_id) as unknown as DeliveryRow[]
       this.settleExpiredRows(tx, claimedRows, now)
 
-      const pendingRows = this.db
+      const pendingRow = this.db
         .prepare(
-          "SELECT * FROM deliveries WHERE target_id = ? AND status = 'pending' ORDER BY updated_at ASC, created_at ASC, id ASC",
+          "SELECT * FROM deliveries WHERE target_id = ? AND status = 'pending' ORDER BY updated_at ASC, created_at ASC, id ASC LIMIT 1",
         )
-        .all(input.target_id) as unknown as DeliveryRow[]
+        .get(input.target_id) as unknown as DeliveryRow | undefined
 
-      if (pendingRows.length === 0) {
+      if (pendingRow === undefined) {
         return {
           delivery: null,
           message: null,
         }
       }
 
-      const pendingDeliveries = pendingRows
-        .map((row) => rowToDelivery(row) as PendingDelivery)
-        .toSorted(compareDeliveriesForClaim)
-      const chosen = pendingDeliveries[0]
-      if (chosen === undefined) {
-        return {
-          delivery: null,
-          message: null,
-        }
-      }
+      const chosen = rowToDelivery(pendingRow) as PendingDelivery
 
       const claimed: ClaimedDelivery = {
         id: chosen.id,
