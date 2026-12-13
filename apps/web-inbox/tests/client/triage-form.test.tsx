@@ -1571,4 +1571,230 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
     )
     expect(summaryEl.value).toBe("sixth")
   })
+
+  it("preserves latest read/unread state when adopting external triage snapshots via notice or 409 modal", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-p1", {
+        title: "路径1本地标已读后载入",
+        summary: "orig-1",
+        read_status: "unread",
+      }),
+      makeMessage("msg-p2", {
+        title: "路径2外部标已读后载入",
+        summary: "orig-2",
+        read_status: "unread",
+      }),
+      makeMessage("msg-p3", {
+        title: "路径3冲突后采用最新",
+        summary: "orig-3",
+        read_status: "unread",
+      }),
+    ])
+
+    render(<App />, container)
+    await waitForCondition(
+      () =>
+        findButtonByText(container, /路径1本地标已读后载入/) !== null &&
+        findButtonByText(container, /路径2外部标已读后载入/) !== null &&
+        findButtonByText(container, /路径3冲突后采用最新/) !== null,
+    )
+
+    // Path 1: local draft + external update notice -> local "标为已读" -> "载入最新"
+    findButtonByText(container, /路径1本地标已读后载入/)?.click()
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "orig-1",
+    )
+    const p1Summary = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+    setControlValue(p1Summary, "draft-1")
+
+    backend.messages.set(
+      "msg-p1",
+      makeMessage("msg-p1", {
+        title: "路径1本地标已读后载入",
+        summary: "agent-1",
+        read_status: "unread",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:02:01Z",
+      }),
+    )
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["inbox"],
+      seq: 2,
+    })
+    await waitForCondition(
+      () => container.textContent?.includes("此消息已有外部更新") === true,
+    )
+
+    findButtonByText(container, "标为已读")?.click()
+    await waitForCondition(
+      () => findButtonByText(container, "标为未读") !== null,
+    )
+
+    findButtonByText(container, "载入最新")?.click()
+    await waitForCondition(
+      () =>
+        p1Summary.value === "agent-1" &&
+        container.textContent?.includes("此消息已有外部更新") === false,
+    )
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+
+    setControlValue(p1Summary, "after-p1")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 1 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[0]?.payload.expected).toEqual({
+      triaged_at: "2026-12-10T00:02:01Z",
+      triaged_by: "agent",
+    })
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+
+    // Path 2: external update notice -> external client marks read + focus refresh -> "载入最新"
+    findButtonByText(container, /路径2外部标已读后载入/)?.click()
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "orig-2",
+    )
+    const p2Summary = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+    setControlValue(p2Summary, "draft-2")
+
+    backend.messages.set(
+      "msg-p2",
+      makeMessage("msg-p2", {
+        title: "路径2外部标已读后载入",
+        summary: "agent-2",
+        read_status: "unread",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:02:02Z",
+      }),
+    )
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["inbox"],
+      seq: 3,
+    })
+    await waitForCondition(
+      () => container.textContent?.includes("此消息已有外部更新") === true,
+    )
+
+    backend.messages.set(
+      "msg-p2",
+      makeMessage("msg-p2", {
+        title: "路径2外部标已读后载入",
+        summary: "agent-2",
+        read_status: "read",
+        read_at: "2026-12-10T00:02:05Z",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:02:02Z",
+      }),
+    )
+    window.dispatchEvent(new Event("focus"))
+    await waitForCondition(
+      () => findButtonByText(container, "标为未读") !== null,
+    )
+
+    findButtonByText(container, "载入最新")?.click()
+    await waitForCondition(
+      () =>
+        p2Summary.value === "agent-2" &&
+        container.textContent?.includes("此消息已有外部更新") === false,
+    )
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+
+    setControlValue(p2Summary, "after-p2")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 2 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[1]?.payload.expected).toEqual({
+      triaged_at: "2026-12-10T00:02:02Z",
+      triaged_by: "agent",
+    })
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+
+    // Path 3: 409 conflict modal -> external client marks read + focus refresh -> "采用服务端最新"
+    findButtonByText(container, /路径3冲突后采用最新/)?.click()
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "orig-3",
+    )
+    const p3Summary = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+    setControlValue(p3Summary, "draft-3")
+
+    backend.messages.set(
+      "msg-p3",
+      makeMessage("msg-p3", {
+        title: "路径3冲突后采用最新",
+        summary: "agent-3",
+        read_status: "unread",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:02:03Z",
+      }),
+    )
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () => container.querySelector('[role="dialog"]') !== null,
+    )
+
+    backend.messages.set(
+      "msg-p3",
+      makeMessage("msg-p3", {
+        title: "路径3冲突后采用最新",
+        summary: "agent-3",
+        read_status: "read",
+        read_at: "2026-12-10T00:02:06Z",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:02:03Z",
+      }),
+    )
+    window.dispatchEvent(new Event("focus"))
+    await waitForCondition(
+      () => findButtonByText(container, "标为未读") !== null,
+    )
+
+    findButtonByText(container, "采用服务端最新")?.click()
+    await waitForCondition(
+      () =>
+        container.querySelector('[role="dialog"]') === null &&
+        p3Summary.value === "agent-3",
+    )
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+
+    setControlValue(p3Summary, "after-p3")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 4 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[3]?.payload.expected).toEqual({
+      triaged_at: "2026-12-10T00:02:03Z",
+      triaged_by: "agent",
+    })
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+  })
 })

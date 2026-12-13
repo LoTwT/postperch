@@ -434,10 +434,16 @@ export function MessageDetail({
   const isDirty = hasUnsavedTriageDraft(baseline, draft)
 
   const applyServerMessage = (updated: Message) => {
+    let nextMessage = updated
     if (activeMessageIdRef.current === updated.id) {
-      baselineRef.current = updated
-      setBaseline(updated)
-      const nextDraft = createTriageDraft(updated)
+      const currentBaseline = baselineRef.current
+      nextMessage =
+        currentBaseline !== null && currentBaseline.id === updated.id
+          ? mergeTriageFields(currentBaseline, updated)
+          : updated
+      baselineRef.current = nextMessage
+      setBaseline(nextMessage)
+      const nextDraft = createTriageDraft(nextMessage)
       draftRef.current = nextDraft
       setDraft(nextDraft)
       setExternalLatestRecord(null)
@@ -446,7 +452,7 @@ export function MessageDetail({
         prev !== null && prev.source === "triage" ? null : prev,
       )
     }
-    onMessageUpdated(updated, "full")
+    onMessageUpdated(nextMessage, "triage")
   }
 
   const handleToggleRead = async () => {
