@@ -4,6 +4,36 @@ import { XMLParser } from "fast-xml-parser"
 export const DEFAULT_MAX_ITEMS = 20
 export const DEFAULT_MAX_CONTENT_BYTES = 2048
 
+const ATOM_NS = "http://www.w3.org/2005/Atom"
+const RSS_CONTENT_NS = "http://purl.org/rss/1.0/modules/content/"
+const DC_NS = "http://purl.org/dc/elements/1.1/"
+
+const XHTML_SKIP_TAGS = new Set(["script", "style"])
+const XHTML_BLOCK_TAGS = new Set([
+  "p",
+  "div",
+  "br",
+  "li",
+  "ul",
+  "ol",
+  "tr",
+  "td",
+  "th",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "section",
+  "article",
+  "header",
+  "footer",
+  "hr",
+  "pre",
+])
+
 export interface ParsedFeedMessage {
   external_id: string
   kind: "rss.item" | "atom.entry"
@@ -22,53 +52,45 @@ export interface ParseFeedOptions {
   maxContentBytes?: number
 }
 
-// Keep stopNodes on body and Atom text-construct fields so XHTML, type="text",
-// and mixed text+CDATA preserve exact document order and escaping semantics.
+type OrderedXmlNode = Record<string, unknown>
+
+interface NamespaceScope {
+  readonly defaultNs: string
+  readonly prefixes: ReadonlyMap<string, string>
+}
+
+interface XmlElement {
+  readonly tagName: string
+  readonly prefix: string | undefined
+  readonly localName: string
+  readonly namespaceUri: string | undefined
+  readonly attrs: ReadonlyMap<string, string>
+  readonly children: OrderedXmlNode[]
+  readonly scope: NamespaceScope
+}
+
+const ROOT_NAMESPACE_SCOPE: NamespaceScope = {
+  defaultNs: "",
+  prefixes: new Map(),
+}
+
+// Parse in document order with raw entities and CDATA intact so XML namespace
+// scoping, XHTML subtrees, and single-pass entity decoding work without
+// stripping prefixes globally.
 const xmlParser = new XMLParser({
+  preserveOrder: true,
   ignoreAttributes: false,
   attributeNamePrefix: "@_",
   textNodeName: "#text",
+  cdataPropName: "#cdata",
   trimValues: false,
-  processEntities: true,
+  processEntities: false,
   parseTagValue: false,
   parseAttributeValue: false,
-  stopNodes: [
-    "rss.channel.item.description",
-    "rss.channel.item.content:encoded",
-    "feed.title",
-    "feed.entry.title",
-    "feed.entry.summary",
-    "feed.entry.content",
-  ],
 })
 
 function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex")
-}
-
-function asArray<T>(value: T | T[] | undefined): T[] {
-  if (value === undefined) {
-    return []
-  }
-  return Array.isArray(value) ? value : [value]
-}
-
-function extractInlineText(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    const trimmed = value.trim()
-    return trimmed.length > 0 ? trimmed : undefined
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value)
-  }
-  if (typeof value === "object" && value !== null) {
-    const rec = value as Record<string, unknown>
-    if (typeof rec["#text"] === "string") {
-      const trimmed = rec["#text"].trim()
-      return trimmed.length > 0 ? trimmed : undefined
-    }
-  }
-  return undefined
 }
 
 function decodeEntitiesSinglePass(input: string, includeNbsp: boolean): string {
@@ -118,92 +140,336 @@ function decodeHtmlEntities(input: string): string {
   return decodeEntitiesSinglePass(input, true)
 }
 
-function unwrapStopNodeRawXml(raw: string): string {
-  // Inside fast-xml-parser stopNodes, CDATA markers and XML entities remain raw.
-  // Unwrap CDATA verbatim and decode XML entities in non-CDATA segments to preserve exact order.
-  const parts: string[] = []
-  const cdataRe = /<!\[CDATA\[([\s\S]*?)\]\]>/g
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = cdataRe.exec(raw)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(decodeXmlEntities(raw.slice(lastIndex, match.index)))
-    }
-    parts.push(match[1] ?? "")
-    lastIndex = match.index + match[0].length
+function parseAttributes(rawAttrs: unknown): Map<string, string> {
+  const attrs = new Map<string, string>()
+  if (typeof rawAttrs !== "object" || rawAttrs === null) {
+    return attrs
   }
-  if (lastIndex < raw.length) {
-    parts.push(decodeXmlEntities(raw.slice(lastIndex)))
+  for (const [key, value] of Object.entries(
+    rawAttrs as Record<string, unknown>,
+  )) {
+    if (!key.startsWith("@_")) {
+      continue
+    }
+    if (typeof value === "string") {
+      attrs.set(key.slice(2), decodeXmlEntities(value))
+    }
+  }
+  return attrs
+}
+
+function extendNamespaceScope(
+  parentScope: NamespaceScope,
+  attrs: ReadonlyMap<string, string>,
+): NamespaceScope {
+  let defaultNs = parentScope.defaultNs
+  let prefixes: Map<string, string> | undefined
+  let changed = false
+
+  for (const [key, rawValue] of attrs) {
+    if (key === "xmlns") {
+      defaultNs = rawValue.trim()
+      changed = true
+    } else if (key.startsWith("xmlns:") && key.length > 6) {
+      prefixes ??= new Map(parentScope.prefixes)
+      const prefix = key.slice(6)
+      const uri = rawValue.trim()
+      if (uri.length > 0) {
+        prefixes.set(prefix, uri)
+      } else {
+        prefixes.delete(prefix)
+      }
+      changed = true
+    }
+  }
+
+  if (!changed) {
+    return parentScope
+  }
+  return {
+    defaultNs,
+    prefixes: prefixes ?? parentScope.prefixes,
+  }
+}
+
+function toXmlElement(
+  node: OrderedXmlNode,
+  parentScope: NamespaceScope,
+): XmlElement | undefined {
+  for (const [key, value] of Object.entries(node)) {
+    if (
+      key === ":@" ||
+      key === "#text" ||
+      key === "#cdata" ||
+      key === "#comment" ||
+      key.startsWith("?") ||
+      key.startsWith("!")
+    ) {
+      continue
+    }
+    if (!Array.isArray(value)) {
+      continue
+    }
+    const attrs = parseAttributes(node[":@"])
+    const scope = extendNamespaceScope(parentScope, attrs)
+    const colonIdx = key.indexOf(":")
+    let prefix: string | undefined
+    let localName: string
+    let namespaceUri: string | undefined
+    if (colonIdx > 0) {
+      prefix = key.slice(0, colonIdx)
+      localName = key.slice(colonIdx + 1)
+      namespaceUri = scope.prefixes.get(prefix)
+    } else {
+      prefix = undefined
+      localName = key
+      namespaceUri = scope.defaultNs
+    }
+    return {
+      tagName: key,
+      prefix,
+      localName,
+      namespaceUri,
+      attrs,
+      children: value as OrderedXmlNode[],
+      scope,
+    }
+  }
+  return undefined
+}
+
+function getChildElements(el: XmlElement): XmlElement[] {
+  const result: XmlElement[] = []
+  for (const node of el.children) {
+    const child = toXmlElement(node, el.scope)
+    if (child !== undefined) {
+      result.push(child)
+    }
+  }
+  return result
+}
+
+function getAttr(el: XmlElement, name: string): string | undefined {
+  const value = el.attrs.get(name)
+  if (value === undefined) {
+    return undefined
+  }
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function isRssElement(
+  el: XmlElement,
+  localName: string,
+  rssDefaultNs = "",
+): boolean {
+  return (
+    el.prefix === undefined &&
+    el.localName === localName &&
+    el.namespaceUri === rssDefaultNs
+  )
+}
+
+function isContentEncodedElement(el: XmlElement): boolean {
+  return (
+    (el.namespaceUri === RSS_CONTENT_NS && el.localName === "encoded") ||
+    el.tagName === "content:encoded"
+  )
+}
+
+function isDublinCoreElement(el: XmlElement, localName: string): boolean {
+  return (
+    (el.namespaceUri === DC_NS && el.localName === localName) ||
+    el.tagName === `dc:${localName}`
+  )
+}
+
+function isAtomElement(
+  el: XmlElement,
+  localName: string,
+  allowUnnamespaced: boolean,
+): boolean {
+  if (el.localName !== localName) {
+    return false
+  }
+  if (el.namespaceUri === ATOM_NS) {
+    return true
+  }
+  return allowUnnamespaced && el.prefix === undefined && el.namespaceUri === ""
+}
+
+function extractCdataText(cdataNodes: unknown): string {
+  if (!Array.isArray(cdataNodes)) {
+    return ""
+  }
+  const parts: string[] = []
+  for (const node of cdataNodes) {
+    if (
+      typeof node === "object" &&
+      node !== null &&
+      typeof (node as OrderedXmlNode)["#text"] === "string"
+    ) {
+      parts.push((node as OrderedXmlNode)["#text"] as string)
+    }
   }
   return parts.join("")
 }
 
-function escapeCdataForXhtml(raw: string): string {
-  // Turn CDATA sections into XML-escaped text before stripping XHTML tags so literal `<` inside CDATA is preserved.
-  return raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_m, inner: string) =>
-    inner.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
-  )
+function extractTextAndCdata(nodes: OrderedXmlNode[]): string {
+  const parts: string[] = []
+  for (const node of nodes) {
+    if (typeof node["#text"] === "string") {
+      parts.push(decodeXmlEntities(node["#text"]))
+    } else if (node["#cdata"] !== undefined) {
+      parts.push(extractCdataText(node["#cdata"]))
+    }
+  }
+  return parts.join("")
 }
 
-function extractRawStopNode(value: unknown): {
-  raw: string | undefined
-  type: string | undefined
-} {
-  if (value === undefined || value === null) {
-    return { raw: undefined, type: undefined }
-  }
-  if (typeof value === "string") {
-    return { raw: value, type: undefined }
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return { raw: String(value), type: undefined }
-  }
-  if (typeof value === "object") {
-    const rec = value as Record<string, unknown>
-    const raw = typeof rec["#text"] === "string" ? rec["#text"] : undefined
-    const type = extractInlineText(rec["@_type"])?.toLowerCase()
-    return { raw, type }
-  }
-  return { raw: undefined, type: undefined }
-}
-
-function extractRssHtmlText(value: unknown): string | undefined {
-  const { raw } = extractRawStopNode(value)
-  if (raw === undefined) {
+function extractTrimmedText(el: XmlElement | undefined): string | undefined {
+  if (el === undefined) {
     return undefined
   }
-  const plain = stripHtmlToPlainText(unwrapStopNodeRawXml(raw))
-  return plain.length > 0 ? plain : undefined
+  const trimmed = extractTextAndCdata(el.children).trim()
+  return trimmed.length > 0 ? trimmed : undefined
 }
 
-function extractAtomTextConstruct(value: unknown): string | undefined {
-  const { raw, type } = extractRawStopNode(value)
-  if (raw === undefined) {
+function extractPlainText(el: XmlElement | undefined): string | undefined {
+  if (el === undefined) {
     return undefined
   }
-  let plain: string
-  if (type === "xhtml" || type === "application/xhtml+xml") {
-    // Strip actual XHTML markup on raw XML first, then decode entities once so `&lt;b&gt;` becomes literal `<b>`.
-    plain = stripHtmlToPlainText(escapeCdataForXhtml(raw))
-  } else if (type === "html" || type === "text/html") {
-    plain = stripHtmlToPlainText(unwrapStopNodeRawXml(raw))
-  } else {
-    // Atom default type is "text" (plain text): decode XML entities / CDATA without stripping `<...>`.
-    plain = unwrapStopNodeRawXml(raw).replace(/\s+/g, " ").trim()
-  }
-  return plain.length > 0 ? plain : undefined
+  const normalized = extractTextAndCdata(el.children)
+    .replace(/\s+/g, " ")
+    .trim()
+  return normalized.length > 0 ? normalized : undefined
 }
 
-export function stripHtmlToPlainText(raw: string): string {
+function stripHtmlMarkup(raw: string): string {
   const withoutScripts = raw
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<((?:[a-zA-Z_][\w.-]*:)?script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
+    .replace(/<((?:[a-zA-Z_][\w.-]*:)?style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
   const withBlockSpaces = withoutScripts.replace(
-    /<\/?(?:p|div|br|li|ul|ol|tr|td|th|h[1-6]|blockquote|section|article|header|footer|hr|pre)\b[^>]*>/gi,
+    /<\/?(?:[a-zA-Z_][\w.-]*:)?(?:p|div|br|li|ul|ol|tr|td|th|h[1-6]|blockquote|section|article|header|footer|hr|pre)\b[^>]*>/gi,
     " ",
   )
   const withoutTags = withBlockSpaces.replace(/<[^>]+>/g, "")
-  return decodeHtmlEntities(withoutTags).replace(/\s+/g, " ").trim()
+  return decodeHtmlEntities(withoutTags)
+}
+
+export function stripHtmlToPlainText(raw: string): string {
+  return stripHtmlMarkup(raw).replace(/\s+/g, " ").trim()
+}
+
+function collectXhtmlText(
+  nodes: OrderedXmlNode[],
+  scope: NamespaceScope,
+  parts: string[],
+): void {
+  for (const node of nodes) {
+    if (typeof node["#text"] === "string") {
+      parts.push(decodeHtmlEntities(node["#text"]))
+      continue
+    }
+    if (node["#cdata"] !== undefined) {
+      parts.push(extractCdataText(node["#cdata"]))
+      continue
+    }
+    const child = toXmlElement(node, scope)
+    if (child === undefined) {
+      continue
+    }
+    const localLower = child.localName.toLowerCase()
+    if (XHTML_SKIP_TAGS.has(localLower)) {
+      parts.push(" ")
+      continue
+    }
+    const isBlock = XHTML_BLOCK_TAGS.has(localLower)
+    if (isBlock) {
+      parts.push(" ")
+    }
+    collectXhtmlText(child.children, child.scope, parts)
+    if (isBlock) {
+      parts.push(" ")
+    }
+  }
+}
+
+function extractXhtmlPlainText(el: XmlElement): string | undefined {
+  const parts: string[] = []
+  collectXhtmlText(el.children, el.scope, parts)
+  const plain = parts.join("").replace(/\s+/g, " ").trim()
+  return plain.length > 0 ? plain : undefined
+}
+
+function collectHtmlConstructNodes(
+  nodes: OrderedXmlNode[],
+  scope: NamespaceScope,
+  parts: string[],
+): void {
+  for (const node of nodes) {
+    if (typeof node["#text"] === "string") {
+      parts.push(stripHtmlMarkup(decodeXmlEntities(node["#text"])))
+      continue
+    }
+    if (node["#cdata"] !== undefined) {
+      parts.push(stripHtmlMarkup(extractCdataText(node["#cdata"])))
+      continue
+    }
+    const child = toXmlElement(node, scope)
+    if (child === undefined) {
+      continue
+    }
+    const localLower = child.localName.toLowerCase()
+    if (XHTML_SKIP_TAGS.has(localLower)) {
+      parts.push(" ")
+      continue
+    }
+    const isBlock = XHTML_BLOCK_TAGS.has(localLower)
+    if (isBlock) {
+      parts.push(" ")
+    }
+    collectHtmlConstructNodes(child.children, child.scope, parts)
+    if (isBlock) {
+      parts.push(" ")
+    }
+  }
+}
+
+function extractHtmlConstructText(
+  el: XmlElement | undefined,
+): string | undefined {
+  if (el === undefined) {
+    return undefined
+  }
+  const hasChildElements = el.children.some(
+    (node) => toXmlElement(node, el.scope) !== undefined,
+  )
+  if (!hasChildElements) {
+    const plain = stripHtmlToPlainText(extractTextAndCdata(el.children))
+    return plain.length > 0 ? plain : undefined
+  }
+  const parts: string[] = []
+  collectHtmlConstructNodes(el.children, el.scope, parts)
+  const plain = parts.join("").replace(/\s+/g, " ").trim()
+  return plain.length > 0 ? plain : undefined
+}
+
+function extractAtomTextConstruct(
+  el: XmlElement | undefined,
+): string | undefined {
+  if (el === undefined) {
+    return undefined
+  }
+  const mediaType = getAttr(el, "type")?.split(";")[0]?.trim().toLowerCase()
+  if (mediaType === "xhtml" || mediaType === "application/xhtml+xml") {
+    return extractXhtmlPlainText(el)
+  }
+  if (mediaType === "html" || mediaType === "text/html") {
+    return extractHtmlConstructText(el)
+  }
+  // Atom default type is "text" (plain text): decode XML entities / CDATA without stripping `<...>`.
+  return extractPlainText(el)
 }
 
 export function truncatePlainTextUtf8(input: string, maxBytes: number): string {
@@ -242,11 +508,8 @@ function resolveHttpUrl(
   }
 }
 
-function resolveXmlBase(
-  node: Record<string, unknown>,
-  parentBase: string,
-): string {
-  const xmlBase = extractInlineText(node["@_xml:base"])
+function resolveXmlBase(el: XmlElement, parentBase: string): string {
+  const xmlBase = getAttr(el, "xml:base")
   if (xmlBase === undefined) {
     return parentBase
   }
@@ -279,48 +542,31 @@ export function buildNamespacedExternalId(
 }
 
 function extractAtomLink(
-  linksValue: unknown,
+  linkElements: XmlElement[],
   entryBaseUrl: string,
 ): string | undefined {
-  const links = asArray(linksValue)
   let fallback: string | undefined
-  for (const link of links) {
-    if (typeof link === "string") {
-      const url = resolveHttpUrl(link, entryBaseUrl)
-      if (url !== undefined) {
-        return url
-      }
+  for (const linkEl of linkElements) {
+    const linkBase = resolveXmlBase(linkEl, entryBaseUrl)
+    const rawHref = getAttr(linkEl, "href") ?? extractTrimmedText(linkEl)
+    const href = resolveHttpUrl(rawHref, linkBase)
+    if (href === undefined) {
       continue
     }
-    if (typeof link === "object" && link !== null) {
-      const rec = link as Record<string, unknown>
-      const linkBase = resolveXmlBase(rec, entryBaseUrl)
-      const href = resolveHttpUrl(extractInlineText(rec["@_href"]), linkBase)
-      if (href === undefined) {
-        continue
-      }
-      const rel = extractInlineText(rec["@_rel"])
-      if (rel === undefined || rel === "alternate") {
-        return href
-      }
-      fallback ??= href
+    const rel = getAttr(linkEl, "rel")
+    if (rel === undefined || rel === "alternate") {
+      return href
     }
+    fallback ??= href
   }
   return fallback
 }
 
-function extractCategories(value: unknown): string[] {
+function extractCategories(elements: XmlElement[]): string[] {
   const result: string[] = []
   const seen = new Set<string>()
-  for (const item of asArray(value)) {
-    let label: string | undefined
-    if (typeof item === "string") {
-      label = item.trim()
-    } else if (typeof item === "object" && item !== null) {
-      const rec = item as Record<string, unknown>
-      label =
-        extractInlineText(rec["@_term"]) ?? extractInlineText(rec["#text"])
-    }
+  for (const el of elements) {
+    const label = getAttr(el, "term") ?? extractTrimmedText(el)
     if (label !== undefined && label.length > 0 && !seen.has(label)) {
       seen.add(label)
       result.push(label)
@@ -329,17 +575,57 @@ function extractCategories(value: unknown): string[] {
   return result
 }
 
-function extractAuthor(value: unknown): string | undefined {
-  const first = asArray(value)[0]
-  if (first === undefined) {
-    return undefined
+function extractRssAuthor(
+  itemChildren: XmlElement[],
+  rssDefaultNs: string,
+): string | undefined {
+  for (const el of itemChildren) {
+    if (!isRssElement(el, "author", rssDefaultNs)) {
+      continue
+    }
+    const authorChildren = getChildElements(el)
+    const nameEl = authorChildren.find((child) =>
+      isRssElement(child, "name", rssDefaultNs),
+    )
+    const emailEl = authorChildren.find((child) =>
+      isRssElement(child, "email", rssDefaultNs),
+    )
+    const resolved =
+      extractTrimmedText(nameEl) ??
+      extractTrimmedText(emailEl) ??
+      extractTrimmedText(el)
+    if (resolved !== undefined) {
+      return resolved
+    }
   }
-  if (typeof first === "string") {
-    return first.trim() || undefined
-  }
-  if (typeof first === "object" && first !== null) {
-    const rec = first as Record<string, unknown>
-    return extractInlineText(rec.name) ?? extractInlineText(rec.email)
+  const dcCreator = itemChildren.find((el) =>
+    isDublinCoreElement(el, "creator"),
+  )
+  return extractTrimmedText(dcCreator)
+}
+
+function extractAtomAuthor(
+  entryChildren: XmlElement[],
+  allowUnnamespaced: boolean,
+): string | undefined {
+  for (const el of entryChildren) {
+    if (!isAtomElement(el, "author", allowUnnamespaced)) {
+      continue
+    }
+    const authorChildren = getChildElements(el)
+    const nameEl = authorChildren.find((child) =>
+      isAtomElement(child, "name", allowUnnamespaced),
+    )
+    const emailEl = authorChildren.find((child) =>
+      isAtomElement(child, "email", allowUnnamespaced),
+    )
+    const resolved =
+      extractTrimmedText(nameEl) ??
+      extractTrimmedText(emailEl) ??
+      extractTrimmedText(el)
+    if (resolved !== undefined) {
+      return resolved
+    }
   }
   return undefined
 }
@@ -385,48 +671,93 @@ export function parseFeedXml(
   const initialBaseUrl = options.documentBaseUrl ?? options.feedUrl
 
   const parsed: unknown = xmlParser.parse(xml)
-  if (typeof parsed !== "object" || parsed === null) {
+  if (!Array.isArray(parsed)) {
     throw new Error(`Feed "${options.feedUrl}" did not parse into XML object`)
   }
-  const root = parsed as Record<string, unknown>
+
+  let rootEl: XmlElement | undefined
+  for (const node of parsed) {
+    if (typeof node === "object" && node !== null) {
+      const candidate = toXmlElement(
+        node as OrderedXmlNode,
+        ROOT_NAMESPACE_SCOPE,
+      )
+      if (candidate !== undefined) {
+        rootEl = candidate
+        break
+      }
+    }
+  }
 
   // RSS 2.0: <rss><channel><item>...
-  if (typeof root.rss === "object" && root.rss !== null) {
-    const rss = root.rss as Record<string, unknown>
-    const rssBase = resolveXmlBase(rss, initialBaseUrl)
-    const channel =
-      typeof rss.channel === "object" && rss.channel !== null
-        ? (rss.channel as Record<string, unknown>)
-        : undefined
-    if (channel === undefined) {
+  if (
+    rootEl !== undefined &&
+    rootEl.prefix === undefined &&
+    rootEl.localName === "rss"
+  ) {
+    const rssDefaultNs = rootEl.namespaceUri ?? ""
+    const rssBase = resolveXmlBase(rootEl, initialBaseUrl)
+    const channelEl = getChildElements(rootEl).find((child) =>
+      isRssElement(child, "channel", rssDefaultNs),
+    )
+    if (channelEl === undefined) {
       return []
     }
-    const channelBase = resolveXmlBase(channel, rssBase)
-    const feedTitle = extractInlineText(channel.title) ?? options.feedUrl
-    const items = asArray(channel.item)
+    const channelBase = resolveXmlBase(channelEl, rssBase)
+    const channelChildren = getChildElements(channelEl)
+    const feedTitleEl = channelChildren.find((child) =>
+      isRssElement(child, "title", rssDefaultNs),
+    )
+    const feedTitle = extractPlainText(feedTitleEl) ?? options.feedUrl
+    const itemElements = channelChildren.filter((child) =>
+      isRssElement(child, "item", rssDefaultNs),
+    )
     const results: ParsedFeedMessage[] = []
 
-    for (const rawItem of items) {
-      if (typeof rawItem !== "object" || rawItem === null) {
-        continue
-      }
-      const item = rawItem as Record<string, unknown>
-      const itemBase = resolveXmlBase(item, channelBase)
-      const rawTitle = extractInlineText(item.title) ?? "Untitled"
-      const title = stripHtmlToPlainText(rawTitle) || "Untitled"
-      const link = resolveHttpUrl(extractInlineText(item.link), itemBase)
-      const guid = extractInlineText(item.guid)
+    for (const itemEl of itemElements) {
+      const itemBase = resolveXmlBase(itemEl, channelBase)
+      const itemChildren = getChildElements(itemEl)
+      const titleEl = itemChildren.find((child) =>
+        isRssElement(child, "title", rssDefaultNs),
+      )
+      const title = extractPlainText(titleEl) ?? "Untitled"
+      const linkEl = itemChildren.find((child) =>
+        isRssElement(child, "link", rssDefaultNs),
+      )
+      const linkBase =
+        linkEl !== undefined ? resolveXmlBase(linkEl, itemBase) : itemBase
+      const link = resolveHttpUrl(extractTrimmedText(linkEl), linkBase)
+      const guidEl = itemChildren.find((child) =>
+        isRssElement(child, "guid", rssDefaultNs),
+      )
+      const guid = extractTrimmedText(guidEl)
       const pubDateRaw =
-        extractInlineText(item.pubDate) ?? extractInlineText(item["dc:date"])
+        extractTrimmedText(
+          itemChildren.find((child) =>
+            isRssElement(child, "pubDate", rssDefaultNs),
+          ),
+        ) ??
+        extractTrimmedText(
+          itemChildren.find((child) => isDublinCoreElement(child, "date")),
+        )
       const occurredAt = toUtcRfc3339(pubDateRaw)
+      const descriptionEl = itemChildren.find((child) =>
+        isRssElement(child, "description", rssDefaultNs),
+      )
+      const contentEncodedEl = itemChildren.find((child) =>
+        isContentEncodedElement(child),
+      )
       const plainBody =
-        extractRssHtmlText(item.description) ??
-        extractRssHtmlText(item["content:encoded"]) ??
+        extractHtmlConstructText(descriptionEl) ??
+        extractHtmlConstructText(contentEncodedEl) ??
         ""
       const content = truncatePlainTextUtf8(plainBody, maxContentBytes)
-      const author =
-        extractAuthor(item.author) ?? extractInlineText(item["dc:creator"])
-      const categories = extractCategories(item.category)
+      const author = extractRssAuthor(itemChildren, rssDefaultNs)
+      const categories = extractCategories(
+        itemChildren.filter((child) =>
+          isRssElement(child, "category", rssDefaultNs),
+        ),
+      )
 
       const metadata: Record<string, unknown> = {
         feed_url: options.feedUrl,
@@ -463,33 +794,69 @@ export function parseFeedXml(
     return selectNewestItems(results, maxItems)
   }
 
-  // Atom 1.0: <feed><entry>...
-  if (typeof root.feed === "object" && root.feed !== null) {
-    const feed = root.feed as Record<string, unknown>
-    const feedBase = resolveXmlBase(feed, initialBaseUrl)
-    const feedTitle = extractAtomTextConstruct(feed.title) ?? options.feedUrl
-    const entries = asArray(feed.entry)
+  // Atom 1.0: <feed><entry>... (default or arbitrary explicit Atom namespace prefix)
+  if (
+    rootEl !== undefined &&
+    rootEl.localName === "feed" &&
+    (rootEl.namespaceUri === ATOM_NS ||
+      (rootEl.prefix === undefined && rootEl.namespaceUri === ""))
+  ) {
+    const allowUnnamespaced = rootEl.namespaceUri !== ATOM_NS
+    const feedBase = resolveXmlBase(rootEl, initialBaseUrl)
+    const feedChildren = getChildElements(rootEl)
+    const feedTitleEl = feedChildren.find((child) =>
+      isAtomElement(child, "title", allowUnnamespaced),
+    )
+    const feedTitle = extractAtomTextConstruct(feedTitleEl) ?? options.feedUrl
+    const entryElements = feedChildren.filter((child) =>
+      isAtomElement(child, "entry", allowUnnamespaced),
+    )
     const results: ParsedFeedMessage[] = []
 
-    for (const rawEntry of entries) {
-      if (typeof rawEntry !== "object" || rawEntry === null) {
-        continue
-      }
-      const entry = rawEntry as Record<string, unknown>
-      const entryBase = resolveXmlBase(entry, feedBase)
-      const title = extractAtomTextConstruct(entry.title) ?? "Untitled"
-      const link = extractAtomLink(entry.link, entryBase)
-      const entryId = extractInlineText(entry.id)
+    for (const entryEl of entryElements) {
+      const entryBase = resolveXmlBase(entryEl, feedBase)
+      const entryChildren = getChildElements(entryEl)
+      const titleEl = entryChildren.find((child) =>
+        isAtomElement(child, "title", allowUnnamespaced),
+      )
+      const title = extractAtomTextConstruct(titleEl) ?? "Untitled"
+      const linkElements = entryChildren.filter((child) =>
+        isAtomElement(child, "link", allowUnnamespaced),
+      )
+      const link = extractAtomLink(linkElements, entryBase)
+      const idEl = entryChildren.find((child) =>
+        isAtomElement(child, "id", allowUnnamespaced),
+      )
+      const entryId = extractTrimmedText(idEl)
       const publishedRaw =
-        extractInlineText(entry.published) ?? extractInlineText(entry.updated)
+        extractTrimmedText(
+          entryChildren.find((child) =>
+            isAtomElement(child, "published", allowUnnamespaced),
+          ),
+        ) ??
+        extractTrimmedText(
+          entryChildren.find((child) =>
+            isAtomElement(child, "updated", allowUnnamespaced),
+          ),
+        )
       const occurredAt = toUtcRfc3339(publishedRaw)
+      const summaryEl = entryChildren.find((child) =>
+        isAtomElement(child, "summary", allowUnnamespaced),
+      )
+      const contentEl = entryChildren.find((child) =>
+        isAtomElement(child, "content", allowUnnamespaced),
+      )
       const plainBody =
-        extractAtomTextConstruct(entry.summary) ??
-        extractAtomTextConstruct(entry.content) ??
+        extractAtomTextConstruct(summaryEl) ??
+        extractAtomTextConstruct(contentEl) ??
         ""
       const content = truncatePlainTextUtf8(plainBody, maxContentBytes)
-      const author = extractAuthor(entry.author)
-      const categories = extractCategories(entry.category)
+      const author = extractAtomAuthor(entryChildren, allowUnnamespaced)
+      const categories = extractCategories(
+        entryChildren.filter((child) =>
+          isAtomElement(child, "category", allowUnnamespaced),
+        ),
+      )
 
       const metadata: Record<string, unknown> = {
         feed_url: options.feedUrl,
