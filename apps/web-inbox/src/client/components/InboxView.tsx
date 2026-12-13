@@ -10,6 +10,7 @@ import {
   isFeedbackStale,
   type ReconcileAllResult,
   type ReconcileMessageResult,
+  type RecoveredDeliveryRef,
   UNCERTAIN_DISPATCH_TEXT,
 } from "../dispatch.js"
 import { formatTimestamp } from "../format.js"
@@ -38,8 +39,8 @@ export interface InboxViewProps {
   selectedDeliveries: readonly Delivery[]
   pendingDispatchesForSelected: readonly PendingDispatchRecord[]
   otherPendingDispatches: readonly PendingDispatchRecord[]
-  recoveredDeliveriesForSelected: readonly Delivery[]
-  otherRecoveredDeliveries: readonly Delivery[]
+  recoveredDeliveriesForSelected: readonly RecoveredDeliveryRef[]
+  otherRecoveredDeliveries: readonly RecoveredDeliveryRef[]
   inFlightRequestIds: ReadonlySet<string>
   configuredTargets: readonly string[]
   gatewayConnected: boolean

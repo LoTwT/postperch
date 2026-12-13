@@ -450,6 +450,34 @@ describe("Web Inbox dispatch idempotency and pending recovery (component regress
     // Stale uncertain feedback must be evicted once SSE auto-reconciles the pending record.
     expect(container.textContent).not.toContain("提交结果待核对，已保留请求 ID")
 
+    // Subsequent status transition to "failed" must update the live delivery row without leaving stale "待领" in the recovery notice.
+    const firstDelivery = backend.deliveries[0]
+    expect(firstDelivery).toBeDefined()
+    if (firstDelivery !== undefined) {
+      backend.deliveries[0] = makeDelivery({
+        id: firstDelivery.id,
+        message_id: firstDelivery.message_id,
+        target_id: firstDelivery.target_id,
+        request_id: firstDelivery.request_id,
+        status: "failed",
+      })
+    }
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["deliveries", "inbox"],
+      seq: 3,
+    })
+    await waitForCondition(
+      () => findButtonByText(container, "新建发送") !== null,
+    )
+    const recoveredNoticeText =
+      container.querySelector(".recovered-ledger")?.textContent ?? ""
+    expect(recoveredNoticeText).toContain("已核对建单")
+    expect(recoveredNoticeText).toContain(firstDelivery?.id ?? "")
+    expect(recoveredNoticeText).toContain("webhook-local")
+    expect(recoveredNoticeText).not.toContain("待领")
+    expect(container.textContent).toContain("失败")
+
     // 2. Window focus auto-reconciles request B -> next click must generate C !== B.
     findButtonByText(container, "分发到已选（1）")?.click()
     await waitForCondition(

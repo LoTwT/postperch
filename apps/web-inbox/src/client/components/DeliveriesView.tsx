@@ -10,6 +10,7 @@ import {
   isFeedbackStale,
   type ReconcileAllResult,
   type ReconcileMessageResult,
+  type RecoveredDeliveryRef,
   UNCERTAIN_DISPATCH_TEXT,
 } from "../dispatch.js"
 import {
@@ -49,7 +50,7 @@ export interface DeliveriesViewProps {
   seenTargets: readonly string[]
   deliveries: readonly Delivery[]
   pendingDispatches: readonly PendingDispatchRecord[]
-  recoveredDeliveries: readonly Delivery[]
+  recoveredDeliveries: readonly RecoveredDeliveryRef[]
   inFlightRequestIds: ReadonlySet<string>
   nextCursor: string | null
   loadingList: boolean

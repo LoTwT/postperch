@@ -15,6 +15,12 @@ export interface DeliveryIntent {
   request_id: string
 }
 
+export interface RecoveredDeliveryRef {
+  id: string
+  message_id: string
+  target_id: string
+}
+
 export interface DispatchFeedback {
   kind: "ok" | "warn" | "danger"
   text: string

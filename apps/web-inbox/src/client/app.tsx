@@ -26,6 +26,7 @@ import {
   getBrowserStorage,
   type ReconcileAllResult,
   type ReconcileMessageResult,
+  type RecoveredDeliveryRef,
 } from "./dispatch.js"
 import {
   loadPendingDispatches,
@@ -93,7 +94,9 @@ export function App() {
       typeof window !== "undefined" ? window.localStorage : undefined,
     ),
   )
-  const [recoveredDeliveries, setRecoveredDeliveries] = useState<Delivery[]>([])
+  const [recoveredDeliveries, setRecoveredDeliveries] = useState<
+    RecoveredDeliveryRef[]
+  >([])
   const [inFlightRequestIds, setInFlightRequestIds] = useState<
     ReadonlySet<string>
   >(() => new Set())
@@ -141,7 +144,11 @@ export function App() {
       setRecoveredDeliveries((prev) => {
         const byId = new Map(prev.map((d) => [d.id, d]))
         for (const item of matched) {
-          byId.set(item.id, item)
+          byId.set(item.id, {
+            id: item.id,
+            message_id: item.message_id,
+            target_id: item.target_id,
+          })
         }
         return [...byId.values()]
       })

@@ -1,8 +1,7 @@
-import type { Delivery } from "../../shared/types.js"
-import { deliveryStatusChipClass, deliveryStatusLabel } from "../format.js"
+import type { RecoveredDeliveryRef } from "../dispatch.js"
 
 export interface RecoveredDeliveriesNoticeProps {
-  deliveries: readonly Delivery[]
+  deliveries: readonly RecoveredDeliveryRef[]
   showMessageId?: boolean
   onInspectDelivery: (deliveryId: string) => void
   onOpenMessage?: (messageId: string) => void
@@ -32,9 +31,6 @@ export function RecoveredDeliveriesNotice({
           <div key={delivery.id} class="flat-ledger-row">
             <div class="flat-ledger-info">
               <span class="chip chip-ok">已核对建单</span>
-              <span class={deliveryStatusChipClass(delivery.status)}>
-                {deliveryStatusLabel(delivery.status)}
-              </span>
               <span class="mono">{delivery.target_id}</span>
               <span class="mono">{delivery.id}</span>
               {showMessageId && (

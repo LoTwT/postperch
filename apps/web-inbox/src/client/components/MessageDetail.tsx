@@ -15,6 +15,7 @@ import {
   getBrowserStorage,
   isFeedbackStale,
   type ReconcileMessageResult,
+  type RecoveredDeliveryRef,
   UNCERTAIN_DISPATCH_TEXT,
 } from "../dispatch.js"
 import {
@@ -55,7 +56,7 @@ export interface MessageDetailProps {
   message: Message | null
   deliveries: readonly Delivery[]
   pendingDispatches: readonly PendingDispatchRecord[]
-  recoveredDeliveries: readonly Delivery[]
+  recoveredDeliveries: readonly RecoveredDeliveryRef[]
   inFlightRequestIds: ReadonlySet<string>
   configuredTargets: readonly string[]
   gatewayConnected: boolean
