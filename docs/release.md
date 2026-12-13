@@ -33,7 +33,7 @@ pnpm version:set 0.0.1-dev.1   # 校验并更新根包及全部工作区包版�
 ```
 
 - **防漂移门禁**：`pnpm check` 默认首先执行 `pnpm version:check`；若任何工作区包版本与根 `package.json` 不一致或根版本非法，检查会立即失败并列出漂移项。
-- **自动发现工作区**：`scripts/version.mjs` 从 `pnpm-workspace.yaml` 的 `packages` 列表动态发现所有工作区包；新增插件或应用包后无需手动维护脚本清单。
+- **自动发现工作区**：`scripts/version.mjs` 直接通过 `pnpm -r list --depth -1 --json` 枚举 `pnpm-workspace.yaml` 生效的全部工作区包（无法获取可靠列表时显式失败）；新增插件或应用包后无需手动维护脚本清单。
 
 ## 版本号、Git Tag 与 GitHub Release 关系（发布前参考）
 

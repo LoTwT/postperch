@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { globSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
-import { dirname, join, relative, resolve } from "node:path"
+import { spawnSync } from "node:child_process"
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -22,95 +23,112 @@ function writeJson(filePath, data) {
   writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf8")
 }
 
-function parseWorkspacePatterns(yamlText) {
-  const patterns = []
-  let inPackages = false
+function runPnpmWorkspaceList(rootDir) {
+  const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm"
+  const result = spawnSync(pnpmBin, ["-r", "list", "--depth", "-1", "--json"], {
+    cwd: rootDir,
+    encoding: "utf8",
+    shell: process.platform === "win32",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      pnpm_config_verify_deps_before_run: "false",
+      pnpm_config_manage_package_manager_versions: "false",
+    },
+  })
 
-  for (const rawLine of yamlText.split(/\r?\n/)) {
-    const trimmed = rawLine.trim()
-    if (trimmed.length === 0 || trimmed.startsWith("#")) {
-      continue
-    }
-
-    if (!rawLine.startsWith(" ") && !rawLine.startsWith("\t")) {
-      if (trimmed === "packages:") {
-        inPackages = true
-        continue
-      }
-      if (inPackages) {
-        break
-      }
-      continue
-    }
-
-    if (!inPackages) {
-      continue
-    }
-
-    const match = /^-\s+(.+)$/.exec(trimmed)
-    if (!match) {
-      continue
-    }
-
-    let entry = match[1].trim()
-    if (
-      (entry.startsWith('"') && entry.endsWith('"')) ||
-      (entry.startsWith("'") && entry.endsWith("'"))
-    ) {
-      entry = entry.slice(1, -1)
-    } else {
-      entry = entry.replace(/\s+#.*$/, "").trim()
-    }
-
-    if (entry.length > 0) {
-      patterns.push(entry)
-    }
+  if (result.error) {
+    throw new Error(
+      `Failed to run "${pnpmBin} -r list --depth -1 --json": ${result.error.message}`,
+      { cause: result.error },
+    )
+  }
+  if (result.status !== 0) {
+    const details = (result.stderr || result.stdout || "").trim()
+    const statusText =
+      result.status !== null
+        ? `exit ${String(result.status)}`
+        : `signal ${String(result.signal)}`
+    throw new Error(
+      `Failed to enumerate pnpm workspace packages (${statusText})${details.length > 0 ? `: ${details}` : ""}`,
+    )
   }
 
-  return patterns
+  let parsed
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch (error) {
+    throw new Error(
+      `Failed to parse JSON from "${pnpmBin} -r list --depth -1 --json": ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    )
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      `Unexpected output from "${pnpmBin} -r list --depth -1 --json": expected a JSON array`,
+    )
+  }
+
+  return parsed
 }
 
 export function discoverWorkspacePackagePaths(rootDir = REPO_ROOT) {
   const workspacePath = join(rootDir, "pnpm-workspace.yaml")
-  const patterns = parseWorkspacePatterns(readFileSync(workspacePath, "utf8"))
-  if (patterns.length === 0) {
-    throw new Error(`No workspace package patterns found in ${workspacePath}`)
+  if (!existsSync(workspacePath)) {
+    throw new Error(`Missing workspace file: ${workspacePath}`)
   }
 
-  const included = new Set()
-  const excluded = new Set()
+  const canonicalRoot = realpathSync(rootDir)
+  const entries = runPnpmWorkspaceList(canonicalRoot)
+  const workspacePaths = new Set()
+  let sawRoot = false
 
-  for (const rawPattern of patterns) {
-    const isNegated = rawPattern.startsWith("!")
-    const clean = (isNegated ? rawPattern.slice(1) : rawPattern).replace(
-      /\/+$/,
-      "",
-    )
-    const globPattern = clean.endsWith("/package.json")
-      ? clean
-      : `${clean}/package.json`
-
-    for (const match of globSync(globPattern, { cwd: rootDir })) {
-      const normalized = match.replaceAll("\\", "/")
-      if (normalized.split("/").includes("node_modules")) {
-        continue
-      }
-      if (isNegated) {
-        excluded.add(normalized)
-      } else {
-        included.add(normalized)
-      }
+  for (const entry of entries) {
+    if (
+      entry === null ||
+      typeof entry !== "object" ||
+      typeof entry.path !== "string" ||
+      entry.path.length === 0
+    ) {
+      throw new Error(
+        `Unexpected workspace entry from pnpm list: ${JSON.stringify(entry)}`,
+      )
     }
+
+    const entryDir = realpathSync(entry.path)
+    if (entryDir === canonicalRoot) {
+      sawRoot = true
+      continue
+    }
+    if (!entryDir.startsWith(`${canonicalRoot}${sep}`)) {
+      throw new Error(
+        `Workspace entry resolves outside root directory: ${entryDir}`,
+      )
+    }
+
+    const pkgPath = join(entryDir, "package.json")
+    if (!existsSync(pkgPath)) {
+      throw new Error(`Missing workspace package manifest: ${pkgPath}`)
+    }
+    workspacePaths.add(pkgPath)
   }
 
-  const paths = [...included]
-    .filter((entry) => !excluded.has(entry))
-    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-    .map((entry) => join(rootDir, entry))
+  if (!sawRoot) {
+    throw new Error(
+      `pnpm workspace enumeration did not include root package at ${canonicalRoot}`,
+    )
+  }
+
+  const paths = [...workspacePaths].sort((a, b) => {
+    const relA = relative(canonicalRoot, a).replaceAll("\\", "/")
+    const relB = relative(canonicalRoot, b).replaceAll("\\", "/")
+    return relA < relB ? -1 : relA > relB ? 1 : 0
+  })
 
   if (paths.length === 0) {
     throw new Error(
-      `No workspace package.json files matched patterns in ${workspacePath}`,
+      `No workspace packages discovered by pnpm from ${workspacePath}`,
     )
   }
 
@@ -129,15 +147,16 @@ function readRootManifest(rootDir) {
 }
 
 export function checkVersions(rootDir = REPO_ROOT) {
-  const root = readRootManifest(rootDir)
-  const workspacePaths = discoverWorkspacePackagePaths(rootDir)
+  const canonicalRoot = realpathSync(rootDir)
+  const root = readRootManifest(canonicalRoot)
+  const workspacePaths = discoverWorkspacePackagePaths(canonicalRoot)
   const mismatches = []
 
   for (const pkgPath of workspacePaths) {
     const pkg = readJson(pkgPath)
     if (pkg.version !== root.version) {
       mismatches.push({
-        path: relative(rootDir, pkgPath).replaceAll("\\", "/"),
+        path: relative(canonicalRoot, pkgPath).replaceAll("\\", "/"),
         name: typeof pkg.name === "string" ? pkg.name : "(unnamed)",
         actual: pkg.version,
         expected: root.version,
@@ -153,8 +172,9 @@ export function checkVersions(rootDir = REPO_ROOT) {
 }
 
 export function syncVersions(rootDir = REPO_ROOT) {
-  const root = readRootManifest(rootDir)
-  const workspacePaths = discoverWorkspacePackagePaths(rootDir)
+  const canonicalRoot = realpathSync(rootDir)
+  const root = readRootManifest(canonicalRoot)
+  const workspacePaths = discoverWorkspacePackagePaths(canonicalRoot)
   const updated = []
 
   for (const pkgPath of workspacePaths) {
@@ -162,7 +182,7 @@ export function syncVersions(rootDir = REPO_ROOT) {
     if (pkg.version !== root.version) {
       pkg.version = root.version
       writeJson(pkgPath, pkg)
-      updated.push(relative(rootDir, pkgPath).replaceAll("\\", "/"))
+      updated.push(relative(canonicalRoot, pkgPath).replaceAll("\\", "/"))
     }
   }
 
@@ -184,8 +204,10 @@ export function setVersions(nextVersion, rootDir = REPO_ROOT) {
     )
   }
 
-  const rootPath = join(rootDir, "package.json")
+  const canonicalRoot = realpathSync(rootDir)
+  const rootPath = join(canonicalRoot, "package.json")
   const rootPkg = readJson(rootPath)
+  const workspacePaths = discoverWorkspacePackagePaths(canonicalRoot)
   const updated = []
 
   if (rootPkg.version !== nextVersion) {
@@ -194,11 +216,19 @@ export function setVersions(nextVersion, rootDir = REPO_ROOT) {
     updated.push("package.json")
   }
 
-  const synced = syncVersions(rootDir)
+  for (const pkgPath of workspacePaths) {
+    const pkg = readJson(pkgPath)
+    if (pkg.version !== nextVersion) {
+      pkg.version = nextVersion
+      writeJson(pkgPath, pkg)
+      updated.push(relative(canonicalRoot, pkgPath).replaceAll("\\", "/"))
+    }
+  }
+
   return {
     version: nextVersion,
-    workspaceCount: synced.workspaceCount,
-    updated: [...updated, ...synced.updated],
+    workspaceCount: workspacePaths.length,
+    updated,
   }
 }
 
