@@ -1,7 +1,23 @@
+import { useRef, useState } from "preact/hooks"
 import type { Delivery, Message } from "../../shared/types.js"
+import {
+  type DispatchFeedback,
+  executeDeliveryIntent,
+  formatDispatchSuccessText,
+  formatReconcileAllFeedback,
+  formatReconcileFeedback,
+  getBrowserStorage,
+  type ReconcileAllResult,
+  type ReconcileMessageResult,
+  UNCERTAIN_DISPATCH_TEXT,
+} from "../dispatch.js"
 import { formatTimestamp } from "../format.js"
-import type { PendingDispatchRecord } from "../pending-dispatches.js"
+import {
+  type PendingDispatchRecord,
+  removePendingDispatch,
+} from "../pending-dispatches.js"
 import { MessageDetail } from "./MessageDetail.js"
+import { PendingDispatchesList } from "./PendingDispatchesList.js"
 import { INBOX_GROUPS, type InboxGroupId } from "./Rail.js"
 
 export interface InboxViewProps {
@@ -19,6 +35,7 @@ export interface InboxViewProps {
   selectedMessage: Message | null
   selectedDeliveries: readonly Delivery[]
   pendingDispatchesForSelected: readonly PendingDispatchRecord[]
+  otherPendingDispatches: readonly PendingDispatchRecord[]
   configuredTargets: readonly string[]
   gatewayConnected: boolean
   loadingDetail: boolean
@@ -30,6 +47,10 @@ export interface InboxViewProps {
   onLoadMore: () => void
   onSelectMessage: (messageId: string) => void
   onRefreshMessage: (messageId: string) => Promise<void>
+  onReconcilePendingMessage: (
+    messageId: string,
+  ) => Promise<ReconcileMessageResult>
+  onReconcileAllPending: () => Promise<ReconcileAllResult>
   onMessageUpdated: (updated: Message) => void
   onPendingChanged: () => void
   onInspectDelivery: (deliveryId: string) => void
@@ -51,6 +72,7 @@ export function InboxView({
   selectedMessage,
   selectedDeliveries,
   pendingDispatchesForSelected,
+  otherPendingDispatches,
   configuredTargets,
   gatewayConnected,
   loadingDetail,
@@ -62,13 +84,115 @@ export function InboxView({
   onLoadMore,
   onSelectMessage,
   onRefreshMessage,
+  onReconcilePendingMessage,
+  onReconcileAllPending,
   onMessageUpdated,
   onPendingChanged,
   onInspectDelivery,
   onBackMobile,
 }: InboxViewProps) {
+  const [pendingFeedback, setPendingFeedback] =
+    useState<DispatchFeedback | null>(null)
+  const [retryingRequestIds, setRetryingRequestIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set())
+  const [reconcilingMessageIds, setReconcilingMessageIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set())
+  const [reconcilingAll, setReconcilingAll] = useState(false)
+
+  const retryingRequestIdsRef = useRef<Set<string>>(new Set())
+  const reconcilingMessageIdsRef = useRef<Set<string>>(new Set())
+  const reconcilingAllRef = useRef(false)
+
   const groupDef =
     INBOX_GROUPS.find((item) => item.id === activeGroup) ?? INBOX_GROUPS[0]
+
+  const handleRetryOtherPending = async (record: PendingDispatchRecord) => {
+    if (retryingRequestIdsRef.current.has(record.request_id)) {
+      return
+    }
+    retryingRequestIdsRef.current.add(record.request_id)
+    setRetryingRequestIds(new Set(retryingRequestIdsRef.current))
+    setPendingFeedback(null)
+    try {
+      const outcome = await executeDeliveryIntent(
+        {
+          message_id: record.message_id,
+          target_id: record.target_id,
+          request_id: record.request_id,
+        },
+        {
+          createdAt: record.created_at,
+          onPendingChanged,
+        },
+      )
+      if (outcome.ok && outcome.delivery !== undefined) {
+        setPendingFeedback({
+          kind: "ok",
+          text: formatDispatchSuccessText(
+            outcome.delivery.id,
+            outcome.deduplicated === true,
+          ),
+        })
+      } else if (outcome.uncertain) {
+        setPendingFeedback({
+          kind: "warn",
+          text: outcome.errorText ?? UNCERTAIN_DISPATCH_TEXT,
+        })
+      } else if (outcome.alreadyResolved) {
+        setPendingFeedback({
+          kind: "ok",
+          text: outcome.errorText ?? "该请求已核对或已清除",
+        })
+      } else {
+        setPendingFeedback({
+          kind: "danger",
+          text: outcome.errorText ?? "重试外发失败",
+        })
+      }
+    } finally {
+      retryingRequestIdsRef.current.delete(record.request_id)
+      setRetryingRequestIds(new Set(retryingRequestIdsRef.current))
+    }
+  }
+
+  const handleReconcileOtherPending = async (record: PendingDispatchRecord) => {
+    if (reconcilingMessageIdsRef.current.has(record.message_id)) {
+      return
+    }
+    reconcilingMessageIdsRef.current.add(record.message_id)
+    setReconcilingMessageIds(new Set(reconcilingMessageIdsRef.current))
+    setPendingFeedback(null)
+    try {
+      const result = await onReconcilePendingMessage(record.message_id)
+      setPendingFeedback(formatReconcileFeedback(result))
+    } finally {
+      reconcilingMessageIdsRef.current.delete(record.message_id)
+      setReconcilingMessageIds(new Set(reconcilingMessageIdsRef.current))
+    }
+  }
+
+  const handleReconcileAllOtherPending = async () => {
+    if (reconcilingAllRef.current) {
+      return
+    }
+    reconcilingAllRef.current = true
+    setReconcilingAll(true)
+    setPendingFeedback(null)
+    try {
+      const result = await onReconcileAllPending()
+      setPendingFeedback(formatReconcileAllFeedback(result))
+    } finally {
+      reconcilingAllRef.current = false
+      setReconcilingAll(false)
+    }
+  }
+
+  const handleDiscardOtherPending = (requestId: string) => {
+    removePendingDispatch(getBrowserStorage(), requestId)
+    onPendingChanged()
+  }
 
   return (
     <>
@@ -140,6 +264,62 @@ export function InboxView({
           </div>
         )}
 
+        {(otherPendingDispatches.length > 0 || pendingFeedback !== null) && (
+          <div class="pending-inbox-section" aria-label="未决外发恢复提示">
+            {otherPendingDispatches.length > 0 && (
+              <div class="pending-section-head">
+                <span class="pending-section-title">
+                  待核对外发（{otherPendingDispatches.length}）
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost-accent"
+                  disabled={!gatewayConnected || reconcilingAll}
+                  onClick={() => {
+                    void handleReconcileAllOtherPending()
+                  }}
+                >
+                  {reconcilingAll ? "核对中..." : "全部核对"}
+                </button>
+              </div>
+            )}
+
+            {pendingFeedback !== null && (
+              <div
+                class={`notice ${
+                  pendingFeedback.kind === "ok"
+                    ? "notice-ok"
+                    : pendingFeedback.kind === "warn"
+                      ? "notice-warn"
+                      : "notice-danger"
+                }`}
+                role="status"
+              >
+                <span>{pendingFeedback.text}</span>
+              </div>
+            )}
+
+            <PendingDispatchesList
+              records={otherPendingDispatches}
+              gatewayConnected={gatewayConnected}
+              retryingRequestIds={retryingRequestIds}
+              reconcilingMessageIds={reconcilingMessageIds}
+              showMessageId
+              onOpenMessage={(messageId) => {
+                setPendingFeedback(null)
+                onSelectMessage(messageId)
+              }}
+              onReconcile={(record) => {
+                void handleReconcileOtherPending(record)
+              }}
+              onRetry={(record) => {
+                void handleRetryOtherPending(record)
+              }}
+              onDiscard={handleDiscardOtherPending}
+            />
+          </div>
+        )}
+
         <div class="msg-list" role="list">
           {loadingList && messages.length === 0 ? (
             <div class="empty-state">加载中...</div>
@@ -157,6 +337,7 @@ export function InboxView({
                   role="listitem"
                   class={`msg-row${isSelected ? " selected" : ""}${isRead ? " read" : ""}`}
                   onClick={() => {
+                    setPendingFeedback(null)
                     onSelectMessage(msg.id)
                   }}
                 >
@@ -217,6 +398,7 @@ export function InboxView({
         loading={loadingDetail}
         mobileHidden={!mobileShowDetail}
         onRefreshMessage={onRefreshMessage}
+        onReconcilePendingMessage={onReconcilePendingMessage}
         onMessageUpdated={onMessageUpdated}
         onPendingChanged={onPendingChanged}
         onInspectDelivery={onInspectDelivery}

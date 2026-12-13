@@ -134,6 +134,52 @@ export function upsertPendingDispatch(
   return loadPendingDispatches(storage)
 }
 
+export function hasPendingDispatch(
+  storage: StorageLike | undefined,
+  requestId: string,
+): boolean {
+  if (storage === undefined) {
+    return false
+  }
+  try {
+    return storage.getItem(pendingDispatchStorageKey(requestId)) !== null
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Best-effort status update for an already-persisted record (used after a
+ * network/5xx error so we do not mask the original transport outcome).
+ * Will NOT resurrect a record that was already reconciled or manually cleared
+ * while the request was in flight.
+ */
+export function markPendingDispatchUncertainIfPresent(
+  storage: StorageLike | undefined,
+  record: PendingDispatchRecord,
+): { persisted: boolean; records: PendingDispatchRecord[] } {
+  if (storage === undefined) {
+    return { persisted: false, records: [] }
+  }
+  const key = pendingDispatchStorageKey(record.request_id)
+  let exists = true
+  try {
+    exists = storage.getItem(key) !== null
+  } catch {
+    // If storage read fails transiently, assume the original in_flight key is still present.
+    exists = true
+  }
+  if (!exists) {
+    return { persisted: false, records: loadPendingDispatches(storage) }
+  }
+  try {
+    storage.setItem(key, JSON.stringify(record))
+  } catch {
+    // Original in_flight key remains persisted in storage for recovery.
+  }
+  return { persisted: true, records: loadPendingDispatches(storage) }
+}
+
 /**
  * Best-effort status update for an already-persisted record (used after a
  * network/5xx error so we do not mask the original transport outcome).
@@ -142,17 +188,7 @@ export function tryUpdatePendingDispatch(
   storage: StorageLike | undefined,
   record: PendingDispatchRecord,
 ): PendingDispatchRecord[] {
-  if (storage !== undefined) {
-    try {
-      storage.setItem(
-        pendingDispatchStorageKey(record.request_id),
-        JSON.stringify(record),
-      )
-    } catch {
-      // Original in_flight key remains persisted in storage for recovery.
-    }
-  }
-  return loadPendingDispatches(storage)
+  return markPendingDispatchUncertainIfPresent(storage, record).records
 }
 
 export function removePendingDispatch(
@@ -197,5 +233,35 @@ export function reconcilePendingDispatches(
     matchedRequestIds,
     remainingForMessage: allRemaining.filter((r) => r.message_id === messageId),
     allRemaining,
+  }
+}
+
+export function reconcilePendingDispatchesFromDeliveries(
+  storage: StorageLike | undefined,
+  deliveries: readonly Delivery[],
+): {
+  matchedRequestIds: string[]
+  allRemaining: PendingDispatchRecord[]
+} {
+  const existing = loadPendingDispatches(storage)
+  if (existing.length === 0 || deliveries.length === 0) {
+    return { matchedRequestIds: [], allRemaining: existing }
+  }
+  const deliveryKeys = new Set(
+    deliveries.map((d) => `${d.message_id}\0${d.request_id}`),
+  )
+  const matchedRequestIds: string[] = []
+
+  for (const record of existing) {
+    if (deliveryKeys.has(`${record.message_id}\0${record.request_id}`)) {
+      matchedRequestIds.push(record.request_id)
+      removePendingDispatch(storage, record.request_id)
+    }
+  }
+
+  return {
+    matchedRequestIds,
+    allRemaining:
+      matchedRequestIds.length > 0 ? loadPendingDispatches(storage) : existing,
   }
 }
