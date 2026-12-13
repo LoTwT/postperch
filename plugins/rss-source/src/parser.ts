@@ -8,8 +8,7 @@ const ATOM_NS = "http://www.w3.org/2005/Atom"
 const RSS_CONTENT_NS = "http://purl.org/rss/1.0/modules/content/"
 const DC_NS = "http://purl.org/dc/elements/1.1/"
 
-const MAX_DOCTYPE_EXPANSIONS = 1_000
-const MAX_DOCTYPE_EXPANDED_LENGTH = 100_000
+const MAX_DOCTYPE_GROWTH = 100_000
 const UNSAFE_DOCTYPE_ENTITY_RE =
   /<(?:script|style|iframe|object|embed)\b|(?:javascript|vbscript):/i
 
@@ -66,8 +65,7 @@ interface NamespaceScope {
 
 interface EntityContext {
   readonly docEntities: ReadonlyMap<string, string>
-  expansions: number
-  expandedLength: number
+  growth: number
 }
 
 interface XmlElement {
@@ -131,7 +129,7 @@ function decodeXmlEntities(
   options: { decodeNumeric: boolean; includeNbsp: boolean },
 ): string {
   return input.replace(
-    /&(?:([a-zA-Z_][\w.-]*)|#(\d+)|#[xX]([0-9a-fA-F]+));/g,
+    /&(?:([^&;#\s<>]+)|#(\d+)|#[xX]([0-9a-fA-F]+));/g,
     (match, named?: string, dec?: string, hex?: string) => {
       if (named !== undefined) {
         switch (named) {
@@ -153,16 +151,11 @@ function decodeXmlEntities(
         }
         const docValue = entities.docEntities.get(named)
         if (docValue !== undefined) {
-          entities.expansions += 1
-          entities.expandedLength += docValue.length
-          if (entities.expansions > MAX_DOCTYPE_EXPANSIONS) {
+          // Match the parser's budget for characters added by entity substitution.
+          entities.growth += Math.max(0, docValue.length - match.length)
+          if (entities.growth > MAX_DOCTYPE_GROWTH) {
             throw new Error(
-              `Entity expansion count exceeded limit (${MAX_DOCTYPE_EXPANSIONS})`,
-            )
-          }
-          if (entities.expandedLength > MAX_DOCTYPE_EXPANDED_LENGTH) {
-            throw new Error(
-              `Expanded entity length exceeded limit (${MAX_DOCTYPE_EXPANDED_LENGTH})`,
+              `Expanded entity length exceeded limit (${MAX_DOCTYPE_GROWTH})`,
             )
           }
           return docValue
@@ -905,8 +898,7 @@ export function parseFeedXml(
   }
   const entities: EntityContext = {
     docEntities,
-    expansions: 0,
-    expandedLength: 0,
+    growth: 0,
   }
 
   let rootEl: XmlElement | undefined

@@ -488,6 +488,61 @@ describe("@postperch/rss-source parser and CLI", () => {
     ).toThrow(/Unsupported feed XML format/)
   })
 
+  it("expands Unicode entity names in both titles and stable RSS identifiers", () => {
+    const feedUrl = "https://example.org/rss"
+    const [item] = parseFeedXml(
+      `<!DOCTYPE rss [<!ENTITY 中文 "Post"><!ENTITY café "Perch">]>
+      <rss version="2.0"><channel><item><guid>&中文;&café;-1</guid>
+      <title>&中文;&café;</title></item></channel></rss>`,
+      { feedUrl },
+    )
+    expect(item).toMatchObject({
+      title: "PostPerch",
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        "PostPerch-1",
+        "PostPerch",
+        undefined,
+      ),
+    })
+  })
+
+  it.each([
+    [501, 1],
+    [500, 101],
+  ])("budgets only growth for %i items with entity size %i", (count, size) => {
+    const value = "x".repeat(size)
+    const items = Array.from(
+      { length: count },
+      (_, i) => `<item><guid>&demo;-${i}</guid><title>&demo;</title></item>`,
+    ).join("")
+    const feed = `<!DOCTYPE rss [<!ENTITY demo "${value}">]>
+    <rss version="2.0"><channel>${items}</channel></rss>`
+    const parsed = parseFeedXml(feed, {
+      feedUrl: "https://example.org/rss",
+      maxItems: count,
+    })
+    expect(parsed).toHaveLength(count)
+    expect(parsed.at(-1)?.title).toBe(value)
+  })
+
+  it("derives repeatable fallback IDs from distinct corrected titles on the same date", () => {
+    const items = ["T", "U"]
+      .map(
+        (name) =>
+          `<item><title>Fix &lt;${name}&gt;</title><pubDate>Sun, 13 Dec 2026 00:00:00 GMT</pubDate></item>`,
+      )
+      .join("")
+    const feed = `<rss version="2.0"><channel>${items}</channel></rss>`
+    const ids = () =>
+      parseFeedXml(feed, { feedUrl: "https://example.org/rss" }).map(
+        (item) => item.external_id,
+      )
+    const first = ids()
+    expect(new Set(first).size).toBe(2)
+    expect(ids()).toEqual(first)
+  })
+
   it("preserves legacy explicit-ID deduplication and bounded DOCTYPE internal entities", () => {
     const feedUrl = "https://doctype.example/rss.xml"
     const rssWithDoctypeAndLegacyIds = `<?xml version="1.0" encoding="UTF-8"?>
