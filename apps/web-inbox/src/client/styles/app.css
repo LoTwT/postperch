@@ -1024,6 +1024,26 @@ body,
   color: var(--status-warning-fg);
 }
 
+.recovered-ledger {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.recovered-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.recovered-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--status-success-fg);
+}
+
 .target-removed-tag {
   margin-left: 8px;
 }

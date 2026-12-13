@@ -1,12 +1,13 @@
-import { useRef, useState } from "preact/hooks"
+import { useEffect, useRef, useState } from "preact/hooks"
 import type { Delivery, Message } from "../../shared/types.js"
 import {
   type DispatchFeedback,
-  executeDeliveryIntent,
+  type ExecuteTrackedDeliveryIntent,
   formatDispatchSuccessText,
   formatReconcileAllFeedback,
   formatReconcileFeedback,
   getBrowserStorage,
+  isFeedbackStale,
   type ReconcileAllResult,
   type ReconcileMessageResult,
   UNCERTAIN_DISPATCH_TEXT,
@@ -19,6 +20,7 @@ import {
 import { MessageDetail } from "./MessageDetail.js"
 import { PendingDispatchesList } from "./PendingDispatchesList.js"
 import { INBOX_GROUPS, type InboxGroupId } from "./Rail.js"
+import { RecoveredDeliveriesNotice } from "./RecoveredDeliveriesNotice.js"
 
 export interface InboxViewProps {
   activeGroup: InboxGroupId
@@ -36,6 +38,9 @@ export interface InboxViewProps {
   selectedDeliveries: readonly Delivery[]
   pendingDispatchesForSelected: readonly PendingDispatchRecord[]
   otherPendingDispatches: readonly PendingDispatchRecord[]
+  recoveredDeliveriesForSelected: readonly Delivery[]
+  otherRecoveredDeliveries: readonly Delivery[]
+  inFlightRequestIds: ReadonlySet<string>
   configuredTargets: readonly string[]
   gatewayConnected: boolean
   loadingDetail: boolean
@@ -51,6 +56,8 @@ export interface InboxViewProps {
     messageId: string,
   ) => Promise<ReconcileMessageResult>
   onReconcileAllPending: () => Promise<ReconcileAllResult>
+  onExecuteDeliveryIntent: ExecuteTrackedDeliveryIntent
+  onDismissRecoveredDelivery: (deliveryId: string) => void
   onMessageUpdated: (updated: Message) => void
   onPendingChanged: () => void
   onInspectDelivery: (deliveryId: string) => void
@@ -73,6 +80,9 @@ export function InboxView({
   selectedDeliveries,
   pendingDispatchesForSelected,
   otherPendingDispatches,
+  recoveredDeliveriesForSelected,
+  otherRecoveredDeliveries,
+  inFlightRequestIds,
   configuredTargets,
   gatewayConnected,
   loadingDetail,
@@ -86,6 +96,8 @@ export function InboxView({
   onRefreshMessage,
   onReconcilePendingMessage,
   onReconcileAllPending,
+  onExecuteDeliveryIntent,
+  onDismissRecoveredDelivery,
   onMessageUpdated,
   onPendingChanged,
   onInspectDelivery,
@@ -93,67 +105,63 @@ export function InboxView({
 }: InboxViewProps) {
   const [pendingFeedback, setPendingFeedback] =
     useState<DispatchFeedback | null>(null)
-  const [retryingRequestIds, setRetryingRequestIds] = useState<
-    ReadonlySet<string>
-  >(() => new Set())
   const [reconcilingMessageIds, setReconcilingMessageIds] = useState<
     ReadonlySet<string>
   >(() => new Set())
   const [reconcilingAll, setReconcilingAll] = useState(false)
 
-  const retryingRequestIdsRef = useRef<Set<string>>(new Set())
   const reconcilingMessageIdsRef = useRef<Set<string>>(new Set())
   const reconcilingAllRef = useRef(false)
+
+  useEffect(() => {
+    const activeIds = new Set(otherPendingDispatches.map((p) => p.request_id))
+    setPendingFeedback((prev) =>
+      isFeedbackStale(prev, activeIds, inFlightRequestIds) ? null : prev,
+    )
+  }, [otherPendingDispatches, inFlightRequestIds])
 
   const groupDef =
     INBOX_GROUPS.find((item) => item.id === activeGroup) ?? INBOX_GROUPS[0]
 
   const handleRetryOtherPending = async (record: PendingDispatchRecord) => {
-    if (retryingRequestIdsRef.current.has(record.request_id)) {
+    if (inFlightRequestIds.has(record.request_id)) {
       return
     }
-    retryingRequestIdsRef.current.add(record.request_id)
-    setRetryingRequestIds(new Set(retryingRequestIdsRef.current))
-    setPendingFeedback(null)
-    try {
-      const outcome = await executeDeliveryIntent(
-        {
-          message_id: record.message_id,
-          target_id: record.target_id,
-          request_id: record.request_id,
-        },
-        {
-          createdAt: record.created_at,
-          onPendingChanged,
-        },
-      )
-      if (outcome.ok && outcome.delivery !== undefined) {
-        setPendingFeedback({
-          kind: "ok",
-          text: formatDispatchSuccessText(
-            outcome.delivery.id,
-            outcome.deduplicated === true,
-          ),
-        })
-      } else if (outcome.uncertain) {
-        setPendingFeedback({
-          kind: "warn",
-          text: outcome.errorText ?? UNCERTAIN_DISPATCH_TEXT,
-        })
-      } else if (outcome.alreadyResolved) {
-        setPendingFeedback({
-          kind: "ok",
-          text: outcome.errorText ?? "该请求已核对或已清除",
-        })
-      } else {
-        setPendingFeedback({
-          kind: "danger",
-          text: outcome.errorText ?? "重试外发失败",
-        })
-      }
-    } finally {
-      retryingRequestIdsRef.current.delete(record.request_id)
-      setRetryingRequestIds(new Set(retryingRequestIdsRef.current))
+    const outcome = await onExecuteDeliveryIntent(
+      {
+        message_id: record.message_id,
+        target_id: record.target_id,
+        request_id: record.request_id,
+      },
+      { createdAt: record.created_at },
+    )
+    if (outcome.duplicateInFlight) {
+      return
+    }
+    if (outcome.ok && outcome.delivery !== undefined) {
+      setPendingFeedback({
+        kind: "ok",
+        text: formatDispatchSuccessText(
+          outcome.delivery.id,
+          outcome.deduplicated === true,
+        ),
+      })
+    } else if (outcome.uncertain) {
+      setPendingFeedback({
+        kind: "warn",
+        text: outcome.errorText ?? UNCERTAIN_DISPATCH_TEXT,
+        relatedRequestIds: [record.request_id],
+      })
+    } else if (outcome.alreadyResolved) {
+      setPendingFeedback({
+        kind: "ok",
+        text: outcome.errorText ?? "该请求已核对或已清除",
+      })
+    } else {
+      setPendingFeedback({
+        kind: "danger",
+        text: outcome.errorText ?? "重试外发失败",
+      })
     }
   }
 
@@ -166,7 +174,14 @@ export function InboxView({
     setPendingFeedback(null)
     try {
       const result = await onReconcilePendingMessage(record.message_id)
-      setPendingFeedback(formatReconcileFeedback(result))
+      const matchedIds = new Set(
+        result.matchedDeliveries.map((d) => d.request_id),
+      )
+      const remainingIds = otherPendingDispatches
+        .filter((p) => p.message_id === record.message_id)
+        .map((p) => p.request_id)
+        .filter((id) => !matchedIds.has(id))
+      setPendingFeedback(formatReconcileFeedback(result, remainingIds))
     } finally {
       reconcilingMessageIdsRef.current.delete(record.message_id)
       setReconcilingMessageIds(new Set(reconcilingMessageIdsRef.current))
@@ -182,7 +197,13 @@ export function InboxView({
     setPendingFeedback(null)
     try {
       const result = await onReconcileAllPending()
-      setPendingFeedback(formatReconcileAllFeedback(result))
+      const matchedIds = new Set(
+        result.matchedDeliveries.map((d) => d.request_id),
+      )
+      const remainingIds = otherPendingDispatches
+        .map((p) => p.request_id)
+        .filter((id) => !matchedIds.has(id))
+      setPendingFeedback(formatReconcileAllFeedback(result, remainingIds))
     } finally {
       reconcilingAllRef.current = false
       setReconcilingAll(false)
@@ -190,7 +211,18 @@ export function InboxView({
   }
 
   const handleDiscardOtherPending = (requestId: string) => {
+    if (inFlightRequestIds.has(requestId)) {
+      return
+    }
     removePendingDispatch(getBrowserStorage(), requestId)
+    const remainingIds = new Set(
+      otherPendingDispatches
+        .map((p) => p.request_id)
+        .filter((id) => id !== requestId),
+    )
+    setPendingFeedback((prev) =>
+      isFeedbackStale(prev, remainingIds, inFlightRequestIds) ? null : prev,
+    )
     onPendingChanged()
   }
 
@@ -264,8 +296,21 @@ export function InboxView({
           </div>
         )}
 
-        {(otherPendingDispatches.length > 0 || pendingFeedback !== null) && (
+        {(otherPendingDispatches.length > 0 ||
+          otherRecoveredDeliveries.length > 0 ||
+          pendingFeedback !== null) && (
           <div class="pending-inbox-section" aria-label="未决外发恢复提示">
+            <RecoveredDeliveriesNotice
+              deliveries={otherRecoveredDeliveries}
+              showMessageId
+              onInspectDelivery={onInspectDelivery}
+              onOpenMessage={(messageId) => {
+                setPendingFeedback(null)
+                onSelectMessage(messageId)
+              }}
+              onDismiss={onDismissRecoveredDelivery}
+            />
+
             {otherPendingDispatches.length > 0 && (
               <div class="pending-section-head">
                 <span class="pending-section-title">
@@ -302,7 +347,7 @@ export function InboxView({
             <PendingDispatchesList
               records={otherPendingDispatches}
               gatewayConnected={gatewayConnected}
-              retryingRequestIds={retryingRequestIds}
+              inFlightRequestIds={inFlightRequestIds}
               reconcilingMessageIds={reconcilingMessageIds}
               showMessageId
               onOpenMessage={(messageId) => {
@@ -393,12 +438,16 @@ export function InboxView({
         message={selectedMessage}
         deliveries={selectedDeliveries}
         pendingDispatches={pendingDispatchesForSelected}
+        recoveredDeliveries={recoveredDeliveriesForSelected}
+        inFlightRequestIds={inFlightRequestIds}
         configuredTargets={configuredTargets}
         gatewayConnected={gatewayConnected}
         loading={loadingDetail}
         mobileHidden={!mobileShowDetail}
         onRefreshMessage={onRefreshMessage}
         onReconcilePendingMessage={onReconcilePendingMessage}
+        onExecuteDeliveryIntent={onExecuteDeliveryIntent}
+        onDismissRecoveredDelivery={onDismissRecoveredDelivery}
         onMessageUpdated={onMessageUpdated}
         onPendingChanged={onPendingChanged}
         onInspectDelivery={onInspectDelivery}

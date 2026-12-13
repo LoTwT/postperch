@@ -8,10 +8,12 @@ import type {
 import { ApiClientError, setMessageRead, triageMessage } from "../api.js"
 import {
   type DeliveryIntent,
-  executeDeliveryIntent,
+  type DispatchFeedback,
+  type ExecuteTrackedDeliveryIntent,
   formatDispatchSuccessText,
   formatReconcileFeedback,
   getBrowserStorage,
+  isFeedbackStale,
   type ReconcileMessageResult,
   UNCERTAIN_DISPATCH_TEXT,
 } from "../dispatch.js"
@@ -33,6 +35,7 @@ import {
   removePendingDispatch,
 } from "../pending-dispatches.js"
 import { PendingDispatchesList } from "./PendingDispatchesList.js"
+import { RecoveredDeliveriesNotice } from "./RecoveredDeliveriesNotice.js"
 import { TriageConflictModal } from "./TriageConflictModal.js"
 import { UnknownConfirmModal } from "./UnknownConfirmModal.js"
 
@@ -52,6 +55,8 @@ export interface MessageDetailProps {
   message: Message | null
   deliveries: readonly Delivery[]
   pendingDispatches: readonly PendingDispatchRecord[]
+  recoveredDeliveries: readonly Delivery[]
+  inFlightRequestIds: ReadonlySet<string>
   configuredTargets: readonly string[]
   gatewayConnected: boolean
   loading: boolean
@@ -60,6 +65,8 @@ export interface MessageDetailProps {
   onReconcilePendingMessage: (
     messageId: string,
   ) => Promise<ReconcileMessageResult>
+  onExecuteDeliveryIntent: ExecuteTrackedDeliveryIntent
+  onDismissRecoveredDelivery: (deliveryId: string) => void
   onMessageUpdated: (updated: Message) => void
   onPendingChanged: () => void
   onInspectDelivery: (deliveryId: string) => void
@@ -71,12 +78,16 @@ export function MessageDetail({
   message,
   deliveries,
   pendingDispatches,
+  recoveredDeliveries,
+  inFlightRequestIds,
   configuredTargets,
   gatewayConnected,
   loading,
   mobileHidden = false,
   onRefreshMessage,
   onReconcilePendingMessage,
+  onExecuteDeliveryIntent,
+  onDismissRecoveredDelivery,
   onMessageUpdated,
   onPendingChanged,
   onInspectDelivery,
@@ -98,17 +109,11 @@ export function MessageDetail({
   } | null>(null)
   const [savingTriage, setSavingTriage] = useState(false)
   const [togglingRead, setTogglingRead] = useState(false)
-  const [feedback, setFeedback] = useState<{
-    kind: "ok" | "warn" | "danger"
-    text: string
-  } | null>(null)
+  const [feedback, setFeedback] = useState<DispatchFeedback | null>(null)
 
   const [selectedTargets, setSelectedTargets] = useState<string[]>([])
   const [dispatching, setDispatching] = useState(false)
   const [resendingDeliveryIds, setResendingDeliveryIds] = useState<
-    ReadonlySet<string>
-  >(() => new Set())
-  const [retryingRequestIds, setRetryingRequestIds] = useState<
     ReadonlySet<string>
   >(() => new Set())
   const [reconcilingMessageIds, setReconcilingMessageIds] = useState<
@@ -130,13 +135,11 @@ export function MessageDetail({
     Map<string, { messageId: string; requestId: string }>
   >(new Map())
 
-  // Synchronous in-flight guards prevent duplicate writes from rapid double-clicks.
+  // Synchronous per-action guards complement the App-level shared in-flight request_id lock.
   const dispatchInFlightRef = useRef(false)
   const failedResendInFlightRef = useRef<Set<string>>(new Set())
-  const retryingRequestIdsRef = useRef<Set<string>>(new Set())
   const reconcilingRef = useRef(false)
   const unknownConfirmInFlightRef = useRef(false)
-  const inFlightRequestIdsRef = useRef<Set<string>>(new Set())
 
   const prevMessageIdRef = useRef<string | null>(null)
   const activeMessageIdRef = useRef<string | null>(expectedMessageId)
@@ -209,7 +212,7 @@ export function MessageDetail({
     })
   }, [configuredTargets])
 
-  // Evict draft UUIDs once their pending record is reconciled (including SSE/focus) or cleared.
+  // Evict draft UUIDs and stale pending feedback once records are reconciled (including SSE/focus) or cleared.
   useEffect(() => {
     const activeIds = new Set(pendingDispatches.map((p) => p.request_id))
     const currentMessageId = message?.id ?? null
@@ -218,7 +221,7 @@ export function MessageDetail({
       if (
         entry.messageId !== currentMessageId ||
         (!activeIds.has(entry.requestId) &&
-          !inFlightRequestIdsRef.current.has(entry.requestId))
+          !inFlightRequestIds.has(entry.requestId))
       ) {
         draftRequestIdsRef.current.delete(targetId)
       }
@@ -231,11 +234,15 @@ export function MessageDetail({
       if (
         entry.messageId !== currentMessageId ||
         (!activeIds.has(entry.requestId) &&
-          !inFlightRequestIdsRef.current.has(entry.requestId))
+          !inFlightRequestIds.has(entry.requestId))
       ) {
         failedResendDraftIdsRef.current.delete(deliveryId)
       }
     }
+
+    setFeedback((prev) =>
+      isFeedbackStale(prev, activeIds, inFlightRequestIds) ? null : prev,
+    )
 
     if (
       unknownConfirm !== null &&
@@ -249,7 +256,7 @@ export function MessageDetail({
         text: "原未决请求已核对或已清除",
       })
     }
-  }, [pendingDispatches, message?.id, unknownConfirm])
+  }, [pendingDispatches, inFlightRequestIds, message?.id, unknownConfirm])
 
   const isDetailSynced =
     message !== null &&
@@ -432,78 +439,78 @@ export function MessageDetail({
       skipFeedback?: boolean
     },
   ) => {
-    inFlightRequestIdsRef.current.add(intent.request_id)
-    try {
-      const outcome = await executeDeliveryIntent(intent, {
-        ...(options?.createdAt !== undefined
-          ? { createdAt: options.createdAt }
-          : {}),
-        onPendingChanged,
-      })
+    const outcome = await onExecuteDeliveryIntent(
+      intent,
+      options?.createdAt !== undefined
+        ? { createdAt: options.createdAt }
+        : undefined,
+    )
 
-      if (!outcome.uncertain) {
-        clearDraftByRequestId(intent.request_id)
+    if (outcome.duplicateInFlight) {
+      return outcome
+    }
+
+    if (!outcome.uncertain) {
+      clearDraftByRequestId(intent.request_id)
+    }
+
+    if (outcome.ok && outcome.delivery !== undefined) {
+      if (
+        !options?.skipRefresh &&
+        activeMessageIdRef.current === intent.message_id
+      ) {
+        await onRefreshMessage(intent.message_id)
       }
-
-      if (outcome.ok && outcome.delivery !== undefined) {
-        if (
-          !options?.skipRefresh &&
-          activeMessageIdRef.current === intent.message_id
-        ) {
-          await onRefreshMessage(intent.message_id)
-        }
-        if (
-          !options?.skipFeedback &&
-          activeMessageIdRef.current === intent.message_id
-        ) {
-          setFeedback({
-            kind: "ok",
-            text: formatDispatchSuccessText(
-              outcome.delivery.id,
-              outcome.deduplicated === true,
-            ),
-          })
-        }
-      } else if (outcome.uncertain) {
-        if (
-          !options?.skipFeedback &&
-          activeMessageIdRef.current === intent.message_id
-        ) {
-          setFeedback({
-            kind: "warn",
-            text: outcome.errorText ?? UNCERTAIN_DISPATCH_TEXT,
-          })
-        }
-      } else if (outcome.alreadyResolved) {
-        if (
-          !options?.skipRefresh &&
-          activeMessageIdRef.current === intent.message_id
-        ) {
-          await onRefreshMessage(intent.message_id)
-        }
-        if (
-          !options?.skipFeedback &&
-          activeMessageIdRef.current === intent.message_id
-        ) {
-          setFeedback({
-            kind: "ok",
-            text: outcome.errorText ?? "该请求已核对或已清除",
-          })
-        }
-      } else if (
+      if (
         !options?.skipFeedback &&
         activeMessageIdRef.current === intent.message_id
       ) {
         setFeedback({
-          kind: "danger",
-          text: outcome.errorText ?? "外发失败",
+          kind: "ok",
+          text: formatDispatchSuccessText(
+            outcome.delivery.id,
+            outcome.deduplicated === true,
+          ),
         })
       }
-
-      return outcome
-    } finally {
-      inFlightRequestIdsRef.current.delete(intent.request_id)
+    } else if (outcome.uncertain) {
+      if (
+        !options?.skipFeedback &&
+        activeMessageIdRef.current === intent.message_id
+      ) {
+        setFeedback({
+          kind: "warn",
+          text: outcome.errorText ?? UNCERTAIN_DISPATCH_TEXT,
+          relatedRequestIds: [intent.request_id],
+        })
+      }
+    } else if (outcome.alreadyResolved) {
+      if (
+        !options?.skipRefresh &&
+        activeMessageIdRef.current === intent.message_id
+      ) {
+        await onRefreshMessage(intent.message_id)
+      }
+      if (
+        !options?.skipFeedback &&
+        activeMessageIdRef.current === intent.message_id
+      ) {
+        setFeedback({
+          kind: "ok",
+          text: outcome.errorText ?? "该请求已核对或已清除",
+        })
+      }
+    } else if (
+      !options?.skipFeedback &&
+      activeMessageIdRef.current === intent.message_id
+    ) {
+      setFeedback({
+        kind: "danger",
+        text: outcome.errorText ?? "外发失败",
+      })
     }
+
+    return outcome
   }
 
   const toggleTargetSelection = (targetId: string) => {
@@ -585,14 +592,19 @@ export function MessageDetail({
       let lastError: string | undefined
       let singleDeliveryId: string | undefined
       let singleDeduplicated = false
+      const uncertainRequestIds: string[] = []
 
-      for (const { outcome } of results) {
+      for (const { intent, outcome } of results) {
+        if (outcome.duplicateInFlight) {
+          continue
+        }
         if (outcome.ok) {
           succeeded += 1
           singleDeliveryId = outcome.delivery?.id
           singleDeduplicated = outcome.deduplicated === true
         } else if (outcome.uncertain) {
           uncertain += 1
+          uncertainRequestIds.push(intent.request_id)
         } else if (outcome.alreadyResolved) {
           alreadyResolved += 1
         } else {
@@ -618,13 +630,14 @@ export function MessageDetail({
             setFeedback({
               kind: "warn",
               text: UNCERTAIN_DISPATCH_TEXT,
+              relatedRequestIds: uncertainRequestIds,
             })
           } else if (alreadyResolved === 1) {
             setFeedback({
               kind: "ok",
               text: "该请求已核对或已清除，无需重复发送",
             })
-          } else {
+          } else if (failed === 1) {
             setFeedback({ kind: "danger", text: lastError ?? "分发失败" })
           }
         } else if (uncertain === 0 && failed === 0) {
@@ -644,6 +657,9 @@ export function MessageDetail({
           setFeedback({
             kind: uncertain > 0 ? "warn" : "danger",
             text: `批量分发结果：${parts.join("，")}`,
+            ...(uncertainRequestIds.length > 0
+              ? { relatedRequestIds: uncertainRequestIds }
+              : {}),
           })
         }
       }
@@ -654,25 +670,17 @@ export function MessageDetail({
   }
 
   const handleRetryPending = async (record: PendingDispatchRecord) => {
-    if (retryingRequestIdsRef.current.has(record.request_id)) {
+    if (inFlightRequestIds.has(record.request_id)) {
       return
     }
-    retryingRequestIdsRef.current.add(record.request_id)
-    setRetryingRequestIds(new Set(retryingRequestIdsRef.current))
-    setFeedback(null)
-    try {
-      await executeDeliverySend(
-        {
-          message_id: record.message_id,
-          target_id: record.target_id,
-          request_id: record.request_id,
-        },
-        { createdAt: record.created_at },
-      )
-    } finally {
-      retryingRequestIdsRef.current.delete(record.request_id)
-      setRetryingRequestIds(new Set(retryingRequestIdsRef.current))
-    }
+    await executeDeliverySend(
+      {
+        message_id: record.message_id,
+        target_id: record.target_id,
+        request_id: record.request_id,
+      },
+      { createdAt: record.created_at },
+    )
   }
 
   const handleReconcilePending = async (record: PendingDispatchRecord) => {
@@ -685,7 +693,13 @@ export function MessageDetail({
     try {
       const result = await onReconcilePendingMessage(record.message_id)
       if (activeMessageIdRef.current === record.message_id) {
-        setFeedback(formatReconcileFeedback(result))
+        const matchedIds = new Set(
+          result.matchedDeliveries.map((d) => d.request_id),
+        )
+        const remainingIds = pendingDispatches
+          .map((p) => p.request_id)
+          .filter((id) => !matchedIds.has(id))
+        setFeedback(formatReconcileFeedback(result, remainingIds))
       }
     } finally {
       reconcilingRef.current = false
@@ -694,8 +708,19 @@ export function MessageDetail({
   }
 
   const handleDiscardPending = (requestId: string) => {
+    if (inFlightRequestIds.has(requestId)) {
+      return
+    }
     removePendingDispatch(getBrowserStorage(), requestId)
     clearDraftByRequestId(requestId)
+    const remainingIds = new Set(
+      pendingDispatches
+        .map((p) => p.request_id)
+        .filter((id) => id !== requestId),
+    )
+    setFeedback((prev) =>
+      isFeedbackStale(prev, remainingIds, inFlightRequestIds) ? null : prev,
+    )
     onPendingChanged()
   }
 
@@ -1046,10 +1071,16 @@ export function MessageDetail({
             </div>
           </div>
 
+          <RecoveredDeliveriesNotice
+            deliveries={recoveredDeliveries}
+            onInspectDelivery={onInspectDelivery}
+            onDismiss={onDismissRecoveredDelivery}
+          />
+
           <PendingDispatchesList
             records={pendingDispatches}
             gatewayConnected={gatewayConnected}
-            retryingRequestIds={retryingRequestIds}
+            inFlightRequestIds={inFlightRequestIds}
             reconcilingMessageIds={reconcilingMessageIds}
             onReconcile={(record) => {
               void handleReconcilePending(record)

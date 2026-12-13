@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import type { Delivery, DeliveryStatus } from "../../shared/types.js"
 import {
   type DispatchFeedback,
-  executeDeliveryIntent,
+  type ExecuteTrackedDeliveryIntent,
   formatDispatchSuccessText,
   formatReconcileAllFeedback,
   formatReconcileFeedback,
   getBrowserStorage,
+  isFeedbackStale,
   type ReconcileAllResult,
   type ReconcileMessageResult,
   UNCERTAIN_DISPATCH_TEXT,
@@ -24,6 +25,7 @@ import {
   removePendingDispatch,
 } from "../pending-dispatches.js"
 import { PendingDispatchesList } from "./PendingDispatchesList.js"
+import { RecoveredDeliveriesNotice } from "./RecoveredDeliveriesNotice.js"
 import { UnknownConfirmModal } from "./UnknownConfirmModal.js"
 
 export type DeliveryStatusFilter = DeliveryStatus | "all"
@@ -47,6 +49,8 @@ export interface DeliveriesViewProps {
   seenTargets: readonly string[]
   deliveries: readonly Delivery[]
   pendingDispatches: readonly PendingDispatchRecord[]
+  recoveredDeliveries: readonly Delivery[]
+  inFlightRequestIds: ReadonlySet<string>
   nextCursor: string | null
   loadingList: boolean
   loadingMore: boolean
@@ -59,11 +63,14 @@ export interface DeliveriesViewProps {
   onRefresh: () => void
   onLoadMore: () => void
   onSelectDelivery: (deliveryId: string) => void
+  onInspectDelivery: (deliveryId: string) => void
   onOpenMessage: (messageId: string) => void
   onReconcilePendingMessage: (
     messageId: string,
   ) => Promise<ReconcileMessageResult>
   onReconcileAllPending: () => Promise<ReconcileAllResult>
+  onExecuteDeliveryIntent: ExecuteTrackedDeliveryIntent
+  onDismissRecoveredDelivery: (deliveryId: string) => void
   onPendingChanged: () => void
 }
 
@@ -74,6 +81,8 @@ export function DeliveriesView({
   seenTargets,
   deliveries,
   pendingDispatches,
+  recoveredDeliveries,
+  inFlightRequestIds,
   nextCursor,
   loadingList,
   loadingMore,
@@ -86,15 +95,15 @@ export function DeliveriesView({
   onRefresh,
   onLoadMore,
   onSelectDelivery,
+  onInspectDelivery,
   onOpenMessage,
   onReconcilePendingMessage,
   onReconcileAllPending,
+  onExecuteDeliveryIntent,
+  onDismissRecoveredDelivery,
   onPendingChanged,
 }: DeliveriesViewProps) {
   const [resendingDeliveryIds, setResendingDeliveryIds] = useState<
-    ReadonlySet<string>
-  >(() => new Set())
-  const [retryingRequestIds, setRetryingRequestIds] = useState<
     ReadonlySet<string>
   >(() => new Set())
   const [reconcilingMessageIds, setReconcilingMessageIds] = useState<
@@ -116,13 +125,15 @@ export function DeliveriesView({
     Map<string, { messageId: string; requestId: string }>
   >(new Map())
   const failedResendInFlightRef = useRef<Set<string>>(new Set())
-  const retryingRequestIdsRef = useRef<Set<string>>(new Set())
   const reconcilingMessageIdsRef = useRef<Set<string>>(new Set())
   const reconcilingAllRef = useRef(false)
   const unknownConfirmInFlightRef = useRef(false)
-  const inFlightRequestIdsRef = useRef<Set<string>>(new Set())
 
-  // Evict draft UUIDs and close reconciled uncertain modals when pending state updates.
+  useEffect(() => {
+    setFeedback(null)
+  }, [selectedDeliveryId])
+
+  // Evict draft UUIDs, stale feedback, and reconciled uncertain modals when pending state updates.
   useEffect(() => {
     const activeIds = new Set(pendingDispatches.map((p) => p.request_id))
     for (const [
@@ -131,11 +142,18 @@ export function DeliveriesView({
     ] of failedResendDraftIdsRef.current.entries()) {
       if (
         !activeIds.has(entry.requestId) &&
-        !inFlightRequestIdsRef.current.has(entry.requestId)
+        !inFlightRequestIds.has(entry.requestId)
       ) {
         failedResendDraftIdsRef.current.delete(deliveryId)
       }
     }
+
+    setFeedback((prev) =>
+      isFeedbackStale(prev, activeIds, inFlightRequestIds) ? null : prev,
+    )
+    setPendingFeedback((prev) =>
+      isFeedbackStale(prev, activeIds, inFlightRequestIds) ? null : prev,
+    )
 
     if (
       unknownConfirm !== null &&
@@ -149,7 +167,7 @@ export function DeliveriesView({
         text: "原未决请求已核对或已清除",
       })
     }
-  }, [pendingDispatches, unknownConfirm])
+  }, [pendingDispatches, inFlightRequestIds, unknownConfirm])
 
   const targetCandidates = [...new Set([...configuredTargets, ...seenTargets])]
 
@@ -188,50 +206,60 @@ export function DeliveriesView({
       }
     }
 
-    inFlightRequestIdsRef.current.add(intent.request_id)
-    try {
-      const outcome = await executeDeliveryIntent(intent, {
-        ...(options?.createdAt !== undefined
-          ? { createdAt: options.createdAt }
-          : {}),
-        onPendingChanged,
-      })
+    const outcome = await onExecuteDeliveryIntent(
+      intent,
+      options?.createdAt !== undefined
+        ? { createdAt: options.createdAt }
+        : undefined,
+    )
 
-      if (!outcome.uncertain) {
-        clearDraftByRequestId(intent.request_id)
-      }
-
-      if (outcome.ok && outcome.delivery !== undefined) {
-        onRefresh()
-        applyFeedback({
-          kind: "ok",
-          text: formatDispatchSuccessText(
-            outcome.delivery.id,
-            outcome.deduplicated === true,
-          ),
-        })
-      } else if (outcome.uncertain) {
-        applyFeedback({
-          kind: "warn",
-          text: outcome.errorText ?? UNCERTAIN_DISPATCH_TEXT,
-        })
-      } else if (outcome.alreadyResolved) {
-        onRefresh()
-        applyFeedback({
-          kind: "ok",
-          text: outcome.errorText ?? "该请求已核对或已清除",
-        })
-      } else {
-        applyFeedback({
-          kind: "danger",
-          text: outcome.errorText ?? "新建发送失败",
-        })
-      }
-
+    if (outcome.duplicateInFlight) {
       return outcome
-    } finally {
-      inFlightRequestIdsRef.current.delete(intent.request_id)
     }
+
+    if (!outcome.uncertain) {
+      clearDraftByRequestId(intent.request_id)
+    }
+
+    if (outcome.ok && outcome.delivery !== undefined) {
+      onRefresh()
+      applyFeedback({
+        kind: "ok",
+        text: formatDispatchSuccessText(
+          outcome.delivery.id,
+          outcome.deduplicated === true,
+        ),
+      })
+      if (target === "pending") {
+        setFeedback((prev) =>
+          prev?.relatedRequestIds?.includes(intent.request_id) ? null : prev,
+        )
+      }
+    } else if (outcome.uncertain) {
+      applyFeedback({
+        kind: "warn",
+        text: outcome.errorText ?? UNCERTAIN_DISPATCH_TEXT,
+        relatedRequestIds: [intent.request_id],
+      })
+    } else if (outcome.alreadyResolved) {
+      onRefresh()
+      applyFeedback({
+        kind: "ok",
+        text: outcome.errorText ?? "该请求已核对或已清除",
+      })
+      if (target === "pending") {
+        setFeedback((prev) =>
+          prev?.relatedRequestIds?.includes(intent.request_id) ? null : prev,
+        )
+      }
+    } else {
+      applyFeedback({
+        kind: "danger",
+        text: outcome.errorText ?? "新建发送失败",
+      })
+    }
+
+    return outcome
   }
 
   const handleResendFailed = async (delivery: Delivery) => {
@@ -305,28 +333,20 @@ export function DeliveriesView({
   }
 
   const handleRetryPending = async (record: PendingDispatchRecord) => {
-    if (retryingRequestIdsRef.current.has(record.request_id)) {
+    if (inFlightRequestIds.has(record.request_id)) {
       return
     }
-    retryingRequestIdsRef.current.add(record.request_id)
-    setRetryingRequestIds(new Set(retryingRequestIdsRef.current))
-    setPendingFeedback(null)
-    try {
-      await sendIntent(
-        {
-          message_id: record.message_id,
-          target_id: record.target_id,
-          request_id: record.request_id,
-        },
-        {
-          createdAt: record.created_at,
-          feedbackTarget: "pending",
-        },
-      )
-    } finally {
-      retryingRequestIdsRef.current.delete(record.request_id)
-      setRetryingRequestIds(new Set(retryingRequestIdsRef.current))
-    }
+    await sendIntent(
+      {
+        message_id: record.message_id,
+        target_id: record.target_id,
+        request_id: record.request_id,
+      },
+      {
+        createdAt: record.created_at,
+        feedbackTarget: "pending",
+      },
+    )
   }
 
   const handleReconcilePending = async (record: PendingDispatchRecord) => {
@@ -338,7 +358,14 @@ export function DeliveriesView({
     setPendingFeedback(null)
     try {
       const result = await onReconcilePendingMessage(record.message_id)
-      setPendingFeedback(formatReconcileFeedback(result))
+      const matchedIds = new Set(
+        result.matchedDeliveries.map((d) => d.request_id),
+      )
+      const remainingIds = pendingDispatches
+        .filter((p) => p.message_id === record.message_id)
+        .map((p) => p.request_id)
+        .filter((id) => !matchedIds.has(id))
+      setPendingFeedback(formatReconcileFeedback(result, remainingIds))
     } finally {
       reconcilingMessageIdsRef.current.delete(record.message_id)
       setReconcilingMessageIds(new Set(reconcilingMessageIdsRef.current))
@@ -354,7 +381,13 @@ export function DeliveriesView({
     setPendingFeedback(null)
     try {
       const result = await onReconcileAllPending()
-      setPendingFeedback(formatReconcileAllFeedback(result))
+      const matchedIds = new Set(
+        result.matchedDeliveries.map((d) => d.request_id),
+      )
+      const remainingIds = pendingDispatches
+        .map((p) => p.request_id)
+        .filter((id) => !matchedIds.has(id))
+      setPendingFeedback(formatReconcileAllFeedback(result, remainingIds))
     } finally {
       reconcilingAllRef.current = false
       setReconcilingAll(false)
@@ -362,8 +395,22 @@ export function DeliveriesView({
   }
 
   const handleDiscardPending = (requestId: string) => {
+    if (inFlightRequestIds.has(requestId)) {
+      return
+    }
     removePendingDispatch(getBrowserStorage(), requestId)
     clearDraftByRequestId(requestId)
+    const remainingIds = new Set(
+      pendingDispatches
+        .map((p) => p.request_id)
+        .filter((id) => id !== requestId),
+    )
+    setFeedback((prev) =>
+      isFeedbackStale(prev, remainingIds, inFlightRequestIds) ? null : prev,
+    )
+    setPendingFeedback((prev) =>
+      isFeedbackStale(prev, remainingIds, inFlightRequestIds) ? null : prev,
+    )
     onPendingChanged()
   }
 
@@ -445,8 +492,18 @@ export function DeliveriesView({
           </div>
         )}
 
-        {(pendingDispatches.length > 0 || pendingFeedback !== null) && (
+        {(pendingDispatches.length > 0 ||
+          recoveredDeliveries.length > 0 ||
+          pendingFeedback !== null) && (
           <div class="pending-deliveries-section">
+            <RecoveredDeliveriesNotice
+              deliveries={recoveredDeliveries}
+              showMessageId
+              onInspectDelivery={onInspectDelivery}
+              onOpenMessage={onOpenMessage}
+              onDismiss={onDismissRecoveredDelivery}
+            />
+
             {pendingDispatches.length > 0 && (
               <div class="pending-section-head">
                 <span class="pending-section-title">
@@ -483,7 +540,7 @@ export function DeliveriesView({
             <PendingDispatchesList
               records={pendingDispatches}
               gatewayConnected={gatewayConnected}
-              retryingRequestIds={retryingRequestIds}
+              inFlightRequestIds={inFlightRequestIds}
               reconcilingMessageIds={reconcilingMessageIds}
               showMessageId
               onOpenMessage={onOpenMessage}

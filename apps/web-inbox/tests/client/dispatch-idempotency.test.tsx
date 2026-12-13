@@ -360,6 +360,17 @@ describe("Web Inbox dispatch idempotency and pending recovery (component regress
     const firstRequestId = backend.postedPayloads[0]?.request_id ?? ""
     expect(firstRequestId.length).toBeGreaterThan(0)
 
+    // While the initial POST is still in-flight, the pending row must lock retry (no concurrent duplicate POST).
+    await waitForCondition(
+      () => container.textContent?.includes(firstRequestId) === true,
+    )
+    const inFlightRetryBtn = container.querySelector(
+      '[aria-label="待核对的外发请求"] button.btn-warn',
+    ) as HTMLButtonElement | null
+    expect(inFlightRetryBtn?.disabled).toBe(true)
+    inFlightRetryBtn?.click()
+    expect(backend.postedPayloads).toHaveLength(1)
+
     // First request loses response (504 timeout).
     firstDeferred.resolve(
       jsonResponse(
@@ -436,6 +447,8 @@ describe("Web Inbox dispatch idempotency and pending recovery (component regress
         loadPendingDispatches(window.localStorage).length === 0 &&
         findButtonByText(container, "复用原 ID 重试") === null,
     )
+    // Stale uncertain feedback must be evicted once SSE auto-reconciles the pending record.
+    expect(container.textContent).not.toContain("提交结果待核对，已保留请求 ID")
 
     // 2. Window focus auto-reconciles request B -> next click must generate C !== B.
     findButtonByText(container, "分发到已选（1）")?.click()
@@ -453,13 +466,14 @@ describe("Web Inbox dispatch idempotency and pending recovery (component regress
         loadPendingDispatches(window.localStorage).length === 0 &&
         findButtonByText(container, "复用原 ID 重试") === null,
     )
+    expect(container.textContent).not.toContain("提交结果待核对，已保留请求 ID")
 
     // 3. Manual "核对状态" reconciles request C -> next click must generate D !== C.
     findButtonByText(container, "分发到已选（1）")?.click()
     await waitForCondition(
       () =>
         backend.postedPayloads.length === 3 &&
-        findButtonByText(container, "核对状态") !== null,
+        findButtonByText(container, "核对状态")?.disabled === false,
     )
     const reqC = backend.postedPayloads[2]?.request_id ?? ""
     expect(reqC).not.toBe(reqB)
@@ -476,7 +490,7 @@ describe("Web Inbox dispatch idempotency and pending recovery (component regress
     await waitForCondition(
       () =>
         backend.postedPayloads.length === 4 &&
-        findButtonByText(container, "清除记录") !== null,
+        findButtonByText(container, "清除记录")?.disabled === false,
     )
     const reqD = backend.postedPayloads[3]?.request_id ?? ""
     expect(reqD).not.toBe(reqC)
@@ -485,7 +499,8 @@ describe("Web Inbox dispatch idempotency and pending recovery (component regress
     await waitForCondition(
       () =>
         backend.postedPayloads.length === 5 &&
-        findButtonByText(container, "清除记录") !== null,
+        loadPendingDispatches(window.localStorage)[0]?.state === "uncertain" &&
+        findButtonByText(container, "清除记录")?.disabled === false,
     )
     expect(backend.postedPayloads[4]?.request_id).toBe(reqD)
 
@@ -495,6 +510,7 @@ describe("Web Inbox dispatch idempotency and pending recovery (component regress
         loadPendingDispatches(window.localStorage).length === 0 &&
         findButtonByText(container, "清除记录") === null,
     )
+    expect(container.textContent).not.toContain("提交结果待核对，已保留请求 ID")
 
     // Next dispatch succeeds and MUST use a brand new UUID E.
     backend.setPostDeliveryHandler((payload, helpers) =>
@@ -800,18 +816,80 @@ describe("Web Inbox dispatch idempotency and pending recovery (component regress
       () => findButtonByText(container, "复用原 ID 重试") !== null,
     )
 
-    // Retry via pending list -> reuses reqF1.
+    // Retry via pending list -> reuses reqF1 and clears stale inspector uncertain notice.
     findButtonByText(container, "复用原 ID 重试")?.click()
     await waitForCondition(
       () =>
         backend.postedPayloads.length === 4 &&
-        loadPendingDispatches(window.localStorage).length === 0,
+        loadPendingDispatches(window.localStorage).length === 0 &&
+        container.textContent?.includes("已创建交付") === true,
     )
     expect(backend.postedPayloads[3]?.request_id).toBe(reqF1)
+    expect(container.textContent).not.toContain("提交结果待核对，已保留请求 ID")
 
     // Explicit new resend on failed delivery -> generates brand new reqF2 !== reqF1.
     findButtonByText(container, "新建发送")?.click()
     await waitForCondition(() => backend.postedPayloads.length === 5)
     expect(backend.postedPayloads[4]?.request_id).not.toBe(reqF1)
+  })
+
+  it("shows concrete recovered deliveries with inspect entry on reload without interrupting selection, and keeps pre-reload in_flight records retryable", async () => {
+    const backend = createMockBackend()
+    const createdBeforeReload = backend.persistDelivery({
+      message_id: "msg-1",
+      target_id: "webhook-local",
+      request_id: "req-already-created",
+    })
+    // One record was already created on server before reload; another was left in_flight when the tab reloaded.
+    upsertPendingDispatch(window.localStorage, {
+      request_id: "req-already-created",
+      message_id: "msg-1",
+      target_id: "webhook-local",
+      created_at: "2026-12-10T00:01:00Z",
+      state: "uncertain",
+    })
+    upsertPendingDispatch(window.localStorage, {
+      request_id: "req-stale-in-flight",
+      message_id: "msg-1",
+      target_id: "webhook-local",
+      created_at: "2026-12-10T00:02:00Z",
+      state: "in_flight",
+    })
+
+    render(<App />, container)
+
+    // Auto-reconcile clears only req-already-created, surfaces its concrete delivery ID, and preserves unselected Inbox state.
+    await waitForCondition(
+      () =>
+        loadPendingDispatches(window.localStorage).length === 1 &&
+        container.textContent?.includes(createdBeforeReload.delivery.id) ===
+          true,
+    )
+    expect(container.textContent).not.toContain("req-already-created")
+    expect(container.textContent).toContain("已核对建单")
+    expect(container.textContent).toContain("从左侧选择一条消息")
+    expect(container.textContent).toContain("req-stale-in-flight")
+
+    // Pre-reload in_flight record is not locked in the new page and can be retried with its original ID.
+    const retryBtn = findButtonByText(container, "复用原 ID 重试")
+    expect(retryBtn?.disabled).toBe(false)
+
+    // Clicking "查看交付" opens the recovered delivery directly in the Deliveries inspector.
+    findButtonByText(container, "查看交付")?.click()
+    await waitForCondition(
+      () =>
+        container.textContent?.includes("交付详情") === true &&
+        container.textContent?.includes(createdBeforeReload.delivery.id) ===
+          true,
+    )
+
+    // Retrying the pre-reload in_flight record from Deliveries page works cleanly with the exact original request_id.
+    findButtonByText(container, "复用原 ID 重试")?.click()
+    await waitForCondition(
+      () =>
+        backend.postedPayloads.length === 1 &&
+        loadPendingDispatches(window.localStorage).length === 0,
+    )
+    expect(backend.postedPayloads[0]?.request_id).toBe("req-stale-in-flight")
   })
 })

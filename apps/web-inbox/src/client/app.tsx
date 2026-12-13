@@ -20,6 +20,9 @@ import {
   Rail,
 } from "./components/Rail.js"
 import {
+  type DeliveryIntent,
+  type DispatchOutcome,
+  executeDeliveryIntent,
   getBrowserStorage,
   type ReconcileAllResult,
   type ReconcileMessageResult,
@@ -90,6 +93,10 @@ export function App() {
       typeof window !== "undefined" ? window.localStorage : undefined,
     ),
   )
+  const [recoveredDeliveries, setRecoveredDeliveries] = useState<Delivery[]>([])
+  const [inFlightRequestIds, setInFlightRequestIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set())
 
   // Monotonic request trackers prevent stale responses from overwriting newer views/selections.
   const messagesTrackerRef = useRef(createRequestTracker<string>())
@@ -120,10 +127,56 @@ export function App() {
   selectedDeliveryIdRef.current = selectedDeliveryId
   const gatewayConnectedRef = useRef<boolean | null>(null)
   const reconcilingMessagesRef = useRef<Set<string>>(new Set())
+  const inFlightRequestIdsRef = useRef<Set<string>>(new Set())
 
   const refreshPendingState = useCallback(() => {
     setPendingDispatches(loadPendingDispatches(getBrowserStorage()))
   }, [])
+
+  const recordRecoveredDeliveries = useCallback(
+    (matched: readonly Delivery[]) => {
+      if (matched.length === 0) {
+        return
+      }
+      setRecoveredDeliveries((prev) => {
+        const byId = new Map(prev.map((d) => [d.id, d]))
+        for (const item of matched) {
+          byId.set(item.id, item)
+        }
+        return [...byId.values()]
+      })
+    },
+    [],
+  )
+
+  const dismissRecoveredDelivery = useCallback((deliveryId: string) => {
+    setRecoveredDeliveries((prev) => prev.filter((d) => d.id !== deliveryId))
+  }, [])
+
+  const executeTrackedDeliveryIntent = useCallback(
+    async (
+      intent: DeliveryIntent,
+      options?: { createdAt?: string },
+    ): Promise<DispatchOutcome> => {
+      if (inFlightRequestIdsRef.current.has(intent.request_id)) {
+        return { ok: false, duplicateInFlight: true }
+      }
+      inFlightRequestIdsRef.current.add(intent.request_id)
+      setInFlightRequestIds(new Set(inFlightRequestIdsRef.current))
+      try {
+        return await executeDeliveryIntent(intent, {
+          ...(options?.createdAt !== undefined
+            ? { createdAt: options.createdAt }
+            : {}),
+          onPendingChanged: refreshPendingState,
+        })
+      } finally {
+        inFlightRequestIdsRef.current.delete(intent.request_id)
+        setInFlightRequestIds(new Set(inFlightRequestIdsRef.current))
+      }
+    },
+    [refreshPendingState],
+  )
 
   const recordSeenSources = useCallback((items: readonly Message[]) => {
     if (items.length === 0) {
@@ -262,6 +315,7 @@ export function App() {
           res.deliveries,
         )
         setPendingDispatches(reconciled.allRemaining)
+        recordRecoveredDeliveries(reconciled.matchedDeliveries)
       } catch {
         // Keep existing displayed data for the same message during transient disconnects.
       } finally {
@@ -275,7 +329,7 @@ export function App() {
         }
       }
     },
-    [recordSeenSources, recordSeenTargets],
+    [recordRecoveredDeliveries, recordSeenSources, recordSeenTargets],
   )
 
   const loadDeliveriesPage = useCallback(
@@ -318,6 +372,7 @@ export function App() {
         )
         if (reconciled.matchedRequestIds.length > 0) {
           setPendingDispatches(reconciled.allRemaining)
+          recordRecoveredDeliveries(reconciled.matchedDeliveries)
         }
       } catch (error) {
         if (
@@ -347,6 +402,7 @@ export function App() {
       deliveryStatusFilter,
       deliveryTargetFilter,
       deliveriesFilterKey,
+      recordRecoveredDeliveries,
       recordSeenTargets,
     ],
   )
@@ -372,12 +428,13 @@ export function App() {
         )
         if (reconciled.matchedRequestIds.length > 0) {
           setPendingDispatches(reconciled.allRemaining)
+          recordRecoveredDeliveries(reconciled.matchedDeliveries)
         }
       } catch {
         // Preserve current inspector data during transient disconnects.
       }
     },
-    [recordSeenTargets],
+    [recordRecoveredDeliveries, recordSeenTargets],
   )
 
   const reconcilePendingMessage = useCallback(
@@ -396,6 +453,7 @@ export function App() {
           res.deliveries,
         )
         setPendingDispatches(reconciled.allRemaining)
+        recordRecoveredDeliveries(reconciled.matchedDeliveries)
 
         if (
           detailToken !== null &&
@@ -421,11 +479,13 @@ export function App() {
         return {
           ok: true,
           matchedCount: reconciled.matchedRequestIds.length,
+          matchedDeliveries: reconciled.matchedDeliveries,
         }
       } catch (error) {
         return {
           ok: false,
           matchedCount: 0,
+          matchedDeliveries: [],
           errorText: error instanceof Error ? error.message : "核对状态失败",
         }
       }
@@ -433,6 +493,7 @@ export function App() {
     [
       loadDeliveriesPage,
       loadDeliveryInspector,
+      recordRecoveredDeliveries,
       recordSeenSources,
       recordSeenTargets,
     ],
@@ -455,10 +516,16 @@ export function App() {
         ),
       ]
       if (uniqueMessageIds.length === 0) {
-        return { ok: true, matchedCount: 0, failedCount: 0 }
+        return {
+          ok: true,
+          matchedCount: 0,
+          matchedDeliveries: [],
+          failedCount: 0,
+        }
       }
 
       let matchedCount = 0
+      const matchedDeliveries: Delivery[] = []
       let failedCount = 0
       await Promise.all(
         uniqueMessageIds.map(async (messageId) => {
@@ -467,6 +534,7 @@ export function App() {
             const result = await reconcilePendingMessage(messageId)
             if (result.ok) {
               matchedCount += result.matchedCount
+              matchedDeliveries.push(...result.matchedDeliveries)
             } else {
               failedCount += 1
             }
@@ -479,6 +547,7 @@ export function App() {
       return {
         ok: failedCount === 0,
         matchedCount,
+        matchedDeliveries,
         failedCount,
       }
     },
@@ -698,6 +767,16 @@ export function App() {
       ? pendingDispatches
       : pendingDispatches.filter((p) => p.message_id !== selectedMessageId)
 
+  const recoveredForSelected =
+    selectedMessageId === null
+      ? []
+      : recoveredDeliveries.filter((d) => d.message_id === selectedMessageId)
+
+  const recoveredForOtherMessages =
+    selectedMessageId === null
+      ? recoveredDeliveries
+      : recoveredDeliveries.filter((d) => d.message_id !== selectedMessageId)
+
   return (
     <div class="app-root">
       {!gatewayConnected && (
@@ -772,6 +851,9 @@ export function App() {
             selectedDeliveries={selectedDeliveries}
             pendingDispatchesForSelected={pendingForSelected}
             otherPendingDispatches={pendingForOtherMessages}
+            recoveredDeliveriesForSelected={recoveredForSelected}
+            otherRecoveredDeliveries={recoveredForOtherMessages}
+            inFlightRequestIds={inFlightRequestIds}
             configuredTargets={configuredTargets}
             gatewayConnected={gatewayConnected}
             loadingDetail={loadingDetail}
@@ -804,6 +886,8 @@ export function App() {
             onReconcileAllPending={() =>
               reconcileAllPendingMessages({ skipMessageId: selectedMessageId })
             }
+            onExecuteDeliveryIntent={executeTrackedDeliveryIntent}
+            onDismissRecoveredDelivery={dismissRecoveredDelivery}
             onMessageUpdated={handleMessageUpdated}
             onPendingChanged={refreshPendingState}
             onInspectDelivery={handleInspectDelivery}
@@ -819,6 +903,8 @@ export function App() {
             seenTargets={seenTargets}
             deliveries={deliveries}
             pendingDispatches={pendingDispatches}
+            recoveredDeliveries={recoveredDeliveries}
+            inFlightRequestIds={inFlightRequestIds}
             nextCursor={deliveriesNextCursor}
             loadingList={loadingDeliveries}
             loadingMore={loadingMoreDeliveries}
@@ -841,9 +927,12 @@ export function App() {
               }
             }}
             onSelectDelivery={setSelectedDeliveryId}
+            onInspectDelivery={handleInspectDelivery}
             onOpenMessage={handleOpenMessageFromDelivery}
             onReconcilePendingMessage={reconcilePendingMessage}
             onReconcileAllPending={() => reconcileAllPendingMessages()}
+            onExecuteDeliveryIntent={executeTrackedDeliveryIntent}
+            onDismissRecoveredDelivery={dismissRecoveredDelivery}
             onPendingChanged={refreshPendingState}
           />
         )}

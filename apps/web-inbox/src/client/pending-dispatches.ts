@@ -211,26 +211,30 @@ export function reconcilePendingDispatches(
   deliveries: readonly Delivery[],
 ): {
   matchedRequestIds: string[]
+  matchedDeliveries: Delivery[]
   remainingForMessage: PendingDispatchRecord[]
   allRemaining: PendingDispatchRecord[]
 } {
   const existing = loadPendingDispatches(storage)
-  const deliveryByRequestId = new Set(deliveries.map((d) => d.request_id))
+  const deliveryByRequestId = new Map(deliveries.map((d) => [d.request_id, d]))
   const matchedRequestIds: string[] = []
+  const matchedDeliveries: Delivery[] = []
 
   for (const record of existing) {
-    if (
-      record.message_id === messageId &&
-      deliveryByRequestId.has(record.request_id)
-    ) {
-      matchedRequestIds.push(record.request_id)
-      removePendingDispatch(storage, record.request_id)
+    if (record.message_id === messageId) {
+      const matched = deliveryByRequestId.get(record.request_id)
+      if (matched !== undefined) {
+        matchedRequestIds.push(record.request_id)
+        matchedDeliveries.push(matched)
+        removePendingDispatch(storage, record.request_id)
+      }
     }
   }
 
   const allRemaining = loadPendingDispatches(storage)
   return {
     matchedRequestIds,
+    matchedDeliveries,
     remainingForMessage: allRemaining.filter((r) => r.message_id === messageId),
     allRemaining,
   }
@@ -241,26 +245,37 @@ export function reconcilePendingDispatchesFromDeliveries(
   deliveries: readonly Delivery[],
 ): {
   matchedRequestIds: string[]
+  matchedDeliveries: Delivery[]
   allRemaining: PendingDispatchRecord[]
 } {
   const existing = loadPendingDispatches(storage)
   if (existing.length === 0 || deliveries.length === 0) {
-    return { matchedRequestIds: [], allRemaining: existing }
+    return {
+      matchedRequestIds: [],
+      matchedDeliveries: [],
+      allRemaining: existing,
+    }
   }
-  const deliveryKeys = new Set(
-    deliveries.map((d) => `${d.message_id}\0${d.request_id}`),
+  const deliveryByKey = new Map(
+    deliveries.map((d) => [`${d.message_id}\0${d.request_id}`, d]),
   )
   const matchedRequestIds: string[] = []
+  const matchedDeliveries: Delivery[] = []
 
   for (const record of existing) {
-    if (deliveryKeys.has(`${record.message_id}\0${record.request_id}`)) {
+    const matched = deliveryByKey.get(
+      `${record.message_id}\0${record.request_id}`,
+    )
+    if (matched !== undefined) {
       matchedRequestIds.push(record.request_id)
+      matchedDeliveries.push(matched)
       removePendingDispatch(storage, record.request_id)
     }
   }
 
   return {
     matchedRequestIds,
+    matchedDeliveries,
     allRemaining:
       matchedRequestIds.length > 0 ? loadPendingDispatches(storage) : existing,
   }

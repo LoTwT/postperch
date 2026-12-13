@@ -18,27 +18,53 @@ export interface DeliveryIntent {
 export interface DispatchFeedback {
   kind: "ok" | "warn" | "danger"
   text: string
+  relatedRequestIds?: readonly string[]
 }
 
 export interface ReconcileMessageResult {
   ok: boolean
   matchedCount: number
+  matchedDeliveries: Delivery[]
   errorText?: string
 }
 
 export interface ReconcileAllResult {
   ok: boolean
   matchedCount: number
+  matchedDeliveries: Delivery[]
   failedCount: number
 }
 
 export interface DispatchOutcome {
   ok: boolean
+  duplicateInFlight?: boolean
   uncertain?: boolean
   alreadyResolved?: boolean
   delivery?: Delivery
   deduplicated?: boolean
   errorText?: string
+}
+
+export type ExecuteTrackedDeliveryIntent = (
+  intent: DeliveryIntent,
+  options?: { createdAt?: string },
+) => Promise<DispatchOutcome>
+
+export function isFeedbackStale(
+  feedback: DispatchFeedback | null,
+  activePendingIds: ReadonlySet<string>,
+  inFlightRequestIds: ReadonlySet<string>,
+): boolean {
+  if (
+    feedback === null ||
+    feedback.relatedRequestIds === undefined ||
+    feedback.relatedRequestIds.length === 0
+  ) {
+    return false
+  }
+  return feedback.relatedRequestIds.every(
+    (id) => !activePendingIds.has(id) && !inFlightRequestIds.has(id),
+  )
 }
 
 export const UNCERTAIN_DISPATCH_TEXT =
@@ -59,6 +85,7 @@ export function formatDispatchSuccessText(
 
 export function formatReconcileFeedback(
   result: ReconcileMessageResult,
+  remainingRequestIds: readonly string[] = [],
 ): DispatchFeedback {
   if (!result.ok) {
     return {
@@ -75,11 +102,15 @@ export function formatReconcileFeedback(
   return {
     kind: "warn",
     text: "暂未查到对应交付记录，可复用原 ID 重试",
+    ...(remainingRequestIds.length > 0
+      ? { relatedRequestIds: remainingRequestIds }
+      : {}),
   }
 }
 
 export function formatReconcileAllFeedback(
   result: ReconcileAllResult,
+  remainingRequestIds: readonly string[] = [],
 ): DispatchFeedback {
   if (result.matchedCount > 0 && result.failedCount === 0) {
     return {
@@ -99,6 +130,9 @@ export function formatReconcileAllFeedback(
   return {
     kind: "warn",
     text: "暂未查到对应交付记录，可复用原 ID 重试",
+    ...(remainingRequestIds.length > 0
+      ? { relatedRequestIds: remainingRequestIds }
+      : {}),
   }
 }
 

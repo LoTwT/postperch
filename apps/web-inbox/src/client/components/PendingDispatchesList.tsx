@@ -3,7 +3,7 @@ import type { PendingDispatchRecord } from "../pending-dispatches.js"
 export interface PendingDispatchesListProps {
   records: readonly PendingDispatchRecord[]
   gatewayConnected: boolean
-  retryingRequestIds: ReadonlySet<string>
+  inFlightRequestIds: ReadonlySet<string>
   reconcilingMessageIds?: ReadonlySet<string>
   showMessageId?: boolean
   onOpenMessage?: (messageId: string) => void
@@ -15,7 +15,7 @@ export interface PendingDispatchesListProps {
 export function PendingDispatchesList({
   records,
   gatewayConnected,
-  retryingRequestIds,
+  inFlightRequestIds,
   reconcilingMessageIds,
   showMessageId = false,
   onOpenMessage,
@@ -30,13 +30,15 @@ export function PendingDispatchesList({
   return (
     <div class="flat-ledger" aria-label="待核对的外发请求">
       {records.map((pending) => {
-        const isRetrying = retryingRequestIds.has(pending.request_id)
+        const isInFlight = inFlightRequestIds.has(pending.request_id)
         const isReconciling =
           reconcilingMessageIds?.has(pending.message_id) ?? false
         return (
           <div key={pending.request_id} class="flat-ledger-row">
             <div class="flat-ledger-info">
-              <span class="chip chip-warn">结果待核对</span>
+              <span class="chip chip-warn">
+                {isInFlight ? "发送中" : "结果待核对"}
+              </span>
               <span class="mono">{pending.target_id}</span>
               {showMessageId && (
                 <span class="meta-text mono">{pending.message_id}</span>
@@ -58,7 +60,7 @@ export function PendingDispatchesList({
               <button
                 type="button"
                 class="btn btn-sm"
-                disabled={!gatewayConnected || isReconciling}
+                disabled={!gatewayConnected || isReconciling || isInFlight}
                 onClick={() => {
                   onReconcile(pending)
                 }}
@@ -68,17 +70,17 @@ export function PendingDispatchesList({
               <button
                 type="button"
                 class="btn btn-sm btn-warn"
-                disabled={!gatewayConnected || isRetrying}
+                disabled={!gatewayConnected || isInFlight}
                 onClick={() => {
                   onRetry(pending)
                 }}
               >
-                {isRetrying ? "重试中..." : "复用原 ID 重试"}
+                {isInFlight ? "发送中..." : "复用原 ID 重试"}
               </button>
               <button
                 type="button"
                 class="btn btn-sm btn-ghost"
-                disabled={isRetrying}
+                disabled={isInFlight}
                 onClick={() => {
                   onDiscard(pending.request_id)
                 }}
