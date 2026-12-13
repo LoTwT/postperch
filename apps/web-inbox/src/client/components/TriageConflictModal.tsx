@@ -49,9 +49,17 @@ export function TriageConflictModal({
           <dd>{currentMessage.summary ?? "（无）"}</dd>
           <dt>最新标签</dt>
           <dd>
-            {currentMessage.labels.length > 0
-              ? currentMessage.labels.join(", ")
-              : "（无）"}
+            {currentMessage.labels.length > 0 ? (
+              <div class="label-chip-list">
+                {currentMessage.labels.map((label) => (
+                  <span key={label} class="chip chip-multiline">
+                    <span class="label-chip-text">{label}</span>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              "（无）"
+            )}
           </dd>
         </dl>
 

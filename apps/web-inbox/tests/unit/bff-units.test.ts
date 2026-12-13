@@ -3,6 +3,7 @@ import { ApiClientError } from "../../src/client/api.js"
 import {
   hasTriageBaselineChanged,
   hasUnsavedTriageDraft,
+  mergeLabelsWithInput,
   parseLabelsInput,
   parseSafeExternalUrl,
 } from "../../src/client/format.js"
@@ -18,6 +19,14 @@ import {
   upsertPendingDispatch,
 } from "../../src/client/pending-dispatches.js"
 import { createRequestTracker } from "../../src/client/request-guard.js"
+import {
+  buildTriageSubmission,
+  createTriageDraft,
+  reconcileTriageSaveSuccess,
+  updateDraftLabelInput,
+  updateDraftSummary,
+  updateDraftTriageStatus,
+} from "../../src/client/triage-draft.js"
 import {
   BffHttpError,
   extractConfiguredTargets,
@@ -202,7 +211,7 @@ describe("client format and safety helpers", () => {
     expect(parseSafeExternalUrl("not a url")).toBeNull()
   })
 
-  it("compares triage baselines and drafts accurately", () => {
+  it("compares triage baselines and drafts accurately including core-valid special labels", () => {
     const base: Message = {
       id: "m1",
       source_id: "rss",
@@ -214,22 +223,40 @@ describe("client format and safety helpers", () => {
       received_at: "2026-12-01T00:00:00Z",
       read_status: "unread",
       triage_status: "untriaged",
-      labels: ["a", "b"],
+      labels: ["a,b", "a，b", " a ", "a\nb"],
     }
 
     expect(parseLabelsInput("a, b，a \n c")).toEqual(["a", "b", "c"])
+    expect(mergeLabelsWithInput(base.labels, "release, priority")).toEqual([
+      "a,b",
+      "a，b",
+      " a ",
+      "a\nb",
+      "release",
+      "priority",
+    ])
     expect(
       hasUnsavedTriageDraft(base, {
         triageStatus: "untriaged",
         summary: "",
-        labelsInput: "a, b",
+        labels: ["a,b", "a，b", " a ", "a\nb"],
+        labelDraftInput: "",
       }),
     ).toBe(false)
     expect(
       hasUnsavedTriageDraft(base, {
         triageStatus: "triaged",
         summary: "",
-        labelsInput: "a, b",
+        labels: ["a,b", "a，b", " a ", "a\nb"],
+        labelDraftInput: "",
+      }),
+    ).toBe(true)
+    expect(
+      hasUnsavedTriageDraft(base, {
+        triageStatus: "untriaged",
+        summary: "",
+        labels: ["a,b", "a，b", " a ", "a\nb"],
+        labelDraftInput: "release",
       }),
     ).toBe(true)
 
@@ -245,6 +272,83 @@ describe("client format and safety helpers", () => {
         triaged_at: "2026-12-01T00:01:00Z",
       }),
     ).toBe(true)
+  })
+
+  it("reconciles in-flight edits and return-to-untriaged without clobbering unsaved draft fields", () => {
+    const initial: Message = {
+      id: "m1",
+      source_id: "rss",
+      external_id: "e1",
+      kind: "article",
+      title: "T",
+      content: "C",
+      content_type: "text/plain",
+      received_at: "2026-12-01T00:00:00Z",
+      read_status: "unread",
+      triage_status: "triaged",
+      summary: "orig",
+      labels: ["a,b"],
+      triaged_by: "human",
+      triaged_at: "2026-12-01T00:01:00Z",
+    }
+
+    // 1. Save "first", edit to "second" in flight -> response keeps "second" and warns not fully saved
+    let draft = updateDraftSummary(createTriageDraft(initial), "first")
+    const { snapshot: saveSnapshot } = buildTriageSubmission(
+      initial,
+      draft,
+      draft.triageStatus,
+      "save",
+    )
+    draft = updateDraftSummary(draft, "second")
+    const afterFirstSave: Message = {
+      ...initial,
+      summary: "first",
+      triaged_at: "2026-12-01T00:02:00Z",
+    }
+    const saveResult = reconcileTriageSaveSuccess({
+      updated: afterFirstSave,
+      currentDraft: draft,
+      snapshot: saveSnapshot,
+      currentExternalLatest: null,
+    })
+    expect(saveResult.nextBaseline).toEqual(afterFirstSave)
+    expect(saveResult.nextDraft.summary).toBe("second")
+    expect(saveResult.stillDirty).toBe(true)
+    expect(saveResult.feedbackKind).toBe("warn")
+
+    // 2. Return to untriaged preserves unsaved summary and label input while updating status
+    let returnDraft = updateDraftLabelInput(
+      updateDraftSummary(createTriageDraft(initial), "unsaved"),
+      "urgent",
+    )
+    const { basePayload: returnPayload, snapshot: returnSnapshot } =
+      buildTriageSubmission(
+        initial,
+        returnDraft,
+        "untriaged",
+        "return_untriaged",
+      )
+    expect(returnPayload).toEqual({ triage_status: "untriaged" })
+    returnDraft = updateDraftTriageStatus(returnDraft, "archived")
+    const afterReturn: Message = {
+      ...initial,
+      triage_status: "untriaged",
+      triaged_at: "2026-12-01T00:03:00Z",
+    }
+    const returnResult = reconcileTriageSaveSuccess({
+      updated: afterReturn,
+      currentDraft: returnDraft,
+      snapshot: returnSnapshot,
+      currentExternalLatest: null,
+    })
+    expect(returnResult.nextBaseline).toEqual(afterReturn)
+    expect(returnResult.nextDraft.triageStatus).toBe("archived")
+    expect(returnResult.nextDraft.summary).toBe("unsaved")
+    expect(returnResult.nextDraft.labels).toEqual(["a,b"])
+    expect(returnResult.nextDraft.labelDraftInput).toBe("urgent")
+    expect(returnResult.stillDirty).toBe(true)
+    expect(returnResult.feedbackKind).toBe("warn")
   })
 })
 

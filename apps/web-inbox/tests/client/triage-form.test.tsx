@@ -1,0 +1,782 @@
+// @vitest-environment happy-dom
+
+import { render } from "preact"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { App } from "../../src/client/app.js"
+import type {
+  Message,
+  MessageTriageRequest,
+  SseEvent,
+} from "../../src/shared/types.js"
+
+class MockEventSource {
+  static instances: MockEventSource[] = []
+  readonly url: string
+  onopen: ((event: Event) => void) | null = null
+  onmessage: ((event: MessageEvent<string>) => void) | null = null
+  onerror: ((event: Event) => void) | null = null
+  closed = false
+
+  constructor(url: string) {
+    this.url = url
+    MockEventSource.instances.push(this)
+  }
+
+  emitEvent(payload: SseEvent): void {
+    this.onmessage?.(
+      new MessageEvent("message", { data: JSON.stringify(payload) }),
+    )
+  }
+
+  close(): void {
+    this.closed = true
+  }
+}
+
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason?: unknown) => void
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  })
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 2000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error("Timed out waiting for condition")
+}
+
+function findButtonByText(
+  root: ParentNode,
+  matcher: string | RegExp,
+): HTMLButtonElement | null {
+  const buttons = [...root.querySelectorAll("button")]
+  for (const button of buttons) {
+    const text = button.textContent?.trim() ?? ""
+    if (typeof matcher === "string" ? text === matcher : matcher.test(text)) {
+      return button
+    }
+  }
+  return null
+}
+
+function findTriageStatusRadio(
+  root: ParentNode,
+  label: string,
+): HTMLButtonElement | null {
+  const buttons = [
+    ...root.querySelectorAll(
+      '[role="radiogroup"][aria-label="分拣状态"] button[role="radio"]',
+    ),
+  ]
+  for (const button of buttons) {
+    if (button.textContent?.trim() === label) {
+      return button as HTMLButtonElement
+    }
+  }
+  return null
+}
+
+function setControlValue(
+  el: HTMLInputElement | HTMLTextAreaElement,
+  value: string,
+): void {
+  el.value = value
+  el.dispatchEvent(new Event("input", { bubbles: true }))
+}
+
+function makeMessage(id: string, overrides: Partial<Message> = {}): Message {
+  return {
+    id,
+    source_id: "rss-demo",
+    external_id: `ext-${id}`,
+    kind: "article",
+    title: overrides.title ?? `消息 ${id}`,
+    content: "正文内容",
+    content_type: "text/plain",
+    received_at: "2026-12-10T00:00:00Z",
+    read_status: "unread",
+    triage_status: "untriaged",
+    labels: [],
+    ...overrides,
+  }
+}
+
+interface RecordedTriageCall {
+  messageId: string
+  payload: MessageTriageRequest
+}
+
+type PostTriageHandler = (
+  messageId: string,
+  payload: MessageTriageRequest,
+  helpers: {
+    applyTriage: (messageId: string, payload: MessageTriageRequest) => Response
+  },
+) => Promise<Response> | Response
+
+interface TriageMockBackend {
+  messages: Map<string, Message>
+  triageCalls: RecordedTriageCall[]
+  setTriageHandler: (handler: PostTriageHandler) => void
+  applyTriage: (messageId: string, payload: MessageTriageRequest) => Response
+}
+
+function createTriageMockBackend(
+  initialMessages: Message[],
+): TriageMockBackend {
+  const messages = new Map(initialMessages.map((msg) => [msg.id, msg]))
+  const triageCalls: RecordedTriageCall[] = []
+  let triageSeq = 0
+
+  const applyTriage = (
+    messageId: string,
+    payload: MessageTriageRequest,
+  ): Response => {
+    const current = messages.get(messageId)
+    if (current === undefined) {
+      return jsonResponse(
+        { error: { code: "not_found", message: "Message not found" } },
+        404,
+      )
+    }
+    if (payload.force !== true) {
+      const expectedAt = payload.expected?.triaged_at ?? null
+      const expectedBy = payload.expected?.triaged_by ?? null
+      const actualAt = current.triaged_at ?? null
+      const actualBy = current.triaged_by ?? null
+      if (expectedAt !== actualAt || expectedBy !== actualBy) {
+        return jsonResponse(
+          {
+            error: {
+              code: "triage_stale",
+              message: "Message triage state changed before saving",
+              current_message: current,
+            },
+          },
+          409,
+        )
+      }
+    }
+    triageSeq += 1
+    const nextSummary =
+      payload.summary === undefined
+        ? current.summary
+        : payload.summary === null
+          ? undefined
+          : payload.summary
+    const nextMessage: Message = {
+      ...current,
+      triage_status: payload.triage_status,
+      labels:
+        payload.labels !== undefined
+          ? [...payload.labels]
+          : [...current.labels],
+      triaged_by: "human",
+      triaged_at: `2026-12-10T00:00:${String(triageSeq).padStart(2, "0")}Z`,
+    }
+    if (nextSummary === undefined) {
+      delete nextMessage.summary
+    } else {
+      nextMessage.summary = nextSummary
+    }
+    messages.set(messageId, nextMessage)
+    return jsonResponse({ message: nextMessage }, 200)
+  }
+
+  let triageHandler: PostTriageHandler = (messageId, payload, helpers) =>
+    helpers.applyTriage(messageId, payload)
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url
+      const url = new URL(rawUrl, "http://127.0.0.1:3722")
+      const method = (init?.method ?? "GET").toUpperCase()
+
+      if (url.pathname === "/api/health") {
+        return jsonResponse({
+          ok: true,
+          gateway_connected: true,
+          latest_seq: 1,
+          postperch_url: "http://127.0.0.1:3721/mcp",
+        })
+      }
+
+      if (url.pathname === "/api/targets") {
+        return jsonResponse({ targets: ["webhook-local"] })
+      }
+
+      if (url.pathname === "/api/messages" && method === "GET") {
+        const triageStatus = url.searchParams.get("triage_status")
+        const list = [...messages.values()].filter((msg) =>
+          triageStatus === null ? true : msg.triage_status === triageStatus,
+        )
+        return jsonResponse({ messages: list, next_cursor: null })
+      }
+
+      const triageMatch = /^\/api\/messages\/([^/]+)\/triage$/.exec(
+        url.pathname,
+      )
+      if (triageMatch?.[1] !== undefined && method === "POST") {
+        const messageId = decodeURIComponent(triageMatch[1])
+        const payload = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as MessageTriageRequest
+        triageCalls.push({ messageId, payload })
+        return await triageHandler(messageId, payload, { applyTriage })
+      }
+
+      const msgMatch = /^\/api\/messages\/([^/]+)$/.exec(url.pathname)
+      if (msgMatch?.[1] !== undefined && method === "GET") {
+        const messageId = decodeURIComponent(msgMatch[1])
+        const message = messages.get(messageId)
+        if (message === undefined) {
+          return jsonResponse(
+            { error: { code: "not_found", message: "Message not found" } },
+            404,
+          )
+        }
+        return jsonResponse({ message, deliveries: [] })
+      }
+
+      return jsonResponse(
+        { error: { code: "not_found", message: `Unhandled ${url.pathname}` } },
+        404,
+      )
+    }),
+  )
+
+  return {
+    messages,
+    triageCalls,
+    setTriageHandler(handler) {
+      triageHandler = handler
+    },
+    applyTriage,
+  }
+}
+
+describe("Web Inbox triage form draft protection and lossless labels (component regression)", () => {
+  let container: HTMLDivElement
+
+  beforeEach(() => {
+    MockEventSource.instances = []
+    window.localStorage.clear()
+    vi.stubGlobal("EventSource", MockEventSource)
+    container = document.createElement("div")
+    document.body.appendChild(container)
+  })
+
+  afterEach(() => {
+    render(null, container)
+    container.remove()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+    window.localStorage.clear()
+  })
+
+  it("preserves in-flight summary edits across a 350ms save, updates baseline, and sends updated expected on next submit", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-1", { title: "摘要保护测试" }),
+    ])
+    const firstSaveDeferred = createDeferred<Response>()
+    let attempt = 0
+    backend.setTriageHandler(async (messageId, payload, helpers) => {
+      attempt += 1
+      const response = helpers.applyTriage(messageId, payload)
+      if (attempt === 1) {
+        return await firstSaveDeferred.promise.then(() => response)
+      }
+      return response
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () => findButtonByText(container, /摘要保护测试/) !== null,
+    )
+    findButtonByText(container, /摘要保护测试/)?.click()
+
+    await waitForCondition(
+      () => container.querySelector("#triage-summary") !== null,
+    )
+    const summaryEl = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+
+    setControlValue(summaryEl, "first")
+    await waitForCondition(
+      () => container.textContent?.includes("有未保存更改") === true,
+    )
+
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => backend.triageCalls.length === 1)
+    expect(backend.triageCalls[0]?.payload).toEqual({
+      triage_status: "untriaged",
+      summary: "first",
+      expected: { triaged_at: null, triaged_by: null },
+    })
+
+    // Continue typing before the delayed 350ms response resolves
+    setControlValue(summaryEl, "second")
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    firstSaveDeferred.resolve(new Response(null, { status: 200 }))
+
+    await waitForCondition(
+      () =>
+        findButtonByText(container, "保存分拣")?.disabled === false &&
+        container.textContent?.includes(
+          "先前提交已保存，当前仍有未保存更改",
+        ) === true,
+    )
+
+    // In-flight edit "second" and dirty indicator remain intact; feedback does not claim fully saved
+    expect(summaryEl.value).toBe("second")
+    expect(container.textContent).toContain("有未保存更改")
+    expect(container.textContent).not.toContain("分拣已保存")
+
+    // Next save must use the updated server baseline for expected
+    const savedAfterFirst = backend.messages.get("msg-1")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 2 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[1]?.payload).toEqual({
+      triage_status: "untriaged",
+      summary: "second",
+      expected: {
+        triaged_at: savedAfterFirst?.triaged_at ?? null,
+        triaged_by: "human",
+      },
+    })
+    expect(summaryEl.value).toBe("second")
+    expect(container.textContent).not.toContain("有未保存更改")
+  })
+
+  it("protects in-flight label and triage_status edits with non-misleading feedback", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-1", { title: "状态与标签保护" }),
+    ])
+    const firstSaveDeferred = createDeferred<Response>()
+    let attempt = 0
+    backend.setTriageHandler(async (messageId, payload, helpers) => {
+      attempt += 1
+      const response = helpers.applyTriage(messageId, payload)
+      if (attempt === 1) {
+        return await firstSaveDeferred.promise.then(() => response)
+      }
+      return response
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () => findButtonByText(container, /状态与标签保护/) !== null,
+    )
+    findButtonByText(container, /状态与标签保护/)?.click()
+
+    await waitForCondition(
+      () => container.querySelector("#triage-labels") !== null,
+    )
+    const labelsEl = container.querySelector(
+      "#triage-labels",
+    ) as HTMLInputElement
+
+    findTriageStatusRadio(container, "跟进中")?.click()
+    setControlValue(labelsEl, "alpha")
+    await waitForCondition(
+      () => findButtonByText(container, "添加")?.disabled === false,
+    )
+    findButtonByText(container, "添加")?.click()
+    await waitForCondition(
+      () =>
+        container
+          .querySelector(".label-chip-list")
+          ?.textContent?.includes("alpha") === true,
+    )
+
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => backend.triageCalls.length === 1)
+    expect(backend.triageCalls[0]?.payload).toEqual({
+      triage_status: "triaged",
+      labels: ["alpha"],
+      expected: { triaged_at: null, triaged_by: null },
+    })
+
+    // Edit both triage_status and labels while first save is still in flight
+    findTriageStatusRadio(container, "已归档")?.click()
+    setControlValue(labelsEl, "beta")
+
+    firstSaveDeferred.resolve(new Response(null, { status: 200 }))
+    await waitForCondition(
+      () =>
+        findButtonByText(container, "保存分拣")?.disabled === false &&
+        container.textContent?.includes(
+          "先前提交已保存，当前仍有未保存更改",
+        ) === true,
+    )
+
+    const archivedRadio = findTriageStatusRadio(container, "已归档")
+    expect(archivedRadio?.getAttribute("aria-checked")).toBe("true")
+    expect(labelsEl.value).toBe("beta")
+    expect(container.textContent).toContain("有未保存更改")
+
+    const savedAfterFirst = backend.messages.get("msg-1")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 2 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[1]?.payload).toEqual({
+      triage_status: "archived",
+      labels: ["alpha", "beta"],
+      expected: {
+        triaged_at: savedAfterFirst?.triaged_at ?? null,
+        triaged_by: "human",
+      },
+    })
+    expect(labelsEl.value).toBe("")
+    expect(container.textContent).not.toContain("有未保存更改")
+  })
+
+  it("keeps unsaved summary and label edits intact when clicking 退回待分拣", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-triaged", {
+        title: "已跟进消息",
+        triage_status: "triaged",
+        summary: "server-summary",
+        labels: ["a,b"],
+        triaged_by: "human",
+        triaged_at: "2026-12-10T00:00:00Z",
+      }),
+    ])
+
+    render(<App />, container)
+    await waitForCondition(() => findButtonByText(container, "跟进中") !== null)
+    findButtonByText(container, "跟进中")?.click()
+    await waitForCondition(
+      () => findButtonByText(container, /已跟进消息/) !== null,
+    )
+    findButtonByText(container, /已跟进消息/)?.click()
+
+    await waitForCondition(
+      () => findButtonByText(container, "退回待分拣") !== null,
+    )
+    const summaryEl = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+    const labelsEl = container.querySelector(
+      "#triage-labels",
+    ) as HTMLInputElement
+
+    setControlValue(summaryEl, "unsaved-summary")
+    setControlValue(labelsEl, "draft-tag")
+    await waitForCondition(
+      () => container.textContent?.includes("有未保存更改") === true,
+    )
+
+    findButtonByText(container, "退回待分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 1 &&
+        container.textContent?.includes(
+          "已退回待分拣，未保存的草稿更改已保留",
+        ) === true,
+    )
+
+    // Return-to-untriaged submits only triage_status and preserves local summary & labels drafts
+    expect(backend.triageCalls[0]?.payload).toEqual({
+      triage_status: "untriaged",
+      expected: {
+        triaged_at: "2026-12-10T00:00:00Z",
+        triaged_by: "human",
+      },
+    })
+    expect(summaryEl.value).toBe("unsaved-summary")
+    expect(labelsEl.value).toBe("draft-tag")
+    expect(container.textContent).toContain("a,b")
+    expect(container.textContent).toContain("有未保存更改")
+    expect(findButtonByText(container, "退回待分拣")).toBeNull()
+
+    // Subsequent save submits preserved summary + lossless labels with the new expected baseline
+    const afterReturn = backend.messages.get("msg-triaged")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 2 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[1]?.payload).toEqual({
+      triage_status: "untriaged",
+      summary: "unsaved-summary",
+      labels: ["a,b", "draft-tag"],
+      expected: {
+        triaged_at: afterReturn?.triaged_at ?? null,
+        triaged_by: "human",
+      },
+    })
+  })
+
+  it("handles message switching with stale responses, SSE/focus updates, and 409 conflicts without regression", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-1", { title: "第一条消息", summary: "s1" }),
+      makeMessage("msg-2", { title: "第二条消息", summary: "s2" }),
+    ])
+
+    const staleSaveDeferred = createDeferred<Response>()
+    let msg1Attempt = 0
+    backend.setTriageHandler(async (messageId, payload, helpers) => {
+      if (messageId === "msg-1") {
+        msg1Attempt += 1
+        if (msg1Attempt === 1) {
+          return await staleSaveDeferred.promise
+        }
+      }
+      return helpers.applyTriage(messageId, payload)
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () =>
+        findButtonByText(container, /第一条消息/) !== null &&
+        findButtonByText(container, /第二条消息/) !== null,
+    )
+
+    // 1. Start saving msg-1, switch to msg-2 before msg-1 responds
+    findButtonByText(container, /第一条消息/)?.click()
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "s1",
+    )
+    setControlValue(
+      container.querySelector("#triage-summary") as HTMLTextAreaElement,
+      "s1-edited",
+    )
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => backend.triageCalls.length === 1)
+
+    findButtonByText(container, /第二条消息/)?.click()
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "s2",
+    )
+    // msg-2 save button must NOT be stuck disabled by msg-1's in-flight save
+    expect(findButtonByText(container, "保存分拣")?.disabled).toBe(false)
+
+    // Stale 409 response for msg-1 arrives while viewing msg-2 -> must NOT open conflict modal or touch msg-2
+    staleSaveDeferred.resolve(
+      jsonResponse(
+        {
+          error: {
+            code: "triage_stale",
+            message: "stale",
+            current_message: makeMessage("msg-1", {
+              title: "第一条消息",
+              summary: "ext-s1",
+              triaged_by: "agent",
+              triaged_at: "2026-12-10T00:05:00Z",
+            }),
+          },
+        },
+        409,
+      ),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    expect(
+      (container.querySelector("#triage-summary") as HTMLTextAreaElement).value,
+    ).toBe("s2")
+
+    // 2. SSE + focus while msg-2 has an unsaved draft: same baseline does NOT warn, external triage DOES warn without clobbering
+    const msg2SummaryEl = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+    setControlValue(msg2SummaryEl, "s2-local-draft")
+
+    window.dispatchEvent(new Event("focus"))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(msg2SummaryEl.value).toBe("s2-local-draft")
+    expect(container.textContent).not.toContain("此消息已有外部更新")
+
+    backend.messages.set(
+      "msg-2",
+      makeMessage("msg-2", {
+        title: "第二条消息",
+        summary: "s2-from-agent",
+        labels: ["a,b"],
+        triage_status: "untriaged",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:06:00Z",
+      }),
+    )
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["inbox"],
+      seq: 2,
+    })
+    await waitForCondition(
+      () => container.textContent?.includes("此消息已有外部更新") === true,
+    )
+    expect(msg2SummaryEl.value).toBe("s2-local-draft")
+
+    // 3. Saving msg-2 hits 409 triage_stale -> cancel preserves draft, force overwrite succeeds cleanly
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () => container.querySelector('[role="dialog"]') !== null,
+    )
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain(
+      "a,b",
+    )
+
+    findButtonByText(container, "返回编辑")?.click()
+    await waitForCondition(
+      () => container.querySelector('[role="dialog"]') === null,
+    )
+    expect(msg2SummaryEl.value).toBe("s2-local-draft")
+
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () => container.querySelector('[role="dialog"]') !== null,
+    )
+    findButtonByText(container, "强制覆盖保存")?.click()
+    await waitForCondition(
+      () =>
+        container.querySelector('[role="dialog"]') === null &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    const lastCall = backend.triageCalls.at(-1)
+    expect(lastCall?.payload).toEqual({
+      triage_status: "untriaged",
+      summary: "s2-local-draft",
+      force: true,
+    })
+    expect(backend.messages.get("msg-2")?.labels).toEqual(["a,b"])
+  })
+
+  it("preserves core-valid special labels losslessly without false dirty, avoids splitting on summary-only edits, and keeps multi-label input", async () => {
+    const specialLabels = ["a,b", "a，b", " a ", "a\nb", "remove-me"]
+    const backend = createTriageMockBackend([
+      makeMessage("msg-special", {
+        title: "特殊标签消息",
+        summary: "initial",
+        labels: specialLabels,
+      }),
+    ])
+
+    render(<App />, container)
+    await waitForCondition(
+      () => findButtonByText(container, /特殊标签消息/) !== null,
+    )
+    findButtonByText(container, /特殊标签消息/)?.click()
+
+    await waitForCondition(
+      () => container.querySelector("#triage-summary") !== null,
+    )
+
+    // Unedited special labels must NOT trigger false dirty state
+    expect(container.textContent).not.toContain("有未保存更改")
+    const renderedChips = [
+      ...container.querySelectorAll(".label-chip-list .label-chip-text"),
+    ].map((el) => el.textContent)
+    expect(renderedChips).toEqual(specialLabels)
+
+    // Editing summary alone must NOT submit or split labels
+    const summaryEl = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+    setControlValue(summaryEl, "updated summary only")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 1 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[0]?.payload).toEqual({
+      triage_status: "untriaged",
+      summary: "updated summary only",
+      expected: { triaged_at: null, triaged_by: null },
+    })
+    expect("labels" in (backend.triageCalls[0]?.payload ?? {})).toBe(false)
+    expect(backend.messages.get("msg-special")?.labels).toEqual(specialLabels)
+
+    // Removing one label and adding multiple labels via comma/Chinese-comma input preserves existing special labels verbatim
+    const removeBtn = container.querySelector(
+      'button[aria-label="移除标签 remove-me"]',
+    ) as HTMLButtonElement | null
+    expect(removeBtn).not.toBeNull()
+    removeBtn?.click()
+
+    const labelsEl = container.querySelector(
+      "#triage-labels",
+    ) as HTMLInputElement
+    setControlValue(labelsEl, "release, priority，ops")
+    labelsEl.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    )
+    await waitForCondition(() => labelsEl.value === "")
+
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 2 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[1]?.payload.labels).toEqual([
+      "a,b",
+      "a，b",
+      " a ",
+      "a\nb",
+      "release",
+      "priority",
+      "ops",
+    ])
+    expect(backend.messages.get("msg-special")?.labels).toEqual([
+      "a,b",
+      "a，b",
+      " a ",
+      "a\nb",
+      "release",
+      "priority",
+      "ops",
+    ])
+  })
+})

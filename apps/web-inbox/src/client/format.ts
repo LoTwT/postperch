@@ -48,6 +48,25 @@ export function parseLabelsInput(raw: string): string[] {
   return result
 }
 
+export function mergeLabelsWithInput(
+  existingLabels: readonly string[],
+  rawInput: string,
+): string[] {
+  const added = parseLabelsInput(rawInput)
+  if (added.length === 0) {
+    return [...existingLabels]
+  }
+  const seen = new Set(existingLabels)
+  const result = [...existingLabels]
+  for (const label of added) {
+    if (!seen.has(label)) {
+      seen.add(label)
+      result.push(label)
+    }
+  }
+  return result
+}
+
 export function labelsEqual(
   left: readonly string[],
   right: readonly string[],
@@ -88,7 +107,8 @@ export function hasTriageBaselineChanged(
 export interface TriageDraftState {
   triageStatus: TriageStatus
   summary: string
-  labelsInput: string
+  labels: readonly string[]
+  labelDraftInput?: string
 }
 
 export function hasUnsavedTriageDraft(
@@ -101,7 +121,11 @@ export function hasUnsavedTriageDraft(
   if (draft.summary !== (baseline.summary ?? "")) {
     return true
   }
-  if (!labelsEqual(parseLabelsInput(draft.labelsInput), baseline.labels)) {
+  const effectiveLabels = mergeLabelsWithInput(
+    draft.labels,
+    draft.labelDraftInput ?? "",
+  )
+  if (!labelsEqual(effectiveLabels, baseline.labels)) {
     return true
   }
   return false
