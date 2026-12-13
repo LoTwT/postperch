@@ -203,6 +203,39 @@ export function isStrictlyOlderTriageSnapshot(
   return candidateMs < referenceMs
 }
 
+export function isStaleRelativeToConflict(
+  incoming: Message,
+  conflictCurrent: Message,
+  submittedBaseline: Message,
+): boolean {
+  if (isStrictlyOlderTriageSnapshot(incoming, conflictCurrent)) {
+    return true
+  }
+  if (
+    hasTriageBaselineChanged(conflictCurrent, submittedBaseline) &&
+    !hasTriageBaselineChanged(incoming, submittedBaseline)
+  ) {
+    return true
+  }
+  return false
+}
+
+export function selectNewerTriageSnapshot(
+  primary: Message,
+  candidate: Message | null | undefined,
+): Message {
+  if (candidate === null || candidate === undefined) {
+    return primary
+  }
+  if (!hasTriageBaselineChanged(primary, candidate)) {
+    return primary
+  }
+  if (isStrictlyOlderTriageSnapshot(primary, candidate)) {
+    return candidate
+  }
+  return primary
+}
+
 export function reconcileTriageSaveSuccess(params: {
   updated: Message
   currentDraft: TriageDraft

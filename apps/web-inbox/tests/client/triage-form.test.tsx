@@ -765,7 +765,10 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
     expect(lastCall?.payload).toEqual({
       triage_status: "untriaged",
       summary: "s2-local-draft",
-      force: true,
+      expected: {
+        triaged_at: "2026-12-10T00:06:00Z",
+        triaged_by: "agent",
+      },
     })
     expect(backend.messages.get("msg-2")?.labels).toEqual(["a,b"])
   })
@@ -827,7 +830,10 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
       "#triage-labels",
     ) as HTMLTextAreaElement
     setControlValue(labelsEl, "release, priority，ops")
-    // IME composition Enter must NOT commit prematurely
+    await waitForCondition(
+      () => findButtonByText(container, "添加")?.disabled === false,
+    )
+    // IME composition Enter must NOT commit prematurely (wait for render before asserting text & chip list)
     labelsEl.dispatchEvent(
       new KeyboardEvent("keydown", {
         key: "Enter",
@@ -835,7 +841,13 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
         bubbles: true,
       }),
     )
+    await new Promise((resolve) => setTimeout(resolve, 30))
     expect(labelsEl.value).toBe("release, priority，ops")
+    expect(
+      [...container.querySelectorAll(".label-chip-list .label-chip-text")].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(["a,b", "a，b", " a ", "a\nb"])
 
     labelsEl.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
@@ -1796,5 +1808,473 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
       triaged_by: "agent",
     })
     expect(findButtonByText(container, "标为未读")).not.toBeNull()
+  })
+
+  it("synchronizes open 409 modal with newer v2 snapshots, requires re-confirmation, blocks blind overwrite of unseen v2, drops stale reads, and preserves in-flight edits and read state", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-c1", {
+        title: "冲突采用最新v2",
+        summary: "orig-1",
+        read_status: "unread",
+      }),
+      makeMessage("msg-c2", {
+        title: "冲突重试防覆盖未展示v2",
+        summary: "orig-2",
+        read_status: "unread",
+      }),
+    ])
+
+    let delayedStaleV0Get: Deferred<Response> | null = null
+    let captureNextC1Get = false
+    backend.setGetMessageHandler(async (messageId, helpers) => {
+      if (messageId === "msg-c1" && captureNextC1Get) {
+        captureNextC1Get = false
+        const snapshot = helpers.getDefaultResponse(messageId)
+        delayedStaleV0Get = createDeferred<Response>()
+        return await delayedStaleV0Get.promise.then(() => snapshot)
+      }
+      return helpers.getDefaultResponse(messageId)
+    })
+
+    const firstC2SaveDeferred = createDeferred<Response>()
+    let c2TriageAttempt = 0
+    backend.setTriageHandler(async (messageId, payload, helpers) => {
+      if (messageId === "msg-c2") {
+        c2TriageAttempt += 1
+        if (c2TriageAttempt === 1) {
+          return await firstC2SaveDeferred.promise.then(() =>
+            helpers.applyTriage(messageId, payload),
+          )
+        }
+      }
+      return helpers.applyTriage(messageId, payload)
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () =>
+        findButtonByText(container, /冲突采用最新v2/) !== null &&
+        findButtonByText(container, /冲突重试防覆盖未展示v2/) !== null,
+    )
+
+    // --- Path A: 409 shows v1 -> stale v0 GET dropped -> SSE ["inbox","deliveries"] brings v2 + read -> modal refreshes & requires reconfirm -> adopt adopts v2 ---
+    findButtonByText(container, /冲突采用最新v2/)?.click()
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "orig-1",
+    )
+    const c1Summary = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+
+    // Start a slow pre-conflict focus GET that captures v0
+    captureNextC1Get = true
+    window.dispatchEvent(new Event("focus"))
+    await waitForCondition(() => delayedStaleV0Get !== null)
+
+    // External writes v1; user saves local draft -> 409 opens showing v1
+    backend.messages.set(
+      "msg-c1",
+      makeMessage("msg-c1", {
+        title: "冲突采用最新v2",
+        summary: "agent-v1",
+        read_status: "unread",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:03:01Z",
+      }),
+    )
+    setControlValue(c1Summary, "draft-1")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        container
+          .querySelector('[role="dialog"]')
+          ?.textContent?.includes("agent-v1") === true,
+    )
+    expect(findButtonByText(container, "强制覆盖保存")?.disabled).toBe(false)
+
+    // Stale pre-conflict v0 GET arrives -> must NOT roll back modal or trigger reconfirm
+    ;(delayedStaleV0Get as Deferred<Response> | null)?.resolve(
+      new Response(null, { status: 200 }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain(
+      "agent-v1",
+    )
+    expect(
+      container.querySelector('[role="dialog"]')?.textContent,
+    ).not.toContain("服务端分拣状态已再次更新")
+
+    // Server advances to v2 (with external read_status: "read"); delivery+inbox SSE refreshes detail
+    backend.messages.set(
+      "msg-c1",
+      makeMessage("msg-c1", {
+        title: "冲突采用最新v2",
+        summary: "agent-v2",
+        read_status: "read",
+        read_at: "2026-12-10T00:03:05Z",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:03:02Z",
+      }),
+    )
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["inbox", "deliveries"],
+      seq: 2,
+    })
+    await waitForCondition(
+      () =>
+        container
+          .querySelector('[role="dialog"]')
+          ?.textContent?.includes("agent-v2") === true,
+    )
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain(
+      "服务端分拣状态已再次更新",
+    )
+    expect(findButtonByText(container, "强制覆盖保存")?.disabled).toBe(true)
+
+    // Adopting latest adopts v2 (NOT v1), preserves read state, and updates expected to v2
+    findButtonByText(container, "采用服务端最新")?.click()
+    await waitForCondition(
+      () =>
+        container.querySelector('[role="dialog"]') === null &&
+        c1Summary.value === "agent-v2",
+    )
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+
+    setControlValue(c1Summary, "after-adopt-v2")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 2 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[1]?.payload.expected).toEqual({
+      triaged_at: "2026-12-10T00:03:02Z",
+      triaged_by: "agent",
+    })
+
+    // --- Path B: 409 shows v1 with in-flight "second" -> server moves to v2 before SSE -> overwrite is rejected with 409 v2 -> reconfirm overwrites v2 with original "first", keeping "second" & read state ---
+    findButtonByText(container, /冲突重试防覆盖未展示v2/)?.click()
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "orig-2",
+    )
+    const c2Summary = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+
+    findButtonByText(container, "标为已读")?.click()
+    await waitForCondition(
+      () => findButtonByText(container, "标为未读") !== null,
+    )
+
+    backend.messages.set(
+      "msg-c2",
+      makeMessage("msg-c2", {
+        title: "冲突重试防覆盖未展示v2",
+        summary: "agent-v1",
+        read_status: "read",
+        read_at: "2026-12-10T00:01:01Z",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:04:01Z",
+      }),
+    )
+    setControlValue(c2Summary, "first")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => backend.triageCalls.length === 3)
+    setControlValue(c2Summary, "second")
+    firstC2SaveDeferred.resolve(new Response(null, { status: 200 }))
+    await waitForCondition(
+      () =>
+        container
+          .querySelector('[role="dialog"]')
+          ?.textContent?.includes("agent-v1") === true,
+    )
+
+    // Server advances to v2 before SSE/focus reaches client
+    backend.messages.set(
+      "msg-c2",
+      makeMessage("msg-c2", {
+        title: "冲突重试防覆盖未展示v2",
+        summary: "agent-v2",
+        read_status: "read",
+        read_at: "2026-12-10T00:01:01Z",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:04:02Z",
+      }),
+    )
+
+    // Clicking overwrite sends expected=v1 -> BFF rejects with 409 v2; unseen v2 MUST NOT be overwritten
+    findButtonByText(container, "强制覆盖保存")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 4 &&
+        container
+          .querySelector('[role="dialog"]')
+          ?.textContent?.includes("agent-v2") === true,
+    )
+    expect(backend.triageCalls[3]?.payload).toEqual({
+      triage_status: "untriaged",
+      summary: "first",
+      expected: {
+        triaged_at: "2026-12-10T00:04:01Z",
+        triaged_by: "agent",
+      },
+    })
+    expect(backend.messages.get("msg-c2")?.summary).toBe("agent-v2")
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain(
+      "服务端分拣状态已再次更新",
+    )
+    expect(findButtonByText(container, "强制覆盖保存")?.disabled).toBe(true)
+
+    // User re-confirms v2 and overwrites with original "first"; in-flight "second" & read state survive
+    const reconfirmBox = container.querySelector(
+      '[role="dialog"] input[type="checkbox"]',
+    ) as HTMLInputElement | null
+    expect(reconfirmBox).not.toBeNull()
+    reconfirmBox?.click()
+    await waitForCondition(
+      () => findButtonByText(container, "强制覆盖保存")?.disabled === false,
+    )
+    findButtonByText(container, "强制覆盖保存")?.click()
+    await waitForCondition(
+      () =>
+        container.querySelector('[role="dialog"]') === null &&
+        container.textContent?.includes(
+          "先前提交已保存，当前仍有未保存更改",
+        ) === true,
+    )
+    expect(backend.triageCalls[4]?.payload).toEqual({
+      triage_status: "untriaged",
+      summary: "first",
+      expected: {
+        triaged_at: "2026-12-10T00:04:02Z",
+        triaged_by: "agent",
+      },
+    })
+    expect(backend.messages.get("msg-c2")?.summary).toBe("first")
+    expect(c2Summary.value).toBe("second")
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+
+    // Saving preserved "second" uses the new baseline expected without 409
+    const afterOverwrite = backend.messages.get("msg-c2")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 6 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[5]?.payload).toEqual({
+      triage_status: "untriaged",
+      summary: "second",
+      expected: {
+        triaged_at: afterOverwrite?.triaged_at ?? null,
+        triaged_by: "human",
+      },
+    })
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+  })
+
+  it("recovers cleanly from initial and refresh detail GET 503 failures, supports re-clicking same item and retry, preserves drafts across delivery+inbox SSE, and prevents request races", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-e1", { title: "首载失败恢复", summary: "s-e1" }),
+      makeMessage("msg-e2", { title: "竞态与草稿保留", summary: "s-e2" }),
+    ])
+
+    let e1GetCalls = 0
+    let failE1 = true
+    let e2Mode: "delay-503" | "fail-503" | "ok" = "delay-503"
+    let delayedE2Error: Deferred<Response> | null = null
+    let delayedE2RetryError: Deferred<Response> | null = null
+
+    backend.setGetMessageHandler(async (messageId, helpers) => {
+      if (messageId === "msg-e1") {
+        e1GetCalls += 1
+        if (failE1) {
+          return jsonResponse(
+            {
+              error: {
+                code: "gateway_unavailable",
+                message: "PostPerch gateway is currently disconnected",
+              },
+            },
+            503,
+          )
+        }
+        return helpers.getDefaultResponse(messageId)
+      }
+      if (messageId === "msg-e2") {
+        if (e2Mode === "delay-503") {
+          const d = createDeferred<Response>()
+          if (delayedE2Error === null) {
+            delayedE2Error = d
+          } else {
+            delayedE2RetryError = d
+          }
+          return await d.promise
+        }
+        if (e2Mode === "fail-503") {
+          return jsonResponse(
+            {
+              error: {
+                code: "gateway_unavailable",
+                message: "PostPerch gateway is currently disconnected",
+              },
+            },
+            503,
+          )
+        }
+      }
+      return helpers.getDefaultResponse(messageId)
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () =>
+        findButtonByText(container, /首载失败恢复/) !== null &&
+        findButtonByText(container, /竞态与草稿保留/) !== null,
+    )
+
+    // 1. Initial detail GET 503 -> shows clear error & retry (NOT stuck on 正在加载消息...)
+    findButtonByText(container, /首载失败恢复/)?.click()
+    await waitForCondition(
+      () =>
+        container.textContent?.includes("加载消息详情失败") === true &&
+        findButtonByText(container, "重试") !== null,
+    )
+    expect(container.textContent).not.toContain("正在加载消息...")
+    expect(e1GetCalls).toBe(1)
+
+    // 2. Clicking the SAME failed list item fires a new GET and recovers when gateway returns
+    failE1 = false
+    findButtonByText(container, /首载失败恢复/)?.click()
+    await waitForCondition(
+      () =>
+        e1GetCalls === 2 &&
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "s-e1",
+    )
+    expect(container.textContent).not.toContain("加载消息详情失败")
+
+    // 3. Stale 503 from msg-e2 after switching back to msg-e1 MUST NOT overwrite msg-e1
+    findButtonByText(container, /竞态与草稿保留/)?.click()
+    await waitForCondition(() => delayedE2Error !== null)
+    findButtonByText(container, /首载失败恢复/)?.click()
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "s-e1",
+    )
+    ;(delayedE2Error as Deferred<Response> | null)?.resolve(
+      jsonResponse(
+        { error: { code: "gateway_unavailable", message: "stale 503" } },
+        503,
+      ),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(container.textContent).not.toContain("stale 503")
+    expect(
+      (container.querySelector("#triage-summary") as HTMLTextAreaElement).value,
+    ).toBe("s-e1")
+
+    // 4. Initial 503 on msg-e2 -> click 重试 (delayed 503) -> production delivery SSE ["inbox","deliveries"] succeeds first -> late 503 dropped
+    e2Mode = "fail-503"
+    findButtonByText(container, /竞态与草稿保留/)?.click()
+    await waitForCondition(
+      () =>
+        container.textContent?.includes("加载消息详情失败") === true &&
+        findButtonByText(container, "重试") !== null,
+    )
+    e2Mode = "delay-503"
+    findButtonByText(container, "重试")?.click()
+    await waitForCondition(() => delayedE2RetryError !== null)
+
+    e2Mode = "ok"
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["inbox", "deliveries"],
+      seq: 5,
+    })
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "s-e2",
+    )
+    ;(delayedE2RetryError as Deferred<Response> | null)?.resolve(
+      jsonResponse(
+        { error: { code: "gateway_unavailable", message: "late retry 503" } },
+        503,
+      ),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(container.textContent).not.toContain("late retry 503")
+    expect(
+      (container.querySelector("#triage-summary") as HTMLTextAreaElement).value,
+    ).toBe("s-e2")
+
+    // 5. Refresh 503 triggered by production delivery+inbox SSE preserves existing detail & unsaved draft, and retry recovers cleanly
+    const e2Summary = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+    setControlValue(e2Summary, "unsaved-local-draft")
+    await waitForCondition(
+      () => container.textContent?.includes("有未保存更改") === true,
+    )
+
+    e2Mode = "fail-503"
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["inbox", "deliveries"],
+      seq: 6,
+    })
+    await waitForCondition(
+      () =>
+        container.textContent?.includes("刷新消息详情失败") === true &&
+        findButtonByText(container, "重试") !== null,
+    )
+    expect(e2Summary.value).toBe("unsaved-local-draft")
+    expect(container.textContent).toContain("有未保存更改")
+
+    e2Mode = "ok"
+    backend.deliveries.push({
+      id: "del-e2-1",
+      message_id: "msg-e2",
+      target_id: "webhook-local",
+      request_id: "req-e2-1",
+      status: "delivered",
+      claim_id: "claim-1",
+      finalized_by: "sender",
+      receipt: { ok: true },
+      attempt_count: 1,
+      max_attempts: 3,
+      created_at: "2026-12-10T00:05:00Z",
+      updated_at: "2026-12-10T00:05:00Z",
+    })
+    findButtonByText(container, "重试")?.click()
+    await waitForCondition(
+      () =>
+        container.textContent?.includes("刷新消息详情失败") === false &&
+        container.textContent?.includes("已送达") === true,
+    )
+    expect(e2Summary.value).toBe("unsaved-local-draft")
+    expect(container.textContent).toContain("有未保存更改")
   })
 })

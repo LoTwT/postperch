@@ -44,8 +44,11 @@ import {
   createEmptyTriageDraft,
   createTriageDraft,
   type ExternalLatestRecord,
+  isStaleRelativeToConflict,
+  isStrictlyOlderTriageSnapshot,
   reconcileTriageSaveSuccess,
   removeDraftLabel,
+  selectNewerTriageSnapshot,
   type TriageBasePayload,
   type TriageDraft,
   type TriageSubmissionAction,
@@ -70,6 +73,14 @@ type DetailFeedback = DispatchFeedback & {
   source?: "triage"
 }
 
+interface TriageConflictState {
+  messageId: string
+  currentMessage: Message
+  retryPayload: TriageBasePayload
+  snapshot: TriageSubmissionSnapshot
+  revision: number
+}
+
 export type { DeliveryIntent }
 
 export interface MessageDetailProps {
@@ -82,6 +93,7 @@ export interface MessageDetailProps {
   configuredTargets: readonly string[]
   gatewayConnected: boolean
   loading: boolean
+  detailError: string | null
   mobileHidden?: boolean
   onRefreshMessage: (messageId: string) => Promise<void>
   onReconcilePendingMessage: (
@@ -105,6 +117,7 @@ export function MessageDetail({
   configuredTargets,
   gatewayConnected,
   loading,
+  detailError,
   mobileHidden = false,
   onRefreshMessage,
   onReconcilePendingMessage,
@@ -121,12 +134,8 @@ export function MessageDetail({
   )
   const [externalLatest, setExternalLatest] =
     useState<ExternalLatestRecord | null>(null)
-  const [conflictState, setConflictState] = useState<{
-    messageId: string
-    currentMessage: Message
-    retryPayload: TriageBasePayload
-    snapshot: TriageSubmissionSnapshot
-  } | null>(null)
+  const [conflictState, setConflictState] =
+    useState<TriageConflictState | null>(null)
   const [savingTriage, setSavingTriage] = useState(false)
   const [togglingRead, setTogglingRead] = useState(false)
   const [feedback, setFeedback] = useState<DetailFeedback | null>(null)
@@ -165,6 +174,7 @@ export function MessageDetail({
   const baselineRef = useRef<Message | null>(baseline)
   const draftRef = useRef<TriageDraft>(draft)
   const externalLatestRef = useRef<ExternalLatestRecord | null>(externalLatest)
+  const conflictStateRef = useRef<TriageConflictState | null>(conflictState)
   const externalLatestSeqRef = useRef(0)
   const triageSessionTokenRef = useRef(0)
   const activeTriageRequestTokenRef = useRef(0)
@@ -184,11 +194,17 @@ export function MessageDetail({
     setExternalLatest(next)
   }
 
+  const setConflictStateRecord = (next: TriageConflictState | null) => {
+    conflictStateRef.current = next
+    setConflictState(next)
+  }
+
   const recordExternalLatest = (incoming: Message) => {
     const current = externalLatestRef.current
     if (
       current !== null &&
-      !hasTriageBaselineChanged(current.message, incoming)
+      (!hasTriageBaselineChanged(current.message, incoming) ||
+        isStrictlyOlderTriageSnapshot(incoming, current.message))
     ) {
       return
     }
@@ -239,7 +255,7 @@ export function MessageDetail({
       draftRef.current = emptyDraft
       setDraft(emptyDraft)
       setExternalLatestRecord(null)
-      setConflictState(null)
+      setConflictStateRecord(null)
       setUnknownConfirm(null)
       setFeedback(null)
       draftRequestIdsRef.current.clear()
@@ -265,7 +281,7 @@ export function MessageDetail({
       draftRef.current = nextDraft
       setDraft(nextDraft)
       setExternalLatestRecord(null)
-      setConflictState(null)
+      setConflictStateRecord(null)
       setUnknownConfirm(null)
       setFeedback(null)
       draftRequestIdsRef.current.clear()
@@ -291,6 +307,37 @@ export function MessageDetail({
     const currentDraft = draftRef.current
     const baselineChanged = hasTriageBaselineChanged(currentBaseline, message)
     const readChanged = hasReadFieldsChanged(currentBaseline, message)
+
+    // Keep open 409 conflict modal synchronized with newer server snapshots while ignoring stale reads.
+    const activeConflict = conflictStateRef.current
+    if (activeConflict !== null && activeConflict.messageId === message.id) {
+      if (readChanged) {
+        const withRead = mergeReadFields(currentBaseline, message)
+        baselineRef.current = withRead
+        setBaseline(withRead)
+      }
+      const isStaleConflictRead = isStaleRelativeToConflict(
+        message,
+        activeConflict.currentMessage,
+        activeConflict.snapshot.submittedBaseline,
+      )
+      if (!isStaleConflictRead) {
+        if (baselineChanged) {
+          recordExternalLatest(message)
+        }
+        if (
+          inFlightTriageSnapshotRef.current === null &&
+          hasTriageBaselineChanged(activeConflict.currentMessage, message)
+        ) {
+          setConflictStateRecord({
+            ...activeConflict,
+            currentMessage: message,
+            revision: activeConflict.revision + 1,
+          })
+        }
+      }
+      return
+    }
 
     // Never overwrite triage baseline or draft from a background refresh while a triage save is in flight
     // (an edit reverted to the old baseline value must still survive until the save reconciles).
@@ -341,7 +388,10 @@ export function MessageDetail({
       const withRead = mergeReadFields(currentBaseline, message)
       baselineRef.current = withRead
       setBaseline(withRead)
-    } else {
+    } else if (
+      externalLatestRef.current === null ||
+      !isStrictlyOlderTriageSnapshot(message, externalLatestRef.current.message)
+    ) {
       setExternalLatestRecord(null)
     }
   }, [message])
@@ -413,17 +463,45 @@ export function MessageDetail({
     baseline.id === expectedMessageId
 
   if (!isDetailSynced) {
+    const hasInitialError =
+      expectedMessageId !== null && detailError !== null && !loading
     return (
       <section
         class={`detail-pane${mobileHidden ? " mobile-hidden" : ""}`}
         aria-label="消息详情"
       >
         <div class="empty-state">
-          <span>
-            {loading || expectedMessageId !== null
-              ? "正在加载消息..."
-              : "从左侧选择一条消息"}
-          </span>
+          {expectedMessageId === null ? (
+            <span>从左侧选择一条消息</span>
+          ) : hasInitialError ? (
+            <>
+              <div class="notice notice-danger" role="alert">
+                <span>加载消息详情失败：{detailError}</span>
+              </div>
+              <div class="detail-actions">
+                {onBackMobile !== undefined && (
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost mobile-only-btn"
+                    onClick={onBackMobile}
+                  >
+                    返回列表
+                  </button>
+                )}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  onClick={() => {
+                    void onRefreshMessage(expectedMessageId)
+                  }}
+                >
+                  重试
+                </button>
+              </div>
+            </>
+          ) : (
+            <span>正在加载消息...</span>
+          )}
         </div>
       </section>
     )
@@ -447,7 +525,7 @@ export function MessageDetail({
       draftRef.current = nextDraft
       setDraft(nextDraft)
       setExternalLatestRecord(null)
-      setConflictState(null)
+      setConflictStateRecord(null)
       setFeedback((prev) =>
         prev !== null && prev.source === "triage" ? null : prev,
       )
@@ -508,8 +586,8 @@ export function MessageDetail({
     targetMessageId: string,
     basePayload: TriageBasePayload,
     snapshot: TriageSubmissionSnapshot,
-    options: {
-      force: boolean
+    options?: {
+      expectedBaseline?: Message
       overwrittenMessage?: Message
     },
   ) => {
@@ -525,17 +603,14 @@ export function MessageDetail({
     setSavingTriage(true)
     setFeedback(null)
     try {
-      const expectedBaseline = snapshot.submittedBaseline
+      const expectedBaseline =
+        options?.expectedBaseline ?? snapshot.submittedBaseline
       const payload: MessageTriageRequest = {
         ...basePayload,
-        ...(options.force
-          ? { force: true }
-          : {
-              expected: {
-                triaged_at: expectedBaseline.triaged_at ?? null,
-                triaged_by: expectedBaseline.triaged_by ?? null,
-              },
-            }),
+        expected: {
+          triaged_at: expectedBaseline.triaged_at ?? null,
+          triaged_by: expectedBaseline.triaged_by ?? null,
+        },
       }
 
       const res = await triageMessage(targetMessageId, payload)
@@ -558,14 +633,14 @@ export function MessageDetail({
           snapshot,
           currentExternalLatest: externalLatestRef.current,
           observedExternalSeqAtSubmit,
-          overwrittenMessage: options.overwrittenMessage,
+          overwrittenMessage: options?.overwrittenMessage,
         })
         baselineRef.current = result.nextBaseline
         draftRef.current = result.nextDraft
         setBaseline(result.nextBaseline)
         setDraft(result.nextDraft)
         setExternalLatestRecord(result.nextExternalLatest)
-        setConflictState(null)
+        setConflictStateRecord(null)
         setFeedback({
           kind: result.feedbackKind,
           text: result.feedbackText,
@@ -590,13 +665,61 @@ export function MessageDetail({
         error.code === "triage_stale" &&
         error.currentMessage !== undefined
       ) {
-        setConflictState({
+        const existingConflict = conflictStateRef.current
+        const hasOpenConflictForMessage =
+          existingConflict !== null &&
+          existingConflict.messageId === targetMessageId
+        let resolvedCurrent = selectNewerTriageSnapshot(
+          error.currentMessage,
+          externalLatestRef.current?.message,
+        )
+        if (hasOpenConflictForMessage) {
+          resolvedCurrent = selectNewerTriageSnapshot(
+            resolvedCurrent,
+            existingConflict.currentMessage,
+          )
+        }
+        if (externalLatestRef.current !== null) {
+          recordExternalLatest(resolvedCurrent)
+        }
+        const nextRevision = hasOpenConflictForMessage
+          ? hasTriageBaselineChanged(
+              existingConflict.currentMessage,
+              resolvedCurrent,
+            ) || options?.overwrittenMessage !== undefined
+            ? existingConflict.revision + 1
+            : existingConflict.revision
+          : 0
+        setConflictStateRecord({
           messageId: targetMessageId,
-          currentMessage: error.currentMessage,
+          currentMessage: resolvedCurrent,
           retryPayload: basePayload,
           snapshot,
+          revision: nextRevision,
         })
       } else {
+        const activeConflict = conflictStateRef.current
+        const latestExternal = externalLatestRef.current?.message
+        if (
+          activeConflict !== null &&
+          activeConflict.messageId === targetMessageId &&
+          latestExternal !== undefined &&
+          !isStaleRelativeToConflict(
+            latestExternal,
+            activeConflict.currentMessage,
+            activeConflict.snapshot.submittedBaseline,
+          ) &&
+          hasTriageBaselineChanged(
+            activeConflict.currentMessage,
+            latestExternal,
+          )
+        ) {
+          setConflictStateRecord({
+            ...activeConflict,
+            currentMessage: latestExternal,
+            revision: activeConflict.revision + 1,
+          })
+        }
         setFeedback({
           kind: "danger",
           text: error instanceof Error ? error.message : "保存分拣失败",
@@ -624,9 +747,7 @@ export function MessageDetail({
       targetStatus,
       action,
     )
-    await submitTriagePayload(displayMessage.id, basePayload, snapshot, {
-      force: false,
-    })
+    await submitTriagePayload(displayMessage.id, basePayload, snapshot)
   }
 
   const clearDraftByRequestId = (requestId: string) => {
@@ -1084,6 +1205,22 @@ export function MessageDetail({
       </header>
 
       <div class="detail-content">
+        {detailError !== null && (
+          <div class="notice notice-danger" role="alert">
+            <span>刷新消息详情失败：{detailError}（已保留当前展示与草稿）</span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={loading}
+              onClick={() => {
+                void onRefreshMessage(displayMessage.id)
+              }}
+            >
+              {loading ? "重试中..." : "重试"}
+            </button>
+          </div>
+        )}
+
         {externalLatest !== null && (
           <div class="notice notice-sky" role="status">
             <span>此消息已有外部更新，你的本地草稿已保留。</span>
@@ -1450,6 +1587,7 @@ export function MessageDetail({
           currentMessage={conflictState.currentMessage}
           action={conflictState.snapshot.action}
           submitting={savingTriage}
+          revision={conflictState.revision}
           onAdoptLatest={() => {
             applyServerMessage(conflictState.currentMessage)
           }}
@@ -1459,13 +1597,13 @@ export function MessageDetail({
               conflictState.retryPayload,
               conflictState.snapshot,
               {
-                force: true,
+                expectedBaseline: conflictState.currentMessage,
                 overwrittenMessage: conflictState.currentMessage,
               },
             )
           }}
           onCancel={() => {
-            setConflictState(null)
+            setConflictStateRecord(null)
           }}
         />
       )}

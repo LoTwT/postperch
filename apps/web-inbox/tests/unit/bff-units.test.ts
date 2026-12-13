@@ -25,7 +25,9 @@ import { createRequestTracker } from "../../src/client/request-guard.js"
 import {
   buildTriageSubmission,
   createTriageDraft,
+  isStaleRelativeToConflict,
   reconcileTriageSaveSuccess,
+  selectNewerTriageSnapshot,
   updateDraftLabelInput,
   updateDraftSummary,
   updateDraftTriageStatus,
@@ -426,6 +428,23 @@ describe("client format and safety helpers", () => {
     expect("summary" in afterTriageMerge).toBe(false)
     expect(afterTriageMerge.labels).toEqual(["a,b", "done"])
     expect(afterTriageMerge.triaged_at).toBe("2026-12-01T00:04:00Z")
+
+    // 5. Conflict snapshot guards reject stale pre-conflict reads and prefer newer snapshots
+    expect(isStaleRelativeToConflict(initial, olderExternal, initial)).toBe(
+      true,
+    )
+    expect(
+      isStaleRelativeToConflict(olderExternal, newerExternal, initial),
+    ).toBe(true)
+    expect(
+      isStaleRelativeToConflict(newerExternal, olderExternal, initial),
+    ).toBe(false)
+    expect(selectNewerTriageSnapshot(olderExternal, newerExternal)).toEqual(
+      newerExternal,
+    )
+    expect(selectNewerTriageSnapshot(newerExternal, olderExternal)).toEqual(
+      newerExternal,
+    )
   })
 })
 

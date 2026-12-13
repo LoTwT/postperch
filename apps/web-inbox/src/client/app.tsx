@@ -76,6 +76,7 @@ export function App() {
   const [selectedMessage, setSelectedMessage] = useState<Message | null>(null)
   const [selectedDeliveries, setSelectedDeliveries] = useState<Delivery[]>([])
   const [loadingDetail, setLoadingDetail] = useState(false)
+  const [detailError, setDetailError] = useState<string | null>(null)
 
   // Deliveries state
   const [deliveryStatusFilter, setDeliveryStatusFilter] =
@@ -136,6 +137,10 @@ export function App() {
   selectedMessageIdRef.current = selectedMessageId
   const selectedMessageRef = useRef<Message | null>(selectedMessage)
   selectedMessageRef.current = selectedMessage
+  const loadingDetailRef = useRef(loadingDetail)
+  loadingDetailRef.current = loadingDetail
+  const detailErrorRef = useRef<string | null>(detailError)
+  detailErrorRef.current = detailError
   const triageWriteEpochRef = useRef(0)
   const readWriteEpochRef = useRef(0)
   const selectedDeliveryIdRef = useRef(selectedDeliveryId)
@@ -356,13 +361,24 @@ export function App() {
     [],
   )
 
+  const updateLoadingDetail = useCallback((next: boolean) => {
+    loadingDetailRef.current = next
+    setLoadingDetail(next)
+  }, [])
+
+  const updateDetailError = useCallback((next: string | null) => {
+    detailErrorRef.current = next
+    setDetailError(next)
+  }, [])
+
   const loadMessageDetail = useCallback(
     async (messageId: string) => {
       const runFetch = async (targetId: string): Promise<void> => {
         const token = messageDetailTrackerRef.current.begin(targetId)
         const startTriageEpoch = triageWriteEpochRef.current
         const startReadEpoch = readWriteEpochRef.current
-        setLoadingDetail(true)
+        updateLoadingDetail(true)
+        updateDetailError(null)
         try {
           const res = await fetchMessage(targetId)
           if (
@@ -373,6 +389,7 @@ export function App() {
           ) {
             return
           }
+          updateDetailError(null)
           setSelectedDeliveries(res.deliveries)
           recordSeenSources([res.message])
           recordSeenTargets(res.deliveries)
@@ -395,8 +412,19 @@ export function App() {
               void runFetch(targetId)
             },
           )
-        } catch {
-          // Keep existing displayed data for the same message during transient disconnects.
+        } catch (error) {
+          if (
+            !messageDetailTrackerRef.current.isCurrent(
+              token,
+              selectedMessageIdRef.current ?? "",
+            )
+          ) {
+            return
+          }
+          // Keep existing displayed data & drafts for the same message while surfacing a recoverable error.
+          updateDetailError(
+            error instanceof Error ? error.message : "加载消息详情失败",
+          )
         } finally {
           if (
             messageDetailTrackerRef.current.isCurrent(
@@ -404,7 +432,7 @@ export function App() {
               selectedMessageIdRef.current ?? "",
             )
           ) {
-            setLoadingDetail(false)
+            updateLoadingDetail(false)
           }
         }
       }
@@ -416,6 +444,8 @@ export function App() {
       recordRecoveredDeliveries,
       recordSeenSources,
       recordSeenTargets,
+      updateDetailError,
+      updateLoadingDetail,
     ],
   )
 
@@ -551,6 +581,7 @@ export function App() {
             selectedMessageIdRef.current ?? "",
           )
         ) {
+          updateDetailError(null)
           setSelectedDeliveries(res.deliveries)
           applyDetailMessageFromRead(
             messageId,
@@ -579,11 +610,32 @@ export function App() {
           matchedDeliveries: reconciled.matchedDeliveries,
         }
       } catch (error) {
+        if (
+          detailToken !== null &&
+          messageDetailTrackerRef.current.isCurrent(
+            detailToken,
+            selectedMessageIdRef.current ?? "",
+          )
+        ) {
+          updateDetailError(
+            error instanceof Error ? error.message : "加载消息详情失败",
+          )
+        }
         return {
           ok: false,
           matchedCount: 0,
           matchedDeliveries: [],
           errorText: error instanceof Error ? error.message : "核对状态失败",
+        }
+      } finally {
+        if (
+          detailToken !== null &&
+          messageDetailTrackerRef.current.isCurrent(
+            detailToken,
+            selectedMessageIdRef.current ?? "",
+          )
+        ) {
+          updateLoadingDetail(false)
         }
       }
     },
@@ -595,6 +647,8 @@ export function App() {
       recordRecoveredDeliveries,
       recordSeenSources,
       recordSeenTargets,
+      updateDetailError,
+      updateLoadingDetail,
     ],
   )
 
@@ -680,15 +734,22 @@ export function App() {
           ? prev
           : [],
       )
+      updateDetailError(null)
       void loadMessageDetail(selectedMessageId)
     } else {
       messageDetailTrackerRef.current.invalidate()
       selectedMessageRef.current = null
       setSelectedMessage(null)
       setSelectedDeliveries([])
-      setLoadingDetail(false)
+      updateDetailError(null)
+      updateLoadingDetail(false)
     }
-  }, [selectedMessageId, loadMessageDetail])
+  }, [
+    selectedMessageId,
+    loadMessageDetail,
+    updateDetailError,
+    updateLoadingDetail,
+  ])
 
   // Reset cursor and reload when deliveries filters change
   useEffect(() => {
@@ -886,12 +947,33 @@ export function App() {
     setMobileRailOpen(false)
   }, [])
 
-  const handleOpenMessageFromDelivery = useCallback((messageId: string) => {
-    setActiveView("inbox")
-    setSelectedMessageId(messageId)
-    setMobileShowDetail(true)
-    setMobileRailOpen(false)
-  }, [])
+  const selectInboxMessage = useCallback(
+    (messageId: string) => {
+      setMobileShowDetail(true)
+      if (selectedMessageIdRef.current === messageId) {
+        if (
+          !loadingDetailRef.current &&
+          (selectedMessageRef.current?.id !== messageId ||
+            detailErrorRef.current !== null)
+        ) {
+          void loadMessageDetail(messageId)
+        }
+        return
+      }
+      updateDetailError(null)
+      setSelectedMessageId(messageId)
+    },
+    [loadMessageDetail, updateDetailError],
+  )
+
+  const handleOpenMessageFromDelivery = useCallback(
+    (messageId: string) => {
+      setActiveView("inbox")
+      setMobileRailOpen(false)
+      selectInboxMessage(messageId)
+    },
+    [selectInboxMessage],
+  )
 
   const pendingForSelected =
     selectedMessageId === null
@@ -993,6 +1075,7 @@ export function App() {
             configuredTargets={configuredTargets}
             gatewayConnected={gatewayConnected}
             loadingDetail={loadingDetail}
+            detailError={detailError}
             mobileShowDetail={mobileShowDetail}
             onToggleUnreadOnly={() => {
               setUnreadOnly((v) => !v)
@@ -1013,10 +1096,7 @@ export function App() {
                 void loadMessagesPage(messagesNextCursor)
               }
             }}
-            onSelectMessage={(id) => {
-              setSelectedMessageId(id)
-              setMobileShowDetail(true)
-            }}
+            onSelectMessage={selectInboxMessage}
             onRefreshMessage={loadMessageDetail}
             onReconcilePendingMessage={reconcilePendingMessage}
             onReconcileAllPending={() =>
