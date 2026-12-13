@@ -4,7 +4,8 @@
     "src/cli.ts",
     "src/server",
     "src/shared",
-    "tests",
+    "tests/unit",
+    "tests/integration",
     "vite.config.ts",
     "vitest.config.ts"
   ]

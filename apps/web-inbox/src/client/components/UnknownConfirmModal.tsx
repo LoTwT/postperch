@@ -6,6 +6,8 @@ export interface UnknownConfirmModalProps {
   requestId: string
   submitting: boolean
   errorMessage: string | null
+  errorKind?: "warn" | "danger"
+  pendingCountForTarget?: number
   onCancel: () => void
   onConfirm: () => void
 }
@@ -15,6 +17,8 @@ export function UnknownConfirmModal({
   requestId,
   submitting,
   errorMessage,
+  errorKind = "danger",
+  pendingCountForTarget = 0,
   onCancel,
   onConfirm,
 }: UnknownConfirmModalProps) {
@@ -39,6 +43,15 @@ export function UnknownConfirmModal({
           </span>
         </div>
 
+        {pendingCountForTarget > 0 && (
+          <div class="notice notice-warn">
+            <span>
+              该消息发往此目标已有 {pendingCountForTarget}{" "}
+              条待核对的外发请求，建议先核对状态或复用原 ID 重试，避免重复建单。
+            </span>
+          </div>
+        )}
+
         <dl class="kv-list">
           <dt>原交付 ID</dt>
           <dd class="mono">{delivery.id}</dd>
@@ -61,7 +74,11 @@ export function UnknownConfirmModal({
         </label>
 
         {errorMessage !== null && (
-          <div class="notice notice-danger">{errorMessage}</div>
+          <div
+            class={`notice ${errorKind === "warn" ? "notice-warn" : "notice-danger"}`}
+          >
+            {errorMessage}
+          </div>
         )}
 
         <div class="modal-actions">

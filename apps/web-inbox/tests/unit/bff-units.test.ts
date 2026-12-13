@@ -8,9 +8,12 @@ import {
 } from "../../src/client/format.js"
 import {
   loadPendingDispatches,
+  markPendingDispatchUncertainIfPresent,
   PendingDispatchPersistenceError,
   pendingDispatchStorageKey,
   reconcilePendingDispatches,
+  reconcilePendingDispatchesFromDeliveries,
+  removePendingDispatch,
   type StorageLike,
   upsertPendingDispatch,
 } from "../../src/client/pending-dispatches.js"
@@ -336,6 +339,55 @@ describe("pending dispatches keyed independently by request_id", () => {
         state: "in_flight",
       }),
     ).toThrow(PendingDispatchPersistenceError)
+  })
+
+  it("does not resurrect removed pending records and reconciles across messages from delivery snapshots", () => {
+    const sharedStorage = makeMemoryStorage()
+    const rec1 = {
+      request_id: "req-race",
+      message_id: "msg-1",
+      target_id: "webhook-local",
+      created_at: "2026-12-10T00:00:00Z",
+      state: "in_flight" as const,
+    }
+    const rec2 = {
+      request_id: "req-deliv-match",
+      message_id: "msg-2",
+      target_id: "webhook-local",
+      created_at: "2026-12-10T00:01:00Z",
+      state: "uncertain" as const,
+    }
+    upsertPendingDispatch(sharedStorage, rec1)
+    upsertPendingDispatch(sharedStorage, rec2)
+
+    // Remove rec1 (simulating SSE reconcile during in-flight POST)
+    removePendingDispatch(sharedStorage, "req-race")
+    const updateRes = markPendingDispatchUncertainIfPresent(sharedStorage, {
+      ...rec1,
+      state: "uncertain",
+      last_error: "504",
+    })
+    expect(updateRes.persisted).toBe(false)
+    expect(
+      sharedStorage.getItem(pendingDispatchStorageKey("req-race")),
+    ).toBeNull()
+
+    // Opportunistic reconciliation from /api/deliveries list matches (message_id, request_id)
+    const reconciled = reconcilePendingDispatchesFromDeliveries(sharedStorage, [
+      {
+        id: "del-2",
+        message_id: "msg-2",
+        target_id: "webhook-local",
+        request_id: "req-deliv-match",
+        status: "pending",
+        attempt_count: 0,
+        max_attempts: 3,
+        created_at: "2026-12-10T00:01:05Z",
+        updated_at: "2026-12-10T00:01:05Z",
+      },
+    ])
+    expect(reconciled.matchedRequestIds).toEqual(["req-deliv-match"])
+    expect(reconciled.allRemaining).toEqual([])
   })
 })
 

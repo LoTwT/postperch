@@ -134,6 +134,52 @@ export function upsertPendingDispatch(
   return loadPendingDispatches(storage)
 }
 
+export function hasPendingDispatch(
+  storage: StorageLike | undefined,
+  requestId: string,
+): boolean {
+  if (storage === undefined) {
+    return false
+  }
+  try {
+    return storage.getItem(pendingDispatchStorageKey(requestId)) !== null
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Best-effort status update for an already-persisted record (used after a
+ * network/5xx error so we do not mask the original transport outcome).
+ * Will NOT resurrect a record that was already reconciled or manually cleared
+ * while the request was in flight.
+ */
+export function markPendingDispatchUncertainIfPresent(
+  storage: StorageLike | undefined,
+  record: PendingDispatchRecord,
+): { persisted: boolean; records: PendingDispatchRecord[] } {
+  if (storage === undefined) {
+    return { persisted: false, records: [] }
+  }
+  const key = pendingDispatchStorageKey(record.request_id)
+  let exists = true
+  try {
+    exists = storage.getItem(key) !== null
+  } catch {
+    // If storage read fails transiently, assume the original in_flight key is still present.
+    exists = true
+  }
+  if (!exists) {
+    return { persisted: false, records: loadPendingDispatches(storage) }
+  }
+  try {
+    storage.setItem(key, JSON.stringify(record))
+  } catch {
+    // Original in_flight key remains persisted in storage for recovery.
+  }
+  return { persisted: true, records: loadPendingDispatches(storage) }
+}
+
 /**
  * Best-effort status update for an already-persisted record (used after a
  * network/5xx error so we do not mask the original transport outcome).
@@ -142,17 +188,7 @@ export function tryUpdatePendingDispatch(
   storage: StorageLike | undefined,
   record: PendingDispatchRecord,
 ): PendingDispatchRecord[] {
-  if (storage !== undefined) {
-    try {
-      storage.setItem(
-        pendingDispatchStorageKey(record.request_id),
-        JSON.stringify(record),
-      )
-    } catch {
-      // Original in_flight key remains persisted in storage for recovery.
-    }
-  }
-  return loadPendingDispatches(storage)
+  return markPendingDispatchUncertainIfPresent(storage, record).records
 }
 
 export function removePendingDispatch(
@@ -175,27 +211,72 @@ export function reconcilePendingDispatches(
   deliveries: readonly Delivery[],
 ): {
   matchedRequestIds: string[]
+  matchedDeliveries: Delivery[]
   remainingForMessage: PendingDispatchRecord[]
   allRemaining: PendingDispatchRecord[]
 } {
   const existing = loadPendingDispatches(storage)
-  const deliveryByRequestId = new Set(deliveries.map((d) => d.request_id))
+  const deliveryByRequestId = new Map(deliveries.map((d) => [d.request_id, d]))
   const matchedRequestIds: string[] = []
+  const matchedDeliveries: Delivery[] = []
 
   for (const record of existing) {
-    if (
-      record.message_id === messageId &&
-      deliveryByRequestId.has(record.request_id)
-    ) {
-      matchedRequestIds.push(record.request_id)
-      removePendingDispatch(storage, record.request_id)
+    if (record.message_id === messageId) {
+      const matched = deliveryByRequestId.get(record.request_id)
+      if (matched !== undefined) {
+        matchedRequestIds.push(record.request_id)
+        matchedDeliveries.push(matched)
+        removePendingDispatch(storage, record.request_id)
+      }
     }
   }
 
   const allRemaining = loadPendingDispatches(storage)
   return {
     matchedRequestIds,
+    matchedDeliveries,
     remainingForMessage: allRemaining.filter((r) => r.message_id === messageId),
     allRemaining,
+  }
+}
+
+export function reconcilePendingDispatchesFromDeliveries(
+  storage: StorageLike | undefined,
+  deliveries: readonly Delivery[],
+): {
+  matchedRequestIds: string[]
+  matchedDeliveries: Delivery[]
+  allRemaining: PendingDispatchRecord[]
+} {
+  const existing = loadPendingDispatches(storage)
+  if (existing.length === 0 || deliveries.length === 0) {
+    return {
+      matchedRequestIds: [],
+      matchedDeliveries: [],
+      allRemaining: existing,
+    }
+  }
+  const deliveryByKey = new Map(
+    deliveries.map((d) => [`${d.message_id}\0${d.request_id}`, d]),
+  )
+  const matchedRequestIds: string[] = []
+  const matchedDeliveries: Delivery[] = []
+
+  for (const record of existing) {
+    const matched = deliveryByKey.get(
+      `${record.message_id}\0${record.request_id}`,
+    )
+    if (matched !== undefined) {
+      matchedRequestIds.push(record.request_id)
+      matchedDeliveries.push(matched)
+      removePendingDispatch(storage, record.request_id)
+    }
+  }
+
+  return {
+    matchedRequestIds,
+    matchedDeliveries,
+    allRemaining:
+      matchedRequestIds.length > 0 ? loadPendingDispatches(storage) : existing,
   }
 }

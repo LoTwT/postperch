@@ -31,6 +31,7 @@ export interface RailProps {
   activeView: AppView
   activeGroup: InboxGroupId
   gatewayConnected: boolean
+  pendingDispatchCount?: number
   mobileOpen: boolean
   onSelectInboxGroup: (group: InboxGroupId) => void
   onSelectDeliveries: () => void
@@ -40,6 +41,7 @@ export function Rail({
   activeView,
   activeGroup,
   gatewayConnected,
+  pendingDispatchCount = 0,
   mobileOpen,
   onSelectInboxGroup,
   onSelectDeliveries,
@@ -83,6 +85,14 @@ export function Rail({
           onClick={onSelectDeliveries}
         >
           <span>交付记录</span>
+          {pendingDispatchCount > 0 && (
+            <span
+              class="chip chip-warn num"
+              aria-label={`${pendingDispatchCount} 条待核对外发`}
+            >
+              {pendingDispatchCount}
+            </span>
+          )}
         </button>
       </nav>
 
