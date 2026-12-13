@@ -4,6 +4,7 @@ import { render } from "preact"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { App } from "../../src/client/app.js"
 import type {
+  Delivery,
   Message,
   MessageTriageRequest,
   SseEvent,
@@ -139,10 +140,19 @@ type PostTriageHandler = (
   },
 ) => Promise<Response> | Response
 
+type GetMessageHandler = (
+  messageId: string,
+  helpers: {
+    getDefaultResponse: (messageId: string) => Response
+  },
+) => Promise<Response> | Response
+
 interface TriageMockBackend {
   messages: Map<string, Message>
+  deliveries: Delivery[]
   triageCalls: RecordedTriageCall[]
   setTriageHandler: (handler: PostTriageHandler) => void
+  setGetMessageHandler: (handler: GetMessageHandler) => void
   applyTriage: (messageId: string, payload: MessageTriageRequest) => Response
 }
 
@@ -150,6 +160,7 @@ function createTriageMockBackend(
   initialMessages: Message[],
 ): TriageMockBackend {
   const messages = new Map(initialMessages.map((msg) => [msg.id, msg]))
+  const deliveries: Delivery[] = []
   const triageCalls: RecordedTriageCall[] = []
   let triageSeq = 0
 
@@ -211,6 +222,23 @@ function createTriageMockBackend(
   let triageHandler: PostTriageHandler = (messageId, payload, helpers) =>
     helpers.applyTriage(messageId, payload)
 
+  const getDefaultResponse = (messageId: string): Response => {
+    const message = messages.get(messageId)
+    if (message === undefined) {
+      return jsonResponse(
+        { error: { code: "not_found", message: "Message not found" } },
+        404,
+      )
+    }
+    return jsonResponse({
+      message,
+      deliveries: deliveries.filter((d) => d.message_id === messageId),
+    })
+  }
+
+  let getMessageHandler: GetMessageHandler = (messageId, helpers) =>
+    helpers.getDefaultResponse(messageId)
+
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -259,14 +287,7 @@ function createTriageMockBackend(
       const msgMatch = /^\/api\/messages\/([^/]+)$/.exec(url.pathname)
       if (msgMatch?.[1] !== undefined && method === "GET") {
         const messageId = decodeURIComponent(msgMatch[1])
-        const message = messages.get(messageId)
-        if (message === undefined) {
-          return jsonResponse(
-            { error: { code: "not_found", message: "Message not found" } },
-            404,
-          )
-        }
-        return jsonResponse({ message, deliveries: [] })
+        return await getMessageHandler(messageId, { getDefaultResponse })
       }
 
       return jsonResponse(
@@ -278,9 +299,13 @@ function createTriageMockBackend(
 
   return {
     messages,
+    deliveries,
     triageCalls,
     setTriageHandler(handler) {
       triageHandler = handler
+    },
+    setGetMessageHandler(handler) {
+      getMessageHandler = handler
     },
     applyTriage,
   }
@@ -1041,5 +1066,231 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
     findButtonByText(container, "载入最新")?.click()
     await waitForCondition(() => summaryEl.value === "agent-newer")
     expect(container.textContent).not.toContain("此消息已有外部更新")
+  })
+
+  it("drops stale pre-write detail reads arriving after force overwrite (with and without in-flight edits) while preserving delivery refreshes, genuine updates, and accurate 409 copy", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-dirty", { title: "脏草稿晚到旧读", summary: "orig" }),
+      makeMessage("msg-clean", { title: "干净草稿晚到旧读", summary: "orig" }),
+    ])
+
+    let delayedDirtyGet: Deferred<Response> | null = null
+    let delayedCleanGet: Deferred<Response> | null = null
+    let delayedNormalGet: Deferred<Response> | null = null
+    let delayedNewerGet: Deferred<Response> | null = null
+    let dirtyGetCount = 0
+    let cleanGetCount = 0
+
+    backend.setGetMessageHandler(async (messageId, helpers) => {
+      if (messageId === "msg-dirty") {
+        dirtyGetCount += 1
+        // Capture pre-overwrite agent snapshot + fresh delivery on focus read #2, delay until after overwrite
+        if (dirtyGetCount === 2) {
+          const snapshot = helpers.getDefaultResponse(messageId)
+          delayedDirtyGet = createDeferred<Response>()
+          return await delayedDirtyGet.promise.then(() => snapshot)
+        }
+      }
+      if (messageId === "msg-clean") {
+        cleanGetCount += 1
+        if (cleanGetCount === 2) {
+          const snapshot = helpers.getDefaultResponse(messageId)
+          delayedCleanGet = createDeferred<Response>()
+          return await delayedCleanGet.promise.then(() => snapshot)
+        }
+        if (cleanGetCount === 3) {
+          const snapshot = helpers.getDefaultResponse(messageId)
+          delayedNormalGet = createDeferred<Response>()
+          return await delayedNormalGet.promise.then(() => snapshot)
+        }
+        if (cleanGetCount === 4) {
+          delayedNewerGet = createDeferred<Response>()
+          return await delayedNewerGet.promise
+        }
+      }
+      return helpers.getDefaultResponse(messageId)
+    })
+
+    const firstDirtySave = createDeferred<Response>()
+    let dirtySaveAttempt = 0
+    backend.setTriageHandler(async (messageId, payload, helpers) => {
+      if (messageId === "msg-dirty") {
+        dirtySaveAttempt += 1
+        if (dirtySaveAttempt === 1) {
+          return await firstDirtySave.promise.then(() =>
+            helpers.applyTriage(messageId, payload),
+          )
+        }
+      }
+      return helpers.applyTriage(messageId, payload)
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () => findButtonByText(container, /脏草稿晚到旧读/) !== null,
+    )
+
+    // --- Part 1: 409 force overwrite WITH in-flight edit "second" + late pre-overwrite detail read + delivery refresh ---
+    findButtonByText(container, /脏草稿晚到旧读/)?.click()
+    await waitForCondition(
+      () => container.querySelector("#triage-summary") !== null,
+    )
+    const dirtySummaryEl = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+
+    // External agent updates server before save
+    backend.messages.set(
+      "msg-dirty",
+      makeMessage("msg-dirty", {
+        title: "脏草稿晚到旧读",
+        summary: "agent",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:00:00Z",
+      }),
+    )
+
+    // Submit "first", continue typing "second", then receive 409
+    setControlValue(dirtySummaryEl, "first")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => backend.triageCalls.length === 1)
+    setControlValue(dirtySummaryEl, "second")
+    firstDirtySave.resolve(new Response(null, { status: 200 }))
+    await waitForCondition(
+      () => container.querySelector('[role="dialog"]') !== null,
+    )
+
+    // Modal copy MUST accurately describe retrying the previous submission and keeping later edits unsaved
+    const modalText =
+      container.querySelector('[role="dialog"]')?.textContent ?? ""
+    expect(modalText).toContain("上次提交")
+    expect(modalText).toContain("之后的编辑仍需另行保存")
+    expect(modalText).not.toContain("用当前草稿强制覆盖")
+
+    // Trigger focus refresh while 409 modal is open (reads pre-overwrite agent + new delivery, delayed)
+    backend.deliveries.push({
+      id: "del-focus-1",
+      message_id: "msg-dirty",
+      target_id: "webhook-local",
+      request_id: "req-focus-1",
+      status: "delivered",
+      claim_id: "claim-1",
+      finalized_by: "sender",
+      receipt: { ok: true },
+      attempt_count: 1,
+      max_attempts: 3,
+      created_at: "2026-12-10T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    })
+    window.dispatchEvent(new Event("focus"))
+    await waitForCondition(() => delayedDirtyGet !== null)
+
+    // Force overwrite commits "first"
+    findButtonByText(container, "强制覆盖保存")?.click()
+    await waitForCondition(
+      () =>
+        container.querySelector('[role="dialog"]') === null &&
+        container.textContent?.includes(
+          "先前提交已保存，当前仍有未保存更改",
+        ) === true,
+    )
+    expect(backend.messages.get("msg-dirty")?.summary).toBe("first")
+    expect(dirtySummaryEl.value).toBe("second")
+
+    // Release delayed pre-overwrite GET: delivery refresh MUST appear, stale "agent" MUST NOT resurface
+    ;(delayedDirtyGet as Deferred<Response> | null)?.resolve(
+      new Response(null, { status: 200 }),
+    )
+    await waitForCondition(
+      () => container.textContent?.includes("已送达") === true,
+    )
+    expect(dirtySummaryEl.value).toBe("second")
+    expect(container.textContent).not.toContain("此消息已有外部更新")
+    expect(container.textContent).toContain("有未保存更改")
+
+    // --- Part 2: 409 force overwrite & normal save WITHOUT in-flight edits + late pre-write reads & genuine newer update ---
+    findButtonByText(container, /干净草稿晚到旧读/)?.click()
+    await waitForCondition(
+      () =>
+        (
+          container.querySelector(
+            "#triage-summary",
+          ) as HTMLTextAreaElement | null
+        )?.value === "orig",
+    )
+    const cleanSummaryEl = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+
+    backend.messages.set(
+      "msg-clean",
+      makeMessage("msg-clean", {
+        title: "干净草稿晚到旧读",
+        summary: "agent",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:00:00Z",
+      }),
+    )
+
+    setControlValue(cleanSummaryEl, "first")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () => container.querySelector('[role="dialog"]') !== null,
+    )
+
+    // Focus query starts while 409 modal is open (captures stale "agent")
+    window.dispatchEvent(new Event("focus"))
+    await waitForCondition(() => delayedCleanGet !== null)
+
+    // Force overwrite commits "first" (clean draft, no in-flight edit)
+    findButtonByText(container, "强制覆盖保存")?.click()
+    await waitForCondition(
+      () =>
+        container.querySelector('[role="dialog"]') === null &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+
+    // Release delayed pre-overwrite GET: clean form MUST stay "first" (NOT roll back to "agent")
+    ;(delayedCleanGet as Deferred<Response> | null)?.resolve(
+      new Response(null, { status: 200 }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(cleanSummaryEl.value).toBe("first")
+    expect(container.textContent).toContain("分拣已保存")
+    expect(container.textContent).not.toContain("此消息已有外部更新")
+
+    // Normal save also drops a late pre-write detail read ("first") after committing "normal-saved"
+    window.dispatchEvent(new Event("focus"))
+    await waitForCondition(() => delayedNormalGet !== null)
+    setControlValue(cleanSummaryEl, "normal-saved")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () => container.textContent?.includes("分拣已保存") === true,
+    )
+    ;(delayedNormalGet as Deferred<Response> | null)?.resolve(
+      new Response(null, { status: 200 }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(cleanSummaryEl.value).toBe("normal-saved")
+
+    // A crossed read that observed a genuinely newer post-write update still triggers authoritative refresh
+    window.dispatchEvent(new Event("focus"))
+    await waitForCondition(() => delayedNewerGet !== null)
+    setControlValue(cleanSummaryEl, "normal-2")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () => container.textContent?.includes("分拣已保存") === true,
+    )
+    const newerServerMsg = makeMessage("msg-clean", {
+      title: "干净草稿晚到旧读",
+      summary: "agent-after-save",
+      triaged_by: "agent",
+      triaged_at: "2026-12-10T00:09:00Z",
+    })
+    backend.messages.set("msg-clean", newerServerMsg)
+    ;(delayedNewerGet as Deferred<Response> | null)?.resolve(
+      jsonResponse({ message: newerServerMsg, deliveries: [] }),
+    )
+    await waitForCondition(() => cleanSummaryEl.value === "agent-after-save")
   })
 })

@@ -1414,6 +1414,7 @@ export function MessageDetail({
       {conflictState !== null && (
         <TriageConflictModal
           currentMessage={conflictState.currentMessage}
+          action={conflictState.snapshot.action}
           submitting={savingTriage}
           onAdoptLatest={() => {
             applyServerMessage(conflictState.currentMessage)

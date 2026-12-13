@@ -185,7 +185,7 @@ export function buildTriageSubmission(
   }
 }
 
-function isStrictlyOlderTriageSnapshot(
+export function isStrictlyOlderTriageSnapshot(
   candidate: Message,
   reference: Message,
 ): boolean {
