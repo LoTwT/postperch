@@ -5,31 +5,57 @@ import type {
   MessageTriageRequest,
   TriageStatus,
 } from "../../shared/types.js"
+import { ApiClientError, setMessageRead, triageMessage } from "../api.js"
 import {
-  ApiClientError,
-  createDelivery,
-  setMessageRead,
-  triageMessage,
-} from "../api.js"
+  type DeliveryIntent,
+  type DispatchFeedback,
+  type ExecuteTrackedDeliveryIntent,
+  formatDispatchSuccessText,
+  formatReconcileFeedback,
+  getBrowserStorage,
+  isFeedbackStale,
+  type ReconcileMessageResult,
+  type RecoveredDeliveryRef,
+  UNCERTAIN_DISPATCH_TEXT,
+} from "../dispatch.js"
 import {
   deliveryStatusChipClass,
   deliveryStatusLabel,
   formatTimestamp,
+  hasReadFieldsChanged,
   hasTriageBaselineChanged,
   hasUnsavedTriageDraft,
-  labelsEqual,
+  type MessageUpdateScope,
+  mergeReadFields,
+  mergeTriageFields,
   parseLabelsInput,
   parseSafeExternalUrl,
   triageStatusLabel,
 } from "../format.js"
 import {
   createUuid,
-  PendingDispatchPersistenceError,
+  hasPendingDispatch,
   type PendingDispatchRecord,
   removePendingDispatch,
-  tryUpdatePendingDispatch,
-  upsertPendingDispatch,
 } from "../pending-dispatches.js"
+import {
+  buildTriageSubmission,
+  commitDraftLabelInput,
+  createEmptyTriageDraft,
+  createTriageDraft,
+  type ExternalLatestRecord,
+  reconcileTriageSaveSuccess,
+  removeDraftLabel,
+  type TriageBasePayload,
+  type TriageDraft,
+  type TriageSubmissionAction,
+  type TriageSubmissionSnapshot,
+  updateDraftLabelInput,
+  updateDraftSummary,
+  updateDraftTriageStatus,
+} from "../triage-draft.js"
+import { PendingDispatchesList } from "./PendingDispatchesList.js"
+import { RecoveredDeliveriesNotice } from "./RecoveredDeliveriesNotice.js"
 import { TriageConflictModal } from "./TriageConflictModal.js"
 import { UnknownConfirmModal } from "./UnknownConfirmModal.js"
 
@@ -40,25 +66,30 @@ const TRIAGE_OPTIONS: readonly TriageStatus[] = [
   "dismissed",
 ] as const
 
-type TriageBasePayload = Omit<MessageTriageRequest, "expected" | "force">
-
-export interface DeliveryIntent {
-  message_id: string
-  target_id: string
-  request_id: string
+type DetailFeedback = DispatchFeedback & {
+  source?: "triage"
 }
+
+export type { DeliveryIntent }
 
 export interface MessageDetailProps {
   expectedMessageId: string | null
   message: Message | null
   deliveries: readonly Delivery[]
   pendingDispatches: readonly PendingDispatchRecord[]
+  recoveredDeliveries: readonly RecoveredDeliveryRef[]
+  inFlightRequestIds: ReadonlySet<string>
   configuredTargets: readonly string[]
   gatewayConnected: boolean
   loading: boolean
   mobileHidden?: boolean
   onRefreshMessage: (messageId: string) => Promise<void>
-  onMessageUpdated: (updated: Message) => void
+  onReconcilePendingMessage: (
+    messageId: string,
+  ) => Promise<ReconcileMessageResult>
+  onExecuteDeliveryIntent: ExecuteTrackedDeliveryIntent
+  onDismissRecoveredDelivery: (deliveryId: string) => void
+  onMessageUpdated: (updated: Message, scope?: MessageUpdateScope) => void
   onPendingChanged: () => void
   onInspectDelivery: (deliveryId: string) => void
   onBackMobile?: () => void
@@ -69,107 +100,249 @@ export function MessageDetail({
   message,
   deliveries,
   pendingDispatches,
+  recoveredDeliveries,
+  inFlightRequestIds,
   configuredTargets,
   gatewayConnected,
   loading,
   mobileHidden = false,
   onRefreshMessage,
+  onReconcilePendingMessage,
+  onExecuteDeliveryIntent,
+  onDismissRecoveredDelivery,
   onMessageUpdated,
   onPendingChanged,
   onInspectDelivery,
   onBackMobile,
 }: MessageDetailProps) {
   const [baseline, setBaseline] = useState<Message | null>(message)
-  const [triageStatus, setTriageStatus] = useState<TriageStatus>(
-    message?.triage_status ?? "untriaged",
+  const [draft, setDraft] = useState<TriageDraft>(() =>
+    message !== null ? createTriageDraft(message) : createEmptyTriageDraft(),
   )
-  const [summary, setSummary] = useState<string>(message?.summary ?? "")
-  const [labelsInput, setLabelsInput] = useState<string>(
-    message?.labels.join(", ") ?? "",
-  )
-  const [externalLatest, setExternalLatest] = useState<Message | null>(null)
+  const [externalLatest, setExternalLatest] =
+    useState<ExternalLatestRecord | null>(null)
   const [conflictState, setConflictState] = useState<{
     messageId: string
     currentMessage: Message
     retryPayload: TriageBasePayload
+    snapshot: TriageSubmissionSnapshot
   } | null>(null)
   const [savingTriage, setSavingTriage] = useState(false)
   const [togglingRead, setTogglingRead] = useState(false)
-  const [feedback, setFeedback] = useState<{
-    kind: "ok" | "warn" | "danger"
-    text: string
-  } | null>(null)
+  const [feedback, setFeedback] = useState<DetailFeedback | null>(null)
 
   const [selectedTargets, setSelectedTargets] = useState<string[]>([])
   const [dispatching, setDispatching] = useState(false)
-  const [retryingRequestId, setRetryingRequestId] = useState<string | null>(
-    null,
-  )
+  const [resendingDeliveryIds, setResendingDeliveryIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set())
+  const [reconcilingMessageIds, setReconcilingMessageIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set())
   const [unknownConfirm, setUnknownConfirm] = useState<{
     delivery: Delivery
     requestId: string
     submitting: boolean
+    uncertain: boolean
     error: string | null
   } | null>(null)
 
-  // Stable draft UUIDs per target for the current message's multi-target form before submission.
+  // Stable draft UUIDs per target / failed delivery for in-session uncertain retries.
   const draftRequestIdsRef = useRef<
     Map<string, { messageId: string; requestId: string }>
   >(new Map())
+  const failedResendDraftIdsRef = useRef<
+    Map<string, { messageId: string; requestId: string }>
+  >(new Map())
+
+  // Synchronous per-action guards complement the App-level shared in-flight request_id lock.
+  const dispatchInFlightRef = useRef(false)
+  const failedResendInFlightRef = useRef<Set<string>>(new Set())
+  const reconcilingRef = useRef(false)
+  const unknownConfirmInFlightRef = useRef(false)
+
+  // Live triage refs prevent stale closures when edits or refreshes arrive while a save is in flight.
+  const baselineRef = useRef<Message | null>(baseline)
+  const draftRef = useRef<TriageDraft>(draft)
+  const externalLatestRef = useRef<ExternalLatestRecord | null>(externalLatest)
+  const externalLatestSeqRef = useRef(0)
+  const triageSessionTokenRef = useRef(0)
+  const activeTriageRequestTokenRef = useRef(0)
+  const inFlightTriageSessionTokenRef = useRef<number | null>(null)
+  const inFlightTriageSnapshotRef = useRef<TriageSubmissionSnapshot | null>(
+    null,
+  )
+  const readRequestTokenRef = useRef(0)
+  const inFlightReadSessionTokenRef = useRef<number | null>(null)
 
   const prevMessageIdRef = useRef<string | null>(null)
   const activeMessageIdRef = useRef<string | null>(expectedMessageId)
   activeMessageIdRef.current = expectedMessageId
 
+  const setExternalLatestRecord = (next: ExternalLatestRecord | null) => {
+    externalLatestRef.current = next
+    setExternalLatest(next)
+  }
+
+  const recordExternalLatest = (incoming: Message) => {
+    const current = externalLatestRef.current
+    if (
+      current !== null &&
+      !hasTriageBaselineChanged(current.message, incoming)
+    ) {
+      return
+    }
+    const nextSeq = externalLatestSeqRef.current + 1
+    externalLatestSeqRef.current = nextSeq
+    setExternalLatestRecord({ message: incoming, seq: nextSeq })
+  }
+
+  const updateDraft = (updater: (current: TriageDraft) => TriageDraft) => {
+    const next = updater(draftRef.current)
+    if (next === draftRef.current) {
+      return
+    }
+    draftRef.current = next
+    setDraft(next)
+    const currentBaseline = baselineRef.current
+    const nextDirty =
+      currentBaseline !== null && hasUnsavedTriageDraft(currentBaseline, next)
+    setFeedback((prev) => {
+      if (prev === null || prev.source !== "triage") {
+        return prev
+      }
+      if (prev.kind === "ok") {
+        return null
+      }
+      if (prev.kind === "warn" && !nextDirty) {
+        return null
+      }
+      return prev
+    })
+  }
+
   useEffect(() => {
     if (message === null) {
+      triageSessionTokenRef.current += 1
+      activeTriageRequestTokenRef.current += 1
+      inFlightTriageSessionTokenRef.current = null
+      inFlightTriageSnapshotRef.current = null
+      externalLatestSeqRef.current = 0
+      setSavingTriage(false)
+      readRequestTokenRef.current += 1
+      inFlightReadSessionTokenRef.current = null
+      setTogglingRead(false)
       prevMessageIdRef.current = null
+      baselineRef.current = null
       setBaseline(null)
-      setExternalLatest(null)
+      const emptyDraft = createEmptyTriageDraft()
+      draftRef.current = emptyDraft
+      setDraft(emptyDraft)
+      setExternalLatestRecord(null)
       setConflictState(null)
       setUnknownConfirm(null)
       setFeedback(null)
       draftRequestIdsRef.current.clear()
+      failedResendDraftIdsRef.current.clear()
       return
     }
 
     const isDifferentMessage = prevMessageIdRef.current !== message.id
     if (isDifferentMessage) {
+      triageSessionTokenRef.current += 1
+      activeTriageRequestTokenRef.current += 1
+      inFlightTriageSessionTokenRef.current = null
+      inFlightTriageSnapshotRef.current = null
+      externalLatestSeqRef.current = 0
+      setSavingTriage(false)
+      readRequestTokenRef.current += 1
+      inFlightReadSessionTokenRef.current = null
+      setTogglingRead(false)
       prevMessageIdRef.current = message.id
+      baselineRef.current = message
       setBaseline(message)
-      setTriageStatus(message.triage_status)
-      setSummary(message.summary ?? "")
-      setLabelsInput(message.labels.join(", "))
-      setExternalLatest(null)
+      const nextDraft = createTriageDraft(message)
+      draftRef.current = nextDraft
+      setDraft(nextDraft)
+      setExternalLatestRecord(null)
       setConflictState(null)
       setUnknownConfirm(null)
       setFeedback(null)
       draftRequestIdsRef.current.clear()
+      failedResendDraftIdsRef.current.clear()
       return
     }
 
-    if (baseline === null) {
+    const currentBaseline = baselineRef.current
+    if (currentBaseline === null) {
+      baselineRef.current = message
       setBaseline(message)
-      setTriageStatus(message.triage_status)
-      setSummary(message.summary ?? "")
-      setLabelsInput(message.labels.join(", "))
+      const nextDraft = createTriageDraft(message)
+      draftRef.current = nextDraft
+      setDraft(nextDraft)
       return
     }
 
-    const dirty = hasUnsavedTriageDraft(baseline, {
-      triageStatus,
-      summary,
-      labelsInput,
-    })
+    // Echo of our own save/adopt state update: avoid clearing a newer externalLatest notice.
+    if (message === currentBaseline) {
+      return
+    }
+
+    const currentDraft = draftRef.current
+    const baselineChanged = hasTriageBaselineChanged(currentBaseline, message)
+    const readChanged = hasReadFieldsChanged(currentBaseline, message)
+
+    // Never overwrite triage baseline or draft from a background refresh while a triage save is in flight
+    // (an edit reverted to the old baseline value must still survive until the save reconciles).
+    if (inFlightTriageSnapshotRef.current !== null) {
+      if (readChanged) {
+        const withRead = mergeReadFields(currentBaseline, message)
+        baselineRef.current = withRead
+        setBaseline(withRead)
+      }
+      if (baselineChanged) {
+        recordExternalLatest(message)
+      }
+      return
+    }
+
+    const dirty = hasUnsavedTriageDraft(currentBaseline, currentDraft)
 
     if (!dirty) {
+      baselineRef.current = message
       setBaseline(message)
-      setTriageStatus(message.triage_status)
-      setSummary(message.summary ?? "")
-      setLabelsInput(message.labels.join(", "))
-      setExternalLatest(null)
-    } else if (hasTriageBaselineChanged(baseline, message)) {
-      setExternalLatest(message)
+      if (baselineChanged) {
+        const nextDraft: TriageDraft = {
+          ...createTriageDraft(message),
+          labelDraftInput: currentDraft.labelDraftInput,
+          statusRev: currentDraft.statusRev,
+          summaryRev: currentDraft.summaryRev,
+          labelsRev: currentDraft.labelsRev,
+        }
+        draftRef.current = nextDraft
+        setDraft(nextDraft)
+        setExternalLatestRecord(null)
+      } else if (!readChanged) {
+        setExternalLatestRecord(null)
+      }
+      setFeedback((prev) =>
+        prev !== null && prev.source === "triage" && prev.kind === "warn"
+          ? null
+          : prev,
+      )
+    } else if (baselineChanged) {
+      if (readChanged) {
+        const withRead = mergeReadFields(currentBaseline, message)
+        baselineRef.current = withRead
+        setBaseline(withRead)
+      }
+      recordExternalLatest(message)
+    } else if (readChanged) {
+      const withRead = mergeReadFields(currentBaseline, message)
+      baselineRef.current = withRead
+      setBaseline(withRead)
+    } else {
+      setExternalLatestRecord(null)
     }
   }, [message])
 
@@ -185,6 +358,52 @@ export function MessageDetail({
         : []
     })
   }, [configuredTargets])
+
+  // Evict draft UUIDs and stale pending feedback once records are reconciled (including SSE/focus) or cleared.
+  useEffect(() => {
+    const activeIds = new Set(pendingDispatches.map((p) => p.request_id))
+    const currentMessageId = message?.id ?? null
+
+    for (const [targetId, entry] of draftRequestIdsRef.current.entries()) {
+      if (
+        entry.messageId !== currentMessageId ||
+        (!activeIds.has(entry.requestId) &&
+          !inFlightRequestIds.has(entry.requestId))
+      ) {
+        draftRequestIdsRef.current.delete(targetId)
+      }
+    }
+
+    for (const [
+      deliveryId,
+      entry,
+    ] of failedResendDraftIdsRef.current.entries()) {
+      if (
+        entry.messageId !== currentMessageId ||
+        (!activeIds.has(entry.requestId) &&
+          !inFlightRequestIds.has(entry.requestId))
+      ) {
+        failedResendDraftIdsRef.current.delete(deliveryId)
+      }
+    }
+
+    setFeedback((prev) =>
+      isFeedbackStale(prev, activeIds, inFlightRequestIds) ? null : prev,
+    )
+
+    if (
+      unknownConfirm !== null &&
+      unknownConfirm.uncertain &&
+      !unknownConfirm.submitting &&
+      !activeIds.has(unknownConfirm.requestId)
+    ) {
+      setUnknownConfirm(null)
+      setFeedback({
+        kind: "ok",
+        text: "原未决请求已核对或已清除",
+      })
+    }
+  }, [pendingDispatches, inFlightRequestIds, message?.id, unknownConfirm])
 
   const isDetailSynced =
     message !== null &&
@@ -212,85 +431,157 @@ export function MessageDetail({
 
   const displayMessage = message
   const safeExternalUrl = parseSafeExternalUrl(displayMessage.original_url)
-  const isDirty = hasUnsavedTriageDraft(baseline, {
-    triageStatus,
-    summary,
-    labelsInput,
-  })
+  const isDirty = hasUnsavedTriageDraft(baseline, draft)
 
   const applyServerMessage = (updated: Message) => {
+    let nextMessage = updated
     if (activeMessageIdRef.current === updated.id) {
-      setBaseline(updated)
-      setTriageStatus(updated.triage_status)
-      setSummary(updated.summary ?? "")
-      setLabelsInput(updated.labels.join(", "))
-      setExternalLatest(null)
+      const currentBaseline = baselineRef.current
+      nextMessage =
+        currentBaseline !== null && currentBaseline.id === updated.id
+          ? mergeTriageFields(currentBaseline, updated)
+          : updated
+      baselineRef.current = nextMessage
+      setBaseline(nextMessage)
+      const nextDraft = createTriageDraft(nextMessage)
+      draftRef.current = nextDraft
+      setDraft(nextDraft)
+      setExternalLatestRecord(null)
       setConflictState(null)
+      setFeedback((prev) =>
+        prev !== null && prev.source === "triage" ? null : prev,
+      )
     }
-    onMessageUpdated(updated)
+    onMessageUpdated(nextMessage, "triage")
   }
 
   const handleToggleRead = async () => {
     const targetId = displayMessage.id
     const nextRead = displayMessage.read_status !== "read"
+    const sessionToken = triageSessionTokenRef.current
+    if (inFlightReadSessionTokenRef.current === sessionToken) {
+      return
+    }
+    const readToken = readRequestTokenRef.current + 1
+    readRequestTokenRef.current = readToken
+    inFlightReadSessionTokenRef.current = sessionToken
     setTogglingRead(true)
     setFeedback(null)
     try {
       const res = await setMessageRead(targetId, nextRead)
-      if (activeMessageIdRef.current === targetId) {
-        // Update read_status on baseline without disturbing any unsaved triage draft.
-        setBaseline((prev) =>
-          prev !== null && prev.id === res.message.id
-            ? {
-                ...prev,
-                read_status: res.message.read_status,
-                ...(res.message.read_at !== undefined
-                  ? { read_at: res.message.read_at }
-                  : {}),
-              }
-            : prev,
-        )
+      const isSameActiveSession =
+        triageSessionTokenRef.current === sessionToken &&
+        activeMessageIdRef.current === targetId
+      if (isSameActiveSession) {
+        // Merge only read fields into baseline so a late read response never rolls back triage state or drafts.
+        const currentBaseline = baselineRef.current
+        if (currentBaseline !== null && currentBaseline.id === res.message.id) {
+          const nextBaseline = mergeReadFields(currentBaseline, res.message)
+          baselineRef.current = nextBaseline
+          setBaseline(nextBaseline)
+        }
+        onMessageUpdated(res.message, "read")
+      } else if (activeMessageIdRef.current !== targetId) {
+        onMessageUpdated(res.message, "read")
+      } else {
+        void onRefreshMessage(targetId)
       }
-      onMessageUpdated(res.message)
     } catch (error) {
-      if (activeMessageIdRef.current === targetId) {
+      if (
+        triageSessionTokenRef.current === sessionToken &&
+        activeMessageIdRef.current === targetId
+      ) {
         setFeedback({
           kind: "danger",
           text: error instanceof Error ? error.message : "更新已读状态失败",
         })
       }
     } finally {
-      setTogglingRead(false)
+      if (readRequestTokenRef.current === readToken) {
+        inFlightReadSessionTokenRef.current = null
+        setTogglingRead(false)
+      }
     }
   }
 
   const submitTriagePayload = async (
     targetMessageId: string,
     basePayload: TriageBasePayload,
-    force: boolean,
+    snapshot: TriageSubmissionSnapshot,
+    options: {
+      force: boolean
+      overwrittenMessage?: Message
+    },
   ) => {
+    const sessionToken = triageSessionTokenRef.current
+    if (inFlightTriageSessionTokenRef.current === sessionToken) {
+      return
+    }
+    const requestToken = activeTriageRequestTokenRef.current + 1
+    activeTriageRequestTokenRef.current = requestToken
+    inFlightTriageSessionTokenRef.current = sessionToken
+    inFlightTriageSnapshotRef.current = snapshot
+    const observedExternalSeqAtSubmit = externalLatestSeqRef.current
     setSavingTriage(true)
     setFeedback(null)
     try {
+      const expectedBaseline = snapshot.submittedBaseline
       const payload: MessageTriageRequest = {
         ...basePayload,
-        ...(force
+        ...(options.force
           ? { force: true }
           : {
               expected: {
-                triaged_at: baseline.triaged_at ?? null,
-                triaged_by: baseline.triaged_by ?? null,
+                triaged_at: expectedBaseline.triaged_at ?? null,
+                triaged_by: expectedBaseline.triaged_by ?? null,
               },
             }),
       }
 
       const res = await triageMessage(targetMessageId, payload)
-      applyServerMessage(res.message)
-      if (activeMessageIdRef.current === targetMessageId) {
-        setFeedback({ kind: "ok", text: "分拣已保存" })
+      const isSameActiveSession =
+        triageSessionTokenRef.current === sessionToken &&
+        activeMessageIdRef.current === targetMessageId
+
+      if (isSameActiveSession) {
+        if (activeTriageRequestTokenRef.current === requestToken) {
+          inFlightTriageSnapshotRef.current = null
+        }
+        const currentBaseline = baselineRef.current
+        const mergedUpdated =
+          currentBaseline !== null && currentBaseline.id === res.message.id
+            ? mergeTriageFields(currentBaseline, res.message)
+            : res.message
+        const result = reconcileTriageSaveSuccess({
+          updated: mergedUpdated,
+          currentDraft: draftRef.current,
+          snapshot,
+          currentExternalLatest: externalLatestRef.current,
+          observedExternalSeqAtSubmit,
+          overwrittenMessage: options.overwrittenMessage,
+        })
+        baselineRef.current = result.nextBaseline
+        draftRef.current = result.nextDraft
+        setBaseline(result.nextBaseline)
+        setDraft(result.nextDraft)
+        setExternalLatestRecord(result.nextExternalLatest)
+        setConflictState(null)
+        setFeedback({
+          kind: result.feedbackKind,
+          text: result.feedbackText,
+          source: "triage",
+        })
+        onMessageUpdated(result.nextBaseline, "triage")
+      } else if (activeMessageIdRef.current !== targetMessageId) {
+        onMessageUpdated(res.message, "triage")
+      } else {
+        void onRefreshMessage(targetMessageId)
       }
     } catch (error) {
-      if (activeMessageIdRef.current !== targetMessageId) {
+      const isSameActiveSession =
+        triageSessionTokenRef.current === sessionToken &&
+        activeMessageIdRef.current === targetMessageId
+      if (!isSameActiveSession) {
         return
       }
       if (
@@ -303,79 +594,89 @@ export function MessageDetail({
           messageId: targetMessageId,
           currentMessage: error.currentMessage,
           retryPayload: basePayload,
+          snapshot,
         })
       } else {
         setFeedback({
           kind: "danger",
           text: error instanceof Error ? error.message : "保存分拣失败",
+          source: "triage",
         })
       }
     } finally {
-      setSavingTriage(false)
+      if (activeTriageRequestTokenRef.current === requestToken) {
+        inFlightTriageSessionTokenRef.current = null
+        inFlightTriageSnapshotRef.current = null
+        setSavingTriage(false)
+      }
     }
   }
 
   const submitTriage = async (
     targetStatus: TriageStatus,
-    includeDraftFields: boolean,
+    action: TriageSubmissionAction,
   ) => {
-    const basePayload: TriageBasePayload = {
-      triage_status: targetStatus,
-    }
-    if (includeDraftFields) {
-      const baselineSummary = baseline.summary ?? ""
-      if (summary !== baselineSummary) {
-        basePayload.summary = summary.trim().length === 0 ? null : summary
+    const currentBaseline = baselineRef.current ?? baseline
+    const currentDraft = draftRef.current
+    const { basePayload, snapshot } = buildTriageSubmission(
+      currentBaseline,
+      currentDraft,
+      targetStatus,
+      action,
+    )
+    await submitTriagePayload(displayMessage.id, basePayload, snapshot, {
+      force: false,
+    })
+  }
+
+  const clearDraftByRequestId = (requestId: string) => {
+    for (const [targetId, entry] of draftRequestIdsRef.current.entries()) {
+      if (entry.requestId === requestId) {
+        draftRequestIdsRef.current.delete(targetId)
       }
-      const parsedLabels = parseLabelsInput(labelsInput)
-      if (!labelsEqual(parsedLabels, baseline.labels)) {
-        basePayload.labels = parsedLabels
+    }
+    for (const [
+      deliveryId,
+      entry,
+    ] of failedResendDraftIdsRef.current.entries()) {
+      if (entry.requestId === requestId) {
+        failedResendDraftIdsRef.current.delete(deliveryId)
       }
     }
-    await submitTriagePayload(displayMessage.id, basePayload, false)
+  }
+
+  const isDraftStillActive = (requestId: string): boolean => {
+    const storage = getBrowserStorage()
+    if (storage !== undefined) {
+      return hasPendingDispatch(storage, requestId)
+    }
+    return pendingDispatches.some((p) => p.request_id === requestId)
   }
 
   const executeDeliverySend = async (
     intent: DeliveryIntent,
-    options?: { skipRefresh?: boolean; skipFeedback?: boolean },
-  ): Promise<{
-    ok: boolean
-    uncertain?: boolean
-    deliveryId?: string
-    deduplicated?: boolean
-    errorText?: string
-  }> => {
-    const storage =
-      typeof window !== "undefined" ? window.localStorage : undefined
-    const record: PendingDispatchRecord = {
-      request_id: intent.request_id,
-      message_id: intent.message_id,
-      target_id: intent.target_id,
-      created_at: new Date().toISOString(),
-      state: "in_flight",
+    options?: {
+      createdAt?: string
+      skipRefresh?: boolean
+      skipFeedback?: boolean
+    },
+  ) => {
+    const outcome = await onExecuteDeliveryIntent(
+      intent,
+      options?.createdAt !== undefined
+        ? { createdAt: options.createdAt }
+        : undefined,
+    )
+
+    if (outcome.duplicateInFlight) {
+      return outcome
     }
 
-    try {
-      upsertPendingDispatch(storage, record)
-      onPendingChanged()
-    } catch (error) {
-      const msg =
-        error instanceof PendingDispatchPersistenceError
-          ? `${error.message}，已中止发送以免响应丢失后无法核对`
-          : "无法保存本地恢复记录，已中止发送"
-      if (
-        !options?.skipFeedback &&
-        activeMessageIdRef.current === intent.message_id
-      ) {
-        setFeedback({ kind: "danger", text: msg })
-      }
-      return { ok: false, errorText: msg }
+    if (!outcome.uncertain) {
+      clearDraftByRequestId(intent.request_id)
     }
 
-    try {
-      const res = await createDelivery(intent)
-      removePendingDispatch(storage, intent.request_id)
-      onPendingChanged()
+    if (outcome.ok && outcome.delivery !== undefined) {
       if (
         !options?.skipRefresh &&
         activeMessageIdRef.current === intent.message_id
@@ -388,44 +689,50 @@ export function MessageDetail({
       ) {
         setFeedback({
           kind: "ok",
-          text: res.deduplicated
-            ? `已复用原交付（${res.delivery.id}）`
-            : `已创建交付（${res.delivery.id}）`,
+          text: formatDispatchSuccessText(
+            outcome.delivery.id,
+            outcome.deduplicated === true,
+          ),
         })
       }
-      return {
-        ok: true,
-        deliveryId: res.delivery.id,
-        deduplicated: res.deduplicated,
-      }
-    } catch (error) {
-      if (error instanceof ApiClientError && error.isUncertainOutcome) {
-        tryUpdatePendingDispatch(storage, {
-          ...record,
-          state: "uncertain",
-          last_error: error.message,
-        })
-        onPendingChanged()
-        const msg = "提交结果待核对，已保留请求 ID；请核对状态或复用原 ID 重试"
-        if (
-          !options?.skipFeedback &&
-          activeMessageIdRef.current === intent.message_id
-        ) {
-          setFeedback({ kind: "warn", text: msg })
-        }
-        return { ok: false, uncertain: true, errorText: msg }
-      }
-      removePendingDispatch(storage, intent.request_id)
-      onPendingChanged()
-      const msg = error instanceof Error ? error.message : "外发失败"
+    } else if (outcome.uncertain) {
       if (
         !options?.skipFeedback &&
         activeMessageIdRef.current === intent.message_id
       ) {
-        setFeedback({ kind: "danger", text: msg })
+        setFeedback({
+          kind: "warn",
+          text: outcome.errorText ?? UNCERTAIN_DISPATCH_TEXT,
+          relatedRequestIds: [intent.request_id],
+        })
       }
-      return { ok: false, errorText: msg }
+    } else if (outcome.alreadyResolved) {
+      if (
+        !options?.skipRefresh &&
+        activeMessageIdRef.current === intent.message_id
+      ) {
+        await onRefreshMessage(intent.message_id)
+      }
+      if (
+        !options?.skipFeedback &&
+        activeMessageIdRef.current === intent.message_id
+      ) {
+        setFeedback({
+          kind: "ok",
+          text: outcome.errorText ?? "该请求已核对或已清除",
+        })
+      }
+    } else if (
+      !options?.skipFeedback &&
+      activeMessageIdRef.current === intent.message_id
+    ) {
+      setFeedback({
+        kind: "danger",
+        text: outcome.errorText ?? "外发失败",
+      })
     }
+
+    return outcome
   }
 
   const toggleTargetSelection = (targetId: string) => {
@@ -448,7 +755,11 @@ export function MessageDetail({
   }
 
   const handleNewDispatch = async () => {
-    if (selectedTargets.length === 0 || dispatching) {
+    if (
+      selectedTargets.length === 0 ||
+      dispatching ||
+      dispatchInFlightRef.current
+    ) {
       return
     }
     const targetMessageId = displayMessage.id
@@ -459,10 +770,15 @@ export function MessageDetail({
       return
     }
 
+    dispatchInFlightRef.current = true
     const intents: DeliveryIntent[] = targetsToSend.map((targetId) => {
       const existing = draftRequestIdsRef.current.get(targetId)
       let requestId: string
-      if (existing !== undefined && existing.messageId === targetMessageId) {
+      if (
+        existing !== undefined &&
+        existing.messageId === targetMessageId &&
+        isDraftStillActive(existing.requestId)
+      ) {
         requestId = existing.requestId
       } else {
         requestId = createUuid()
@@ -493,104 +809,179 @@ export function MessageDetail({
 
       let succeeded = 0
       let uncertain = 0
+      let alreadyResolved = 0
       let failed = 0
       let lastError: string | undefined
       let singleDeliveryId: string | undefined
       let singleDeduplicated = false
+      const uncertainRequestIds: string[] = []
 
       for (const { intent, outcome } of results) {
+        if (outcome.duplicateInFlight) {
+          continue
+        }
         if (outcome.ok) {
           succeeded += 1
-          singleDeliveryId = outcome.deliveryId
+          singleDeliveryId = outcome.delivery?.id
           singleDeduplicated = outcome.deduplicated === true
-          draftRequestIdsRef.current.delete(intent.target_id)
         } else if (outcome.uncertain) {
           uncertain += 1
+          uncertainRequestIds.push(intent.request_id)
+        } else if (outcome.alreadyResolved) {
+          alreadyResolved += 1
         } else {
           failed += 1
           lastError = outcome.errorText
-          draftRequestIdsRef.current.delete(intent.target_id)
         }
       }
 
       if (activeMessageIdRef.current === targetMessageId) {
-        if (succeeded > 0) {
+        if (succeeded > 0 || alreadyResolved > 0) {
           await onRefreshMessage(targetMessageId)
         }
         if (results.length === 1) {
           if (succeeded === 1) {
             setFeedback({
               kind: "ok",
-              text: singleDeduplicated
-                ? `已复用原交付（${singleDeliveryId ?? ""}）`
-                : `已创建交付（${singleDeliveryId ?? ""}）`,
+              text: formatDispatchSuccessText(
+                singleDeliveryId ?? "",
+                singleDeduplicated,
+              ),
             })
           } else if (uncertain === 1) {
             setFeedback({
               kind: "warn",
-              text: "提交结果待核对，已保留请求 ID；请核对状态或复用原 ID 重试",
+              text: UNCERTAIN_DISPATCH_TEXT,
+              relatedRequestIds: uncertainRequestIds,
             })
-          } else {
+          } else if (alreadyResolved === 1) {
+            setFeedback({
+              kind: "ok",
+              text: "该请求已核对或已清除，无需重复发送",
+            })
+          } else if (failed === 1) {
             setFeedback({ kind: "danger", text: lastError ?? "分发失败" })
           }
         } else if (uncertain === 0 && failed === 0) {
           setFeedback({
             kind: "ok",
-            text: `已向 ${succeeded} 个目标创建交付`,
+            text:
+              alreadyResolved === 0
+                ? `已向 ${succeeded} 个目标创建交付`
+                : `已向 ${succeeded + alreadyResolved} 个目标完成处理`,
           })
         } else {
           const parts: string[] = []
           if (succeeded > 0) parts.push(`成功 ${succeeded} 个`)
+          if (alreadyResolved > 0) parts.push(`已核对 ${alreadyResolved} 个`)
           if (uncertain > 0) parts.push(`待核对 ${uncertain} 个`)
           if (failed > 0) parts.push(`失败 ${failed} 个`)
           setFeedback({
             kind: uncertain > 0 ? "warn" : "danger",
             text: `批量分发结果：${parts.join("，")}`,
+            ...(uncertainRequestIds.length > 0
+              ? { relatedRequestIds: uncertainRequestIds }
+              : {}),
           })
         }
       }
     } finally {
+      dispatchInFlightRef.current = false
       setDispatching(false)
     }
   }
 
   const handleRetryPending = async (record: PendingDispatchRecord) => {
-    setRetryingRequestId(record.request_id)
-    setFeedback(null)
-    try {
-      await executeDeliverySend({
+    if (inFlightRequestIds.has(record.request_id)) {
+      return
+    }
+    await executeDeliverySend(
+      {
         message_id: record.message_id,
         target_id: record.target_id,
         request_id: record.request_id,
-      })
+      },
+      { createdAt: record.created_at },
+    )
+  }
+
+  const handleReconcilePending = async (record: PendingDispatchRecord) => {
+    if (reconcilingRef.current) {
+      return
+    }
+    reconcilingRef.current = true
+    setReconcilingMessageIds(new Set([record.message_id]))
+    setFeedback(null)
+    try {
+      const result = await onReconcilePendingMessage(record.message_id)
+      if (activeMessageIdRef.current === record.message_id) {
+        const matchedIds = new Set(
+          result.matchedDeliveries.map((d) => d.request_id),
+        )
+        const remainingIds = pendingDispatches
+          .map((p) => p.request_id)
+          .filter((id) => !matchedIds.has(id))
+        setFeedback(formatReconcileFeedback(result, remainingIds))
+      }
     } finally {
-      setRetryingRequestId(null)
+      reconcilingRef.current = false
+      setReconcilingMessageIds(new Set())
     }
   }
 
-  const handleReconcilePending = async () => {
-    setFeedback(null)
-    await onRefreshMessage(displayMessage.id)
-  }
-
   const handleDiscardPending = (requestId: string) => {
-    const storage =
-      typeof window !== "undefined" ? window.localStorage : undefined
-    removePendingDispatch(storage, requestId)
+    if (inFlightRequestIds.has(requestId)) {
+      return
+    }
+    removePendingDispatch(getBrowserStorage(), requestId)
+    clearDraftByRequestId(requestId)
+    const remainingIds = new Set(
+      pendingDispatches
+        .map((p) => p.request_id)
+        .filter((id) => id !== requestId),
+    )
+    setFeedback((prev) =>
+      isFeedbackStale(prev, remainingIds, inFlightRequestIds) ? null : prev,
+    )
     onPendingChanged()
   }
 
   const handleResendFailed = async (delivery: Delivery) => {
-    setDispatching(true)
+    if (
+      failedResendInFlightRef.current.has(delivery.id) ||
+      dispatchInFlightRef.current
+    ) {
+      return
+    }
+    failedResendInFlightRef.current.add(delivery.id)
+    setResendingDeliveryIds(new Set(failedResendInFlightRef.current))
     setFeedback(null)
+
+    const existing = failedResendDraftIdsRef.current.get(delivery.id)
+    let requestId: string
+    if (
+      existing !== undefined &&
+      existing.messageId === delivery.message_id &&
+      isDraftStillActive(existing.requestId)
+    ) {
+      requestId = existing.requestId
+    } else {
+      requestId = createUuid()
+      failedResendDraftIdsRef.current.set(delivery.id, {
+        messageId: delivery.message_id,
+        requestId,
+      })
+    }
+
     try {
       await executeDeliverySend({
         message_id: delivery.message_id,
         target_id: delivery.target_id,
-        request_id: createUuid(),
+        request_id: requestId,
       })
     } finally {
-      setDispatching(false)
+      failedResendInFlightRef.current.delete(delivery.id)
+      setResendingDeliveryIds(new Set(failedResendInFlightRef.current))
     }
   }
 
@@ -599,35 +990,42 @@ export function MessageDetail({
       delivery,
       requestId: createUuid(),
       submitting: false,
+      uncertain: false,
       error: null,
     })
   }
 
   const handleConfirmUnknownResend = async () => {
-    if (unknownConfirm === null) {
+    if (unknownConfirm === null || unknownConfirmInFlightRef.current) {
       return
     }
+    unknownConfirmInFlightRef.current = true
     const { delivery, requestId } = unknownConfirm
     setUnknownConfirm((prev) =>
       prev !== null ? { ...prev, submitting: true, error: null } : null,
     )
-    const result = await executeDeliverySend({
-      message_id: delivery.message_id,
-      target_id: delivery.target_id,
-      request_id: requestId,
-    })
-    if (result.ok) {
-      setUnknownConfirm(null)
-    } else {
-      setUnknownConfirm((prev) =>
-        prev !== null
-          ? {
-              ...prev,
-              submitting: false,
-              error: result.errorText ?? "发送失败",
-            }
-          : null,
-      )
+    try {
+      const result = await executeDeliverySend({
+        message_id: delivery.message_id,
+        target_id: delivery.target_id,
+        request_id: requestId,
+      })
+      if (result.ok || result.alreadyResolved) {
+        setUnknownConfirm(null)
+      } else {
+        setUnknownConfirm((prev) =>
+          prev !== null
+            ? {
+                ...prev,
+                submitting: false,
+                uncertain: result.uncertain === true,
+                error: result.errorText ?? "发送失败",
+              }
+            : null,
+        )
+      }
+    } finally {
+      unknownConfirmInFlightRef.current = false
     }
   }
 
@@ -663,7 +1061,7 @@ export function MessageDetail({
               class="btn btn-sm btn-ghost-accent"
               disabled={savingTriage}
               onClick={() => {
-                void submitTriage("untriaged", false)
+                void submitTriage("untriaged", "return_untriaged")
               }}
             >
               退回待分拣
@@ -693,8 +1091,9 @@ export function MessageDetail({
               <button
                 type="button"
                 class="btn btn-sm btn-primary"
+                disabled={savingTriage}
                 onClick={() => {
-                  applyServerMessage(externalLatest)
+                  applyServerMessage(externalLatest.message)
                 }}
               >
                 载入最新
@@ -703,7 +1102,7 @@ export function MessageDetail({
                 type="button"
                 class="btn btn-sm btn-ghost"
                 onClick={() => {
-                  setExternalLatest(null)
+                  setExternalLatestRecord(null)
                 }}
               >
                 忽略
@@ -756,10 +1155,12 @@ export function MessageDetail({
                   key={status}
                   type="button"
                   role="radio"
-                  aria-checked={triageStatus === status}
-                  class={`seg-btn${triageStatus === status ? " active" : ""}`}
+                  aria-checked={draft.triageStatus === status}
+                  class={`seg-btn${draft.triageStatus === status ? " active" : ""}`}
                   onClick={() => {
-                    setTriageStatus(status)
+                    updateDraft((current) =>
+                      updateDraftTriageStatus(current, status),
+                    )
                   }}
                 >
                   {triageStatusLabel(status)}
@@ -778,29 +1179,86 @@ export function MessageDetail({
                 class="textarea"
                 rows={3}
                 placeholder="补充要点或忽略原因"
-                value={summary}
+                value={draft.summary}
                 onInput={(event) => {
-                  setSummary((event.currentTarget as HTMLTextAreaElement).value)
+                  const nextSummary = (
+                    event.currentTarget as HTMLTextAreaElement
+                  ).value
+                  updateDraft((current) =>
+                    updateDraftSummary(current, nextSummary),
+                  )
                 }}
               />
             </div>
 
-            <div>
+            <div class="label-editor">
               <label class="field-label" for="triage-labels">
-                标签（逗号分隔）
+                标签（支持逗号或换行添加多个）
               </label>
-              <input
-                id="triage-labels"
-                class="input"
-                type="text"
-                placeholder="例如 release, priority"
-                value={labelsInput}
-                onInput={(event) => {
-                  setLabelsInput(
-                    (event.currentTarget as HTMLInputElement).value,
-                  )
-                }}
-              />
+              <div class="label-input-row">
+                <textarea
+                  id="triage-labels"
+                  class="input label-input"
+                  rows={1}
+                  placeholder="例如 release, priority"
+                  value={draft.labelDraftInput}
+                  onInput={(event) => {
+                    const nextInput = (
+                      event.currentTarget as HTMLTextAreaElement
+                    ).value
+                    updateDraft((current) =>
+                      updateDraftLabelInput(current, nextInput),
+                    )
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      !event.isComposing &&
+                      !event.shiftKey
+                    ) {
+                      event.preventDefault()
+                      updateDraft(commitDraftLabelInput)
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  class="btn btn-label-add"
+                  disabled={
+                    parseLabelsInput(draft.labelDraftInput).length === 0
+                  }
+                  onClick={() => {
+                    updateDraft(commitDraftLabelInput)
+                  }}
+                >
+                  添加
+                </button>
+              </div>
+              {draft.labels.length > 0 && (
+                <div class="label-chip-list" role="list" aria-label="当前标签">
+                  {draft.labels.map((label) => (
+                    <span
+                      key={label}
+                      class="chip chip-editable"
+                      role="listitem"
+                    >
+                      <span class="label-chip-text">{label}</span>
+                      <button
+                        type="button"
+                        class="chip-remove"
+                        aria-label={`移除标签 ${label}`}
+                        onClick={() => {
+                          updateDraft((current) =>
+                            removeDraftLabel(current, label),
+                          )
+                        }}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
@@ -810,7 +1268,7 @@ export function MessageDetail({
               class="btn btn-sm btn-primary"
               disabled={savingTriage}
               onClick={() => {
-                void submitTriage(triageStatus, true)
+                void submitTriage(draftRef.current.triageStatus, "save")
               }}
             >
               {savingTriage ? "保存中..." : "保存分拣"}
@@ -895,54 +1353,25 @@ export function MessageDetail({
             </div>
           </div>
 
-          {pendingDispatches.length > 0 && (
-            <div class="flat-ledger" aria-label="待核对的外发请求">
-              {pendingDispatches.map((pending) => (
-                <div key={pending.request_id} class="flat-ledger-row">
-                  <div class="flat-ledger-info">
-                    <span class="chip chip-warn">结果待核对</span>
-                    <span class="mono">{pending.target_id}</span>
-                    <span class="meta-text mono">{pending.request_id}</span>
-                  </div>
-                  <div class="detail-actions">
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      onClick={() => {
-                        void handleReconcilePending()
-                      }}
-                    >
-                      核对状态
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-warn"
-                      disabled={
-                        !gatewayConnected ||
-                        retryingRequestId === pending.request_id
-                      }
-                      onClick={() => {
-                        void handleRetryPending(pending)
-                      }}
-                    >
-                      {retryingRequestId === pending.request_id
-                        ? "重试中..."
-                        : "复用原 ID 重试"}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-ghost"
-                      onClick={() => {
-                        handleDiscardPending(pending.request_id)
-                      }}
-                    >
-                      清除记录
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
+          <RecoveredDeliveriesNotice
+            deliveries={recoveredDeliveries}
+            onInspectDelivery={onInspectDelivery}
+            onDismiss={onDismissRecoveredDelivery}
+          />
+
+          <PendingDispatchesList
+            records={pendingDispatches}
+            gatewayConnected={gatewayConnected}
+            inFlightRequestIds={inFlightRequestIds}
+            reconcilingMessageIds={reconcilingMessageIds}
+            onReconcile={(record) => {
+              void handleReconcilePending(record)
+            }}
+            onRetry={(record) => {
+              void handleRetryPending(record)
+            }}
+            onDiscard={handleDiscardPending}
+          />
 
           {deliveries.length === 0 ? (
             <div class="meta-text">暂无交付记录</div>
@@ -986,13 +1415,16 @@ export function MessageDetail({
                           disabled={
                             !gatewayConnected ||
                             !targetConfigured ||
-                            dispatching
+                            dispatching ||
+                            resendingDeliveryIds.has(delivery.id)
                           }
                           onClick={() => {
                             void handleResendFailed(delivery)
                           }}
                         >
-                          新建发送
+                          {resendingDeliveryIds.has(delivery.id)
+                            ? "发送中..."
+                            : "新建发送"}
                         </button>
                       )}
                       <button
@@ -1016,6 +1448,7 @@ export function MessageDetail({
       {conflictState !== null && (
         <TriageConflictModal
           currentMessage={conflictState.currentMessage}
+          action={conflictState.snapshot.action}
           submitting={savingTriage}
           onAdoptLatest={() => {
             applyServerMessage(conflictState.currentMessage)
@@ -1024,7 +1457,11 @@ export function MessageDetail({
             void submitTriagePayload(
               conflictState.messageId,
               conflictState.retryPayload,
-              true,
+              conflictState.snapshot,
+              {
+                force: true,
+                overwrittenMessage: conflictState.currentMessage,
+              },
             )
           }}
           onCancel={() => {
@@ -1039,6 +1476,15 @@ export function MessageDetail({
           requestId={unknownConfirm.requestId}
           submitting={unknownConfirm.submitting}
           errorMessage={unknownConfirm.error}
+          errorKind={unknownConfirm.uncertain ? "warn" : "danger"}
+          pendingCountForTarget={
+            pendingDispatches.filter(
+              (p) =>
+                p.message_id === unknownConfirm.delivery.message_id &&
+                p.target_id === unknownConfirm.delivery.target_id &&
+                p.request_id !== unknownConfirm.requestId,
+            ).length
+          }
           onCancel={() => {
             setUnknownConfirm(null)
           }}

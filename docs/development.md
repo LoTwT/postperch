@@ -155,4 +155,4 @@ CLI 启动日志统一输出到 `stderr`，避免污染 `stdio` 传输的 `stdou
 - `tests/acceptance/v0.3.loop.acceptance.test.ts`：对应 [PostPerch v0.3 规格](specs/postperch-v0.3.md) 的不依赖 LLM 确定性端到端闭环验收（真实 `rss-source` CLI → 确定性中枢分拣与外发 → 真实 `webhook-target` CLI → 本地 sink）。
 - `tests/acceptance/stdio.test.ts`：`stdio` 传输 11 个工具清单、进程级可信来源绑定、同进程 `resources/subscribe` 推送与端到端收发验证。
 - `plugins/*/tests/`：各进程外插件各自的单元与真实 HTTP 网关集成测试（`target-worker`、`webhook-target`、`rss-source`）。
-- `apps/web-inbox/tests/`：`@postperch/web-inbox` 的单元测试（目标 URI 解析、配置与安全校验、外链与未决外发记录）以及对抗真实编译后 PostPerch HTTP 网关的 BFF、SSE 重连与 Vite dev proxy 安全集成测试。
+- `apps/web-inbox/tests/`：`@postperch/web-inbox` 的单元测试（目标 URI 解析、配置与安全校验、外链、分拣草稿与未决外发记录）、Web 组件回归测试（`tests/client/`：外发幂等恢复与分拣表单草稿/标签保护）以及对抗真实编译后 PostPerch HTTP 网关的 BFF、SSE 重连与 Vite dev proxy 安全集成测试。

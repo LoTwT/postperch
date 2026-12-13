@@ -21,6 +21,7 @@
     "preact": "^10.29.8"
   },
   "devDependencies": {
+    "happy-dom": "^21.0.4",
     "vite": "^8.4.0"
   }
 }
