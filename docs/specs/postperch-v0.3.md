@@ -109,6 +109,7 @@
   - 支持 RSS 2.0（`<rss><channel><item>`）与 Atom 1.0（`<feed><entry>`）。
   - `external_id` 带 feed 命名空间：`<sha256(feedUrl).slice(0, 12)>:<guid | atomId | link | sha256(title + "|" + published).slice(0, 16)>`，防止同一 `source_id` 下多个 feed 的简单 GUID 冲突。
     - RSS 条目同时缺少 GUID 和链接时，使用修正后的标题计算哈希，例如同日的 `Fix <T>` 与 `Fix <U>` 可分别入库。升级不会重写历史记录。若旧版曾错误移除标题中的尖括号内容或重复解码实体，首次重新拉取受影响的条目时可能重复入库。
+    - 可见的 `original_url`、`occurred_at`、`metadata`（`author`、`categories` 等）以及影响它们的属性和 `xml:base` 按 XML 单次解码数字字符引用；`external_id` 保留旧版不解码数字字符引用的 GUID / Atom ID、链接回退与标题日期兜底键，不迁移历史数据。
   - 正文优先取 `description` / `summary`（回退 `content:encoded` / `content`），剥离 HTML 标签与多余空白并截断至 `maxContentBytes`（末尾附 `...`），以 `content_type: "text/plain"` 入库；原文链接写入 `original_url`；`kind` 为 `"rss.item"`（Atom 为 `"atom.entry"`）；`metadata` 记录 `{ feed_url, feed_title, author?, categories? }`。
   - **完全无状态**：不写本地状态文件；常驻 `--poll` 模式仅在内存中缓存每个 feed 的 `ETag` / `Last-Modified` 发起条件 GET（收到 `304` 直接跳过），重启后依靠核心 `(source_id, external_id)` 去重。
 
