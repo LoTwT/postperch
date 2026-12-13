@@ -163,6 +163,9 @@ interface TriageMockBackend {
   setTriageHandler: (handler: PostTriageHandler) => void
   setReadHandler: (handler: PostReadHandler) => void
   setGetMessageHandler: (handler: GetMessageHandler) => void
+  setPostDeliveryHandler: (
+    handler: (payload: Record<string, unknown>) => Promise<Response> | Response,
+  ) => void
   applyTriage: (messageId: string, payload: MessageTriageRequest) => Response
   applyRead: (messageId: string, payload: MessageReadRequest) => Response
 }
@@ -279,6 +282,14 @@ function createTriageMockBackend(
   let getMessageHandler: GetMessageHandler = (messageId, helpers) =>
     helpers.getDefaultResponse(messageId)
 
+  let postDeliveryHandler: (
+    payload: Record<string, unknown>,
+  ) => Promise<Response> | Response = () =>
+    jsonResponse(
+      { error: { code: "not_found", message: "Unhandled /api/deliveries" } },
+      404,
+    )
+
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -302,6 +313,17 @@ function createTriageMockBackend(
 
       if (url.pathname === "/api/targets") {
         return jsonResponse({ targets: ["webhook-local"] })
+      }
+
+      if (url.pathname === "/api/deliveries" && method === "GET") {
+        return jsonResponse({ deliveries, next_cursor: null })
+      }
+
+      if (url.pathname === "/api/deliveries" && method === "POST") {
+        const payload = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as Record<string, unknown>
+        return await postDeliveryHandler(payload)
       }
 
       if (url.pathname === "/api/messages" && method === "GET") {
@@ -358,6 +380,9 @@ function createTriageMockBackend(
     },
     setGetMessageHandler(handler) {
       getMessageHandler = handler
+    },
+    setPostDeliveryHandler(handler) {
+      postDeliveryHandler = handler
     },
     applyTriage,
     applyRead,
@@ -2276,5 +2301,235 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
     )
     expect(e2Summary.value).toBe("unsaved-local-draft")
     expect(container.textContent).toContain("有未保存更改")
+  })
+
+  it("ignores stale dispatch refresh callbacks from an earlier unmounted message so current failed detail never gets stuck loading", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-a", { title: "消息甲" }),
+      makeMessage("msg-b", { title: "消息乙" }),
+    ])
+    const gets: string[] = []
+    let failB = true
+    backend.setGetMessageHandler((messageId, helpers) => {
+      gets.push(messageId)
+      if (messageId === "msg-b" && failB) {
+        return jsonResponse(
+          {
+            error: {
+              code: "gateway_unavailable",
+              message: "PostPerch gateway is currently disconnected",
+            },
+          },
+          503,
+        )
+      }
+      return helpers.getDefaultResponse(messageId)
+    })
+
+    const delayedDispatch = createDeferred<Response>()
+    let dispatchPosted = false
+    backend.setPostDeliveryHandler(async () => {
+      dispatchPosted = true
+      return await delayedDispatch.promise
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () =>
+        findButtonByText(container, /消息甲/) !== null &&
+        findButtonByText(container, /消息乙/) !== null,
+    )
+
+    // 1. Dispatch on msg-a (response delayed), navigate away to Deliveries (unmounts MessageDetail), return to Inbox
+    findButtonByText(container, /消息甲/)?.click()
+    await waitForCondition(
+      () => findButtonByText(container, "分发到已选（1）") !== null,
+    )
+    findButtonByText(container, "分发到已选（1）")?.click()
+    await waitForCondition(() => dispatchPosted)
+
+    findButtonByText(container, /交付记录/)?.click()
+    await waitForCondition(
+      () => container.querySelector("#triage-summary") === null,
+    )
+    findButtonByText(container, "待分拣")?.click()
+    await waitForCondition(() => findButtonByText(container, /消息乙/) !== null)
+
+    // 2. Select msg-b (503), then receive ["inbox","deliveries"] SSE (503 again) -> still recoverable
+    findButtonByText(container, /消息乙/)?.click()
+    await waitForCondition(
+      () =>
+        gets.filter((id) => id === "msg-b").length === 1 &&
+        findButtonByText(container, "重试") !== null,
+    )
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["inbox", "deliveries"],
+      seq: 2,
+    })
+    await waitForCondition(
+      () =>
+        gets.filter((id) => id === "msg-b").length === 2 &&
+        findButtonByText(container, "重试") !== null,
+    )
+
+    // 3. Stale dispatch success for msg-a arrives after msg-a's detail component unmounted
+    delayedDispatch.resolve(
+      jsonResponse({
+        delivery: {
+          id: "del-late-a",
+          message_id: "msg-a",
+          target_id: "webhook-local",
+          request_id: "req-late-a",
+          status: "pending",
+          attempt_count: 0,
+          max_attempts: 3,
+          created_at: "2026-12-10T00:01:00Z",
+          updated_at: "2026-12-10T00:01:00Z",
+        },
+        deduplicated: false,
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    // msg-b MUST remain in recoverable error state (NOT stuck on 正在加载消息...) and NOT trigger msg-a detail refresh
+    expect(container.querySelector(".detail-pane")?.textContent).not.toContain(
+      "正在加载消息...",
+    )
+    expect(findButtonByText(container, "重试")).not.toBeNull()
+
+    // 4. Re-clicking msg-b fires the 3rd GET for msg-b and recovers cleanly
+    failB = false
+    findButtonByText(container, /消息乙/)?.click()
+    await waitForCondition(
+      () =>
+        gets.filter((id) => id === "msg-b").length === 3 &&
+        container.querySelector("#triage-summary") !== null,
+    )
+    expect(gets.filter((id) => id === "msg-b")).toHaveLength(3)
+  })
+
+  it("preserves in-flight edits when adopting latest from 409 modal across consecutive v2/v3 updates while adopting unedited fields and latest read state", async () => {
+    const version = (n: number, overrides: Partial<Message> = {}): Message =>
+      makeMessage("msg-adopt", {
+        title: "连续更新采用保留在途编辑",
+        triage_status: n === 0 ? "untriaged" : "triaged",
+        summary: `server-${n}`,
+        labels: n === 0 ? [] : [`tag-${n}`],
+        triaged_by: "agent",
+        triaged_at: `2026-12-10T00:03:0${n}Z`,
+        ...overrides,
+      })
+
+    const backend = createTriageMockBackend([version(0)])
+    const firstSaveDeferred = createDeferred<Response>()
+    let attempt = 0
+    backend.setTriageHandler(async (messageId, payload, helpers) => {
+      attempt += 1
+      if (attempt === 1) {
+        return await firstSaveDeferred.promise.then(() =>
+          helpers.applyTriage(messageId, payload),
+        )
+      }
+      return helpers.applyTriage(messageId, payload)
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () => findButtonByText(container, /连续更新采用保留在途编辑/) !== null,
+    )
+    findButtonByText(container, /连续更新采用保留在途编辑/)?.click()
+    const summaryEl = () =>
+      container.querySelector("#triage-summary") as HTMLTextAreaElement | null
+    await waitForCondition(() => summaryEl()?.value === "server-0")
+    const summaryInput = summaryEl()
+    expect(summaryInput).not.toBeNull()
+    if (summaryInput === null) {
+      throw new Error("Expected summary textarea")
+    }
+
+    // Submit "first", edit summary in flight to "second" (leave status & labels unedited)
+    setControlValue(summaryInput, "first")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => backend.triageCalls.length === 1)
+    setControlValue(summaryInput, "second")
+
+    backend.messages.set("msg-adopt", version(1))
+    firstSaveDeferred.resolve(new Response(null, { status: 200 }))
+    await waitForCondition(
+      () =>
+        container
+          .querySelector('[role="dialog"]')
+          ?.textContent?.includes("server-1") === true,
+    )
+
+    // Consecutive v2 and v3 focus refreshes each require re-confirmation (checkbox resets)
+    const reconfirmBox = () =>
+      container.querySelector(
+        '[role="dialog"] input[type="checkbox"]',
+      ) as HTMLInputElement | null
+    for (const n of [2, 3]) {
+      backend.messages.set(
+        "msg-adopt",
+        version(
+          n,
+          n === 3
+            ? { read_status: "read", read_at: "2026-12-10T00:03:09Z" }
+            : {},
+        ),
+      )
+      window.dispatchEvent(new Event("focus"))
+      await waitForCondition(
+        () =>
+          container
+            .querySelector('[role="dialog"]')
+            ?.textContent?.includes(`server-${n}`) === true,
+      )
+      expect(reconfirmBox()?.checked).toBe(false)
+      expect(findButtonByText(container, "强制覆盖保存")?.disabled).toBe(true)
+      reconfirmBox()?.click()
+      await waitForCondition(
+        () => findButtonByText(container, "强制覆盖保存")?.disabled === false,
+      )
+    }
+
+    // Adopt v3: preserves in-flight "second", adopts unedited status & labels & latest read state
+    expect(summaryEl()?.value).toBe("second")
+    findButtonByText(container, "采用服务端最新")?.click()
+    await waitForCondition(
+      () => container.querySelector('[role="dialog"]') === null,
+    )
+    expect(summaryEl()?.value).toBe("second")
+    expect(
+      findTriageStatusRadio(container, "跟进中")?.getAttribute("aria-checked"),
+    ).toBe("true")
+    expect(
+      [...container.querySelectorAll(".label-chip-list .label-chip-text")].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(["tag-3"])
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
+    expect(container.textContent).toContain("有未保存更改")
+    expect(container.textContent).toContain(
+      "已采用服务端最新基线，原提交之后的本地编辑已保留",
+    )
+
+    // Next save submits preserved "second" against v3's expected baseline without 409
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 2 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[1]?.payload).toEqual({
+      triage_status: "triaged",
+      summary: "second",
+      expected: {
+        triaged_at: "2026-12-10T00:03:03Z",
+        triaged_by: "agent",
+      },
+    })
+    expect(backend.messages.get("msg-adopt")?.labels).toEqual(["tag-3"])
+    expect(findButtonByText(container, "标为未读")).not.toBeNull()
   })
 })

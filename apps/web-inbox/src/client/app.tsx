@@ -374,6 +374,11 @@ export function App() {
   const loadMessageDetail = useCallback(
     async (messageId: string) => {
       const runFetch = async (targetId: string): Promise<void> => {
+        // Ignore stale refresh requests from unmounted detail components or earlier selections
+        // before mutating the shared detail tracker, loading flag, or error state.
+        if (selectedMessageIdRef.current !== targetId) {
+          return
+        }
         const token = messageDetailTrackerRef.current.begin(targetId)
         const startTriageEpoch = triageWriteEpochRef.current
         const startReadEpoch = readWriteEpochRef.current

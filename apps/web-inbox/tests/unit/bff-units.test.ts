@@ -26,6 +26,7 @@ import {
   buildTriageSubmission,
   createTriageDraft,
   isStaleRelativeToConflict,
+  reconcileConflictAdoptLatest,
   reconcileTriageSaveSuccess,
   selectNewerTriageSnapshot,
   updateDraftLabelInput,
@@ -445,6 +446,21 @@ describe("client format and safety helpers", () => {
     expect(selectNewerTriageSnapshot(newerExternal, olderExternal)).toEqual(
       newerExternal,
     )
+
+    // 6. Adopting latest from a conflict modal preserves in-flight edited fields while adopting unedited fields
+    const adoptedFromConflict = reconcileConflictAdoptLatest({
+      updated: {
+        ...newerExternal,
+        triage_status: "archived",
+        labels: ["a,b", "server-tag"],
+      },
+      currentDraft: draft,
+      snapshot: saveSnapshot,
+    })
+    expect(adoptedFromConflict.nextDraft.summary).toBe("second")
+    expect(adoptedFromConflict.nextDraft.triageStatus).toBe("archived")
+    expect(adoptedFromConflict.nextDraft.labels).toEqual(["a,b", "server-tag"])
+    expect(adoptedFromConflict.stillDirty).toBe(true)
   })
 })
 

@@ -46,6 +46,7 @@ import {
   type ExternalLatestRecord,
   isStaleRelativeToConflict,
   isStrictlyOlderTriageSnapshot,
+  reconcileConflictAdoptLatest,
   reconcileTriageSaveSuccess,
   removeDraftLabel,
   selectNewerTriageSnapshot,
@@ -188,6 +189,13 @@ export function MessageDetail({
   const prevMessageIdRef = useRef<string | null>(null)
   const activeMessageIdRef = useRef<string | null>(expectedMessageId)
   activeMessageIdRef.current = expectedMessageId
+
+  useEffect(() => {
+    return () => {
+      activeMessageIdRef.current = null
+      triageSessionTokenRef.current += 1
+    }
+  }, [])
 
   const setExternalLatestRecord = (next: ExternalLatestRecord | null) => {
     externalLatestRef.current = next
@@ -511,7 +519,10 @@ export function MessageDetail({
   const safeExternalUrl = parseSafeExternalUrl(displayMessage.original_url)
   const isDirty = hasUnsavedTriageDraft(baseline, draft)
 
-  const applyServerMessage = (updated: Message) => {
+  const applyServerMessage = (
+    updated: Message,
+    conflictSnapshot?: TriageSubmissionSnapshot,
+  ) => {
     let nextMessage = updated
     if (activeMessageIdRef.current === updated.id) {
       const currentBaseline = baselineRef.current
@@ -519,16 +530,40 @@ export function MessageDetail({
         currentBaseline !== null && currentBaseline.id === updated.id
           ? mergeTriageFields(currentBaseline, updated)
           : updated
-      baselineRef.current = nextMessage
-      setBaseline(nextMessage)
-      const nextDraft = createTriageDraft(nextMessage)
-      draftRef.current = nextDraft
-      setDraft(nextDraft)
-      setExternalLatestRecord(null)
-      setConflictStateRecord(null)
-      setFeedback((prev) =>
-        prev !== null && prev.source === "triage" ? null : prev,
-      )
+      if (conflictSnapshot !== undefined) {
+        const adopted = reconcileConflictAdoptLatest({
+          updated: nextMessage,
+          currentDraft: draftRef.current,
+          snapshot: conflictSnapshot,
+        })
+        baselineRef.current = adopted.nextBaseline
+        setBaseline(adopted.nextBaseline)
+        draftRef.current = adopted.nextDraft
+        setDraft(adopted.nextDraft)
+        setExternalLatestRecord(null)
+        setConflictStateRecord(null)
+        setFeedback((prev) => {
+          if (adopted.stillDirty) {
+            return {
+              kind: "warn",
+              text: "已采用服务端最新基线，原提交之后的本地编辑已保留",
+              source: "triage",
+            }
+          }
+          return prev !== null && prev.source === "triage" ? null : prev
+        })
+      } else {
+        baselineRef.current = nextMessage
+        setBaseline(nextMessage)
+        const nextDraft = createTriageDraft(nextMessage)
+        draftRef.current = nextDraft
+        setDraft(nextDraft)
+        setExternalLatestRecord(null)
+        setConflictStateRecord(null)
+        setFeedback((prev) =>
+          prev !== null && prev.source === "triage" ? null : prev,
+        )
+      }
     }
     onMessageUpdated(nextMessage, "triage")
   }
@@ -1589,7 +1624,10 @@ export function MessageDetail({
           submitting={savingTriage}
           revision={conflictState.revision}
           onAdoptLatest={() => {
-            applyServerMessage(conflictState.currentMessage)
+            applyServerMessage(
+              conflictState.currentMessage,
+              conflictState.snapshot,
+            )
           }}
           onForceOverwrite={() => {
             void submitTriagePayload(
