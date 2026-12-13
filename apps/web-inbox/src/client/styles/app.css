@@ -641,12 +641,21 @@ body,
 
 .label-input-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
 }
 
 .label-input-row .input {
   flex: 1;
+}
+
+.label-input {
+  height: auto;
+  min-height: 36px;
+  max-height: 96px;
+  padding: 7px 12px;
+  resize: none;
+  overflow-y: auto;
 }
 
 .btn-label-add {

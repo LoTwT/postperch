@@ -311,6 +311,7 @@ describe("client format and safety helpers", () => {
       currentDraft: draft,
       snapshot: saveSnapshot,
       currentExternalLatest: null,
+      observedExternalSeqAtSubmit: 0,
     })
     expect(saveResult.nextBaseline).toEqual(afterFirstSave)
     expect(saveResult.nextDraft.summary).toBe("second")
@@ -341,6 +342,7 @@ describe("client format and safety helpers", () => {
       currentDraft: returnDraft,
       snapshot: returnSnapshot,
       currentExternalLatest: null,
+      observedExternalSeqAtSubmit: 0,
     })
     expect(returnResult.nextBaseline).toEqual(afterReturn)
     expect(returnResult.nextDraft.triageStatus).toBe("archived")
@@ -349,6 +351,42 @@ describe("client format and safety helpers", () => {
     expect(returnResult.nextDraft.labelDraftInput).toBe("urgent")
     expect(returnResult.stillDirty).toBe(true)
     expect(returnResult.feedbackKind).toBe("warn")
+
+    // 3. Clears superseded pre-overwrite externalLatest while preserving genuinely newer in-flight updates
+    const olderExternal: Message = {
+      ...initial,
+      summary: "agent-old",
+      triaged_by: "agent",
+      triaged_at: "2026-12-01T00:01:30Z",
+    }
+    const newerExternal: Message = {
+      ...initial,
+      summary: "agent-newer",
+      triaged_by: "agent",
+      triaged_at: "2026-12-01T00:02:30Z",
+    }
+    const afterOverwrite = reconcileTriageSaveSuccess({
+      updated: afterFirstSave,
+      currentDraft: draft,
+      snapshot: saveSnapshot,
+      currentExternalLatest: { message: olderExternal, seq: 1 },
+      observedExternalSeqAtSubmit: 1,
+      overwrittenMessage: olderExternal,
+    })
+    expect(afterOverwrite.nextExternalLatest).toBeNull()
+
+    const withNewerExternal = reconcileTriageSaveSuccess({
+      updated: afterFirstSave,
+      currentDraft: draft,
+      snapshot: saveSnapshot,
+      currentExternalLatest: { message: newerExternal, seq: 2 },
+      observedExternalSeqAtSubmit: 1,
+      overwrittenMessage: olderExternal,
+    })
+    expect(withNewerExternal.nextExternalLatest).toEqual({
+      message: newerExternal,
+      seq: 2,
+    })
   })
 })
 

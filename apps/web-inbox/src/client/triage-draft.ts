@@ -34,13 +34,18 @@ export interface TriageSubmissionSnapshot {
   submittedBaseline: Message
 }
 
+export interface ExternalLatestRecord {
+  message: Message
+  seq: number
+}
+
 export interface TriageSaveSuccessResult {
   nextBaseline: Message
   nextDraft: TriageDraft
   stillDirty: boolean
   feedbackKind: "ok" | "warn"
   feedbackText: string
-  nextExternalLatest: Message | null
+  nextExternalLatest: ExternalLatestRecord | null
 }
 
 export function createEmptyTriageDraft(): TriageDraft {
@@ -180,13 +185,40 @@ export function buildTriageSubmission(
   }
 }
 
+function isStrictlyOlderTriageSnapshot(
+  candidate: Message,
+  reference: Message,
+): boolean {
+  if (reference.triaged_at === undefined) {
+    return false
+  }
+  if (candidate.triaged_at === undefined) {
+    return true
+  }
+  const candidateMs = Date.parse(candidate.triaged_at)
+  const referenceMs = Date.parse(reference.triaged_at)
+  if (Number.isNaN(candidateMs) || Number.isNaN(referenceMs)) {
+    return false
+  }
+  return candidateMs < referenceMs
+}
+
 export function reconcileTriageSaveSuccess(params: {
   updated: Message
   currentDraft: TriageDraft
   snapshot: TriageSubmissionSnapshot
-  currentExternalLatest: Message | null
+  currentExternalLatest: ExternalLatestRecord | null
+  observedExternalSeqAtSubmit: number
+  overwrittenMessage?: Message | undefined
 }): TriageSaveSuccessResult {
-  const { updated, currentDraft, snapshot, currentExternalLatest } = params
+  const {
+    updated,
+    currentDraft,
+    snapshot,
+    currentExternalLatest,
+    observedExternalSeqAtSubmit,
+    overwrittenMessage,
+  } = params
 
   const statusChangedInFlight =
     currentDraft.statusRev !== snapshot.sentStatusRev
@@ -242,9 +274,17 @@ export function reconcileTriageSaveSuccess(params: {
       : "分拣已保存"
   }
 
+  // Only keep an external update observed while this request was in flight and not superseded by it.
   const nextExternalLatest =
     currentExternalLatest !== null &&
-    hasTriageBaselineChanged(updated, currentExternalLatest)
+    currentExternalLatest.seq > observedExternalSeqAtSubmit &&
+    hasTriageBaselineChanged(updated, currentExternalLatest.message) &&
+    (overwrittenMessage === undefined ||
+      hasTriageBaselineChanged(
+        overwrittenMessage,
+        currentExternalLatest.message,
+      )) &&
+    !isStrictlyOlderTriageSnapshot(currentExternalLatest.message, updated)
       ? currentExternalLatest
       : null
 

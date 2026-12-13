@@ -410,7 +410,7 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
     )
     const labelsEl = container.querySelector(
       "#triage-labels",
-    ) as HTMLInputElement
+    ) as HTMLTextAreaElement
 
     findTriageStatusRadio(container, "跟进中")?.click()
     setControlValue(labelsEl, "alpha")
@@ -498,7 +498,7 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
     ) as HTMLTextAreaElement
     const labelsEl = container.querySelector(
       "#triage-labels",
-    ) as HTMLInputElement
+    ) as HTMLTextAreaElement
 
     setControlValue(summaryEl, "unsaved-summary")
     setControlValue(labelsEl, "draft-tag")
@@ -747,8 +747,26 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
 
     const labelsEl = container.querySelector(
       "#triage-labels",
-    ) as HTMLInputElement
+    ) as HTMLTextAreaElement
     setControlValue(labelsEl, "release, priority，ops")
+    // IME composition Enter must NOT commit prematurely
+    labelsEl.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        isComposing: true,
+        bubbles: true,
+      }),
+    )
+    expect(labelsEl.value).toBe("release, priority，ops")
+
+    labelsEl.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    )
+    await waitForCondition(() => labelsEl.value === "")
+
+    // Multi-line pasted labels split cleanly on LF and CRLF without stripping newlines
+    setControlValue(labelsEl, "line1\nline2\r\nline3")
+    expect(labelsEl.value).toBe("line1\nline2\r\nline3")
     labelsEl.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
     )
@@ -768,6 +786,9 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
       "release",
       "priority",
       "ops",
+      "line1",
+      "line2",
+      "line3",
     ])
     expect(backend.messages.get("msg-special")?.labels).toEqual([
       "a,b",
@@ -777,6 +798,248 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
       "release",
       "priority",
       "ops",
+      "line1",
+      "line2",
+      "line3",
     ])
+  })
+
+  it("protects edits reverted to old baseline during in-flight focus refresh across summary, labels, and status", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-revert", {
+        title: "聚焦交错测试",
+        triage_status: "untriaged",
+        summary: "orig",
+        labels: ["keep"],
+      }),
+    ])
+    const firstSaveDeferred = createDeferred<Response>()
+    let attempt = 0
+    backend.setTriageHandler(async (messageId, payload, helpers) => {
+      attempt += 1
+      const response = helpers.applyTriage(messageId, payload)
+      if (attempt === 1) {
+        return await firstSaveDeferred.promise.then(() => response)
+      }
+      return response
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () => findButtonByText(container, /聚焦交错测试/) !== null,
+    )
+    findButtonByText(container, /聚焦交错测试/)?.click()
+    await waitForCondition(
+      () => container.querySelector("#triage-summary") !== null,
+    )
+
+    const summaryEl = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+    const labelsEl = container.querySelector(
+      "#triage-labels",
+    ) as HTMLTextAreaElement
+
+    // Edit summary/labels/status to new values and submit
+    findTriageStatusRadio(container, "跟进中")?.click()
+    setControlValue(summaryEl, "first")
+    setControlValue(labelsEl, "added")
+    labelsEl.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    )
+    await waitForCondition(() => labelsEl.value === "")
+
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => backend.triageCalls.length === 1)
+
+    // Before response arrives, revert all three fields back to old baseline values
+    findTriageStatusRadio(container, "待分拣")?.click()
+    setControlValue(summaryEl, "orig")
+    const removeAddedBtn = container.querySelector(
+      'button[aria-label="移除标签 added"]',
+    ) as HTMLButtonElement | null
+    removeAddedBtn?.click()
+    await waitForCondition(
+      () =>
+        summaryEl.value === "orig" &&
+        container.querySelector('button[aria-label="移除标签 added"]') === null,
+    )
+
+    // Focus refresh runs while first save is still in flight and sees server's committed "first"
+    window.dispatchEvent(new Event("focus"))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    // Draft MUST NOT be overwritten by focus refresh
+    expect(summaryEl.value).toBe("orig")
+    expect(
+      findTriageStatusRadio(container, "待分拣")?.getAttribute("aria-checked"),
+    ).toBe("true")
+    expect(
+      [...container.querySelectorAll(".label-chip-list .label-chip-text")].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(["keep"])
+
+    // First save HTTP response finally resolves
+    firstSaveDeferred.resolve(new Response(null, { status: 200 }))
+    await waitForCondition(
+      () =>
+        findButtonByText(container, "保存分拣")?.disabled === false &&
+        container.textContent?.includes(
+          "先前提交已保存，当前仍有未保存更改",
+        ) === true,
+    )
+
+    expect(summaryEl.value).toBe("orig")
+    expect(
+      findTriageStatusRadio(container, "待分拣")?.getAttribute("aria-checked"),
+    ).toBe("true")
+    expect(
+      [...container.querySelectorAll(".label-chip-list .label-chip-text")].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(["keep"])
+    expect(container.textContent).toContain("有未保存更改")
+    expect(container.textContent).not.toContain("此消息已有外部更新")
+
+    // Next submit sends the reverted values against the updated baseline expected
+    const afterFirst = backend.messages.get("msg-revert")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 2 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[1]?.payload).toEqual({
+      triage_status: "untriaged",
+      summary: "orig",
+      labels: ["keep"],
+      expected: {
+        triaged_at: afterFirst?.triaged_at ?? null,
+        triaged_by: "human",
+      },
+    })
+  })
+
+  it("clears superseded external update notice after 409 force overwrite while keeping genuinely newer updates, and clears stale partial-save warning when edits are undone", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-conflict", {
+        title: "覆盖与撤销测试",
+        summary: "orig",
+      }),
+    ])
+    const firstSaveDeferred = createDeferred<Response>()
+    const secondForceDeferred = createDeferred<Response>()
+    let callNum = 0
+    backend.setTriageHandler(async (messageId, payload, helpers) => {
+      callNum += 1
+      if (callNum === 1) {
+        return await firstSaveDeferred.promise.then(() =>
+          helpers.applyTriage(messageId, payload),
+        )
+      }
+      if (callNum === 3) {
+        const res = helpers.applyTriage(messageId, payload)
+        return await secondForceDeferred.promise.then(() => res)
+      }
+      return helpers.applyTriage(messageId, payload)
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () => findButtonByText(container, /覆盖与撤销测试/) !== null,
+    )
+    findButtonByText(container, /覆盖与撤销测试/)?.click()
+    await waitForCondition(
+      () => container.querySelector("#triage-summary") !== null,
+    )
+
+    const summaryEl = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+
+    // 1. User drafts "first", external agent updates server -> external update notice appears
+    setControlValue(summaryEl, "first")
+    backend.messages.set(
+      "msg-conflict",
+      makeMessage("msg-conflict", {
+        title: "覆盖与撤销测试",
+        summary: "agent",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:00:00Z",
+      }),
+    )
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["inbox"],
+      seq: 2,
+    })
+    await waitForCondition(
+      () => container.textContent?.includes("此消息已有外部更新") === true,
+    )
+
+    // Save "first", type "second" while in flight, then receive 409
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => backend.triageCalls.length === 1)
+    setControlValue(summaryEl, "second")
+    firstSaveDeferred.resolve(new Response(null, { status: 200 }))
+    await waitForCondition(
+      () => container.querySelector('[role="dialog"]') !== null,
+    )
+
+    // Force overwrite succeeds -> stale pre-overwrite "agent" notice MUST be cleared, "second" preserved
+    findButtonByText(container, "强制覆盖保存")?.click()
+    await waitForCondition(
+      () =>
+        container.querySelector('[role="dialog"]') === null &&
+        container.textContent?.includes(
+          "先前提交已保存，当前仍有未保存更改",
+        ) === true,
+    )
+    expect(summaryEl.value).toBe("second")
+    expect(container.textContent).toContain("有未保存更改")
+    expect(container.textContent).not.toContain("此消息已有外部更新")
+
+    // 2. Undoing "second" back to saved "first" clears both dirty indicator AND stale warning feedback
+    setControlValue(summaryEl, "first")
+    await waitForCondition(
+      () => container.textContent?.includes("有未保存更改") === false,
+    )
+    expect(container.textContent).not.toContain(
+      "先前提交已保存，当前仍有未保存更改",
+    )
+
+    // 3. A genuinely newer external update arriving DURING a save IS still preserved after save completes
+    setControlValue(summaryEl, "third")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => backend.triageCalls.length === 3)
+
+    // Server already committed "third" at 00:00:02Z; another actor writes "agent-newer" at 00:05:00Z via SSE
+    backend.messages.set(
+      "msg-conflict",
+      makeMessage("msg-conflict", {
+        title: "覆盖与撤销测试",
+        summary: "agent-newer",
+        triaged_by: "agent",
+        triaged_at: "2026-12-10T00:05:00Z",
+      }),
+    )
+    MockEventSource.instances[0]?.emitEvent({
+      type: "invalidate",
+      scopes: ["inbox"],
+      seq: 3,
+    })
+    await waitForCondition(
+      () => container.textContent?.includes("此消息已有外部更新") === true,
+    )
+
+    secondForceDeferred.resolve(new Response(null, { status: 200 }))
+    await waitForCondition(
+      () => findButtonByText(container, "保存分拣")?.disabled === false,
+    )
+    expect(container.textContent).toContain("此消息已有外部更新")
+    findButtonByText(container, "载入最新")?.click()
+    await waitForCondition(() => summaryEl.value === "agent-newer")
+    expect(container.textContent).not.toContain("此消息已有外部更新")
   })
 })
