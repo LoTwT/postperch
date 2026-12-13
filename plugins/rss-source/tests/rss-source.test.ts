@@ -877,6 +877,110 @@ describe("@postperch/rss-source parser and CLI", () => {
     ).toThrow(/Unsupported feed XML format/)
   })
 
+  it("preserves legacy external_id selection under mixed numeric-reference namespaces while decoding visible fields and newly recognized entries", () => {
+    const feedUrl = "https://example.org/feed"
+
+    const mixedAtomXml = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:a="http://www.w3.org/2005/&#65;tom">
+  <title>Mixed Atom</title>
+  <entry>
+    <a:id>urn:post:1</a:id>
+    <title>T</title>
+    <link href="/p" />
+    <a:published>2026&#45;12&#45;05T09&#58;30&#58;00Z</a:published>
+    <a:author><a:name>Ren&#233;</a:name></a:author>
+    <a:category term="C&#43;&#43;" />
+  </entry>
+  <entry>
+    <title>Mixed Link Selection</title>
+    <a:link rel="alternate" href="/alt&#45;1" />
+    <link href="/legacy" />
+  </entry>
+  <entry>
+    <a:title>Prefixed Only Title</a:title>
+    <a:published>2026-12-05T10:00:00Z</a:published>
+  </entry>
+  <a:entry>
+    <a:id>urn:post:2</a:id>
+    <a:title>Newly Recognized Entry</a:title>
+    <a:link href="/new&#45;2" />
+    <a:published>2026-12-05T08:00:00Z</a:published>
+  </a:entry>
+</feed>`
+
+    const atomItems = parseFeedXml(mixedAtomXml, { feedUrl })
+    expect(atomItems).toHaveLength(4)
+    const atomByTitle = new Map(atomItems.map((item) => [item.title, item]))
+    expect(atomByTitle.get("T")).toMatchObject({
+      external_id: "09157359a856:https://example.org/p",
+      original_url: "https://example.org/p",
+      occurred_at: "2026-12-05T09:30:00.000Z",
+      metadata: {
+        feed_url: feedUrl,
+        feed_title: "Mixed Atom",
+        author: "René",
+        categories: ["C++"],
+      },
+    })
+    expect(atomByTitle.get("Mixed Link Selection")).toMatchObject({
+      external_id: "09157359a856:https://example.org/legacy",
+      original_url: "https://example.org/alt-1",
+    })
+    expect(atomByTitle.get("Prefixed Only Title")).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        undefined,
+        "Untitled",
+        undefined,
+      ),
+      occurred_at: "2026-12-05T10:00:00.000Z",
+    })
+    expect(atomByTitle.get("Newly Recognized Entry")).toMatchObject({
+      external_id: "09157359a856:urn:post:2",
+      original_url: "https://example.org/new-2",
+      occurred_at: "2026-12-05T08:00:00.000Z",
+    })
+
+    const mixedRssXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:d="http://purl.org/dc/elements/1.&#49;/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Mixed RSS</title>
+    <item>
+      <title>T</title>
+      <d:date>2026-12-05T00:00:00Z</d:date>
+      <d:creator>Ren&#233;</d:creator>
+    </item>
+    <item>
+      <title>Both Dates</title>
+      <d:date>2026-12-05T12:00:00Z</d:date>
+      <dc:date>2026-12-05T00:00:00Z</dc:date>
+    </item>
+  </channel>
+</rss>`
+
+    const rssItems = parseFeedXml(mixedRssXml, { feedUrl })
+    expect(rssItems).toHaveLength(2)
+    const rssByTitle = new Map(rssItems.map((item) => [item.title, item]))
+    expect(rssByTitle.get("T")).toMatchObject({
+      external_id: "09157359a856:0ab55563687761cd",
+      occurred_at: "2026-12-05T00:00:00.000Z",
+      metadata: {
+        feed_url: feedUrl,
+        feed_title: "Mixed RSS",
+        author: "René",
+      },
+    })
+    expect(rssByTitle.get("Both Dates")).toMatchObject({
+      external_id: buildNamespacedExternalId(
+        feedUrl,
+        undefined,
+        "Both Dates",
+        "2026-12-05T00:00:00Z",
+      ),
+      occurred_at: "2026-12-05T12:00:00.000Z",
+    })
+  })
+
   it("charges DOCTYPE expansion growth once on dual-decoded links and still enforces the expansion cap", () => {
     const feedUrl = "https://budget.example/rss.xml"
     const chunk = "x".repeat(5_000)

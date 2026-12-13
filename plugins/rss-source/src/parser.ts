@@ -61,6 +61,8 @@ type OrderedXmlNode = Record<string, unknown>
 interface NamespaceScope {
   readonly defaultNs: string
   readonly prefixes: ReadonlyMap<string, string>
+  readonly legacyDefaultNs: string
+  readonly legacyPrefixes: ReadonlyMap<string, string>
 }
 
 interface EntityContext {
@@ -73,6 +75,7 @@ interface XmlElement {
   readonly prefix: string | undefined
   readonly localName: string
   readonly namespaceUri: string | undefined
+  readonly legacyNamespaceUri: string | undefined
   readonly rawAttrs: ReadonlyMap<string, string>
   readonly children: OrderedXmlNode[]
   readonly scope: NamespaceScope
@@ -81,6 +84,8 @@ interface XmlElement {
 const ROOT_NAMESPACE_SCOPE: NamespaceScope = {
   defaultNs: "",
   prefixes: new Map(),
+  legacyDefaultNs: "",
+  legacyPrefixes: new Map(),
 }
 
 // Capture validated internal DOCTYPE entities from fast-xml-parser's DocTypeReader
@@ -373,21 +378,33 @@ function extendNamespaceScope(
   entities: EntityContext,
 ): NamespaceScope {
   let defaultNs = parentScope.defaultNs
+  let legacyDefaultNs = parentScope.legacyDefaultNs
   let prefixes: Map<string, string> | undefined
+  let legacyPrefixes: Map<string, string> | undefined
   let changed = false
 
   for (const [key, rawValue] of rawAttrs) {
     if (key === "xmlns") {
-      defaultNs = decodeTextEntities(rawValue, entities).trim()
+      const nsDual = decodeXmlEntitiesDual(rawValue, entities)
+      defaultNs = nsDual.decoded.trim()
+      legacyDefaultNs = nsDual.legacy.trim()
       changed = true
     } else if (key.startsWith("xmlns:") && key.length > 6) {
       prefixes ??= new Map(parentScope.prefixes)
+      legacyPrefixes ??= new Map(parentScope.legacyPrefixes)
       const prefix = key.slice(6)
-      const uri = decodeTextEntities(rawValue, entities).trim()
+      const uriDual = decodeXmlEntitiesDual(rawValue, entities)
+      const uri = uriDual.decoded.trim()
+      const legacyUri = uriDual.legacy.trim()
       if (uri.length > 0) {
         prefixes.set(prefix, uri)
       } else {
         prefixes.delete(prefix)
+      }
+      if (legacyUri.length > 0) {
+        legacyPrefixes.set(prefix, legacyUri)
+      } else {
+        legacyPrefixes.delete(prefix)
       }
       changed = true
     }
@@ -399,6 +416,8 @@ function extendNamespaceScope(
   return {
     defaultNs,
     prefixes: prefixes ?? parentScope.prefixes,
+    legacyDefaultNs,
+    legacyPrefixes: legacyPrefixes ?? parentScope.legacyPrefixes,
   }
 }
 
@@ -427,20 +446,24 @@ function toXmlElement(
     let prefix: string | undefined
     let localName: string
     let namespaceUri: string | undefined
+    let legacyNamespaceUri: string | undefined
     if (colonIdx > 0) {
       prefix = key.slice(0, colonIdx)
       localName = key.slice(colonIdx + 1)
       namespaceUri = scope.prefixes.get(prefix)
+      legacyNamespaceUri = scope.legacyPrefixes.get(prefix)
     } else {
       prefix = undefined
       localName = key
       namespaceUri = scope.defaultNs
+      legacyNamespaceUri = scope.legacyDefaultNs
     }
     return {
       tagName: key,
       prefix,
       localName,
       namespaceUri,
+      legacyNamespaceUri,
       rawAttrs,
       children: value as OrderedXmlNode[],
       scope,
@@ -494,6 +517,19 @@ function getAttrDual(
   }
 }
 
+function getLegacyAttr(
+  el: XmlElement,
+  name: string,
+  entities: EntityContext,
+): string | undefined {
+  const raw = el.rawAttrs.get(name)
+  if (raw === undefined) {
+    return undefined
+  }
+  const trimmed = decodeIdentifierEntities(raw, entities).trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 function isRssElement(
   el: XmlElement,
   localName: string,
@@ -503,6 +539,18 @@ function isRssElement(
     el.prefix === undefined &&
     el.localName === localName &&
     el.namespaceUri === rssDefaultNs
+  )
+}
+
+function isLegacyRssElement(
+  el: XmlElement,
+  localName: string,
+  legacyRssDefaultNs = "",
+): boolean {
+  return (
+    el.prefix === undefined &&
+    el.localName === localName &&
+    el.legacyNamespaceUri === legacyRssDefaultNs
   )
 }
 
@@ -520,6 +568,13 @@ function isDublinCoreElement(el: XmlElement, localName: string): boolean {
   )
 }
 
+function isLegacyDublinCoreElement(el: XmlElement, localName: string): boolean {
+  return (
+    (el.legacyNamespaceUri === DC_NS && el.localName === localName) ||
+    el.tagName === `dc:${localName}`
+  )
+}
+
 function isAtomElement(
   el: XmlElement,
   localName: string,
@@ -532,6 +587,22 @@ function isAtomElement(
     return true
   }
   return allowUnnamespaced && el.prefix === undefined && el.namespaceUri === ""
+}
+
+function isLegacyAtomElement(
+  el: XmlElement,
+  localName: string,
+  allowUnnamespaced: boolean,
+): boolean {
+  if (el.localName !== localName) {
+    return false
+  }
+  if (el.legacyNamespaceUri === ATOM_NS) {
+    return true
+  }
+  return (
+    allowUnnamespaced && el.prefix === undefined && el.legacyNamespaceUri === ""
+  )
 }
 
 function extractCdataText(cdataNodes: unknown): string {
@@ -620,19 +691,41 @@ function extractDualText(
   }
 }
 
+function extractDualOrSplitText(
+  decodedEl: XmlElement | undefined,
+  legacyEl: XmlElement | undefined,
+  entities: EntityContext,
+): DualOptionalText {
+  if (decodedEl === legacyEl) {
+    return extractDualText(decodedEl, entities)
+  }
+  return {
+    decoded: extractDecodedText(decodedEl, entities),
+    legacy: extractIdentifierText(legacyEl, entities),
+  }
+}
+
 function extractFirstDualText(
   primaryEl: XmlElement | undefined,
   fallbackEl: XmlElement | undefined,
+  legacyPrimaryEl: XmlElement | undefined,
+  legacyFallbackEl: XmlElement | undefined,
   entities: EntityContext,
 ): DualOptionalText {
-  const primary = extractDualText(primaryEl, entities)
+  const primary = extractDualOrSplitText(primaryEl, legacyPrimaryEl, entities)
   if (primary.decoded !== undefined && primary.legacy !== undefined) {
     return primary
   }
-  const fallback = extractDualText(fallbackEl, entities)
+  if (fallbackEl === legacyFallbackEl) {
+    const fallback = extractDualText(fallbackEl, entities)
+    return {
+      decoded: primary.decoded ?? fallback.decoded,
+      legacy: primary.legacy ?? fallback.legacy,
+    }
+  }
   return {
-    decoded: primary.decoded ?? fallback.decoded,
-    legacy: primary.legacy ?? fallback.legacy,
+    decoded: primary.decoded ?? extractDecodedText(fallbackEl, entities),
+    legacy: primary.legacy ?? extractIdentifierText(legacyFallbackEl, entities),
   }
 }
 
@@ -933,8 +1026,9 @@ function extractAtomLinkDual(
   linkElements: XmlElement[],
   entryBase: DualBaseUrl,
   entities: EntityContext,
-  needLegacy: boolean,
+  isLegacyLink: ((el: XmlElement) => boolean) | undefined,
 ): DualOptionalText {
+  const needLegacy = isLegacyLink !== undefined
   let decodedSelected: string | undefined
   let decodedFallback: string | undefined
   let legacySelected: string | undefined
@@ -947,12 +1041,16 @@ function extractAtomLinkDual(
     ) {
       break
     }
+    const allowLegacyForEl = needLegacy && isLegacyLink(linkEl)
+    if (decodedSelected !== undefined && !allowLegacyForEl) {
+      continue
+    }
     const linkBase = resolveXmlBaseDual(linkEl, entryBase, entities)
     const hrefAttr = getAttrDual(linkEl, "href", entities)
     const needDecodedText =
       decodedSelected === undefined && hrefAttr.decoded === undefined
     const needLegacyText =
-      needLegacy &&
+      allowLegacyForEl &&
       legacySelected === undefined &&
       hrefAttr.legacy === undefined
     const textFallback =
@@ -967,7 +1065,7 @@ function extractAtomLinkDual(
           )
         : undefined
     const legacyHref =
-      needLegacy && legacySelected === undefined
+      allowLegacyForEl && legacySelected === undefined
         ? resolveHttpUrl(
             hrefAttr.legacy ?? textFallback?.legacy,
             linkBase.legacy,
@@ -1156,6 +1254,7 @@ export function parseFeedXml(
     rootEl.localName === "rss"
   ) {
     const rssDefaultNs = rootEl.namespaceUri ?? ""
+    const legacyRssDefaultNs = rootEl.legacyNamespaceUri ?? ""
     const rssBase = resolveXmlBaseDual(rootEl, initialBase, entities)
     const channelEl = getChildElements(rootEl, entities).find((child) =>
       isRssElement(child, "channel", rssDefaultNs),
@@ -1163,6 +1262,11 @@ export function parseFeedXml(
     if (channelEl === undefined) {
       return []
     }
+    const legacyChannelRecognized = isLegacyRssElement(
+      channelEl,
+      "channel",
+      legacyRssDefaultNs,
+    )
     const channelBase = resolveXmlBaseDual(channelEl, rssBase, entities)
     const channelChildren = getChildElements(channelEl, entities)
     const feedTitleEl = channelChildren.find((child) =>
@@ -1175,29 +1279,60 @@ export function parseFeedXml(
     const results: ParsedFeedMessage[] = []
 
     for (const itemEl of itemElements) {
+      const legacyItemRecognized =
+        legacyChannelRecognized &&
+        isLegacyRssElement(itemEl, "item", legacyRssDefaultNs)
       const itemBase = resolveXmlBaseDual(itemEl, channelBase, entities)
       const itemChildren = getChildElements(itemEl, entities)
       const titleEl = itemChildren.find((child) =>
         isRssElement(child, "title", rssDefaultNs),
       )
+      const legacyTitleEl = legacyItemRecognized
+        ? itemChildren.find((child) =>
+            isLegacyRssElement(child, "title", legacyRssDefaultNs),
+          )
+        : titleEl
       const title = extractPlainText(titleEl, entities) ?? "Untitled"
       const linkEl = itemChildren.find((child) =>
         isRssElement(child, "link", rssDefaultNs),
       )
+      const legacyLinkEl = legacyItemRecognized
+        ? itemChildren.find((child) =>
+            isLegacyRssElement(child, "link", legacyRssDefaultNs),
+          )
+        : linkEl
       // Preserve main's RSS link resolution against itemBase so <link xml:base="...">
       // does not alter existing link-fallback external_id deduplication.
-      const linkRaw = extractDualText(linkEl, entities)
+      const linkRaw = extractDualOrSplitText(linkEl, legacyLinkEl, entities)
       const link = resolveHttpUrl(linkRaw.decoded, itemBase.decoded)
       const legacyLink = resolveHttpUrl(linkRaw.legacy, itemBase.legacy)
-      const guidEl = itemChildren.find((child) =>
-        isRssElement(child, "guid", rssDefaultNs),
-      )
+      const guidEl = legacyItemRecognized
+        ? itemChildren.find((child) =>
+            isLegacyRssElement(child, "guid", legacyRssDefaultNs),
+          )
+        : itemChildren.find((child) =>
+            isRssElement(child, "guid", rssDefaultNs),
+          )
       const guid = extractIdentifierText(guidEl, entities)
+      const pubDateEl = itemChildren.find((child) =>
+        isRssElement(child, "pubDate", rssDefaultNs),
+      )
+      const dcDateEl = itemChildren.find((child) =>
+        isDublinCoreElement(child, "date"),
+      )
+      const legacyPubDateEl = legacyItemRecognized
+        ? itemChildren.find((child) =>
+            isLegacyRssElement(child, "pubDate", legacyRssDefaultNs),
+          )
+        : pubDateEl
+      const legacyDcDateEl = legacyItemRecognized
+        ? itemChildren.find((child) => isLegacyDublinCoreElement(child, "date"))
+        : dcDateEl
       const pubDateDual = extractFirstDualText(
-        itemChildren.find((child) =>
-          isRssElement(child, "pubDate", rssDefaultNs),
-        ),
-        itemChildren.find((child) => isDublinCoreElement(child, "date")),
+        pubDateEl,
+        dcDateEl,
+        legacyPubDateEl,
+        legacyDcDateEl,
         entities,
       )
       const occurredAt = toUtcRfc3339(pubDateDual.decoded)
@@ -1219,6 +1354,12 @@ export function parseFeedXml(
         ),
         entities,
       )
+      const fallbackTitle =
+        guid === undefined &&
+        legacyLink === undefined &&
+        legacyTitleEl !== titleEl
+          ? (extractPlainText(legacyTitleEl, entities) ?? "Untitled")
+          : title
 
       const metadata: Record<string, unknown> = {
         feed_url: options.feedUrl,
@@ -1235,7 +1376,7 @@ export function parseFeedXml(
         external_id: buildNamespacedExternalId(
           options.feedUrl,
           guid ?? legacyLink,
-          title,
+          fallbackTitle,
           pubDateDual.legacy,
         ),
         kind: "rss.item",
@@ -1263,6 +1404,10 @@ export function parseFeedXml(
       (rootEl.prefix === undefined && rootEl.namespaceUri === ""))
   ) {
     const allowUnnamespaced = rootEl.namespaceUri !== ATOM_NS
+    const legacyFeedRecognized =
+      rootEl.legacyNamespaceUri === ATOM_NS ||
+      (rootEl.prefix === undefined && rootEl.legacyNamespaceUri === "")
+    const legacyAllowUnnamespaced = rootEl.legacyNamespaceUri !== ATOM_NS
     const feedBase = resolveXmlBaseDual(rootEl, initialBase, entities)
     const feedChildren = getChildElements(rootEl, entities)
     const feedTitleEl = feedChildren.find((child) =>
@@ -1276,11 +1421,19 @@ export function parseFeedXml(
     const results: ParsedFeedMessage[] = []
 
     for (const entryEl of entryElements) {
+      const legacyEntryRecognized =
+        legacyFeedRecognized &&
+        isLegacyAtomElement(entryEl, "entry", legacyAllowUnnamespaced)
       const entryBase = resolveXmlBaseDual(entryEl, feedBase, entities)
       const entryChildren = getChildElements(entryEl, entities)
       const titleEl = entryChildren.find((child) =>
         isAtomElement(child, "title", allowUnnamespaced),
       )
+      const legacyTitleEl = legacyEntryRecognized
+        ? entryChildren.find((child) =>
+            isLegacyAtomElement(child, "title", legacyAllowUnnamespaced),
+          )
+        : titleEl
       const titleTypeDual =
         titleEl !== undefined
           ? getAttrDual(titleEl, "type", entities)
@@ -1299,28 +1452,53 @@ export function parseFeedXml(
             )
           : undefined) ?? "Untitled"
       const titleGrowthDelta = entities.growth - growthBeforeTitleChildren
-      const idEl = entryChildren.find((child) =>
-        isAtomElement(child, "id", allowUnnamespaced),
-      )
+      const idEl = legacyEntryRecognized
+        ? entryChildren.find((child) =>
+            isLegacyAtomElement(child, "id", legacyAllowUnnamespaced),
+          )
+        : entryChildren.find((child) =>
+            isAtomElement(child, "id", allowUnnamespaced),
+          )
       const entryId = extractIdentifierText(idEl, entities)
       const linkElements = entryChildren.filter((child) =>
         isAtomElement(child, "link", allowUnnamespaced),
       )
+      const isLegacyLink =
+        entryId === undefined
+          ? legacyEntryRecognized
+            ? (el: XmlElement) =>
+                isLegacyAtomElement(el, "link", legacyAllowUnnamespaced)
+            : () => true
+          : undefined
       const links = extractAtomLinkDual(
         linkElements,
         entryBase,
         entities,
-        entryId === undefined,
+        isLegacyLink,
       )
       const link = links.decoded
       const legacyLink = links.legacy
+      const publishedEl = entryChildren.find((child) =>
+        isAtomElement(child, "published", allowUnnamespaced),
+      )
+      const updatedEl = entryChildren.find((child) =>
+        isAtomElement(child, "updated", allowUnnamespaced),
+      )
+      const legacyPublishedEl = legacyEntryRecognized
+        ? entryChildren.find((child) =>
+            isLegacyAtomElement(child, "published", legacyAllowUnnamespaced),
+          )
+        : publishedEl
+      const legacyUpdatedEl = legacyEntryRecognized
+        ? entryChildren.find((child) =>
+            isLegacyAtomElement(child, "updated", legacyAllowUnnamespaced),
+          )
+        : updatedEl
       const publishedDual = extractFirstDualText(
-        entryChildren.find((child) =>
-          isAtomElement(child, "published", allowUnnamespaced),
-        ),
-        entryChildren.find((child) =>
-          isAtomElement(child, "updated", allowUnnamespaced),
-        ),
+        publishedEl,
+        updatedEl,
+        legacyPublishedEl,
+        legacyUpdatedEl,
         entities,
       )
       const occurredAt = toUtcRfc3339(publishedDual.decoded)
@@ -1348,23 +1526,37 @@ export function parseFeedXml(
       )
 
       let fallbackTitle = title
-      if (
-        entryId === undefined &&
-        legacyLink === undefined &&
-        titleEl !== undefined &&
-        legacyTitleMediaType !== decodedTitleMediaType
-      ) {
-        const legacyEntities: EntityContext = {
-          docEntities: entities.docEntities,
-          growth: entities.growth - titleGrowthDelta,
+      if (entryId === undefined && legacyLink === undefined) {
+        if (legacyTitleEl !== titleEl) {
+          if (legacyTitleEl === undefined) {
+            fallbackTitle = "Untitled"
+          } else {
+            const legacyFallbackMediaType = normalizeAtomMediaType(
+              getLegacyAttr(legacyTitleEl, "type", entities),
+            )
+            fallbackTitle =
+              extractAtomTextConstructWithMediaType(
+                legacyTitleEl,
+                legacyFallbackMediaType,
+                entities,
+              ) ?? "Untitled"
+          }
+        } else if (
+          titleEl !== undefined &&
+          legacyTitleMediaType !== decodedTitleMediaType
+        ) {
+          const legacyEntities: EntityContext = {
+            docEntities: entities.docEntities,
+            growth: entities.growth - titleGrowthDelta,
+          }
+          fallbackTitle =
+            extractAtomTextConstructWithMediaType(
+              titleEl,
+              legacyTitleMediaType,
+              legacyEntities,
+            ) ?? "Untitled"
+          entities.growth = Math.max(entities.growth, legacyEntities.growth)
         }
-        fallbackTitle =
-          extractAtomTextConstructWithMediaType(
-            titleEl,
-            legacyTitleMediaType,
-            legacyEntities,
-          ) ?? "Untitled"
-        entities.growth = Math.max(entities.growth, legacyEntities.growth)
       }
 
       const metadata: Record<string, unknown> = {
