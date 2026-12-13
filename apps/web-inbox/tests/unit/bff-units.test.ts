@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { ApiClientError } from "../../src/client/api.js"
 import {
+  hasReadFieldsChanged,
   hasTriageBaselineChanged,
   hasUnsavedTriageDraft,
   mergeLabelsWithInput,
+  mergeReadFields,
+  mergeTriageFields,
   parseLabelsInput,
   parseSafeExternalUrl,
 } from "../../src/client/format.js"
@@ -387,6 +390,42 @@ describe("client format and safety helpers", () => {
       message: newerExternal,
       seq: 2,
     })
+
+    // 4. Separate read/triage field merges preserve the other domain and clear omitted read_at/summary
+    const readMsg: Message = {
+      ...afterFirstSave,
+      read_status: "read",
+      read_at: "2026-12-01T00:02:10Z",
+    }
+    const unreadSource: Message = {
+      ...initial,
+      read_status: "unread",
+    }
+    const afterUnread = mergeReadFields(readMsg, unreadSource)
+    expect(afterUnread.read_status).toBe("unread")
+    expect("read_at" in afterUnread).toBe(false)
+    expect(afterUnread.summary).toBe("first")
+    expect(afterUnread.triaged_at).toBe("2026-12-01T00:02:00Z")
+    expect(hasReadFieldsChanged(readMsg, afterUnread)).toBe(true)
+
+    const clearedSummarySource: Message = {
+      ...initial,
+      triage_status: "archived",
+      labels: ["a,b", "done"],
+      triaged_by: "human",
+      triaged_at: "2026-12-01T00:04:00Z",
+    }
+    delete clearedSummarySource.summary
+    const afterTriageMerge = mergeTriageFields(
+      afterUnread,
+      clearedSummarySource,
+    )
+    expect(afterTriageMerge.read_status).toBe("unread")
+    expect("read_at" in afterTriageMerge).toBe(false)
+    expect(afterTriageMerge.triage_status).toBe("archived")
+    expect("summary" in afterTriageMerge).toBe(false)
+    expect(afterTriageMerge.labels).toEqual(["a,b", "done"])
+    expect(afterTriageMerge.triaged_at).toBe("2026-12-01T00:04:00Z")
   })
 })
 

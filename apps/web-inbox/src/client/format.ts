@@ -82,6 +82,55 @@ export function labelsEqual(
   return true
 }
 
+export type MessageUpdateScope = "full" | "read" | "triage"
+
+export function hasReadFieldsChanged(
+  baseline: Message,
+  incoming: Message,
+): boolean {
+  return (
+    baseline.read_status !== incoming.read_status ||
+    (baseline.read_at ?? null) !== (incoming.read_at ?? null)
+  )
+}
+
+export function mergeReadFields(base: Message, source: Message): Message {
+  const next: Message = {
+    ...base,
+    read_status: source.read_status,
+  }
+  if (source.read_at !== undefined) {
+    next.read_at = source.read_at
+  } else {
+    delete next.read_at
+  }
+  return next
+}
+
+export function mergeTriageFields(base: Message, source: Message): Message {
+  const next: Message = {
+    ...base,
+    triage_status: source.triage_status,
+    labels: [...source.labels],
+  }
+  if (source.summary !== undefined) {
+    next.summary = source.summary
+  } else {
+    delete next.summary
+  }
+  if (source.triaged_by !== undefined) {
+    next.triaged_by = source.triaged_by
+  } else {
+    delete next.triaged_by
+  }
+  if (source.triaged_at !== undefined) {
+    next.triaged_at = source.triaged_at
+  } else {
+    delete next.triaged_at
+  }
+  return next
+}
+
 export function hasTriageBaselineChanged(
   baseline: Message,
   incoming: Message,

@@ -6,6 +6,7 @@ import { App } from "../../src/client/app.js"
 import type {
   Delivery,
   Message,
+  MessageReadRequest,
   MessageTriageRequest,
   SseEvent,
 } from "../../src/shared/types.js"
@@ -147,13 +148,23 @@ type GetMessageHandler = (
   },
 ) => Promise<Response> | Response
 
+type PostReadHandler = (
+  messageId: string,
+  payload: MessageReadRequest,
+  helpers: {
+    applyRead: (messageId: string, payload: MessageReadRequest) => Response
+  },
+) => Promise<Response> | Response
+
 interface TriageMockBackend {
   messages: Map<string, Message>
   deliveries: Delivery[]
   triageCalls: RecordedTriageCall[]
   setTriageHandler: (handler: PostTriageHandler) => void
+  setReadHandler: (handler: PostReadHandler) => void
   setGetMessageHandler: (handler: GetMessageHandler) => void
   applyTriage: (messageId: string, payload: MessageTriageRequest) => Response
+  applyRead: (messageId: string, payload: MessageReadRequest) => Response
 }
 
 function createTriageMockBackend(
@@ -163,6 +174,7 @@ function createTriageMockBackend(
   const deliveries: Delivery[] = []
   const triageCalls: RecordedTriageCall[] = []
   let triageSeq = 0
+  let readSeq = 0
 
   const applyTriage = (
     messageId: string,
@@ -219,8 +231,36 @@ function createTriageMockBackend(
     return jsonResponse({ message: nextMessage }, 200)
   }
 
+  const applyRead = (
+    messageId: string,
+    payload: MessageReadRequest,
+  ): Response => {
+    const current = messages.get(messageId)
+    if (current === undefined) {
+      return jsonResponse(
+        { error: { code: "not_found", message: "Message not found" } },
+        404,
+      )
+    }
+    readSeq += 1
+    const nextMessage: Message = {
+      ...current,
+      read_status: payload.read ? "read" : "unread",
+    }
+    if (payload.read) {
+      nextMessage.read_at = `2026-12-10T00:01:${String(readSeq).padStart(2, "0")}Z`
+    } else {
+      delete nextMessage.read_at
+    }
+    messages.set(messageId, nextMessage)
+    return jsonResponse({ message: nextMessage }, 200)
+  }
+
   let triageHandler: PostTriageHandler = (messageId, payload, helpers) =>
     helpers.applyTriage(messageId, payload)
+
+  let readHandler: PostReadHandler = (messageId, payload, helpers) =>
+    helpers.applyRead(messageId, payload)
 
   const getDefaultResponse = (messageId: string): Response => {
     const message = messages.get(messageId)
@@ -272,6 +312,15 @@ function createTriageMockBackend(
         return jsonResponse({ messages: list, next_cursor: null })
       }
 
+      const readMatch = /^\/api\/messages\/([^/]+)\/read$/.exec(url.pathname)
+      if (readMatch?.[1] !== undefined && method === "POST") {
+        const messageId = decodeURIComponent(readMatch[1])
+        const payload = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as MessageReadRequest
+        return await readHandler(messageId, payload, { applyRead })
+      }
+
       const triageMatch = /^\/api\/messages\/([^/]+)\/triage$/.exec(
         url.pathname,
       )
@@ -304,10 +353,14 @@ function createTriageMockBackend(
     setTriageHandler(handler) {
       triageHandler = handler
     },
+    setReadHandler(handler) {
+      readHandler = handler
+    },
     setGetMessageHandler(handler) {
       getMessageHandler = handler
     },
     applyTriage,
+    applyRead,
   }
 }
 
@@ -1292,5 +1345,230 @@ describe("Web Inbox triage form draft protection and lossless labels (component 
       jsonResponse({ message: newerServerMsg, deliveries: [] }),
     )
     await waitForCondition(() => cleanSummaryEl.value === "agent-after-save")
+  })
+
+  it("isolates read and triage responses across both completion orders and preserves external read changes across triage saves", async () => {
+    const backend = createTriageMockBackend([
+      makeMessage("msg-rt", {
+        title: "已读分拣交错测试",
+        summary: "orig",
+        read_status: "unread",
+      }),
+    ])
+
+    let delayedRead1: Deferred<Response> | null = null
+    let delayedRead2: Deferred<Response> | null = null
+    let readAttempt = 0
+    backend.setReadHandler(async (messageId, payload, helpers) => {
+      readAttempt += 1
+      const response = helpers.applyRead(messageId, payload)
+      if (readAttempt === 1) {
+        delayedRead1 = createDeferred<Response>()
+        return await delayedRead1.promise.then(() => response)
+      }
+      if (readAttempt === 2) {
+        delayedRead2 = createDeferred<Response>()
+        return await delayedRead2.promise.then(() => response)
+      }
+      return response
+    })
+
+    let delayedTriage4: Deferred<Response> | null = null
+    let delayedTriage5: Deferred<Response> | null = null
+    let triageAttempt = 0
+    backend.setTriageHandler(async (messageId, payload, helpers) => {
+      triageAttempt += 1
+      const response = helpers.applyTriage(messageId, payload)
+      if (triageAttempt === 4) {
+        delayedTriage4 = createDeferred<Response>()
+        return await delayedTriage4.promise.then(() => response)
+      }
+      if (triageAttempt === 5) {
+        delayedTriage5 = createDeferred<Response>()
+        return await delayedTriage5.promise.then(() => response)
+      }
+      return response
+    })
+
+    let delayedCrossReadGet: Deferred<Response> | null = null
+    let captureNextGet = false
+    backend.setGetMessageHandler(async (messageId, helpers) => {
+      if (captureNextGet) {
+        captureNextGet = false
+        const snapshot = helpers.getDefaultResponse(messageId)
+        delayedCrossReadGet = createDeferred<Response>()
+        return await delayedCrossReadGet.promise.then(() => snapshot)
+      }
+      return helpers.getDefaultResponse(messageId)
+    })
+
+    render(<App />, container)
+    await waitForCondition(
+      () => findButtonByText(container, /已读分拣交错测试/) !== null,
+    )
+    findButtonByText(container, /已读分拣交错测试/)?.click()
+    await waitForCondition(
+      () => container.querySelector("#triage-summary") !== null,
+    )
+    const summaryEl = container.querySelector(
+      "#triage-summary",
+    ) as HTMLTextAreaElement
+
+    // 1. Clean draft: start "标为已读" (captures stale orig), save "first", then release delayed read response
+    findButtonByText(container, "标为已读")?.click()
+    await waitForCondition(() => delayedRead1 !== null)
+
+    setControlValue(summaryEl, "first")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 1 &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    const afterFirst = backend.messages.get("msg-rt")
+
+    ;(delayedRead1 as Deferred<Response> | null)?.resolve(
+      new Response(null, { status: 200 }),
+    )
+    await waitForCondition(
+      () => findButtonByText(container, "标为未读") !== null,
+    )
+    // Triage baseline and clean draft MUST stay "first"; next save uses updated expected (no 409)
+    expect(summaryEl.value).toBe("first")
+    expect(container.textContent).not.toContain("此消息已有外部更新")
+
+    setControlValue(summaryEl, "third")
+    await waitForCondition(
+      () => container.textContent?.includes("有未保存更改") === true,
+    )
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 2 &&
+        findButtonByText(container, "保存分拣")?.disabled === false &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(backend.triageCalls[1]?.payload.expected).toEqual({
+      triaged_at: afterFirst?.triaged_at ?? null,
+      triaged_by: "human",
+    })
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+
+    // 2. Dirty draft: start "标为未读" (clears read_at, stale triage "third"), save "fourth", type "second", release read
+    findButtonByText(container, "标为未读")?.click()
+    await waitForCondition(() => delayedRead2 !== null)
+
+    setControlValue(summaryEl, "fourth")
+    await waitForCondition(
+      () => container.textContent?.includes("有未保存更改") === true,
+    )
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(
+      () =>
+        backend.triageCalls.length === 3 &&
+        findButtonByText(container, "保存分拣")?.disabled === false &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    setControlValue(summaryEl, "second")
+    await waitForCondition(
+      () => container.textContent?.includes("有未保存更改") === true,
+    )
+
+    ;(delayedRead2 as Deferred<Response> | null)?.resolve(
+      new Response(null, { status: 200 }),
+    )
+    await waitForCondition(
+      () => findButtonByText(container, "标为已读") !== null,
+    )
+    // Dirty draft "second" MUST survive without false external-update notice
+    expect(summaryEl.value).toBe("second")
+    expect(container.textContent).not.toContain("此消息已有外部更新")
+    expect(container.textContent).toContain("有未保存更改")
+
+    // 3. Reverse order: start triage save "fifth" while unread, mark read (completes first), then release triage
+    // First mark read so we can test clearing read_at via "标为未读" while triage is in flight
+    findButtonByText(container, "标为已读")?.click()
+    await waitForCondition(
+      () => findButtonByText(container, "标为未读") !== null,
+    )
+
+    setControlValue(summaryEl, "fifth")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => delayedTriage4 !== null)
+
+    // Toggle unread while triage "fifth" is in flight -> completes immediately and clears read_at
+    findButtonByText(container, "标为未读")?.click()
+    await waitForCondition(
+      () => findButtonByText(container, "标为已读") !== null,
+    )
+
+    // Delayed triage "fifth" response (which saw old read_status: "read" + read_at) finishes -> MUST NOT roll back unread
+    ;(delayedTriage4 as Deferred<Response> | null)?.resolve(
+      new Response(null, { status: 200 }),
+    )
+    await waitForCondition(
+      () =>
+        findButtonByText(container, "保存分拣")?.disabled === false &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(summaryEl.value).toBe("fifth")
+    expect(findButtonByText(container, "标为已读")).not.toBeNull()
+
+    // 4. Detail query crossing a triage save sees an external read_status change AND delivery refresh
+    setControlValue(summaryEl, "sixth")
+    findButtonByText(container, "保存分拣")?.click()
+    await waitForCondition(() => delayedTriage5 !== null)
+
+    // External actor marks message read and adds a delivery after triage committed on server
+    const serverMsg = backend.messages.get("msg-rt")
+    expect(serverMsg).toBeDefined()
+    if (serverMsg !== undefined) {
+      backend.messages.set("msg-rt", {
+        ...serverMsg,
+        read_status: "read",
+        read_at: "2026-12-10T00:05:00Z",
+      })
+    }
+    backend.deliveries.push({
+      id: "del-cross-read-1",
+      message_id: "msg-rt",
+      target_id: "webhook-local",
+      request_id: "req-cross-read-1",
+      status: "delivered",
+      claim_id: "claim-1",
+      finalized_by: "sender",
+      receipt: { ok: true },
+      attempt_count: 1,
+      max_attempts: 3,
+      created_at: "2026-12-10T00:05:00Z",
+      updated_at: "2026-12-10T00:05:00Z",
+    })
+
+    // Focus query captures { summary: "sixth", read_status: "read" } + delivery before triage HTTP response returns
+    captureNextGet = true
+    window.dispatchEvent(new Event("focus"))
+    await waitForCondition(() => delayedCrossReadGet !== null)
+
+    // Release triage HTTP response first (still carries read_status: "unread")
+    ;(delayedTriage5 as Deferred<Response> | null)?.resolve(
+      new Response(null, { status: 200 }),
+    )
+    await waitForCondition(
+      () =>
+        findButtonByText(container, "保存分拣")?.disabled === false &&
+        container.textContent?.includes("分拣已保存") === true,
+    )
+    expect(findButtonByText(container, "标为已读")).not.toBeNull()
+
+    // Release delayed focus query -> MUST apply external read_status: "read" and delivery refresh
+    ;(delayedCrossReadGet as Deferred<Response> | null)?.resolve(
+      new Response(null, { status: 200 }),
+    )
+    await waitForCondition(
+      () =>
+        findButtonByText(container, "标为未读") !== null &&
+        container.textContent?.includes("已送达") === true,
+    )
+    expect(summaryEl.value).toBe("sixth")
   })
 })

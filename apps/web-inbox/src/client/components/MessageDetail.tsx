@@ -22,8 +22,12 @@ import {
   deliveryStatusChipClass,
   deliveryStatusLabel,
   formatTimestamp,
+  hasReadFieldsChanged,
   hasTriageBaselineChanged,
   hasUnsavedTriageDraft,
+  type MessageUpdateScope,
+  mergeReadFields,
+  mergeTriageFields,
   parseLabelsInput,
   parseSafeExternalUrl,
   triageStatusLabel,
@@ -85,7 +89,7 @@ export interface MessageDetailProps {
   ) => Promise<ReconcileMessageResult>
   onExecuteDeliveryIntent: ExecuteTrackedDeliveryIntent
   onDismissRecoveredDelivery: (deliveryId: string) => void
-  onMessageUpdated: (updated: Message) => void
+  onMessageUpdated: (updated: Message, scope?: MessageUpdateScope) => void
   onPendingChanged: () => void
   onInspectDelivery: (deliveryId: string) => void
   onBackMobile?: () => void
@@ -169,6 +173,7 @@ export function MessageDetail({
     null,
   )
   const readRequestTokenRef = useRef(0)
+  const inFlightReadSessionTokenRef = useRef<number | null>(null)
 
   const prevMessageIdRef = useRef<string | null>(null)
   const activeMessageIdRef = useRef<string | null>(expectedMessageId)
@@ -225,6 +230,7 @@ export function MessageDetail({
       externalLatestSeqRef.current = 0
       setSavingTriage(false)
       readRequestTokenRef.current += 1
+      inFlightReadSessionTokenRef.current = null
       setTogglingRead(false)
       prevMessageIdRef.current = null
       baselineRef.current = null
@@ -250,6 +256,7 @@ export function MessageDetail({
       externalLatestSeqRef.current = 0
       setSavingTriage(false)
       readRequestTokenRef.current += 1
+      inFlightReadSessionTokenRef.current = null
       setTogglingRead(false)
       prevMessageIdRef.current = message.id
       baselineRef.current = message
@@ -283,10 +290,16 @@ export function MessageDetail({
 
     const currentDraft = draftRef.current
     const baselineChanged = hasTriageBaselineChanged(currentBaseline, message)
+    const readChanged = hasReadFieldsChanged(currentBaseline, message)
 
-    // Never overwrite baseline or draft from a background refresh while a triage save is in flight
+    // Never overwrite triage baseline or draft from a background refresh while a triage save is in flight
     // (an edit reverted to the old baseline value must still survive until the save reconciles).
     if (inFlightTriageSnapshotRef.current !== null) {
+      if (readChanged) {
+        const withRead = mergeReadFields(currentBaseline, message)
+        baselineRef.current = withRead
+        setBaseline(withRead)
+      }
       if (baselineChanged) {
         recordExternalLatest(message)
       }
@@ -308,15 +321,26 @@ export function MessageDetail({
         }
         draftRef.current = nextDraft
         setDraft(nextDraft)
+        setExternalLatestRecord(null)
+      } else if (!readChanged) {
+        setExternalLatestRecord(null)
       }
-      setExternalLatestRecord(null)
       setFeedback((prev) =>
         prev !== null && prev.source === "triage" && prev.kind === "warn"
           ? null
           : prev,
       )
     } else if (baselineChanged) {
+      if (readChanged) {
+        const withRead = mergeReadFields(currentBaseline, message)
+        baselineRef.current = withRead
+        setBaseline(withRead)
+      }
       recordExternalLatest(message)
+    } else if (readChanged) {
+      const withRead = mergeReadFields(currentBaseline, message)
+      baselineRef.current = withRead
+      setBaseline(withRead)
     } else {
       setExternalLatestRecord(null)
     }
@@ -422,15 +446,19 @@ export function MessageDetail({
         prev !== null && prev.source === "triage" ? null : prev,
       )
     }
-    onMessageUpdated(updated)
+    onMessageUpdated(updated, "full")
   }
 
   const handleToggleRead = async () => {
     const targetId = displayMessage.id
     const nextRead = displayMessage.read_status !== "read"
     const sessionToken = triageSessionTokenRef.current
+    if (inFlightReadSessionTokenRef.current === sessionToken) {
+      return
+    }
     const readToken = readRequestTokenRef.current + 1
     readRequestTokenRef.current = readToken
+    inFlightReadSessionTokenRef.current = sessionToken
     setTogglingRead(true)
     setFeedback(null)
     try {
@@ -439,22 +467,16 @@ export function MessageDetail({
         triageSessionTokenRef.current === sessionToken &&
         activeMessageIdRef.current === targetId
       if (isSameActiveSession) {
-        // Update read_status on baseline without disturbing any unsaved triage draft.
+        // Merge only read fields into baseline so a late read response never rolls back triage state or drafts.
         const currentBaseline = baselineRef.current
         if (currentBaseline !== null && currentBaseline.id === res.message.id) {
-          const nextBaseline: Message = {
-            ...currentBaseline,
-            read_status: res.message.read_status,
-            ...(res.message.read_at !== undefined
-              ? { read_at: res.message.read_at }
-              : {}),
-          }
+          const nextBaseline = mergeReadFields(currentBaseline, res.message)
           baselineRef.current = nextBaseline
           setBaseline(nextBaseline)
         }
-        onMessageUpdated(res.message)
+        onMessageUpdated(res.message, "read")
       } else if (activeMessageIdRef.current !== targetId) {
-        onMessageUpdated(res.message)
+        onMessageUpdated(res.message, "read")
       } else {
         void onRefreshMessage(targetId)
       }
@@ -470,6 +492,7 @@ export function MessageDetail({
       }
     } finally {
       if (readRequestTokenRef.current === readToken) {
+        inFlightReadSessionTokenRef.current = null
         setTogglingRead(false)
       }
     }
@@ -518,8 +541,13 @@ export function MessageDetail({
         if (activeTriageRequestTokenRef.current === requestToken) {
           inFlightTriageSnapshotRef.current = null
         }
+        const currentBaseline = baselineRef.current
+        const mergedUpdated =
+          currentBaseline !== null && currentBaseline.id === res.message.id
+            ? mergeTriageFields(currentBaseline, res.message)
+            : res.message
         const result = reconcileTriageSaveSuccess({
-          updated: res.message,
+          updated: mergedUpdated,
           currentDraft: draftRef.current,
           snapshot,
           currentExternalLatest: externalLatestRef.current,
@@ -537,9 +565,9 @@ export function MessageDetail({
           text: result.feedbackText,
           source: "triage",
         })
-        onMessageUpdated(res.message)
+        onMessageUpdated(result.nextBaseline, "triage")
       } else if (activeMessageIdRef.current !== targetMessageId) {
-        onMessageUpdated(res.message)
+        onMessageUpdated(res.message, "triage")
       } else {
         void onRefreshMessage(targetMessageId)
       }

@@ -28,7 +28,13 @@ import {
   type ReconcileMessageResult,
   type RecoveredDeliveryRef,
 } from "./dispatch.js"
-import { hasTriageBaselineChanged } from "./format.js"
+import {
+  hasReadFieldsChanged,
+  hasTriageBaselineChanged,
+  type MessageUpdateScope,
+  mergeReadFields,
+  mergeTriageFields,
+} from "./format.js"
 import {
   loadPendingDispatches,
   PENDING_DISPATCH_KEY_PREFIX,
@@ -130,7 +136,8 @@ export function App() {
   selectedMessageIdRef.current = selectedMessageId
   const selectedMessageRef = useRef<Message | null>(selectedMessage)
   selectedMessageRef.current = selectedMessage
-  const detailWriteEpochRef = useRef(0)
+  const triageWriteEpochRef = useRef(0)
+  const readWriteEpochRef = useRef(0)
   const selectedDeliveryIdRef = useRef(selectedDeliveryId)
   selectedDeliveryIdRef.current = selectedDeliveryId
   const gatewayConnectedRef = useRef<boolean | null>(null)
@@ -301,11 +308,60 @@ export function App() {
     ],
   )
 
+  const applyDetailMessageFromRead = useCallback(
+    (
+      targetId: string,
+      incoming: Message,
+      startTriageEpoch: number,
+      startReadEpoch: number,
+      triggerPostWriteRefetch: () => void,
+    ) => {
+      const triageCrossed = startTriageEpoch !== triageWriteEpochRef.current
+      const readCrossed = startReadEpoch !== readWriteEpochRef.current
+
+      if (!triageCrossed && !readCrossed) {
+        selectedMessageRef.current = incoming
+        setSelectedMessage(incoming)
+        return
+      }
+
+      const current = selectedMessageRef.current
+      if (current === null || current.id !== targetId) {
+        return
+      }
+
+      let nextSelected = current
+      if (!triageCrossed && hasTriageBaselineChanged(nextSelected, incoming)) {
+        nextSelected = mergeTriageFields(nextSelected, incoming)
+      }
+      if (!readCrossed && hasReadFieldsChanged(nextSelected, incoming)) {
+        nextSelected = mergeReadFields(nextSelected, incoming)
+      }
+      if (nextSelected !== current) {
+        selectedMessageRef.current = nextSelected
+        setSelectedMessage(nextSelected)
+      }
+
+      const needsTriageRefetch =
+        triageCrossed &&
+        hasTriageBaselineChanged(nextSelected, incoming) &&
+        !isStrictlyOlderTriageSnapshot(incoming, nextSelected)
+      const needsReadRefetch =
+        readCrossed && hasReadFieldsChanged(nextSelected, incoming)
+
+      if (needsTriageRefetch || needsReadRefetch) {
+        triggerPostWriteRefetch()
+      }
+    },
+    [],
+  )
+
   const loadMessageDetail = useCallback(
     async (messageId: string) => {
       const runFetch = async (targetId: string): Promise<void> => {
         const token = messageDetailTrackerRef.current.begin(targetId)
-        const readWriteEpoch = detailWriteEpochRef.current
+        const startTriageEpoch = triageWriteEpochRef.current
+        const startReadEpoch = readWriteEpochRef.current
         setLoadingDetail(true)
         try {
           const res = await fetchMessage(targetId)
@@ -330,22 +386,15 @@ export function App() {
           setPendingDispatches(reconciled.allRemaining)
           recordRecoveredDeliveries(reconciled.matchedDeliveries)
 
-          if (readWriteEpoch === detailWriteEpochRef.current) {
-            selectedMessageRef.current = res.message
-            setSelectedMessage(res.message)
-          } else {
-            // Read crossed a local write completion: never apply stale pre-write message data directly.
-            // If the response is not strictly older and differs, re-fetch once post-write for authoritative state.
-            const current = selectedMessageRef.current
-            if (
-              current !== null &&
-              current.id === targetId &&
-              hasTriageBaselineChanged(current, res.message) &&
-              !isStrictlyOlderTriageSnapshot(res.message, current)
-            ) {
+          applyDetailMessageFromRead(
+            targetId,
+            res.message,
+            startTriageEpoch,
+            startReadEpoch,
+            () => {
               void runFetch(targetId)
-            }
-          }
+            },
+          )
         } catch {
           // Keep existing displayed data for the same message during transient disconnects.
         } finally {
@@ -362,7 +411,12 @@ export function App() {
 
       await runFetch(messageId)
     },
-    [recordRecoveredDeliveries, recordSeenSources, recordSeenTargets],
+    [
+      applyDetailMessageFromRead,
+      recordRecoveredDeliveries,
+      recordSeenSources,
+      recordSeenTargets,
+    ],
   )
 
   const loadDeliveriesPage = useCallback(
@@ -476,7 +530,8 @@ export function App() {
         selectedMessageIdRef.current === messageId
           ? messageDetailTrackerRef.current.begin(messageId)
           : null
-      const readWriteEpoch = detailWriteEpochRef.current
+      const startTriageEpoch = triageWriteEpochRef.current
+      const startReadEpoch = readWriteEpochRef.current
       try {
         const res = await fetchMessage(messageId)
         recordSeenSources([res.message])
@@ -497,20 +552,15 @@ export function App() {
           )
         ) {
           setSelectedDeliveries(res.deliveries)
-          if (readWriteEpoch === detailWriteEpochRef.current) {
-            selectedMessageRef.current = res.message
-            setSelectedMessage(res.message)
-          } else {
-            const current = selectedMessageRef.current
-            if (
-              current !== null &&
-              current.id === messageId &&
-              hasTriageBaselineChanged(current, res.message) &&
-              !isStrictlyOlderTriageSnapshot(res.message, current)
-            ) {
+          applyDetailMessageFromRead(
+            messageId,
+            res.message,
+            startTriageEpoch,
+            startReadEpoch,
+            () => {
               void loadMessageDetail(messageId)
-            }
-          }
+            },
+          )
         }
 
         if (
@@ -538,6 +588,7 @@ export function App() {
       }
     },
     [
+      applyDetailMessageFromRead,
       loadDeliveriesPage,
       loadDeliveryInspector,
       loadMessageDetail,
@@ -784,14 +835,42 @@ export function App() {
   }, [loadTargets, refreshPendingState])
 
   const handleMessageUpdated = useCallback(
-    (updated: Message) => {
+    (updated: Message, scope: MessageUpdateScope = "full") => {
+      const mergeForScope = (existing: Message): Message => {
+        if (scope === "read") {
+          return hasTriageBaselineChanged(existing, updated)
+            ? mergeReadFields(existing, updated)
+            : updated
+        }
+        if (scope === "triage") {
+          return hasReadFieldsChanged(existing, updated)
+            ? mergeTriageFields(existing, updated)
+            : updated
+        }
+        return updated
+      }
+
       if (selectedMessageIdRef.current === updated.id) {
-        detailWriteEpochRef.current += 1
-        selectedMessageRef.current = updated
-        setSelectedMessage(updated)
+        if (scope === "read") {
+          readWriteEpochRef.current += 1
+        } else if (scope === "triage") {
+          triageWriteEpochRef.current += 1
+        } else {
+          readWriteEpochRef.current += 1
+          triageWriteEpochRef.current += 1
+        }
+        const currentSelected = selectedMessageRef.current
+        const nextSelected =
+          currentSelected !== null && currentSelected.id === updated.id
+            ? mergeForScope(currentSelected)
+            : updated
+        selectedMessageRef.current = nextSelected
+        setSelectedMessage(nextSelected)
       }
       setMessages((prev) =>
-        prev.map((item) => (item.id === updated.id ? updated : item)),
+        prev.map((item) =>
+          item.id === updated.id ? mergeForScope(item) : item,
+        ),
       )
       // Re-fetch current filtered list so items that no longer match the group/filter leave cleanly.
       void loadMessagesPage()
