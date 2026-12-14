@@ -156,7 +156,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | `target_configs` | 交付目标配置与身份表。主键为不可复用 **`instance_id TEXT PRIMARY KEY`**，含 `target_id TEXT NOT NULL`（活跃未软删目标 `target_id` 唯一，经部分唯一索引 `WHERE deleted_at IS NULL` 保障）、`plugin_instance_id`、`destination_meta_json`（非敏感执行策略快照）、`idempotency`（`delivery_id` / `unknown`）、`max_attempts`、**严格单调递增 `config_revision INTEGER NOT NULL`**、**tombstone 软删列 `deleted_at TEXT`**、`updated_at` |
 | `deliveries` | 交付任务与状态机记录。含 `id`、`message_id REFERENCES messages(id)`、`target_id`、`request_id UNIQUE`、`status`（`pending`/`claimed`/`delivered`/`failed`/`unknown`）、`attempt_count`、`max_attempts`、`claim_id`、`lease_expires_at`、`finalized_by`、`receipt_json`、`error_json`、`created_at`、`updated_at`；新增强绑定列 **`target_instance_id TEXT NOT NULL REFERENCES target_configs(instance_id)`**、**`config_revision INTEGER NOT NULL`**、**`target_idempotency TEXT NOT NULL`** 以及持久化单调发送事实 **`send_attempted INTEGER NOT NULL DEFAULT 0`** |
 | `events` | 同事务 Outbox 事件表（第一期保持只追加 append-only）：`seq INTEGER PRIMARY KEY AUTOINCREMENT`、`type`、`recorded_at`、`entity_id`、`source_id`、`target_id`、`payload_json` |
-| `resource_watermarks` | 持久化全局及分资源单调高水位表：`resource_key TEXT PRIMARY KEY`（覆盖全局 `postperch://events` 与分资源如 `postperch://inbox`）、`latest_seq INTEGER NOT NULL DEFAULT 0`、`updated_at TEXT NOT NULL`；与 `events` 写入在同一事务内原子推进 `MAX(latest_seq, new_seq)`，确保跳号或删行场景下严格单调不回退 |
+| `resource_watermarks` | 持久化全局及分资源单调高水位表：`resource_key TEXT PRIMARY KEY`、`latest_seq INTEGER NOT NULL DEFAULT 0`、`updated_at TEXT NOT NULL`；与 `events` 写入在同一事务内按资源归属原子推进 `MAX(latest_seq, new_seq)`——**`postperch://events` 随全部事件推进，`postperch://inbox` 仅随 `message.%` 事件推进**，确保跳号或删行场景下严格单调不回退 |
 | `plugin_instances` & `plugin_authorizations` | 已安装插件实例、静态 Manifest 快照、**制品 SHA-256 哈希绑定授权记录**、配置值（不含明文密钥）、启停与调度状态（详细契约见 [moejs-plugins.md](moejs-plugins.md)） |
 | `source_checkpoints` | Source 插件检查点：`instance_id PRIMARY KEY`、`revision INTEGER NOT NULL DEFAULT 0`、`checkpoint_json`、`updated_at`（与 `messages` 同事务原子提交） |
 | `plugin_kv` | 按 `instance_id` 强隔离的轻量键值表：`(instance_id, key)` 主键、`value`、`updated_at`（用于 `ETag`/`Last-Modified` 等非关键缓存） |
@@ -174,7 +174,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 4. **固定毫秒 UTC 时间戳**：所有持久化时间字段统一使用 `t.UTC().Truncate(time.Millisecond).Format("2006-01-02T15:04:05.000Z")`，保证文本字典序与时间序严格等价，彻底消除 RFC 3339 变长小数位导致的分页乱序。
 5. **Outbox 同事务落盘与释放锁后异常隔离广播（`F9`）**：
    - 所有状态变更与惰性过期结算必须在同一 SQLite 事务内追加 `events` 记录；事务回滚则既无事件落盘也不广播；
-   - `COMMIT` 成功后，必须**同时满足两项强制条件**：① **先释放 `writeMu` 写锁**再投递已提交事件集合至进程内 EventBus（杜绝监听器同步回查/写入导致死锁）；② **逐监听器独立 `recover()` 异常隔离**——无论同步派发还是异步 goroutine 派发，均须在**实际执行每个监听器的 goroutine 内**包裹独立 `defer recover()`（Go 中子 goroutine 未捕获 panic 仍会终止整个进程），确保单个监听器 panic 绝不崩溃进程、不影响已提交结果，且其余监听器仍正常收到事件。
+   - `COMMIT` 成功后，必须**同时满足两项强制条件**：① **先释放 `writeMu` 写锁**再投递已提交事件集合至进程内 EventBus（杜绝监听器同步回查/写入导致死锁）；② **逐监听器独立 `recover()` 异常隔离**——无论同步派发还是异步 goroutine 派发，每次监听器调用均须在**实际执行该监听器的 goroutine 的独立函数作用域内**通过 `defer func() { if recovered := recover(); recovered != nil { /* 记录脱敏诊断 */ } }()` 捕获 panic（Go 中直接写 `defer recover()` 无法捕获 panic，且子 goroutine 未捕获 panic 会终止整个进程），确保单个监听器 panic 绝不崩溃进程、不影响已提交结果，且其余监听器仍正常收到事件。
 
 ### 4.3 规范化 JSON 深度等价比较归属纠偏
 
@@ -260,7 +260,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
   - **明确禁止暴露的工具**：`message_create`、`message_set_read`、`delivery_create`、`delivery_get`、`delivery_list`、`delivery_claim`、`delivery_report`。
 - **资源 URI 白名单（`resources/list`、`resources/read`、`resources/subscribe`、`resources/unsubscribe`）**：
   - 仅开放 `postperch://events` 与 `postperch://inbox`（不向外部 Agent 暴露 `postperch://targets/.../pending`）；
-  - **真实持久化单调资源水位（`F13`）**：`events` 表第一期保持只追加（append-only），并由 `resource_watermarks` 表在与事件写入同一事务内原子持久化全局（`postperch://events`）及分资源（如 `postperch://inbox`）的单调高水位；`resources/read` 返回 `{ "uri": ..., "latest_seq": <int64> }` 直接读取持久化高水位（**严禁使用 `COUNT(*)`，也不依赖删除最大序号行即会回退的裸 `MAX(seq)`**），确保即使在跳号或删行场景下资源水位亦严格单调不回退；
+  - **真实持久化单调资源水位（`F13`）**：`events` 表第一期保持只追加（append-only），并由 `resource_watermarks` 表在与事件写入同一事务内按资源归属原子持久化单调高水位——**`postperch://events` 随全部事件原子推进，`postperch://inbox` 仅随 `message.%` 事件原子推进**；`resources/read` 返回 `{ "uri": ..., "latest_seq": <int64> }` 直接读取对应资源的持久化高水位（**严禁使用 `COUNT(*)`，也不依赖删除最大序号行即会回退的裸 `MAX(seq)`**），确保即使在跳号或删行场景下资源水位亦严格单调不回退；
   - **统一事件驱动与防泄漏清理**：`resources/updated` 通知统一订阅核心提交后 EventBus（覆盖原生 UI、内置插件与外部 MCP 全部写入）；按 `Mcp-Session-Id` 登记订阅并在客户端异常断连、会话关闭或 Token 轮换时自动退订清理，确保零订阅句柄泄漏。
 
 ---
