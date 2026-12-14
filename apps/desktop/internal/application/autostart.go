@@ -65,7 +65,10 @@ func (m *MyGoAutostartManager) SetEnabled(enabled bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	backend := m.resolveBackend()
-	if backend.OpenAtLogin() == enabled {
+	// Short-circuit repeated enable to avoid macOS SMAppService kSMErrorAlreadyRegistered.
+	// Disable always delegates to the backend so pending RequiresApproval registrations
+	// (where OpenAtLogin reports false) are cleanly unregistered.
+	if enabled && backend.OpenAtLogin() {
 		return nil
 	}
 	return backend.SetOpenAtLogin(enabled)

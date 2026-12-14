@@ -91,6 +91,23 @@ func TestCurrentAndValidateInjectedVersion(t *testing.T) {
 	if err := ValidateInjectedVersion("0.0.2"); err == nil {
 		t.Fatalf("expected ValidateInjectedVersion mismatch error")
 	}
+
+	// Stamped ProductVersion used by build-macos.sh strips its prefix cleanly.
+	ProductVersion = versionStampPrefix + "0.0.1-dev.0"
+	info = Current()
+	if !info.Injected || info.ProductVersion != "0.0.1-dev.0" || info.ShortVersion != "0.0.1" {
+		t.Fatalf("unexpected stamped Info: %+v", info)
+	}
+	if err := ValidateInjectedVersion("0.0.1-dev.0"); err != nil {
+		t.Fatalf("ValidateInjectedVersion stamped unexpected error: %v", err)
+	}
+
+	// Bare stamp prefix without version must be treated as uninjected.
+	ProductVersion = versionStampPrefix
+	info = Current()
+	if info.Injected || info.ProductVersion != DevFallbackVersion {
+		t.Fatalf("bare stamp prefix should fall back to %q, got %+v", DevFallbackVersion, info)
+	}
 }
 
 func TestRootPackageVersionAndBuildScriptConsistency(t *testing.T) {
@@ -190,5 +207,44 @@ func TestBuildScriptRejectsUninjectedVersionAndAcceptsInjectedBinary(t *testing.
 	verifyOK := exec.Command("/bin/bash", scriptPath, "--verify-binary", injectedBin)
 	if out, err := verifyOK.CombinedOutput(); err != nil {
 		t.Fatalf("expected --verify-binary to accept injected binary: %v\n%s", err, out)
+	}
+
+	// 3. Cross-architecture negative & positive tests: simulate a misspelled ProductVersion
+	//    symbol even while mygo.packageVersion carries the exact version string.
+	crossArch := "amd64"
+	if runtime.GOARCH == "amd64" {
+		crossArch = "arm64"
+	}
+	crossPlatform := "darwin/" + crossArch
+	stampedVal := versionStampPrefix + rootVersion
+
+	crossMisspelledBin := filepath.Join(tmpDir, "postperch-cross-misspelled")
+	badCrossLDFlags := "-s -w -X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.ProductVersoin=" + stampedVal +
+		" -X github.com/egoist/mygo.packageVersion=" + rootVersion
+	buildCrossBad := exec.Command("go", "build", "-trimpath", "-ldflags", badCrossLDFlags, "-o", crossMisspelledBin, "./cmd/postperch")
+	buildCrossBad.Dir = desktopDir
+	buildCrossBad.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=auto", "GOOS=darwin", "GOARCH="+crossArch)
+	if out, err := buildCrossBad.CombinedOutput(); err != nil {
+		t.Fatalf("build misspelled cross-arch binary: %v\n%s", err, out)
+	}
+
+	verifyCrossBad := exec.Command("/bin/bash", scriptPath, "--platform", crossPlatform, "--verify-binary", crossMisspelledBin)
+	if out, err := verifyCrossBad.CombinedOutput(); err == nil {
+		t.Fatalf("expected --verify-binary to reject cross-arch binary with misspelled ProductVersion symbol:\n%s", out)
+	}
+
+	crossGoodBin := filepath.Join(tmpDir, "postperch-cross-good")
+	goodCrossLDFlags := "-s -w -X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.ProductVersion=" + stampedVal +
+		" -X github.com/egoist/mygo.packageVersion=" + rootVersion
+	buildCrossGood := exec.Command("go", "build", "-trimpath", "-ldflags", goodCrossLDFlags, "-o", crossGoodBin, "./cmd/postperch")
+	buildCrossGood.Dir = desktopDir
+	buildCrossGood.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=auto", "GOOS=darwin", "GOARCH="+crossArch)
+	if out, err := buildCrossGood.CombinedOutput(); err != nil {
+		t.Fatalf("build valid cross-arch binary: %v\n%s", err, out)
+	}
+
+	verifyCrossGood := exec.Command("/bin/bash", scriptPath, "--platform", crossPlatform, "--verify-binary", crossGoodBin)
+	if out, err := verifyCrossGood.CombinedOutput(); err != nil {
+		t.Fatalf("expected --verify-binary to accept valid cross-arch binary: %v\n%s", err, out)
 	}
 }

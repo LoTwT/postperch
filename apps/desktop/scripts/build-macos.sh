@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "${DESKTOP_DIR}/../.." && pwd)"
 ROOT_PKG_JSON="${REPO_ROOT}/package.json"
 
 BUILDINFO_PKG="github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
+VERSION_STAMP_PREFIX="postperch.version="
 
 OUT_DIR="${DESKTOP_DIR}/build"
 PLATFORM=""
@@ -130,8 +131,10 @@ verify_built_binary() {
   local bin_path="$1"
   local target_platform="$2"
   local expected_commit="$3"
+  local require_stamp="$4"
   local host_arch=""
   local build_meta=""
+  local stamped_version="${VERSION_STAMP_PREFIX}${PRODUCT_VERSION}"
   local actual_version_line=""
   local expected_exact=""
   local expected_prefix=""
@@ -142,13 +145,28 @@ verify_built_binary() {
   fi
 
   build_meta="$(cd "${DESKTOP_DIR}" && GOTOOLCHAIN=auto go version -m "${bin_path}")"
-  if ! printf '%s\n' "${build_meta}" | grep -q 'CGO_ENABLED=0'; then
-    echo "error: built binary was not compiled with CGO_ENABLED=0: ${bin_path}" >&2
-    exit 1
-  fi
-  if printf '%s\n' "${build_meta}" | grep -q 'postperch_dev'; then
-    echo "error: refusing production binary compiled with postperch_dev tag: ${bin_path}" >&2
-    exit 1
+  case "${build_meta}" in
+    *CGO_ENABLED=0*)
+      ;;
+    *)
+      echo "error: built binary was not compiled with CGO_ENABLED=0: ${bin_path}" >&2
+      exit 1
+      ;;
+  esac
+  case "${build_meta}" in
+    *postperch_dev*)
+      echo "error: refusing production binary compiled with postperch_dev tag: ${bin_path}" >&2
+      exit 1
+      ;;
+  esac
+
+  if [ "${require_stamp}" = "1" ]; then
+    # Direct file scan (no pipe) avoids SIGPIPE under pipefail and proves that
+    # buildinfo.ProductVersion itself (and not mygo.packageVersion) was linked.
+    if ! LC_ALL=C grep -a -F -q -- "${stamped_version}" "${bin_path}"; then
+      echo "error: binary missing injected buildinfo.ProductVersion stamp '${stamped_version}': ${bin_path}" >&2
+      exit 1
+    fi
   fi
 
   host_arch="$(cd "${DESKTOP_DIR}" && GOTOOLCHAIN=auto go env GOARCH)"
@@ -172,10 +190,10 @@ verify_built_binary() {
       esac
     fi
   else
-    # Cross-architecture binary cannot be executed directly on this host; verify
-    # the injected version literal is linked into the compiled binary.
-    if ! strings "${bin_path}" | grep -Fq "${PRODUCT_VERSION}"; then
-      echo "error: cross-arch binary does not contain injected version '${PRODUCT_VERSION}': ${bin_path}" >&2
+    # Cross-architecture binary cannot be executed directly without emulation;
+    # require the unique buildinfo.ProductVersion stamp linked into the binary.
+    if ! LC_ALL=C grep -a -F -q -- "${stamped_version}" "${bin_path}"; then
+      echo "error: cross-arch binary missing injected buildinfo.ProductVersion stamp '${stamped_version}': ${bin_path}" >&2
       exit 1
     fi
   fi
@@ -201,7 +219,7 @@ if [ "${PRINT_VERSION}" -eq 1 ]; then
 fi
 
 if [ -n "${VERIFY_BINARY}" ]; then
-  verify_built_binary "${VERIFY_BINARY}" "${PLATFORM}" ""
+  verify_built_binary "${VERIFY_BINARY}" "${PLATFORM}" "" "0"
   exit 0
 fi
 
@@ -245,7 +263,8 @@ case "${OUT_DIR}" in
 esac
 mkdir -p "${ABS_OUT_DIR}"
 
-MYGO_LDFLAGS="-X ${BUILDINFO_PKG}.ProductVersion=${PRODUCT_VERSION} -X ${BUILDINFO_PKG}.CommitSHA=${COMMIT_SHA} -X github.com/egoist/mygo.packageVersion=${PRODUCT_VERSION}"
+STAMPED_PRODUCT_VERSION="${VERSION_STAMP_PREFIX}${PRODUCT_VERSION}"
+MYGO_LDFLAGS="-X ${BUILDINFO_PKG}.ProductVersion=${STAMPED_PRODUCT_VERSION} -X ${BUILDINFO_PKG}.CommitSHA=${COMMIT_SHA} -X github.com/egoist/mygo.packageVersion=${PRODUCT_VERSION}"
 
 (
   cd "${DESKTOP_DIR}"
@@ -290,7 +309,7 @@ if [ "${PLIST_SHORT}" != "${SHORT_VERSION}" ] || [ "${PLIST_BUNDLE}" != "${SHORT
   exit 1
 fi
 
-verify_built_binary "${BIN_PATH}" "${PLATFORM}" "${COMMIT_SHA}"
+verify_built_binary "${BIN_PATH}" "${PLATFORM}" "${COMMIT_SHA}" "1"
 
 printf 'Built PostPerch.app\n'
 printf '  app:             %s\n' "${APP_PATH}"

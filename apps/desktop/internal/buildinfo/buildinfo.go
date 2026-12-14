@@ -16,6 +16,11 @@ const (
 	// version from the repository root package.json.
 	DevFallbackVersion = "0.0.0-dev"
 
+	// versionStampPrefix is optionally prepended by build-macos.sh when injecting ProductVersion
+	// via -ldflags so stripped cross-architecture binaries can independently prove that
+	// buildinfo.ProductVersion itself (and not another version variable) was linked.
+	versionStampPrefix = "postperch.version="
+
 	ProductionAppName  = "PostPerch"
 	DevAppName         = "PostPerch Dev"
 	ProductionBundleID = "me.eruoo.postperch"
@@ -65,8 +70,7 @@ func IsDevBuild() bool {
 
 // Current resolves the active product version and VCS commit metadata.
 func Current() Info {
-	version := strings.TrimSpace(ProductVersion)
-	injected := version != ""
+	version, injected := resolveInjectedProductVersion()
 	if !injected {
 		version = DevFallbackVersion
 	}
@@ -148,14 +152,24 @@ func ValidateInjectedVersion(expected string) error {
 	if err != nil {
 		return err
 	}
-	actual := strings.TrimSpace(ProductVersion)
-	if actual == "" {
+	actual, injected := resolveInjectedProductVersion()
+	if !injected {
 		return fmt.Errorf("buildinfo: ProductVersion was not injected via -ldflags (expected %q)", expectedSemVer.Raw)
 	}
 	if actual != expectedSemVer.Raw {
 		return fmt.Errorf("buildinfo: injected ProductVersion %q does not match expected %q", actual, expectedSemVer.Raw)
 	}
 	return nil
+}
+
+func resolveInjectedProductVersion() (string, bool) {
+	raw := strings.TrimSpace(ProductVersion)
+	raw = strings.TrimPrefix(raw, versionStampPrefix)
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	return raw, true
 }
 
 func readVCSRevision() string {

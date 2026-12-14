@@ -185,6 +185,7 @@ func TestResolveDataPathsIsolatesProdAndDev(t *testing.T) {
 
 	prodPaths, err := ResolveDataPaths(PathOptions{
 		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
 		IsPackaged: func() bool { return false },
 		AppDataDir: func() (string, error) { return base, nil },
 	})
@@ -193,6 +194,7 @@ func TestResolveDataPathsIsolatesProdAndDev(t *testing.T) {
 	}
 	devPaths, err := ResolveDataPaths(PathOptions{
 		IsDev:      &devFlag,
+		IsDevBuild: &prodFlag,
 		IsPackaged: func() bool { return false },
 		AppDataDir: func() (string, error) { return base, nil },
 	})
@@ -262,28 +264,41 @@ func TestResolveDataPathsIsolatesProdAndDev(t *testing.T) {
 }
 
 type strictSMAppServiceBackend struct {
-	enabled       bool
-	openedAtLogin bool
-	setCalls      int
-	nextErr       error
+	enabled          bool
+	requiresApproval bool
+	openedAtLogin    bool
+	registerCalls    int
+	unregisterCalls  int
+	nextErr          error
 }
 
+// OpenAtLogin matches macOS SMAppService semantics: true only when enabled, false for both
+// unregistered and RequiresApproval pending states.
 func (b *strictSMAppServiceBackend) OpenAtLogin() bool      { return b.enabled }
 func (b *strictSMAppServiceBackend) WasOpenedAtLogin() bool { return b.openedAtLogin }
 func (b *strictSMAppServiceBackend) SetOpenAtLogin(open bool) error {
-	b.setCalls++
+	if open {
+		b.registerCalls++
+	} else {
+		b.unregisterCalls++
+	}
 	if b.nextErr != nil {
 		err := b.nextErr
 		b.nextErr = nil
 		return err
 	}
-	if open && b.enabled {
-		return errors.New("kSMErrorAlreadyRegistered")
+	if open {
+		if b.enabled {
+			return errors.New("kSMErrorAlreadyRegistered")
+		}
+		b.enabled = true
+		b.requiresApproval = false
+		return nil
 	}
-	if !open && !b.enabled {
-		return errors.New("kSMErrorJobNotFound")
-	}
-	b.enabled = open
+	// Matches MyGo's darwin unregister behavior: clears both enabled and RequiresApproval
+	// registrations and is idempotent when already unregistered.
+	b.enabled = false
+	b.requiresApproval = false
 	return nil
 }
 
@@ -295,12 +310,15 @@ func TestMyGoAutostartManagerIdempotencyAndErrorPropagation(t *testing.T) {
 		t.Fatalf("expected WasOpenedAtLogin=true")
 	}
 
-	// Repeated disable while already disabled is a no-op (0 backend calls, no error).
+	// Repeated disable while already unregistered succeeds idempotently.
 	if err := mgr.SetEnabled(false); err != nil {
 		t.Fatalf("initial SetEnabled(false) failed: %v", err)
 	}
-	if backend.setCalls != 0 {
-		t.Fatalf("expected 0 backend calls when already disabled, got %d", backend.setCalls)
+	if err := mgr.SetEnabled(false); err != nil {
+		t.Fatalf("repeated SetEnabled(false) failed: %v", err)
+	}
+	if backend.unregisterCalls != 2 {
+		t.Fatalf("expected disable to always delegate to backend, got %d calls", backend.unregisterCalls)
 	}
 
 	// First enable registers once; second enable is idempotent and avoids kSMErrorAlreadyRegistered.
@@ -310,22 +328,36 @@ func TestMyGoAutostartManagerIdempotencyAndErrorPropagation(t *testing.T) {
 	if err := mgr.SetEnabled(true); err != nil {
 		t.Fatalf("repeated SetEnabled(true) must be idempotent, got: %v", err)
 	}
-	if backend.setCalls != 1 {
-		t.Fatalf("expected 1 backend call across repeated enable, got %d", backend.setCalls)
+	if backend.registerCalls != 1 {
+		t.Fatalf("expected 1 backend register call across repeated enable, got %d", backend.registerCalls)
 	}
 	if enabled, err := mgr.IsEnabled(); err != nil || !enabled {
 		t.Fatalf("IsEnabled = (%v, %v), want (true, nil)", enabled, err)
 	}
 
-	// First disable unregisters once; second disable is idempotent.
+	// Disable clears enabled registration.
 	if err := mgr.SetEnabled(false); err != nil {
-		t.Fatalf("first SetEnabled(false) failed: %v", err)
+		t.Fatalf("SetEnabled(false) failed: %v", err)
+	}
+	if enabled, err := mgr.IsEnabled(); err != nil || enabled {
+		t.Fatalf("IsEnabled after disable = (%v, %v), want (false, nil)", enabled, err)
+	}
+
+	// R3: When SMAppService is in RequiresApproval (OpenAtLogin() == false, pending registration
+	// present), SetEnabled(false) MUST still call backend.SetOpenAtLogin(false) to clear it.
+	backend.requiresApproval = true
+	prevUnregisters := backend.unregisterCalls
+	if enabled, err := mgr.IsEnabled(); err != nil || enabled {
+		t.Fatalf("RequiresApproval state should report OpenAtLogin=false, got (%v, %v)", enabled, err)
 	}
 	if err := mgr.SetEnabled(false); err != nil {
-		t.Fatalf("repeated SetEnabled(false) must be idempotent, got: %v", err)
+		t.Fatalf("SetEnabled(false) in RequiresApproval state failed: %v", err)
 	}
-	if backend.setCalls != 2 {
-		t.Fatalf("expected 2 backend calls total after disable, got %d", backend.setCalls)
+	if backend.unregisterCalls != prevUnregisters+1 {
+		t.Fatalf("expected SetEnabled(false) in RequiresApproval state to invoke backend unregister")
+	}
+	if backend.requiresApproval {
+		t.Fatalf("expected pending RequiresApproval registration to be cleared")
 	}
 
 	// Real OS errors (e.g. requires user approval in System Settings) must propagate verbatim.
