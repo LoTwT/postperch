@@ -1,0 +1,255 @@
+package domain_test
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+)
+
+func TestTimestampFormattingAndRFC3339Bounds(t *testing.T) {
+	ts := time.Date(2026, 3, 14, 9, 26, 53, 50_999_999, time.FixedZone("CST", 8*3600))
+	formatted := domain.FormatUTC(ts)
+	if formatted != "2026-03-14T01:26:53.050Z" {
+		t.Fatalf("FormatUTC = %q, want 2026-03-14T01:26:53.050Z", formatted)
+	}
+
+	parsedUTC, err := domain.ParseUTC(formatted)
+	if err != nil {
+		t.Fatalf("ParseUTC failed: %v", err)
+	}
+	if domain.FormatUTC(parsedUTC) != formatted {
+		t.Fatalf("ParseUTC round-trip = %q, want %q", domain.FormatUTC(parsedUTC), formatted)
+	}
+	if _, err := domain.ParseUTC("2026-03-14T01:26:53Z"); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("expected invalid_argument for non-3-digit UTC timestamp, got %v", err)
+	}
+
+	// Sub-millisecond lower bound rounds up; exact millisecond does not.
+	lowerExact, err := domain.FormatLowerBoundUTC("2026-03-14t09:26:53.123000+08:00")
+	if err != nil {
+		t.Fatalf("FormatLowerBoundUTC exact failed: %v", err)
+	}
+	if lowerExact != "2026-03-14T01:26:53.123Z" {
+		t.Fatalf("lowerExact = %q, want 2026-03-14T01:26:53.123Z", lowerExact)
+	}
+
+	lowerSubMs, err := domain.FormatLowerBoundUTC("2026-03-14T01:26:53.1230000001z")
+	if err != nil {
+		t.Fatalf("FormatLowerBoundUTC sub-ms failed: %v", err)
+	}
+	if lowerSubMs != "2026-03-14T01:26:53.124Z" {
+		t.Fatalf("lowerSubMs = %q, want 2026-03-14T01:26:53.124Z", lowerSubMs)
+	}
+
+	upperSubMs, err := domain.FormatUpperBoundUTC("2026-03-14T01:26:53.123999Z")
+	if err != nil {
+		t.Fatalf("FormatUpperBoundUTC sub-ms failed: %v", err)
+	}
+	if upperSubMs != "2026-03-14T01:26:53.123Z" {
+		t.Fatalf("upperSubMs = %q, want 2026-03-14T01:26:53.123Z", upperSubMs)
+	}
+
+	cmp, err := domain.CompareRFC3339("2026-03-14T01:26:53.1234Z", "2026-03-14T01:26:53.12305Z")
+	if err != nil {
+		t.Fatalf("CompareRFC3339 failed: %v", err)
+	}
+	if cmp <= 0 {
+		t.Fatalf("CompareRFC3339 = %d, want > 0", cmp)
+	}
+
+	invalidTimestamps := []string{
+		"2026-02-29T00:00:00Z",      // non-leap year
+		"2026-04-31T00:00:00Z",      // invalid day
+		"2026-03-14T01:26:53",       // missing timezone
+		"2026-03-14 01:26:53Z",      // space separator
+		"9999-12-31T23:00:00-02:00", // UTC conversion overflows to year 10000
+		"0000-01-01T00:00:00+02:00", // UTC conversion underflows to year -1
+	}
+	for _, raw := range invalidTimestamps {
+		if domain.IsValidRFC3339(raw) {
+			t.Fatalf("expected %q to be invalid RFC 3339", raw)
+		}
+	}
+
+	// R7: sub-millisecond lower-bound carry to year 10000 must be rejected, while exact
+	// representable bounds within 0000..9999 succeed.
+	if _, err := domain.FormatLowerBoundUTC("9999-12-31T23:59:59.9991Z"); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("expected invalid_argument for lower-bound year carry to 10000, got %v", err)
+	}
+	minBound, err := domain.FormatLowerBoundUTC("0000-01-01T00:00:00.000Z")
+	if err != nil || minBound != "0000-01-01T00:00:00.000Z" {
+		t.Fatalf("FormatLowerBoundUTC min bound = (%q, %v), want 0000-01-01T00:00:00.000Z", minBound, err)
+	}
+	maxBound, err := domain.FormatLowerBoundUTC("9999-12-31T23:59:59.999Z")
+	if err != nil || maxBound != "9999-12-31T23:59:59.999Z" {
+		t.Fatalf("FormatLowerBoundUTC max bound = (%q, %v), want 9999-12-31T23:59:59.999Z", maxBound, err)
+	}
+	normOccurred, err := domain.NormalizeRFC3339UTC("2026-03-14T09:26:53.123999+08:00")
+	if err != nil || normOccurred != "2026-03-14T01:26:53.123Z" {
+		t.Fatalf("NormalizeRFC3339UTC = (%q, %v), want 2026-03-14T01:26:53.123Z", normOccurred, err)
+	}
+}
+
+func TestKeysetCursorRoundTripAndRejection(t *testing.T) {
+	encoded := domain.EncodeKeysetCursor(domain.CursorKindMessage, "2026-03-14T01:26:53.000Z", "msg-42")
+	decoded, err := domain.DecodeKeysetCursor(domain.CursorKindMessage, encoded)
+	if err != nil {
+		t.Fatalf("DecodeKeysetCursor failed: %v", err)
+	}
+	if decoded.TS != "2026-03-14T01:26:53.000Z" || decoded.ID != "msg-42" {
+		t.Fatalf("decoded cursor = %+v, want {TS:2026-03-14T01:26:53.000Z ID:msg-42}", decoded)
+	}
+
+	if _, err := domain.DecodeKeysetCursor(domain.CursorKindDelivery, encoded); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("expected invalid_argument for mismatched cursor kind, got %v", err)
+	}
+
+	badCursors := []string{
+		"",
+		"   ",
+		"not-base64!!!",
+		encoded + "===",
+		"eyJrIjoibWVzc2FnZSIsInRzIjoiMjAyNi0wMy0xNFQwMToyNjo1My4wMDBaIn0", // missing id
+	}
+	for _, raw := range badCursors {
+		if _, err := domain.DecodeKeysetCursor(domain.CursorKindMessage, raw); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+			t.Fatalf("expected invalid_argument for cursor %q, got %v", raw, err)
+		}
+	}
+}
+
+func TestCanonicalJSONEqual(t *testing.T) {
+	tests := []struct {
+		name string
+		a    string
+		b    string
+		want bool
+	}{
+		{
+			name: "big integers above 2^53 are distinct",
+			a:    `{"id": 9007199254740992}`,
+			b:    `{"id": 9007199254740993}`,
+			want: false,
+		},
+		{
+			name: "big integer equals decimal form",
+			a:    `{"id": 9007199254740992}`,
+			b:    `{"id": 9007199254740992.00}`,
+			want: true,
+		},
+		{
+			name: "equivalent numbers and zero sign",
+			a:    `{"a": 1, "b": -0.0, "c": 1e1000000000}`,
+			b:    `{"c": 10e999999999, "b": 0, "a": 10e-1}`,
+			want: true,
+		},
+		{
+			name: "object key order ignored",
+			a:    `{"x": 1, "y": {"b": true, "a": "ok"}}`,
+			b:    `{"y": {"a": "ok", "b": true}, "x": 1}`,
+			want: true,
+		},
+		{
+			name: "array order preserved",
+			a:    `[1, 2]`,
+			b:    `[2, 1]`,
+			want: false,
+		},
+		{
+			name: "missing key differs from explicit null",
+			a:    `{"a": 1}`,
+			b:    `{"a": 1, "b": null}`,
+			want: false,
+		},
+		{
+			name: "number differs from string",
+			a:    `{"a": 1}`,
+			b:    `{"a": "1"}`,
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := domain.CanonicalJSONEqual([]byte(tc.a), []byte(tc.b))
+			if err != nil {
+				t.Fatalf("CanonicalJSONEqual returned unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("CanonicalJSONEqual(%s, %s) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+
+	if _, err := domain.CanonicalJSONEqual([]byte(`{"a":1}{"b":2}`), []byte(`{"a":1}`)); err == nil {
+		t.Fatalf("expected error on trailing JSON token")
+	}
+}
+
+func TestFieldPatchJSONAndValidation(t *testing.T) {
+	var omitted domain.MessageTriageInput
+	if err := json.Unmarshal([]byte(`{"message_id":"m1","triage_status":"triaged","actor":"human","expected_revision":0}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted patch failed: %v", err)
+	}
+	if !omitted.Summary.IsPreserve() || !omitted.Labels.IsPreserve() {
+		t.Fatalf("expected omitted summary/labels to be Preserve, got summary=%v labels=%v", omitted.Summary.Op, omitted.Labels.Op)
+	}
+
+	var cleared domain.MessageTriageInput
+	if err := json.Unmarshal([]byte(`{"message_id":"m1","triage_status":"triaged","actor":"human","expected_revision":0,"summary":null,"labels":null}`), &cleared); err != nil {
+		t.Fatalf("unmarshal clear patch failed: %v", err)
+	}
+	if !cleared.Summary.IsClear() || !cleared.Labels.IsClear() {
+		t.Fatalf("expected null summary/labels to be Clear, got summary=%v labels=%v", cleared.Summary.Op, cleared.Labels.Op)
+	}
+
+	var set domain.MessageTriageInput
+	if err := json.Unmarshal([]byte(`{"message_id":"m1","triage_status":"triaged","actor":"human","expected_revision":0,"summary":"keep","labels":[" a,b ","甲，乙","line1\nline2"," a,b "]}`), &set); err != nil {
+		t.Fatalf("unmarshal set patch failed: %v", err)
+	}
+	validated, err := domain.ValidateMessageTriageInput(set)
+	if err != nil {
+		t.Fatalf("ValidateMessageTriageInput failed: %v", err)
+	}
+	if !validated.Labels.IsSet() || len(validated.Labels.Value) != 3 {
+		t.Fatalf("expected 3 deduplicated lossless labels, got %+v", validated.Labels)
+	}
+	if validated.Labels.Value[0] != " a,b " || validated.Labels.Value[1] != "甲，乙" || validated.Labels.Value[2] != "line1\nline2" {
+		t.Fatalf("labels mutated: %#v", validated.Labels.Value)
+	}
+
+	// R4: both empty string "" and whitespace-only summary must be rejected; only Clear/null clears.
+	for _, badSummary := range []string{"", "   "} {
+		badInput := domain.MessageTriageInput{
+			MessageID:        "m1",
+			TriageStatus:     domain.TriageStatusTriaged,
+			Actor:            domain.TriageActorHuman,
+			ExpectedRevision: 0,
+			Summary:          domain.Set(badSummary),
+		}
+		if _, err := domain.ValidateMessageTriageInput(badInput); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+			t.Fatalf("expected invalid_argument for summary %q, got %v", badSummary, err)
+		}
+	}
+
+	// R6: Clone must preserve non-nil empty labels slice so JSON encodes [] rather than null.
+	for _, initial := range [][]string{{}, nil} {
+		cloned := (domain.Message{ID: "m1", Labels: initial}).Clone()
+		if cloned.Labels == nil {
+			t.Fatalf("Clone() returned nil Labels for input %#v", initial)
+		}
+		raw, err := json.Marshal(cloned)
+		if err != nil {
+			t.Fatalf("marshal cloned message: %v", err)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("unmarshal cloned message JSON: %v", err)
+		}
+		if string(obj["labels"]) != "[]" {
+			t.Fatalf("cloned message labels JSON = %s, want []", string(obj["labels"]))
+		}
+	}
+}
