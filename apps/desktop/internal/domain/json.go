@@ -43,6 +43,48 @@ func ValidateJSONObject(data []byte) error {
 	return nil
 }
 
+// ValidateNonEmptyJSONObject verifies that data is a single valid JSON object with at least one key.
+func ValidateNonEmptyJSONObject(data []byte) error {
+	val, err := ParseStrictJSON(data)
+	if err != nil {
+		return InvalidArgument(fmt.Sprintf("invalid JSON object: %v", err))
+	}
+	obj, ok := val.(map[string]any)
+	if !ok || len(obj) == 0 {
+		return InvalidArgument("value must be a non-empty JSON object")
+	}
+	return nil
+}
+
+// ValidateDeliveryErrorJSON verifies that data is a JSON object containing non-empty string
+// "code" and "message" fields.
+func ValidateDeliveryErrorJSON(data []byte) error {
+	val, err := ParseStrictJSON(data)
+	if err != nil {
+		return InvalidArgument(fmt.Sprintf("error must be a valid JSON object: %v", err))
+	}
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return InvalidArgument("error must be a JSON object")
+	}
+	code, ok := obj["code"].(string)
+	if !ok || strings.TrimSpace(code) == "" {
+		return InvalidArgument("error.code must be a non-empty string")
+	}
+	message, ok := obj["message"].(string)
+	if !ok || strings.TrimSpace(message) == "" {
+		return InvalidArgument("error.message must be a non-empty string")
+	}
+	return nil
+}
+
+// DeepJSONEqual compares two JSON documents for deep semantic equality while preserving
+// exact arbitrary-precision numeric values (e.g. 9007199254740992 != 9007199254740993).
+// Object key order is ignored; array order and missing-key vs explicit null are preserved.
+func DeepJSONEqual(a, b []byte) (bool, error) {
+	return CanonicalJSONEqual(a, b)
+}
+
 // CanonicalJSONEqual compares two JSON documents for deep semantic equality while preserving
 // exact arbitrary-precision numeric values (e.g. 9007199254740992 != 9007199254740993).
 // Object key order is ignored; array order and missing-key vs explicit null are preserved.

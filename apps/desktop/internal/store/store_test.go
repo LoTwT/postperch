@@ -750,19 +750,19 @@ func TestMessageGetAndSameMillisecondKeysetPagination(t *testing.T) {
 	}
 
 	type getResult struct {
-		msg domain.Message
+		out domain.MessageGetOutput
 		err error
 	}
 	getDone := make(chan getResult, 1)
 	go func() {
-		msg, err := st.MessageGet(ctx, latest.Message.ID)
-		getDone <- getResult{msg: msg, err: err}
+		out, err := st.MessageGet(ctx, latest.Message.ID)
+		getDone <- getResult{out: out, err: err}
 	}()
 
 	select {
 	case res := <-getDone:
 		close(releaseTx)
-		t.Fatalf("MessageGet returned while writeMu/BEGIN IMMEDIATE was still held: %+v, err=%v", res.msg, res.err)
+		t.Fatalf("MessageGet returned while writeMu/BEGIN IMMEDIATE was still held: %+v, err=%v", res.out, res.err)
 	case <-time.After(40 * time.Millisecond):
 		// Expected: MessageGet is waiting on writeMu.
 	}
@@ -781,20 +781,20 @@ func TestMessageGetAndSameMillisecondKeysetPagination(t *testing.T) {
 		if res.err != nil {
 			t.Fatalf("MessageGet after tx release failed: %v", res.err)
 		}
-		if res.msg.Title != "Latest Updated" {
-			t.Fatalf("MessageGet saw %q, want 'Latest Updated'", res.msg.Title)
+		if res.out.Message.Title != "Latest Updated" {
+			t.Fatalf("MessageGet saw %q, want 'Latest Updated'", res.out.Message.Title)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for MessageGet to finish")
 	}
 
 	// Exact MessageGet & not_found.
-	gotMsg, err := st.MessageGet(ctx, latest.Message.ID)
+	gotOut, err := st.MessageGet(ctx, latest.Message.ID)
 	if err != nil {
 		t.Fatalf("MessageGet existing: %v", err)
 	}
-	if gotMsg.ID != latest.Message.ID || gotMsg.Title != "Latest Updated" {
-		t.Fatalf("MessageGet returned %+v", gotMsg)
+	if gotOut.Message.ID != latest.Message.ID || gotOut.Message.Title != "Latest Updated" || len(gotOut.Deliveries) != 0 {
+		t.Fatalf("MessageGet returned %+v", gotOut)
 	}
 	if _, err := st.MessageGet(ctx, "does-not-exist"); !domain.IsErrorCode(err, domain.ErrCodeNotFound) {
 		t.Fatalf("expected not_found, got %v", err)
@@ -1070,10 +1070,11 @@ func TestMessageTriageHumanProtectionPrecedesCAS(t *testing.T) {
 		t.Fatalf("agent with stale revision: got %v, want human_triage_protected", err)
 	}
 
-	after, err := st.MessageGet(ctx, created.Message.ID)
+	afterOut, err := st.MessageGet(ctx, created.Message.ID)
 	if err != nil {
 		t.Fatalf("MessageGet after rejected agent triage: %v", err)
 	}
+	after := afterOut.Message
 	if after.TriageRevision != 1 || after.TriageStatus != domain.TriageStatusTriaged || *after.Summary != "human decision" {
 		t.Fatalf("message mutated by rejected agent triage: %+v", after)
 	}
@@ -1187,10 +1188,11 @@ func TestMessageTriageFieldPatchLosslessLabelsAndNoOp(t *testing.T) {
 	}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("MessageTriage with Summary Set(\"\"): got %v, want invalid_argument", err)
 	}
-	afterRejectedSummary, err := st.MessageGet(ctx, created.Message.ID)
+	afterRejectedOut, err := st.MessageGet(ctx, created.Message.ID)
 	if err != nil {
 		t.Fatalf("MessageGet after rejected empty summary: %v", err)
 	}
+	afterRejectedSummary := afterRejectedOut.Message
 	if afterRejectedSummary.Summary == nil || *afterRejectedSummary.Summary != "initial summary" || afterRejectedSummary.TriageRevision != v1.TriageRevision {
 		t.Fatalf("rejected empty summary mutated message: %+v", afterRejectedSummary)
 	}

@@ -1,0 +1,275 @@
+package service
+
+import (
+	"sync"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/store"
+)
+
+// ResourceUpdateListener receives deduplicated resource URI notifications after a store
+// transaction commits and releases its write lock.
+type ResourceUpdateListener func(uri string)
+
+// DomainEventListener receives a cloned batch of committed domain events after write lock release.
+type DomainEventListener func(events []domain.DomainEvent)
+
+// PanicHandler receives recovered panic values from failing listeners.
+type PanicHandler func(uri string, recovered any)
+
+// EventBusOption configures a ResourceEventBus.
+type EventBusOption func(*ResourceEventBus)
+
+// WithPanicHandler registers a diagnostic callback invoked when a listener panics.
+// Panics raised by the diagnostic callback itself are also isolated.
+func WithPanicHandler(handler PanicHandler) EventBusOption {
+	return func(b *ResourceEventBus) {
+		b.onPanic = handler
+	}
+}
+
+type resourceListenerEntry struct {
+	id       uint64
+	async    bool
+	listener ResourceUpdateListener
+}
+
+type eventListenerEntry struct {
+	id       uint64
+	async    bool
+	listener DomainEventListener
+}
+
+// ResourceEventBus fans out post-commit resource URI notifications and domain events to
+// synchronous and asynchronous subscribers with strict per-listener panic isolation (F9).
+type ResourceEventBus struct {
+	mu             sync.RWMutex
+	nextID         uint64
+	uriListeners   map[string][]resourceListenerEntry
+	eventListeners []eventListenerEntry
+	onPanic        PanicHandler
+
+	asyncWG sync.WaitGroup
+}
+
+// NewResourceEventBus constructs a post-commit ResourceEventBus.
+func NewResourceEventBus(opts ...EventBusOption) *ResourceEventBus {
+	b := &ResourceEventBus{
+		uriListeners: make(map[string][]resourceListenerEntry),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(b)
+		}
+	}
+	return b
+}
+
+// AttachStore connects the bus to st's post-commit hook (invoked after COMMIT and writeMu release).
+func (b *ResourceEventBus) AttachStore(st *store.SQLiteStore) func() {
+	if st == nil {
+		return func() {}
+	}
+	return st.RegisterCommitHook(b.PublishEvents)
+}
+
+// Subscribe registers a synchronous listener for a specific resource URI.
+func (b *ResourceEventBus) Subscribe(uri string, listener ResourceUpdateListener) func() {
+	return b.subscribeURI(uri, listener, false)
+}
+
+// SubscribeAsync registers an asynchronous listener for a specific resource URI.
+// Each notification runs in its own goroutine with independent recover() isolation.
+func (b *ResourceEventBus) SubscribeAsync(uri string, listener ResourceUpdateListener) func() {
+	return b.subscribeURI(uri, listener, true)
+}
+
+func (b *ResourceEventBus) subscribeURI(
+	uri string,
+	listener ResourceUpdateListener,
+	async bool,
+) func() {
+	if uri == "" || listener == nil {
+		return func() {}
+	}
+	b.mu.Lock()
+	b.nextID++
+	id := b.nextID
+	b.uriListeners[uri] = append(b.uriListeners[uri], resourceListenerEntry{
+		id:       id,
+		async:    async,
+		listener: listener,
+	})
+	b.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			entries := b.uriListeners[uri]
+			for i, entry := range entries {
+				if entry.id == id {
+					entries = append(entries[:i], entries[i+1:]...)
+					break
+				}
+			}
+			if len(entries) == 0 {
+				delete(b.uriListeners, uri)
+			} else {
+				b.uriListeners[uri] = entries
+			}
+		})
+	}
+}
+
+// SubscribeEvents registers a synchronous listener for raw committed event batches.
+func (b *ResourceEventBus) SubscribeEvents(listener DomainEventListener) func() {
+	return b.subscribeEvents(listener, false)
+}
+
+// SubscribeEventsAsync registers an asynchronous listener for raw committed event batches.
+func (b *ResourceEventBus) SubscribeEventsAsync(listener DomainEventListener) func() {
+	return b.subscribeEvents(listener, true)
+}
+
+func (b *ResourceEventBus) subscribeEvents(listener DomainEventListener, async bool) func() {
+	if listener == nil {
+		return func() {}
+	}
+	b.mu.Lock()
+	b.nextID++
+	id := b.nextID
+	b.eventListeners = append(b.eventListeners, eventListenerEntry{
+		id:       id,
+		async:    async,
+		listener: listener,
+	})
+	b.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			for i, entry := range b.eventListeners {
+				if entry.id == id {
+					b.eventListeners = append(b.eventListeners[:i], b.eventListeners[i+1:]...)
+					break
+				}
+			}
+		})
+	}
+}
+
+// PublishEvents deduplicates affected resource URIs for the committed batch and dispatches
+// to all matching subscribers outside b.mu with per-listener panic isolation.
+func (b *ResourceEventBus) PublishEvents(events []domain.DomainEvent) {
+	if len(events) == 0 {
+		return
+	}
+
+	affectedURIs := domain.AffectedResourceURIs(events)
+
+	type uriDispatch struct {
+		uri     string
+		entries []resourceListenerEntry
+	}
+
+	b.mu.RLock()
+	onPanic := b.onPanic
+	var dispatches []uriDispatch
+	for _, uri := range affectedURIs {
+		if entries := b.uriListeners[uri]; len(entries) > 0 {
+			copied := make([]resourceListenerEntry, len(entries))
+			copy(copied, entries)
+			dispatches = append(dispatches, uriDispatch{uri: uri, entries: copied})
+		}
+	}
+	var evListeners []eventListenerEntry
+	if len(b.eventListeners) > 0 {
+		evListeners = make([]eventListenerEntry, len(b.eventListeners))
+		copy(evListeners, b.eventListeners)
+	}
+	b.mu.RUnlock()
+
+	for _, d := range dispatches {
+		for _, entry := range d.entries {
+			if entry.async {
+				b.asyncWG.Add(1)
+				go func(fn ResourceUpdateListener, targetURI string, panicFn PanicHandler) {
+					defer b.asyncWG.Done()
+					invokeResourceListenerSafe(fn, targetURI, panicFn)
+				}(entry.listener, d.uri, onPanic)
+			} else {
+				invokeResourceListenerSafe(entry.listener, d.uri, onPanic)
+			}
+		}
+	}
+
+	for _, entry := range evListeners {
+		cloned := cloneEvents(events)
+		if entry.async {
+			b.asyncWG.Add(1)
+			go func(fn DomainEventListener, batch []domain.DomainEvent, panicFn PanicHandler) {
+				defer b.asyncWG.Done()
+				invokeEventListenerSafe(fn, batch, panicFn)
+			}(entry.listener, cloned, onPanic)
+		} else {
+			invokeEventListenerSafe(entry.listener, cloned, onPanic)
+		}
+	}
+}
+
+// Wait blocks until all currently in-flight asynchronous listener goroutines finish.
+func (b *ResourceEventBus) Wait() {
+	b.asyncWG.Wait()
+}
+
+// Clear removes all registered listeners.
+func (b *ResourceEventBus) Clear() {
+	b.mu.Lock()
+	b.uriListeners = make(map[string][]resourceListenerEntry)
+	b.eventListeners = nil
+	b.mu.Unlock()
+}
+
+func cloneEvents(events []domain.DomainEvent) []domain.DomainEvent {
+	out := make([]domain.DomainEvent, len(events))
+	for i, ev := range events {
+		out[i] = ev.Clone()
+	}
+	return out
+}
+
+// invokeResourceListenerSafe isolates panics inside an independent function scope in the
+// actual executing goroutine (sync or async) per F9.
+func invokeResourceListenerSafe(listener ResourceUpdateListener, uri string, onPanic PanicHandler) {
+	defer func() {
+		if r := recover(); r != nil {
+			invokePanicHandlerSafe(onPanic, uri, r)
+		}
+	}()
+	listener(uri)
+}
+
+func invokeEventListenerSafe(listener DomainEventListener, events []domain.DomainEvent, onPanic PanicHandler) {
+	defer func() {
+		if r := recover(); r != nil {
+			invokePanicHandlerSafe(onPanic, domain.ResourceURIEvents, r)
+		}
+	}()
+	listener(events)
+}
+
+func invokePanicHandlerSafe(onPanic PanicHandler, uri string, recovered any) {
+	if onPanic == nil {
+		return
+	}
+	defer func() {
+		if secondary := recover(); secondary != nil {
+			_ = secondary
+		}
+	}()
+	onPanic(uri, recovered)
+}

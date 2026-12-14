@@ -219,14 +219,15 @@ func (s *SQLiteStore) MessageCreate(
 	return output, nil
 }
 
-// MessageGet fetches a single message directly by primary key ID inside a serialized
-// BEGIN IMMEDIATE transaction (aligning with desktop.md §4.2 for PR-1b lazy settlement).
-func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.Message, error) {
+// MessageGet fetches a single message directly by primary key ID together with its associated
+// deliveries (ordered by created_at ASC, id ASC) inside a serialized BEGIN IMMEDIATE transaction,
+// lazily settling any expired claimed deliveries for that message first.
+func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.MessageGetOutput, error) {
 	if strings.TrimSpace(messageID) == "" {
-		return domain.Message{}, domain.InvalidArgument("message_id must be a non-empty string")
+		return domain.MessageGetOutput{}, domain.InvalidArgument("message_id must be a non-empty string")
 	}
 
-	var msg domain.Message
+	var output domain.MessageGetOutput
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		found, err := scanMessage(
 			wtx.conn.QueryRowContext(
@@ -241,13 +242,52 @@ func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.
 		if err != nil {
 			return fmt.Errorf("query message %q: %w", messageID, err)
 		}
-		msg = found
+
+		// Lazily settle any expired claimed deliveries associated with this message.
+		if _, _, err := s.settleClaimedDeliveriesTx(
+			ctx,
+			wtx,
+			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE message_id = ? AND status = 'claimed'",
+			[]any{messageID},
+			s.clock.Now(),
+		); err != nil {
+			return err
+		}
+
+		rows, err := wtx.conn.QueryContext(
+			ctx,
+			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE message_id = ? ORDER BY created_at ASC, id ASC",
+			messageID,
+		)
+		if err != nil {
+			return fmt.Errorf("query deliveries for message %q: %w", messageID, err)
+		}
+		defer func() {
+			_ = rows.Close()
+		}()
+
+		deliveries := []domain.Delivery{}
+		for rows.Next() {
+			del, err := scanDelivery(rows)
+			if err != nil {
+				return fmt.Errorf("scan delivery for message %q: %w", messageID, err)
+			}
+			deliveries = append(deliveries, del)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate deliveries for message %q: %w", messageID, err)
+		}
+
+		output = domain.MessageGetOutput{
+			Message:    found,
+			Deliveries: deliveries,
+		}
 		return nil
 	})
 	if err != nil {
-		return domain.Message{}, err
+		return domain.MessageGetOutput{}, err
 	}
-	return msg, nil
+	return output, nil
 }
 
 // MessageList queries messages with filters and stable (received_at DESC, id DESC) keyset pagination.
