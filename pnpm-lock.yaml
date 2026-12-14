@@ -224,6 +224,12 @@ importers:
         specifier: ^8.4.0
         version: 8.4.0(@types/node@26.6.11)
 
+  plugins/github-source:
+    dependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.32.2
+        version: 1.32.2(zod@4.6.7)
+
   plugins/rss-source:
     dependencies:
       '@modelcontextprotocol/sdk':

@@ -1,0 +1,113 @@
+export const GITHUB_API_ORIGIN = "https://api.github.com"
+export const GITHUB_WEB_ORIGIN = "https://github.com"
+export const GITHUB_API_VERSION = "2022-11-28"
+
+export const DEFAULT_TOKEN_ENV = "POSTPERCH_GITHUB_TOKEN"
+export const DEFAULT_INITIAL_LOOKBACK_MS = 24 * 60 * 60 * 1000
+export const DEFAULT_OVERLAP_MS = 60 * 1000
+export const DEFAULT_PER_PAGE = 100
+export const DEFAULT_MAX_PAGES_PER_STREAM = 5
+export const DEFAULT_MAX_CONTENT_BYTES = 2048
+export const DEFAULT_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+export const DEFAULT_FETCH_TIMEOUT_MS = 15_000
+export const CHECKPOINT_VERSION = 1
+
+export type GitHubStreamKind = "issues" | "pulls"
+
+export interface GitHubRepoSpec {
+  owner: string
+  repo: string
+  /** Preserves configured casing, e.g. "LoTwT/postperch" */
+  fullName: string
+  /** Canonical lowercase key, e.g. "lotwt/postperch" */
+  key: string
+}
+
+export interface NormalizedIssueSnapshot {
+  kind: "issue"
+  state: "open" | "closed"
+  state_reason: string | null
+}
+
+export interface NormalizedPrSnapshot {
+  kind: "pull_request"
+  state: "open" | "closed"
+  draft: boolean
+  merged: boolean
+  requested_reviewers: string[]
+  requested_teams: string[]
+}
+
+export type NormalizedSnapshot = NormalizedIssueSnapshot | NormalizedPrSnapshot
+
+export interface TrackedItemState {
+  seq: number
+  snapshot: NormalizedSnapshot
+}
+
+export interface IssuesResumeState {
+  next_url: string
+  sweep_since: string
+  candidate_watermark?: string
+}
+
+export interface PullsResumeState {
+  next_url: string
+  stop_before: string
+  candidate_watermark: string
+}
+
+export interface IssuesStreamState {
+  history_floor?: string
+  watermark?: string
+  resume?: IssuesResumeState
+  backoff_until?: string
+  consecutive_errors: number
+}
+
+export interface PullsStreamState {
+  history_floor?: string
+  watermark?: string
+  resume?: PullsResumeState
+  backoff_until?: string
+  consecutive_errors: number
+}
+
+export interface RepoCheckpointState {
+  repo_id?: number
+  canonical_name?: string
+  private?: boolean
+  meta_backoff_until?: string
+  meta_consecutive_errors?: number
+  issues: IssuesStreamState
+  pulls: PullsStreamState
+  items: Record<string, TrackedItemState>
+}
+
+export interface CheckpointState {
+  version: typeof CHECKPOINT_VERSION
+  source_id: string
+  rate_limit_until?: string
+  auth_backoff_until?: string
+  auth_consecutive_errors?: number
+  repos: Record<string, RepoCheckpointState>
+}
+
+export interface GitHubLogRecord {
+  level: "info" | "warn" | "error"
+  event: string
+  [key: string]: unknown
+}
+
+export type GitHubLogger = (record: GitHubLogRecord) => void
+
+export interface GitHubSyncSummary {
+  reposChecked: number
+  pagesFetched: number
+  itemsScanned: number
+  created: number
+  deduplicated: number
+  unchangedSkipped: number
+  backoffSkipped: number
+  errors: number
+}

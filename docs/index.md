@@ -13,6 +13,7 @@
 - 评审、设计或实现 `v0.2` 里程碑的检索、站内消费（Triage）、重领上限与事件驱动推送（历史开发里程碑，非已发布版本）时，查阅 [PostPerch v0.2 规格草案](specs/postperch-v0.2.md)。
 - 了解、实现或验收 `v0.3` 里程碑的最小闭环、进程外插件契约与参考插件（`target-worker` / `webhook-target` / `rss-source`，历史开发里程碑，非已发布版本）时，查阅 [PostPerch v0.3 规格](specs/postperch-v0.3.md)。
 - 设计、实现或验收 `v0.4` 里程碑的本地 Web 收件箱（`apps/web-inbox`）、薄 BFF 安全边界与 Paper · Sky 视觉定稿（历史开发里程碑，非已发布版本）时，查阅 [PostPerch v0.4 规格](specs/postperch-v0.4.md)。
+- 配置、使用、实现或验收只读 GitHub.com 来源插件（`plugins/github-source` / `@postperch/github-source`）的权限边界、增量同步算法、检查点与限制时，查阅 [GitHub 只读来源插件规格](specs/github-source.md)。
 
 ## 目录约定
 

@@ -25,6 +25,7 @@ src/cli.ts ──▶ src/mcp/ ──▶ src/service/ ──▶ src/store/ ──
 | `plugins/target-worker`| `@postperch/target-worker` 发送端通用骨架（仅依赖 `@modelcontextprotocol/sdk`）                                                                  | 封装订阅唤醒、404 会话重建、兜底领空、`< lease_ttl * 0.5` 超时校验、串行执行与优雅退出；禁止 import 核心 `src/`          |
 | `plugins/webhook-target`| `@postperch/webhook-target` 通用 HTTP Webhook 参考目标插件                                                                                      | 基于 `target-worker` 与内置 `fetch`，发送 `postperch.delivery.v1` 信封或 `--format ntfy`，`redirect: "manual"`           |
 | `plugins/rss-source`   | `@postperch/rss-source` 无状态 RSS 2.0 / Atom 1.0 参考来源插件                                                                                   | 仅在插件自身引入 `fast-xml-parser`；带 feed 命名空间的 `external_id`、HTML 去标签截断与内存条件 GET                      |
+| `plugins/github-source`| `@postperch/github-source` 只读 GitHub.com Issue / PR 快照来源插件                                                                               | 仅连固定 `https://api.github.com` GET（手动拒重定向、校验分页路径）；显式本地检查点（`0600`、独占锁、原子替换）；禁止 import 核心 `src/` |
 | `apps/web-inbox`       | `@postperch/web-inbox` 一等本地 Web 收件箱客户端（Node `node:http` 薄 BFF + Preact/Vite 静态前端）                                               | 仅通过常驻 HTTP MCP Client + SSE 连接核心网关，禁止 `import` 核心 `src/` 或直连 SQLite / `config.json`；前端依赖隔离在包内 |
 
 ## 关键约束

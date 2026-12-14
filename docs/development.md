@@ -69,6 +69,29 @@ node plugins/rss-source/dist/cli.js \
   --poll 5m
 ```
 
+同步指定 GitHub.com 仓库的 Issue / PR 当前状态快照（单次同步或持续轮询，详见 [GitHub 只读来源插件规格](specs/github-source.md)）：
+
+```bash
+# 仅通过专用环境变量提供 Fine-grained PAT（最小只读权限 Issues / Pull requests / Metadata）
+export POSTPERCH_GITHUB_TOKEN="github_pat_..."
+
+# 单次同步公开仓库（需显式指定本地检查点文件 --state-file）
+node plugins/github-source/dist/cli.js \
+  --postperch-url http://127.0.0.1:3721/mcp \
+  --source-id github-public \
+  --repo owner/repo \
+  --state-file ./state/github-public.json \
+  --once
+
+# 持续定时轮询（私有仓库须另行显式传 --allow-private，且建议使用独立 DB/网关并禁用外发）
+node plugins/github-source/dist/cli.js \
+  --postperch-url http://127.0.0.1:3721/mcp \
+  --source-id github-public \
+  --repo owner/repo \
+  --state-file ./state/github-public.json \
+  --poll 3m
+```
+
 启动 Webhook 目标发送端（默认发送 `postperch.delivery.v1` JSON 信封；可选 `--format ntfy` 对接零鉴权 ntfy）：
 
 ```bash
@@ -159,5 +182,5 @@ CLI 启动日志统一输出到 `stderr`，避免污染 `stdio` 传输的 `stdou
 - `tests/acceptance/v0.2.acceptance.test.ts`：对应 [PostPerch v0.2 规格](specs/postperch-v0.2.md) 的 6 组端到端验收场景。
 - `tests/acceptance/v0.3.loop.acceptance.test.ts`：对应 [PostPerch v0.3 规格](specs/postperch-v0.3.md) 的不依赖 LLM 确定性端到端闭环验收（真实 `rss-source` CLI → 确定性中枢分拣与外发 → 真实 `webhook-target` CLI → 本地 sink）。
 - `tests/acceptance/stdio.test.ts`：`stdio` 传输 11 个工具清单、进程级可信来源绑定、同进程 `resources/subscribe` 推送与端到端收发验证。
-- `plugins/*/tests/`：各进程外插件各自的单元与真实 HTTP 网关集成测试（`target-worker`、`webhook-target`、`rss-source`）。
+- `plugins/*/tests/`：各进程外插件各自的单元与真实 HTTP 网关集成测试（`target-worker`、`webhook-target`、`rss-source`、`github-source`）。
 - `apps/web-inbox/tests/`：`@postperch/web-inbox` 的单元测试（目标 URI 解析、配置与安全校验、外链、分拣草稿与未决外发记录）、Web 组件回归测试（`tests/client/`：外发幂等恢复与分拣表单草稿/标签保护）以及对抗真实编译后 PostPerch HTTP 网关的 BFF、SSE 重连与 Vite dev proxy 安全集成测试。
