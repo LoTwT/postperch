@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 import {
   parseRepoWhitelist,
-  redactSecret,
+  redactSecrets,
   validateLocalPostPerchUrl,
 } from "./github-api.js"
 import { GitHubSourceSyncer } from "./sync.js"
@@ -92,9 +92,71 @@ export interface GitHubCliOptions {
   fetchTimeoutMs: number
 }
 
+export function resolveEffectiveTokenEnv(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let cliTokenEnv: string | undefined
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === "--") {
+      break
+    }
+    if (arg === "--token-env") {
+      const next = argv[i + 1]
+      if (next !== undefined) {
+        cliTokenEnv = next
+        i += 1
+      }
+    } else if (arg !== undefined && arg.startsWith("--token-env=")) {
+      cliTokenEnv = arg.slice("--token-env=".length)
+    }
+  }
+  return (
+    cliTokenEnv ??
+    env.POSTPERCH_GITHUB_TOKEN_ENV ??
+    DEFAULT_TOKEN_ENV
+  ).trim()
+}
+
+export function collectActiveCliSecrets(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const candidates = new Set<string>()
+  const names = [
+    resolveEffectiveTokenEnv(argv, env),
+    env.POSTPERCH_GITHUB_TOKEN_ENV?.trim(),
+    DEFAULT_TOKEN_ENV,
+  ]
+  for (const name of names) {
+    if (name === undefined || !ENV_NAME_PATTERN.test(name)) {
+      continue
+    }
+    const val = env[name]?.trim()
+    if (val !== undefined && val.length > 0) {
+      candidates.add(val)
+    }
+  }
+  return [...candidates]
+}
+
 export function parseGitHubCliOptions(
   argv: string[],
   env: NodeJS.ProcessEnv = process.env,
+): GitHubCliOptions {
+  const activeSecrets = collectActiveCliSecrets(argv, env)
+  try {
+    return parseGitHubCliOptionsInternal(argv, env)
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error)
+    throw new Error(redactSecrets(rawMsg, activeSecrets))
+  }
+}
+
+function parseGitHubCliOptionsInternal(
+  argv: string[],
+  env: NodeJS.ProcessEnv,
 ): GitHubCliOptions {
   for (const arg of argv) {
     if (arg === "--token" || arg.startsWith("--token=")) {
@@ -332,11 +394,12 @@ function isDirectEntrypoint(): boolean {
 
 if (isDirectEntrypoint()) {
   main().catch((error: unknown) => {
-    const tokenEnv =
-      process.env.POSTPERCH_GITHUB_TOKEN_ENV?.trim() || DEFAULT_TOKEN_ENV
-    const rawToken = process.env[tokenEnv]?.trim()
+    const activeSecrets = collectActiveCliSecrets(
+      process.argv.slice(2),
+      process.env,
+    )
     const message = error instanceof Error ? error.message : String(error)
-    console.error(redactSecret(message, rawToken))
+    console.error(redactSecrets(message, activeSecrets))
     process.exit(1)
   })
 }

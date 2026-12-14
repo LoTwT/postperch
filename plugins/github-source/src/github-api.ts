@@ -92,6 +92,44 @@ export class GitHubRequestError extends Error {
   }
 }
 
+function escapeRegExpChar(ch: string): string {
+  return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function byteToHexPattern(byte: number): string {
+  const hex = byte.toString(16).padStart(2, "0")
+  const hi = hex[0] ?? "0"
+  const lo = hex[1] ?? "0"
+  const hiClass = /[a-f]/.test(hi) ? `[${hi}${hi.toUpperCase()}]` : hi
+  const loClass = /[a-f]/.test(lo) ? `[${lo}${lo.toUpperCase()}]` : lo
+  return `${hiClass}${loClass}`
+}
+
+const SECRET_REGEX_CACHE = new Map<string, RegExp>()
+
+function getSecretMatchRegex(token: string): RegExp {
+  const cached = SECRET_REGEX_CACHE.get(token)
+  if (cached !== undefined) {
+    return cached
+  }
+  const parts: string[] = []
+  for (const ch of token) {
+    const bytes = Buffer.from(ch, "utf8")
+    const pctSeq = Array.from(bytes, (b) => `%${byteToHexPattern(b)}`).join("")
+    const doublePctSeq = Array.from(
+      bytes,
+      (b) => `%25${byteToHexPattern(b)}`,
+    ).join("")
+    parts.push(`(?:${escapeRegExpChar(ch)}|${pctSeq}|${doublePctSeq})`)
+  }
+  const compiled = new RegExp(parts.join(""), "g")
+  if (SECRET_REGEX_CACHE.size >= 32) {
+    SECRET_REGEX_CACHE.clear()
+  }
+  SECRET_REGEX_CACHE.set(token, compiled)
+  return compiled
+}
+
 export function containsSecret(text: string, token?: string): boolean {
   if (token === undefined || token.length === 0) {
     return false
@@ -99,23 +137,26 @@ export function containsSecret(text: string, token?: string): boolean {
   if (text.includes(token)) {
     return true
   }
-  const encoded = encodeURIComponent(token)
-  if (encoded !== token && text.includes(encoded)) {
-    return true
-  }
-  return false
+  const regex = getSecretMatchRegex(token)
+  regex.lastIndex = 0
+  return regex.test(text)
 }
 
 export function redactSecret(text: string, token?: string): string {
   if (token === undefined || token.length === 0) {
     return text
   }
-  let sanitized = text.replaceAll(token, "[REDACTED]")
-  const encoded = encodeURIComponent(token)
-  if (encoded !== token) {
-    sanitized = sanitized.replaceAll(encoded, "[REDACTED]")
+  const regex = getSecretMatchRegex(token)
+  regex.lastIndex = 0
+  return text.replace(regex, "[REDACTED]")
+}
+
+export function redactSecrets(text: string, tokens: readonly string[]): string {
+  let out = text
+  for (const token of tokens) {
+    out = redactSecret(out, token)
   }
-  return sanitized
+  return out
 }
 
 export function validateLocalPostPerchUrl(rawUrl: string): URL {

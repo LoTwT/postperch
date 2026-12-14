@@ -69,17 +69,17 @@ export interface PendingEmission {
 }
 
 export interface IssuesResumeState {
-  mode: "scan" | "verify_anchor"
+  /** Inclusive logical lower-bound timestamp currently being swept */
+  logical_since: string
+  /** Exact validated URL for the next page fetch (queried from logical_since - 1s) */
   next_url: string
-  sweep_since: string
+  /** 1-based page index within the current pass */
   page_index: number
   candidate_watermark?: string
-  /** Item numbers already observed at `sweep_since` when paging past page 1 on a same-second tie */
-  anchor_seen_numbers?: number[]
-  /** Whether the current verification pass discovered a shifted-left item at `sweep_since` */
-  verify_saw_new?: boolean
-  /** Next timestamp (`> sweep_since`) to advance to once anchor verification succeeds */
-  next_after_verify?: string
+  /** Complete sorted set of raw item numbers with updated_at <= logical_since from the previous multi-page pass */
+  previous_pass_ids?: number[]
+  /** Raw item numbers with updated_at <= logical_since observed so far in the current pass */
+  current_pass_ids?: number[]
 }
 
 export interface PullsResumeState {

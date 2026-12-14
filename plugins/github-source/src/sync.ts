@@ -103,6 +103,44 @@ function subtractMsIso(iso: string, deltaMs: number): string {
   return new Date(ms).toISOString()
 }
 
+function floorToSecondIso(iso: string): string {
+  const ms = Math.floor(Date.parse(iso) / 1000) * 1000
+  return new Date(Math.max(0, ms)).toISOString()
+}
+
+function toGitHubSinceParam(logicalSinceIso: string): string {
+  // Separate logical lower bound from HTTP query `since` by subtracting 1 full second so
+  // both GitHub's documented strict `>` and inclusive `>=` boundaries include the entire anchor second.
+  const flooredMs = Math.floor(Date.parse(logicalSinceIso) / 1000) * 1000
+  const queryMs = Math.max(0, flooredMs - 1000)
+  return new Date(queryMs).toISOString().replace(/\.\d{3}Z$/, "Z")
+}
+
+function extractRawItemNumber(raw: unknown): number | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined
+  }
+  const num = raw.number
+  return typeof num === "number" && Number.isSafeInteger(num) && num > 0
+    ? num
+    : undefined
+}
+
+function numberArraysEqual(
+  a: readonly number[],
+  b: readonly number[],
+): boolean {
+  if (a.length !== b.length) {
+    return false
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false
+    }
+  }
+  return true
+}
+
 function isBackoffActive(
   backoffUntil: string | undefined,
   nowMs: number,
@@ -199,7 +237,10 @@ export class GitHubSourceSyncer {
   private readonly store: CheckpointStore
   private readonly logger: GitHubLogger
   private readonly now: () => Date
-  private readonly repoMetaEtags = new Map<string, string>()
+  private readonly repoMetaCache = new Map<
+    string,
+    { etag: string; meta: GitHubRepoMeta }
+  >()
   private activeRun = false
 
   constructor(options: GitHubSyncerOptions) {
@@ -333,11 +374,12 @@ export class GitHubSourceSyncer {
       )
     }
     this.activeRun = true
-    const lock = this.store.acquireLock()
+    let lock: CheckpointLockHandle | undefined
     try {
+      lock = this.store.acquireLock()
       return await this.syncOnceLocked(lock, signal)
     } finally {
-      lock.release()
+      lock?.release()
       this.activeRun = false
     }
   }
@@ -355,8 +397,9 @@ export class GitHubSourceSyncer {
       )
     }
     this.activeRun = true
-    const daemonLock = this.store.acquireLock()
+    let daemonLock: CheckpointLockHandle | undefined
     try {
+      daemonLock = this.store.acquireLock()
       while (!signal?.aborted) {
         try {
           await this.syncOnceLocked(daemonLock, signal)
@@ -389,7 +432,7 @@ export class GitHubSourceSyncer {
         })
       }
     } finally {
-      daemonLock.release()
+      daemonLock?.release()
       this.activeRun = false
     }
   }
@@ -760,13 +803,7 @@ export class GitHubSourceSyncer {
       return { control: "continue" }
     }
 
-    const canUseCachedMeta =
-      repoState.repo_id !== undefined &&
-      repoState.canonical_name !== undefined &&
-      typeof repoState.private === "boolean"
-    const cachedEtag = canUseCachedMeta
-      ? this.repoMetaEtags.get(spec.key)
-      : undefined
+    const cachedEntry = this.repoMetaCache.get(spec.key)
 
     try {
       const fetchOptions: {
@@ -776,8 +813,8 @@ export class GitHubSourceSyncer {
       } = {
         expected: { spec, stream: "meta" },
       }
-      if (cachedEtag !== undefined) {
-        fetchOptions.etag = cachedEtag
+      if (cachedEntry !== undefined) {
+        fetchOptions.etag = cachedEntry.etag
       }
       if (signal !== undefined) {
         fetchOptions.signal = signal
@@ -793,14 +830,17 @@ export class GitHubSourceSyncer {
       delete repoState.meta_backoff_until
       delete repoState.meta_consecutive_errors
 
-      if (res.notModified && canUseCachedMeta) {
+      if (res.notModified && cachedEntry !== undefined) {
+        // Strictly reuse the exact verified metadata bound 1-to-1 to this ETag (never stale checkpoint fields).
+        if (res.etag !== null && res.etag.length > 0) {
+          this.repoMetaCache.set(spec.key, {
+            etag: res.etag,
+            meta: cachedEntry.meta,
+          })
+        }
         return {
           control: "continue",
-          meta: {
-            id: repoState.repo_id as number,
-            fullName: repoState.canonical_name as string,
-            private: repoState.private as boolean,
-          },
+          meta: cachedEntry.meta,
         }
       }
 
@@ -816,7 +856,9 @@ export class GitHubSourceSyncer {
       }
 
       if (res.etag !== null && res.etag.length > 0) {
-        this.repoMetaEtags.set(spec.key, res.etag)
+        this.repoMetaCache.set(spec.key, { etag: res.etag, meta })
+      } else {
+        this.repoMetaCache.delete(spec.key)
       }
       return { control: "continue", meta }
     } catch (error) {
@@ -1062,68 +1104,62 @@ export class GitHubSourceSyncer {
       return "continue"
     }
 
-    let mode: "scan" | "verify_anchor"
+    const historyFloor =
+      streamState.history_floor ??
+      floorToSecondIso(subtractMsIso(nowIso, this.initialLookbackMs))
+    streamState.history_floor = historyFloor
+
+    let logicalSince: string
     let currentUrl: string
-    let sweepSince: string
     let pageIndex: number
     let candidateWatermark: string | undefined
-    let anchorSeenNumbers: Set<number>
-    let verifySawNew: boolean
-    let nextAfterVerify: string | undefined
+    let previousPassIds: number[] | undefined
+    let currentPassIds: Set<number>
 
     if (streamState.resume !== undefined) {
-      mode = streamState.resume.mode
+      logicalSince = streamState.resume.logical_since
       currentUrl = streamState.resume.next_url
-      sweepSince = streamState.resume.sweep_since
       pageIndex = streamState.resume.page_index
       candidateWatermark = streamState.resume.candidate_watermark
-      anchorSeenNumbers = new Set(streamState.resume.anchor_seen_numbers ?? [])
-      verifySawNew = streamState.resume.verify_saw_new ?? false
-      nextAfterVerify = streamState.resume.next_after_verify
+      previousPassIds =
+        streamState.resume.previous_pass_ids !== undefined
+          ? [...streamState.resume.previous_pass_ids]
+          : undefined
+      currentPassIds = new Set(streamState.resume.current_pass_ids ?? [])
     } else {
-      const historyFloor =
-        streamState.history_floor ??
-        subtractMsIso(nowIso, this.initialLookbackMs)
-      streamState.history_floor = historyFloor
-      sweepSince =
+      logicalSince =
         streamState.watermark !== undefined
           ? (maxIso(
-              subtractMsIso(streamState.watermark, this.overlapMs),
+              floorToSecondIso(
+                subtractMsIso(streamState.watermark, this.overlapMs),
+              ),
               historyFloor,
             ) ?? historyFloor)
           : historyFloor
-      mode = "scan"
       pageIndex = 1
       currentUrl = buildIssuesPageUrl(spec, {
-        since: sweepSince,
+        since: toGitHubSinceParam(logicalSince),
         perPage: this.perPage,
       })
       candidateWatermark = streamState.watermark
-      anchorSeenNumbers = new Set()
-      verifySawNew = false
-      nextAfterVerify = undefined
+      previousPassIds = undefined
+      currentPassIds = new Set()
     }
 
     const persistResume = (targetUrl: string): void => {
       const resumeState: NonNullable<typeof streamState.resume> = {
-        mode,
+        logical_since: logicalSince,
         next_url: targetUrl,
-        sweep_since: sweepSince,
         page_index: pageIndex,
       }
       if (candidateWatermark !== undefined) {
         resumeState.candidate_watermark = candidateWatermark
       }
-      if (anchorSeenNumbers.size > 0) {
-        resumeState.anchor_seen_numbers = [...anchorSeenNumbers].sort(
-          (a, b) => a - b,
-        )
+      if (previousPassIds !== undefined) {
+        resumeState.previous_pass_ids = [...previousPassIds]
       }
-      if (mode === "verify_anchor") {
-        resumeState.verify_saw_new = verifySawNew
-      }
-      if (nextAfterVerify !== undefined) {
-        resumeState.next_after_verify = nextAfterVerify
+      if (currentPassIds.size > 0) {
+        resumeState.current_pass_ids = [...currentPassIds].sort((a, b) => a - b)
       }
       streamState.resume = resumeState
     }
@@ -1178,28 +1214,36 @@ export class GitHubSourceSyncer {
       summary.pagesFetched += 1
       let pageMaxUpdatedAt: string | undefined
       let firstUpdatedAfterAnchor: string | undefined
+      let crossedAnchorOnMultiPage = false
 
       for (const rawItem of res.data) {
         if (signal?.aborted) {
           return "stop_cycle"
         }
         const rawUpdated = extractRawUpdatedAt(rawItem)
+        const rawNum = extractRawItemNumber(rawItem)
         pageMaxUpdatedAt = maxIso(pageMaxUpdatedAt, rawUpdated)
-        if (
-          rawUpdated !== undefined &&
-          compareIso(rawUpdated, sweepSince) > 0
-        ) {
-          firstUpdatedAfterAnchor = minIso(firstUpdatedAfterAnchor, rawUpdated)
+
+        if (rawUpdated !== undefined) {
+          const cmpAnchor = compareIso(rawUpdated, logicalSince)
+          if (cmpAnchor > 0) {
+            firstUpdatedAfterAnchor = minIso(
+              firstUpdatedAfterAnchor,
+              rawUpdated,
+            )
+            // On a multi-page pass over `<= logicalSince`, stop at the first item `> logicalSince`
+            // so we validate the complete anchor set before advancing to `firstUpdatedAfterAnchor`.
+            if (pageIndex > 1) {
+              crossedAnchorOnMultiPage = true
+              break
+            }
+          } else if (rawNum !== undefined) {
+            // Track every raw item number (both issues and PRs) occupying slots in `<= logicalSince`.
+            currentPassIds.add(rawNum)
+          }
         }
 
         if (isPullRequestOnIssuesEndpoint(rawItem)) {
-          if (
-            mode === "verify_anchor" &&
-            rawUpdated !== undefined &&
-            compareIso(rawUpdated, sweepSince) > 0
-          ) {
-            break
-          }
           continue
         }
 
@@ -1220,21 +1264,24 @@ export class GitHubSourceSyncer {
         }
 
         pageMaxUpdatedAt = maxIso(pageMaxUpdatedAt, item.updatedAt)
-        const cmpAnchor = compareIso(item.updatedAt, sweepSince)
-        if (cmpAnchor > 0) {
+        const cmpAnchor = compareIso(item.updatedAt, logicalSince)
+        if (cmpAnchor <= 0) {
+          currentPassIds.add(item.number)
+        } else {
           firstUpdatedAfterAnchor = minIso(
             firstUpdatedAfterAnchor,
             item.updatedAt,
           )
-          if (mode === "verify_anchor") {
-            // Reached timestamps strictly past sweepSince; anchor verification for this pass is complete.
+          if (pageIndex > 1) {
+            crossedAnchorOnMultiPage = true
             break
           }
-        } else if (cmpAnchor === 0) {
-          if (mode === "verify_anchor" && !anchorSeenNumbers.has(item.number)) {
-            verifySawNew = true
-          }
-          anchorSeenNumbers.add(item.number)
+        }
+
+        // Items returned from the `logical_since - 1s` query buffer older than `history_floor`
+        // participate in page-slot tracking above, but are never ingested.
+        if (compareIso(item.updatedAt, historyFloor) < 0) {
+          continue
         }
 
         summary.itemsScanned += 1
@@ -1284,118 +1331,93 @@ export class GitHubSourceSyncer {
       streamState.consecutive_errors = 0
       delete streamState.backoff_until
 
-      if (mode === "verify_anchor") {
-        if (firstUpdatedAfterAnchor !== undefined || nextUrl === undefined) {
-          const advanceTarget = minIso(nextAfterVerify, firstUpdatedAfterAnchor)
-          if (verifySawNew) {
-            // Discovered shifted-left item(s) at sweepSince; run one more verification pass from page 1.
-            pageIndex = 1
-            verifySawNew = false
-            nextAfterVerify = advanceTarget
-            currentUrl = buildIssuesPageUrl(spec, {
-              since: sweepSince,
-              perPage: this.perPage,
-            })
-            persistResume(currentUrl)
-            this.store.saveAtomic(state, lock)
-            continue
-          }
-          if (advanceTarget !== undefined) {
-            mode = "scan"
-            sweepSince = advanceTarget
-            pageIndex = 1
-            anchorSeenNumbers = new Set()
-            verifySawNew = false
-            nextAfterVerify = undefined
-            currentUrl = buildIssuesPageUrl(spec, {
-              since: sweepSince,
-              perPage: this.perPage,
-            })
-            persistResume(currentUrl)
-            this.store.saveAtomic(state, lock)
-            continue
-          }
+      // Single atomic HTTP response on page 1 cannot suffer cross-page left-shifts.
+      if (pageIndex === 1) {
+        candidateWatermark = maxIso(candidateWatermark, pageMaxUpdatedAt)
+        if (nextUrl === undefined) {
           streamState.watermark =
-            maxIso(
-              streamState.watermark,
-              candidateWatermark,
-              sweepSince,
-              streamState.history_floor,
-            ) ?? nowIso
+            maxIso(streamState.watermark, candidateWatermark, historyFloor) ??
+            nowIso
           delete streamState.resume
           this.store.saveAtomic(state, lock)
           break
         }
-
-        pageIndex += 1
+        if (
+          pageMaxUpdatedAt !== undefined &&
+          compareIso(pageMaxUpdatedAt, logicalSince) > 0
+        ) {
+          // Single atomic page already covered every item `< pageMaxUpdatedAt`.
+          // Re-anchor cleanly to `logicalSince = pageMaxUpdatedAt` (queried from `pageMaxUpdatedAt - 1s`).
+          logicalSince = floorToSecondIso(pageMaxUpdatedAt)
+          pageIndex = 1
+          previousPassIds = undefined
+          currentPassIds = new Set()
+          currentUrl = buildIssuesPageUrl(spec, {
+            since: toGitHubSinceParam(logicalSince),
+            perPage: this.perPage,
+          })
+          persistResume(currentUrl)
+          this.store.saveAtomic(state, lock)
+          continue
+        }
+        // Entire page 1 stayed `<= logicalSince` and more pages exist -> enter multi-page pass.
+        pageIndex = 2
         currentUrl = nextUrl
         persistResume(currentUrl)
         this.store.saveAtomic(state, lock)
         continue
       }
 
-      // mode === "scan"
-      candidateWatermark = maxIso(candidateWatermark, pageMaxUpdatedAt)
+      // Multi-page pass (`pageIndex >= 2`) over `<= logicalSince`.
+      if (crossedAnchorOnMultiPage || nextUrl === undefined) {
+        const sortedCurrent = [...currentPassIds].sort((a, b) => a - b)
+        const converged =
+          previousPassIds !== undefined &&
+          numberArraysEqual(previousPassIds, sortedCurrent)
 
-      if (nextUrl === undefined) {
-        if (pageIndex > 1) {
-          // Verify sweepSince from page 1 before committing watermark past a multi-page same-second span.
-          mode = "verify_anchor"
+        if (!converged) {
+          // Compare complete anchor sets across consecutive full passes (never cumulative)
+          // so any left-shift during scan or verification forces another full pass until stable.
+          previousPassIds = sortedCurrent
+          currentPassIds = new Set()
           pageIndex = 1
-          verifySawNew = false
-          nextAfterVerify = firstUpdatedAfterAnchor
           currentUrl = buildIssuesPageUrl(spec, {
-            since: sweepSince,
+            since: toGitHubSinceParam(logicalSince),
             perPage: this.perPage,
           })
           persistResume(currentUrl)
           this.store.saveAtomic(state, lock)
           continue
         }
+
+        // Fixed point reached: zero items vanished from `<= logicalSince` during the previous pass.
+        candidateWatermark = maxIso(candidateWatermark, logicalSince)
+        if (firstUpdatedAfterAnchor !== undefined) {
+          logicalSince = floorToSecondIso(firstUpdatedAfterAnchor)
+          pageIndex = 1
+          previousPassIds = undefined
+          currentPassIds = new Set()
+          currentUrl = buildIssuesPageUrl(spec, {
+            since: toGitHubSinceParam(logicalSince),
+            perPage: this.perPage,
+          })
+          persistResume(currentUrl)
+          this.store.saveAtomic(state, lock)
+          continue
+        }
+
         streamState.watermark =
           maxIso(
             streamState.watermark,
             candidateWatermark,
-            streamState.history_floor,
+            logicalSince,
+            historyFloor,
           ) ?? nowIso
         delete streamState.resume
         this.store.saveAtomic(state, lock)
         break
       }
 
-      if (
-        pageMaxUpdatedAt !== undefined &&
-        compareIso(pageMaxUpdatedAt, sweepSince) > 0
-      ) {
-        if (pageIndex === 1) {
-          // Single atomic page already observed every item < pageMaxUpdatedAt.
-          // Re-anchor to page 1 at since = pageMaxUpdatedAt so earlier-item updates cannot shift unseen items left past us.
-          sweepSince = pageMaxUpdatedAt
-          pageIndex = 1
-          anchorSeenNumbers = new Set()
-          currentUrl = buildIssuesPageUrl(spec, {
-            since: sweepSince,
-            perPage: this.perPage,
-          })
-          persistResume(currentUrl)
-          this.store.saveAtomic(state, lock)
-          continue
-        }
-        // Crossed past a multi-page same-second span at sweepSince: verify page 1 of sweepSince before advancing.
-        mode = "verify_anchor"
-        pageIndex = 1
-        verifySawNew = false
-        nextAfterVerify = firstUpdatedAfterAnchor ?? pageMaxUpdatedAt
-        currentUrl = buildIssuesPageUrl(spec, {
-          since: sweepSince,
-          perPage: this.perPage,
-        })
-        persistResume(currentUrl)
-        this.store.saveAtomic(state, lock)
-        continue
-      }
-
-      // Entire page stayed on the same second `sweepSince`; advance offset page while tracking seen numbers.
       pageIndex += 1
       currentUrl = nextUrl
       persistResume(currentUrl)

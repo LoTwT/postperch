@@ -367,6 +367,23 @@ function validateCheckpointState(
       if (streamObj.pending !== undefined) {
         validatePendingEmission(streamObj.pending, repoKey, stateFilePath)
       }
+      if (streamName === "issues" && streamObj.resume !== undefined) {
+        const res = streamObj.resume
+        if (
+          !isPlainRecord(res) ||
+          typeof res.logical_since !== "string" ||
+          !Number.isFinite(Date.parse(res.logical_since)) ||
+          typeof res.next_url !== "string" ||
+          res.next_url.trim().length === 0 ||
+          typeof res.page_index !== "number" ||
+          !Number.isInteger(res.page_index) ||
+          res.page_index < 1
+        ) {
+          throw new Error(
+            `Corrupted checkpoint file "${stateFilePath}": repo "${repoKey}" has invalid issues resume state`,
+          )
+        }
+      }
     }
     for (const [itemKey, itemVal] of Object.entries(repoVal.items)) {
       if (

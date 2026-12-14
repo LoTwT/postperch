@@ -34,6 +34,7 @@ import {
 
 const CORE_CLI = resolve(import.meta.dirname, "../../../dist/cli.js")
 const PLUGIN_DIST_INDEX = resolve(import.meta.dirname, "../dist/index.js")
+const PLUGIN_DIST_CLI = resolve(import.meta.dirname, "../dist/cli.js")
 
 interface StoredMessage {
   id: string
@@ -562,7 +563,7 @@ describe("@postperch/github-source security, CLI, formatting, and checkpoint inv
         statSync(join(store.lockFilePath, ownerFiles[0] ?? "")).mode & 0o777,
       ).toBe(0o600)
 
-      // Secret guard refuses persisting state containing active PAT.
+      // Secret guard refuses persisting state containing active PAT (raw OR partial percent-encoded).
       const leakedState = store.load(lock1)
       leakedState.repos["acme/app"] = {
         canonical_name: "github_pat_FORBIDDEN_IN_STATE",
@@ -570,6 +571,11 @@ describe("@postperch/github-source security, CLI, formatting, and checkpoint inv
         pulls: { consecutive_errors: 0 },
         items: {},
       }
+      expect(() => store.saveAtomic(leakedState, lock1)).toThrow(
+        /detected secret token/,
+      )
+      leakedState.repos["acme/app"].canonical_name =
+        "github%5Fpat%5fFORBIDDEN_IN_STATE"
       expect(() => store.saveAtomic(leakedState, lock1)).toThrow(
         /detected secret token/,
       )
@@ -702,112 +708,241 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
     return { dir, gatewayUrl: gw.url }
   }
 
-  it("prevents permanent miss on issues cross-page shift-left across rate-limit pause and restart (R1)", async () => {
-    const { dir, gatewayUrl } = await setupGateway(["gh-r1"])
-    const stateFile = join(dir, "r1.json")
-    let currentNow = new Date("2026-12-14T10:20:00Z")
+  it("prevents permanent miss on issues under strict > and inclusive >=, static same-second ties, previous-second noise, and double shift-left during verification (R1-a & R1-b)", async () => {
+    const { dir, gatewayUrl } = await setupGateway([
+      "gh-r1-strict",
+      "gh-r1-inclusive",
+      "gh-r1-r1b",
+    ])
 
-    // Exact reviewer repro: per_page=1, maxPagesPerStream=1.
-    // Initial: #1 @ 10:00:00Z, #2 @ 10:00:00Z, #3 @ 10:05:00Z.
-    const issuesDb = [
-      makeIssue(1, { updated_at: "2026-12-14T10:00:00Z", title: "Issue One" }),
-      makeIssue(2, { updated_at: "2026-12-14T10:00:00Z", title: "Issue Two" }),
-      makeIssue(3, {
-        updated_at: "2026-12-14T10:05:00Z",
-        title: "Issue Three",
-      }),
-    ]
-    let injectRateLimitOnce = false
-
-    const mockFetch: typeof fetch = async (input) => {
-      const url = new URL(fetchInputToUrlString(input))
-      if (url.pathname === "/repos/acme/app") {
-        return jsonResponse({ id: 701, full_name: "acme/app", private: false })
-      }
-      if (url.pathname === "/repos/acme/app/pulls") {
-        return jsonResponse([])
-      }
-      if (url.pathname === "/repos/acme/app/issues") {
-        if (injectRateLimitOnce) {
-          injectRateLimitOnce = false
+    const makeIssuesServer = (
+      issuesDb: Array<Record<string, unknown>>,
+      sinceMode: "strict" | "inclusive",
+      onFetch?: (page: number, since: string) => Response | undefined,
+    ): typeof fetch => {
+      return async (input) => {
+        const url = new URL(fetchInputToUrlString(input))
+        if (url.pathname === "/repos/acme/app") {
+          return jsonResponse({
+            id: 701,
+            full_name: "acme/app",
+            private: false,
+          })
+        }
+        if (url.pathname === "/repos/acme/app/pulls") {
+          return jsonResponse([])
+        }
+        if (url.pathname === "/repos/acme/app/issues") {
+          const since = url.searchParams.get("since") ?? "1970-01-01T00:00:00Z"
+          const perPage = Number(url.searchParams.get("per_page") ?? "1")
+          const page = Number(url.searchParams.get("page") ?? "1")
+          const override = onFetch?.(page, since)
+          if (override !== undefined) {
+            return override
+          }
+          const sinceMs = Date.parse(since)
+          const filtered = issuesDb
+            .filter((i) => {
+              const ms = Date.parse(String(i.updated_at))
+              return sinceMode === "strict" ? ms > sinceMs : ms >= sinceMs
+            })
+            .sort((a, b) => {
+              const cmp =
+                Date.parse(String(a.updated_at)) -
+                Date.parse(String(b.updated_at))
+              return cmp !== 0 ? cmp : Number(a.number) - Number(b.number)
+            })
+          const start = (page - 1) * perPage
+          const slice = filtered.slice(start, start + perPage)
+          const hasNext = start + perPage < filtered.length
+          const nextUrl = new URL(url.href)
+          nextUrl.searchParams.set("page", String(page + 1))
           return jsonResponse(
-            { message: "secondary rate limit" },
-            { status: 429, headers: { "retry-after": "30" } },
+            slice,
+            hasNext
+              ? { headers: { link: `<${nextUrl.href}>; rel="next"` } }
+              : {},
           )
         }
-        const since = url.searchParams.get("since") ?? "1970-01-01T00:00:00Z"
-        const perPage = Number(url.searchParams.get("per_page") ?? "1")
-        const page = Number(url.searchParams.get("page") ?? "1")
-        const filtered = issuesDb
-          .filter((i) => Date.parse(String(i.updated_at)) >= Date.parse(since))
-          .sort((a, b) => {
-            const cmp =
-              Date.parse(String(a.updated_at)) -
-              Date.parse(String(b.updated_at))
-            return cmp !== 0 ? cmp : Number(a.number) - Number(b.number)
-          })
-        const start = (page - 1) * perPage
-        const slice = filtered.slice(start, start + perPage)
-        const hasNext = start + perPage < filtered.length
-        const nextUrl = new URL(url.href)
-        nextUrl.searchParams.set("page", String(page + 1))
-        return jsonResponse(
-          slice,
-          hasNext ? { headers: { link: `<${nextUrl.href}>; rel="next"` } } : {},
-        )
+        return jsonResponse({ message: "Not Found" }, { status: 404 })
       }
-      return jsonResponse({ message: "Not Found" }, { status: 404 })
     }
 
-    const createSyncer = () =>
-      new GitHubSourceSyncer({
+    const readIssuesState = (path: string) =>
+      (
+        JSON.parse(readFileSync(path, "utf8")) as {
+          repos: Record<
+            string,
+            { issues: { watermark?: string; resume?: unknown } }
+          >
+        }
+      ).repos["acme/app"]?.issues
+
+    // 1. R1-a (strict `>`): 3 static same-second issues (#1,#2,#3 @ 10:00:00Z), per_page=1, maxPagesPerStream=1.
+    // Must ingest all 3, converge with watermark=10:00:00Z and resume=undefined (never loop!).
+    const strictState = join(dir, "r1-strict.json")
+    const strictDb = [
+      makeIssue(1, { updated_at: "2026-12-14T10:00:00Z" }),
+      makeIssue(2, { updated_at: "2026-12-14T10:00:00Z" }),
+      makeIssue(3, { updated_at: "2026-12-14T10:00:00Z" }),
+    ]
+    const strictNow = new Date("2026-12-14T10:20:00Z")
+    const strictFetch = makeIssuesServer(strictDb, "strict")
+    for (let i = 0; i < 12; i += 1) {
+      const r = await new GitHubSourceSyncer({
         postperchUrl: gatewayUrl,
-        sourceId: "gh-r1",
+        sourceId: "gh-r1-strict",
         repos: ["acme/app"],
-        stateFilePath: stateFile,
+        stateFilePath: strictState,
         initialLookbackMs: 60 * 60 * 1000,
         overlapMs: 60_000,
         perPage: 1,
         maxPagesPerStream: 1,
-        fetchImpl: mockFetch,
+        fetchImpl: strictFetch,
         logger: () => {},
-        now: () => currentNow,
-      })
-
-    // Cycle 1: reads #1 @ 10:00:00Z and re-anchors to since=10:00:00Z.
-    const c1 = await createSyncer().syncOnce()
-    expect(c1.errors).toBe(0)
-    expect(c1.created).toBe(1)
-
-    // Mutate #1 forward by 10 minutes (causing #2 to shift left from page 2 into page 1!).
-    issuesDb[0] = makeIssue(1, {
-      updated_at: "2026-12-14T10:10:00Z",
-      title: "Issue One",
-    })
-
-    // Inject a 429 rate-limit pause right before resuming, then advance clock past backoff and restart fresh instances!
-    injectRateLimitOnce = true
-    const rlCycle = await createSyncer().syncOnce()
-    expect(rlCycle.errors).toBe(1)
-    currentNow = new Date(currentNow.getTime() + 35_000)
-
-    // Run fresh restarted instances until issues sweep completes (resume cleared).
-    for (let step = 0; step < 8; step += 1) {
-      const res = await createSyncer().syncOnce()
-      expect(res.errors).toBe(0)
-      const saved = JSON.parse(readFileSync(stateFile, "utf8")) as {
-        repos: Record<string, { issues: { resume?: unknown } }>
-      }
-      if (saved.repos["acme/app"]?.issues.resume === undefined) {
+        now: () => strictNow,
+      }).syncOnce()
+      expect(r.errors).toBe(0)
+      if (readIssuesState(strictState)?.resume === undefined) {
         break
       }
     }
+    expect(readIssuesState(strictState)?.resume).toBeUndefined()
+    expect(readIssuesState(strictState)?.watermark).toBe(
+      "2026-12-14T10:00:00.000Z",
+    )
+    const strictMsgs = await listAllMessages(gatewayUrl, "gh-r1-strict")
+    expect(strictMsgs).toHaveLength(3)
 
-    const msgs = await listAllMessages(gatewayUrl, "gh-r1")
-    const titles = msgs.map((m) => m.title)
-    expect(titles.some((t) => t.includes("#1 "))).toBe(true)
-    expect(titles.some((t) => t.includes("#2 "))).toBe(true)
-    expect(titles.some((t) => t.includes("#3 "))).toBe(true)
+    // 2. R1-a (inclusive `>=` + previous-second multi-page noise + 429 pause + restart):
+    // Previous-second items (#101,#102 @ 09:59:59Z) precede anchor (#1,#2 @ 10:00:00Z) and #3 @ 10:05:00Z.
+    // Mutating #101 -> 10:10:00Z shifts #1 left across pages!
+    const incState = join(dir, "r1-inc.json")
+    const incDb = [
+      makeIssue(101, { updated_at: "2026-12-14T09:59:59Z" }),
+      makeIssue(102, { updated_at: "2026-12-14T09:59:59Z" }),
+      makeIssue(1, { updated_at: "2026-12-14T10:00:00Z" }),
+      makeIssue(2, { updated_at: "2026-12-14T10:00:00Z" }),
+      makeIssue(3, { updated_at: "2026-12-14T10:05:00Z" }),
+    ]
+    let incNow = new Date("2026-12-14T10:20:00Z")
+    let incStep = 0
+    let inject429 = false
+    const incFetch = makeIssuesServer(incDb, "inclusive", () => {
+      if (inject429) {
+        inject429 = false
+        return jsonResponse(
+          { message: "secondary rate limit" },
+          { status: 429, headers: { "retry-after": "30" } },
+        )
+      }
+      return undefined
+    })
+    for (; incStep < 25; incStep += 1) {
+      if (incStep === 2) {
+        // Move previous-second #101 to 10:10:00Z and pause via 429!
+        incDb[0] = makeIssue(101, { updated_at: "2026-12-14T10:10:00Z" })
+        inject429 = true
+      }
+      const r = await new GitHubSourceSyncer({
+        postperchUrl: gatewayUrl,
+        sourceId: "gh-r1-inclusive",
+        repos: ["acme/app"],
+        stateFilePath: incState,
+        initialLookbackMs: 20 * 60 * 1000, // floor = 10:00:00Z (#102 @ 09:59:59Z stays below floor!)
+        overlapMs: 60_000,
+        perPage: 1,
+        maxPagesPerStream: 1,
+        fetchImpl: incFetch,
+        logger: () => {},
+        now: () => incNow,
+      }).syncOnce()
+      if (r.errors > 0) {
+        incNow = new Date(incNow.getTime() + 35_000)
+        continue
+      }
+      if (readIssuesState(incState)?.resume === undefined) {
+        break
+      }
+    }
+    expect(readIssuesState(incState)?.resume).toBeUndefined()
+    expect(readIssuesState(incState)?.watermark).toBe(
+      "2026-12-14T10:10:00.000Z",
+    )
+    const incMsgs = await listAllMessages(gatewayUrl, "gh-r1-inclusive")
+    const incTitles = incMsgs.map((m) => m.title)
+    expect(incTitles.some((t) => t.includes("#1 "))).toBe(true)
+    expect(incTitles.some((t) => t.includes("#2 "))).toBe(true)
+    expect(incTitles.some((t) => t.includes("#3 "))).toBe(true)
+    expect(incTitles.some((t) => t.includes("#101 "))).toBe(true)
+    // #102 stayed at 09:59:59Z (< history_floor 10:00:00Z) so it was never ingested.
+    expect(incTitles.some((t) => t.includes("#102 "))).toBe(false)
+
+    // 3. R1-b exact repro: #1..#4 @ 10:00:00Z, #5 @ 10:05:00Z, per_page=1, maxPagesPerStream=1.
+    // Mutate #1 -> 10:10:00Z after reading page 2 (#2) in pass 1, AND mutate #2 -> 10:11:00Z
+    // after reading page 1 (#2) in pass 2 (verification pass itself shifts #3 left!).
+    // Must STILL catch #3, converge with watermark=10:11:00.000Z and resume=undefined!
+    const r1bState = join(dir, "r1b.json")
+    const r1bDb = [
+      makeIssue(1, { updated_at: "2026-12-14T10:00:00Z" }),
+      makeIssue(2, { updated_at: "2026-12-14T10:00:00Z" }),
+      makeIssue(3, { updated_at: "2026-12-14T10:00:00Z" }),
+      makeIssue(4, { updated_at: "2026-12-14T10:00:00Z" }),
+      makeIssue(5, { updated_at: "2026-12-14T10:05:00Z" }),
+    ]
+    const r1bNow = new Date("2026-12-14T10:20:00Z")
+    let mutatedOne = false
+    let mutatedTwo = false
+    let seenAnchorPage2 = false
+    const r1bFetch = makeIssuesServer(r1bDb, "strict", (page, since) => {
+      if (since === "2026-12-14T09:59:59Z") {
+        if (!mutatedOne && page === 3) {
+          // Right after pass 1 read page 2 (#2), move #1 to 10:10:00Z so page 3 returns #4 (skipping #3).
+          r1bDb[0] = makeIssue(1, { updated_at: "2026-12-14T10:10:00Z" })
+          mutatedOne = true
+        } else if (mutatedOne && !mutatedTwo && seenAnchorPage2 && page === 2) {
+          // During pass 2 (verification pass), right after reading page 1 (#2), move #2 to 10:11:00Z
+          // so page 2 returns #4 (skipping #3 a SECOND time!).
+          r1bDb[1] = makeIssue(2, { updated_at: "2026-12-14T10:11:00Z" })
+          mutatedTwo = true
+        }
+        if (mutatedOne && page === 1) {
+          seenAnchorPage2 = true
+        }
+      }
+      return undefined
+    })
+
+    for (let i = 0; i < 30; i += 1) {
+      const r = await new GitHubSourceSyncer({
+        postperchUrl: gatewayUrl,
+        sourceId: "gh-r1-r1b",
+        repos: ["acme/app"],
+        stateFilePath: r1bState,
+        initialLookbackMs: 60 * 60 * 1000,
+        overlapMs: 60_000,
+        perPage: 1,
+        maxPagesPerStream: 1,
+        fetchImpl: r1bFetch,
+        logger: () => {},
+        now: () => r1bNow,
+      }).syncOnce()
+      expect(r.errors).toBe(0)
+      if (readIssuesState(r1bState)?.resume === undefined) {
+        break
+      }
+    }
+    expect(mutatedOne).toBe(true)
+    expect(mutatedTwo).toBe(true)
+    expect(readIssuesState(r1bState)?.resume).toBeUndefined()
+    expect(readIssuesState(r1bState)?.watermark).toBe(
+      "2026-12-14T10:11:00.000Z",
+    )
+    const r1bMsgs = await listAllMessages(gatewayUrl, "gh-r1-r1b")
+    const r1bTitles = r1bMsgs.map((m) => m.title)
+    for (const num of [1, 2, 3, 4, 5]) {
+      expect(r1bTitles.some((t) => t.includes(`#${String(num)} `))).toBe(true)
+    }
   })
 
   it("replays persisted pending emission across unknown/malformed responses and supports true identical-fingerprint A->B->A->B on both issues and pulls (R2 & R6)", async () => {
@@ -1053,8 +1188,10 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
     let repoMeta = { id: 501, full_name: "acme/app", private: true }
     let prReviewers: Array<{ login: string }> = [{ login: "secret-reviewer" }]
     let prTeams: Array<{ slug: string }> = [{ slug: "secret-team" }]
-    let issueBody = `Normal body with PAT echo ${secretToken} inside`
-    let issueTitle = `Title echoing ${secretToken}`
+    const pctEncodedToken = secretToken.replaceAll("_", "%5F")
+    const lowerPctToken = secretToken.replaceAll("_", "%5f")
+    let issueBody = `Normal body with PAT echo ${secretToken} and ${lowerPctToken}`
+    let issueTitle = `Title echoing ${pctEncodedToken}`
     let prUpdatedAt = "2026-12-14T13:10:00Z"
     let issueUpdatedAt = "2026-12-14T13:10:00Z"
     let returnErrorWithBoundaryToken = false
@@ -1243,10 +1380,159 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
       allMsgs.some((m) => m.external_id.includes("github:v1:repo:902:e1:")),
     ).toBe(true)
 
-    // R4: Zero trace of secretToken anywhere in messages, logs, or checkpoint file!
+    // R4 & R4-a: Zero trace of raw OR percent-encoded secretToken in messages, logs, or checkpoint file!
     expect(JSON.stringify(allMsgs)).not.toContain(secretToken)
+    expect(JSON.stringify(allMsgs)).not.toContain(pctEncodedToken)
+    expect(JSON.stringify(allMsgs)).not.toContain(lowerPctToken)
     expect(JSON.stringify(logs)).not.toContain(secretToken)
-    expect(readFileSync(stateFile, "utf8")).not.toContain(secretToken)
+    expect(JSON.stringify(logs)).not.toContain(pctEncodedToken)
+    const rawStateText = readFileSync(stateFile, "utf8")
+    expect(rawStateText).not.toContain(secretToken)
+    expect(rawStateText).not.toContain(pctEncodedToken)
+    expect(rawStateText).not.toContain(lowerPctToken)
+  })
+
+  it("binds repo metadata ETag 1-to-1 on 304 across public->private flips (R7-a), recovers same syncer after lock contention on syncOnce/runPolling (R5-a), and redacts CLI --token-env errors (R4)", async () => {
+    const { dir, gatewayUrl } = await setupGateway(["gh-r7a", "gh-r5a"])
+    const currentNow = new Date("2026-12-14T16:00:00Z")
+
+    // 1. R7-a: Same syncer instance with allowPrivate=false:
+    //    Cycle 1: public (200, ETag "e1") -> syncs cleanly.
+    //    Cycle 2: flips private (200, ETag "e2", private: true) -> refused!
+    //    Cycle 3: receives 304 Not Modified for ETag "e2" -> MUST reuse private: true and STILL refuse!
+    let metaPhase: "public" | "private_200" | "private_304" = "public"
+    let issuesHitsAfterPrivate = 0
+    let lastIfNoneMatch: string | null = null
+    const r7aLogs: GitHubLogRecord[] = []
+    const r7aSyncer = new GitHubSourceSyncer({
+      postperchUrl: gatewayUrl,
+      sourceId: "gh-r7a",
+      repos: ["acme/app"],
+      stateFilePath: join(dir, "r7a.json"),
+      token: "github_pat_FAKE_R7A_TOKEN",
+      allowPrivate: false,
+      fetchImpl: async (input, init) => {
+        const url = new URL(fetchInputToUrlString(input))
+        const headers = new Headers(init?.headers)
+        if (url.pathname === "/repos/acme/app") {
+          lastIfNoneMatch = headers.get("if-none-match")
+          if (metaPhase === "public") {
+            return jsonResponse(
+              { id: 601, full_name: "acme/app", private: false },
+              { headers: { etag: '"e1"' } },
+            )
+          }
+          if (metaPhase === "private_200") {
+            return jsonResponse(
+              { id: 601, full_name: "acme/app", private: true },
+              { headers: { etag: '"e2"' } },
+            )
+          }
+          return new Response(null, { status: 304, headers: { etag: '"e2"' } })
+        }
+        if (metaPhase !== "public") {
+          issuesHitsAfterPrivate += 1
+        }
+        return jsonResponse([])
+      },
+      logger: (r) => r7aLogs.push(r),
+      now: () => currentNow,
+    })
+
+    expect((await r7aSyncer.syncOnce()).errors).toBe(0)
+    metaPhase = "private_200"
+    expect((await r7aSyncer.syncOnce()).errors).toBe(1)
+    metaPhase = "private_304"
+    const res304 = await r7aSyncer.syncOnce()
+    expect(lastIfNoneMatch).toBe('"e2"')
+    expect(res304.errors).toBe(1)
+    expect(res304.created).toBe(0)
+    expect(issuesHitsAfterPrivate).toBe(0)
+    expect(
+      r7aLogs.filter((l) => l.event === "repo_private_not_allowed"),
+    ).toHaveLength(2)
+
+    // 2. R5-a: Both syncOnce() and runPolling() recover cleanly on the SAME syncer instance after lock contention.
+    const r5aState = join(dir, "r5a.json")
+    const externalStore = new CheckpointStore(r5aState, "gh-r5a")
+    const r5aSyncer = new GitHubSourceSyncer({
+      postperchUrl: gatewayUrl,
+      sourceId: "gh-r5a",
+      repos: ["acme/app"],
+      stateFilePath: r5aState,
+      fetchImpl: async (input) => {
+        const url = new URL(fetchInputToUrlString(input))
+        if (url.pathname === "/repos/acme/app") {
+          return jsonResponse({
+            id: 602,
+            full_name: "acme/app",
+            private: false,
+          })
+        }
+        return jsonResponse([])
+      },
+      logger: () => {},
+      now: () => currentNow,
+    })
+
+    const held1 = externalStore.acquireLock()
+    try {
+      await expect(r5aSyncer.syncOnce()).rejects.toThrow(CheckpointLockError)
+    } finally {
+      held1.release()
+    }
+    // Same syncer instance must succeed immediately after lock release!
+    expect((await r5aSyncer.syncOnce()).errors).toBe(0)
+
+    const held2 = externalStore.acquireLock()
+    try {
+      await expect(r5aSyncer.runPolling(50)).rejects.toThrow(
+        CheckpointLockError,
+      )
+    } finally {
+      held2.release()
+    }
+    const abortCtrl = new AbortController()
+    abortCtrl.abort()
+    await expect(
+      r5aSyncer.runPolling(50, abortCtrl.signal),
+    ).resolves.toBeUndefined()
+
+    // 3. R4 CLI early exception redaction with explicit --token-env (real CLI subprocess).
+    const fakeCliToken = "github_pat_CLI_CUSTOM_ENV_LEAK_777"
+    const cliResult = await new Promise<{
+      code: number | null
+      stderr: string
+    }>((resolveCli) => {
+      const child = spawn(
+        process.execPath,
+        [
+          PLUGIN_DIST_CLI,
+          "--postperch-url",
+          "http://127.0.0.1:3721/mcp",
+          "--source-id",
+          "gh-cli-err",
+          "--token-env",
+          "MY_CUSTOM_PAT",
+          "--repo",
+          fakeCliToken,
+          "--state-file",
+          join(dir, "cli-err.json"),
+        ],
+        {
+          env: { ...process.env, MY_CUSTOM_PAT: fakeCliToken },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      )
+      let stderr = ""
+      child.stderr?.on("data", (d: Buffer) => {
+        stderr += d.toString("utf8")
+      })
+      child.once("exit", (code) => resolveCli({ code, stderr }))
+    })
+    expect(cliResult.code).toBe(1)
+    expect(cliResult.stderr).toContain("[REDACTED]")
+    expect(cliResult.stderr).not.toContain(fakeCliToken)
   })
 
   it("blocks MCP loopback redirects from escaping localhost (R3) and rejects overlapping same-instance syncOnce (R5)", async () => {
