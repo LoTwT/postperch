@@ -61,13 +61,13 @@ Desktop 纯 Go 模块固定位于 `apps/desktop/`（不含 `package.json`），�
 **Go 质量门禁约定**：
 
 - 仓库当前暂无 Go GitHub Actions 工作流，`pnpm check` 仅覆盖 TS 根包、`plugins/*` 与 `apps/web-inbox`，**不覆盖 Go 代码**。
-- 凡涉及 `apps/desktop/` 的 PR（`PR-1a`–`PR-5`），**每个 PR 合并前必须在本地强制执行并通过全套 Go 门禁**，并同步确认 `pnpm check` 零破坏：
+- 凡涉及 `apps/desktop/` 的 PR（`PR-1a`–`PR-5`），**每个 PR 合并前必须在本地强制执行并通过全套 Go 门禁**（其中 `go tool mygo vet` 自引入 `github.com/egoist/mygo` 的 `PR-2a` 起执行），并同步确认 `pnpm check` 零破坏：
   ```bash
   # 在 apps/desktop/ 目录下执行
   gofmt -l .                                  # 必须输出为空
   CGO_ENABLED=0 go vet ./...
   CGO_ENABLED=0 go test -count=1 ./...
-  CGO_ENABLED=0 go tool mygo vet
+  CGO_ENABLED=0 go tool mygo vet              # 自 PR-2a 引入 mygo 起执行
   # 在仓库根目录执行
   pnpm check
   ```
@@ -131,7 +131,7 @@ Desktop 使用独立于旧 TS CLI 的本地应用数据目录，且**开发态�
 M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9–20 ms` 且无额外弹窗；而 `mygo dev` 默认 ad-hoc 签名在每次重编后都会变更二进制签名标识，导致 macOS 反复弹出 Keychain 授权框（M1 实测 `rev-2`/`rev-3` 重编读取阻塞 `6.2 s`–`12.2 s`）。据此确立以下**编译期硬隔离**规则：
 
 1. **编译期区分（禁止仅靠运行时布尔环境变量）**：
-   - 使用 Go build tag 在编译期区分生产构建（例如默认生产语义或 `-tags release`）与非生产开发构建（例如 `-tags devsecrets`）。
+   - 使用 Go build tag 在编译期区分生产构建（默认无 `postperch_dev` tag）与非生产开发构建（`-tags postperch_dev`）。
 2. **生产构建强制 `mygo.Secrets`**：
    - 生产二进制**仅链接 `mygo.Secrets`（macOS Keychain）实现**，彻底不编译文件凭据后端；即使运行环境中存在 `POSTPERCH_DEV_SECRETS_FILE` 也必须**彻底忽略或显式拒绝**，绝不读写本地明文/文件凭据。
 3. **非生产开发构建护栏**：
