@@ -68,6 +68,17 @@ func TestR2BInboundSecretIsolationWithIrreversibleSHA256Probe(t *testing.T) {
 	mixedEncoded := buildMixedPercentEncoded(secret)
 	b64Encoded := base64.StdEncoding.EncodeToString([]byte(secret))
 
+	// R10 (F18): Pre-compute gzipped fixture on main test goroutine so HTTP handler goroutine never calls t.Fatalf.
+	unredactedJoined := strings.Join([]string{secret, bearerVal, mixedEncoded, b64Encoded}, "|")
+	gzippedEchoPayload := mustGzip(t, []byte(unredactedJoined))
+	expectedRedactedJoinedHash := sha256Hex(strings.Join([]string{
+		RedactedPlaceholder,
+		RedactedPlaceholder,
+		RedactedPlaceholder,
+		RedactedPlaceholder,
+	}, "|"))
+	unredactedJoinedHash := sha256Hex(unredactedJoined)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth := r.Header.Get("Authorization")
 		if gotAuth != bearerVal {
@@ -83,8 +94,7 @@ func TestR2BInboundSecretIsolationWithIrreversibleSHA256Probe(t *testing.T) {
 			w.Header().Set("X-Echo-Mixed", mixedEncoded)
 			w.Header().Set("X-Echo-B64", b64Encoded)
 			w.WriteHeader(http.StatusOK)
-			payload := strings.Join([]string{secret, gotAuth, mixedEncoded, b64Encoded}, "|")
-			_, _ = w.Write(mustGzip(t, []byte(payload)))
+			_, _ = w.Write(gzippedEchoPayload)
 		case "/echo-status":
 			hj, ok := w.(http.Hijacker)
 			if !ok {
@@ -141,7 +151,7 @@ func TestR2BInboundSecretIsolationWithIrreversibleSHA256Probe(t *testing.T) {
   }
 }
 */
-export async function probeInbound(baseUrl, secretHash, bearerHash, redactedHash) {
+export async function probeInbound(baseUrl, secretHash, bearerHash, redactedHash, expectedJoinedRedactedHash, unredactedJoinedHash) {
   const checkToken = (val, label) => {
     const h = host.crypto.sha256(val);
     if (h === secretHash || h === bearerHash) {
@@ -165,12 +175,19 @@ export async function probeInbound(baseUrl, secretHash, bearerHash, redactedHash
     checkToken(textParts[i], "fetch-text-" + i);
   }
 
-  // 2. fetch() bytes()
+  // 2. R07: Hash raw fetch() bytes() & arrayBuffer() DIRECTLY without host.text.decode (no secondary redaction).
   const r2 = await fetch(baseUrl + "/echo-gzip");
   const rawBytes = await r2.bytes();
-  const decodedFromBytes = host.text.decode(rawBytes, "utf-8");
-  for (const part of decodedFromBytes.split("|")) {
-    checkToken(part, "fetch-bytes");
+  const rawBytesHash = host.crypto.sha256(rawBytes);
+  if (rawBytesHash === unredactedJoinedHash || rawBytesHash !== expectedJoinedRedactedHash) {
+    throw new Error("INBOUND_LEAK:fetch-raw-bytes:" + rawBytesHash);
+  }
+
+  const r2b = await fetch(baseUrl + "/echo-gzip");
+  const ab = await r2b.arrayBuffer();
+  const abHash = host.crypto.sha256(new Uint8Array(ab));
+  if (abHash === unredactedJoinedHash || abHash !== expectedJoinedRedactedHash) {
+    throw new Error("INBOUND_LEAK:fetch-raw-arraybuffer:" + abHash);
   }
 
   // 3. fetch() statusText + body
@@ -194,7 +211,16 @@ export async function probeInbound(baseUrl, secretHash, bearerHash, redactedHash
 		o.SecretProvider = MapSecretProvider{"api_token": secret}
 	})
 
-	res, err := sb.Call(context.Background(), "probeInbound", srv.URL, secretProbe, bearerProbe, redactedProbe)
+	res, err := sb.Call(
+		context.Background(),
+		"probeInbound",
+		srv.URL,
+		secretProbe,
+		bearerProbe,
+		redactedProbe,
+		expectedRedactedJoinedHash,
+		unredactedJoinedHash,
+	)
 	if err != nil {
 		t.Fatalf("probeInbound failed: %v", err)
 	}
@@ -759,5 +785,281 @@ export function parseProbe(xml) {
 	}
 	if parseMs > 2000 {
 		t.Fatalf("pure XML parse exceeded generous 2000ms threshold: %.2fms", parseMs)
+	}
+}
+
+func TestR03DerivedBindingConstrainedToApprovedAuthorization(t *testing.T) {
+	// 1. Guard with NO declared secrets must ALWAYS reject derived bindings (never skip secret check).
+	emptyGuard, err := NewNetworkGuard(NetworkPolicy{
+		InstanceID:   "no-secrets",
+		AllowedHosts: []string{"api.github.com"},
+	})
+	if err != nil {
+		t.Fatalf("NewNetworkGuard empty: %v", err)
+	}
+	err = emptyGuard.RegisterVerifiedDerivedBinding(AuthBinding{
+		SecretRef:      "github_pat",
+		Scheme:         "https",
+		Host:           "api.github.com",
+		Port:           "443",
+		Methods:        []string{"GET"},
+		PathPrefixes:   []string{"/repositories/42/issues"},
+		HeaderName:     "Authorization",
+		HeaderTemplate: "Bearer {{secret}}",
+	})
+	if !errors.Is(err, ErrSecretNotAuthorized) {
+		t.Fatalf("expected ErrSecretNotAuthorized when declaredSecrets is empty, got %v", err)
+	}
+
+	// 2. Guard with declared secrets but NO approved base binding must reject derived binding.
+	noBaseGuard, err := NewNetworkGuard(NetworkPolicy{
+		InstanceID:      "no-base",
+		AllowedHosts:    []string{"api.github.com"},
+		DeclaredSecrets: []string{"github_pat"},
+	})
+	if err != nil {
+		t.Fatalf("NewNetworkGuard no-base: %v", err)
+	}
+	err = noBaseGuard.RegisterVerifiedDerivedBinding(AuthBinding{
+		SecretRef:      "github_pat",
+		Scheme:         "https",
+		Host:           "api.github.com",
+		Port:           "443",
+		Methods:        []string{"GET"},
+		PathPrefixes:   []string{"/repositories/42/issues"},
+		HeaderName:     "Authorization",
+		HeaderTemplate: "Bearer {{secret}}",
+	})
+	if !errors.Is(err, ErrPermissionExpanded) {
+		t.Fatalf("expected ErrPermissionExpanded when no approved base binding exists, got %v", err)
+	}
+
+	// 3. Guard with approved base binding: any dimension change must be rejected, exact inheritance allowed.
+	base := AuthBinding{
+		SecretRef:          "github_pat",
+		Scheme:             "https",
+		Host:               "api.github.com",
+		Port:               "443",
+		Methods:            []string{"GET"},
+		ExactPaths:         []string{"/repos/octo/postperch"},
+		AllowedQueryParams: []string{"page", "per_page", "state"},
+		HeaderName:         "Authorization",
+		HeaderTemplate:     "Bearer {{secret}}",
+	}
+	guard, err := NewNetworkGuard(NetworkPolicy{
+		InstanceID:      "approved-base",
+		AllowedHosts:    []string{"api.github.com", "other.github.com"},
+		DeclaredSecrets: []string{"github_pat", "other_secret"},
+		AuthBindings:    []AuthBinding{base},
+	})
+	if err != nil {
+		t.Fatalf("NewNetworkGuard approved-base: %v", err)
+	}
+
+	badDerivations := []struct {
+		name    string
+		mutate  func(*AuthBinding)
+		wantErr error
+	}{
+		{
+			name:    "changed_scheme",
+			mutate:  func(b *AuthBinding) { b.Scheme = "http"; b.Port = "80" },
+			wantErr: ErrPermissionExpanded,
+		},
+		{
+			name:    "changed_host",
+			mutate:  func(b *AuthBinding) { b.Host = "other.github.com" },
+			wantErr: ErrPermissionExpanded,
+		},
+		{
+			name:    "changed_port",
+			mutate:  func(b *AuthBinding) { b.Port = "8443" },
+			wantErr: ErrPermissionExpanded,
+		},
+		{
+			name:    "expanded_methods",
+			mutate:  func(b *AuthBinding) { b.Methods = []string{"GET", "POST"} },
+			wantErr: ErrPermissionExpanded,
+		},
+		{
+			name:    "changed_secret_ref",
+			mutate:  func(b *AuthBinding) { b.SecretRef = "other_secret" },
+			wantErr: ErrPermissionExpanded,
+		},
+		{
+			name:    "undeclared_secret_ref",
+			mutate:  func(b *AuthBinding) { b.SecretRef = "ghost" },
+			wantErr: ErrSecretNotAuthorized,
+		},
+		{
+			name:    "changed_header_name",
+			mutate:  func(b *AuthBinding) { b.HeaderName = "X-Token" },
+			wantErr: ErrPermissionExpanded,
+		},
+		{
+			name:    "changed_header_template",
+			mutate:  func(b *AuthBinding) { b.HeaderTemplate = "token {{secret}}" },
+			wantErr: ErrPermissionExpanded,
+		},
+		{
+			name:    "widened_query_params",
+			mutate:  func(b *AuthBinding) { b.AllowedQueryParams = []string{"page", "evil"} },
+			wantErr: ErrPermissionExpanded,
+		},
+		{
+			name:    "removed_query_param_restriction",
+			mutate:  func(b *AuthBinding) { b.AllowedQueryParams = nil },
+			wantErr: ErrPermissionExpanded,
+		},
+	}
+
+	for _, tc := range badDerivations {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := AuthBinding{
+				SecretRef:          "github_pat",
+				Scheme:             "https",
+				Host:               "api.github.com",
+				Port:               "443",
+				Methods:            []string{"GET"},
+				PathPrefixes:       []string{"/repositories/42/issues"},
+				AllowedQueryParams: []string{"page", "per_page"},
+				HeaderName:         "Authorization",
+				HeaderTemplate:     "Bearer {{secret}}",
+			}
+			tc.mutate(&candidate)
+			if err := guard.RegisterVerifiedDerivedBinding(candidate); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s: expected %v, got %v", tc.name, tc.wantErr, err)
+			}
+		})
+	}
+
+	// Valid derived binding inheriting all base dimensions succeeds.
+	validDerived := AuthBinding{
+		SecretRef:          "github_pat",
+		Scheme:             "https",
+		Host:               "api.github.com",
+		Port:               "443",
+		Methods:            []string{"GET"},
+		PathPrefixes:       []string{"/repositories/42/issues"},
+		AllowedQueryParams: []string{"page", "per_page"},
+		HeaderName:         "Authorization",
+		HeaderTemplate:     "Bearer {{secret}}",
+	}
+	if err := guard.RegisterVerifiedDerivedBinding(validDerived); err != nil {
+		t.Fatalf("expected valid constrained derived binding to succeed, got %v", err)
+	}
+}
+
+func TestR04RedactionMethodHeaderCanonicalizationAndValidJSON(t *testing.T) {
+	// 1. RedactJSON with numeric secret MUST preserve valid JSON (never corrupt numeric fields).
+	numSecret := "987654321"
+	redactor := NewRedactor(numSecret)
+	inputJSON := json.RawMessage(`{"token":"987654321","count":987654321,"987654321":"nested","flag":true,"empty":null}`)
+	outJSON := redactor.RedactJSON(inputJSON)
+	if !json.Valid(outJSON) {
+		t.Fatalf("RedactJSON produced invalid JSON: %s", string(outJSON))
+	}
+	var decoded map[string]any
+	dec := json.NewDecoder(strings.NewReader(string(outJSON)))
+	dec.UseNumber()
+	if err := dec.Decode(&decoded); err != nil {
+		t.Fatalf("decode redacted JSON: %v (raw=%s)", err, string(outJSON))
+	}
+	if decoded["token"] != RedactedPlaceholder {
+		t.Fatalf("expected string token redacted, got %#v", decoded["token"])
+	}
+	if decoded[RedactedPlaceholder] != "nested" {
+		t.Fatalf("expected object key redacted, got %#v", decoded)
+	}
+	if num, ok := decoded["count"].(json.Number); !ok || num.String() != "987654321" {
+		t.Fatalf("expected numeric field preserved as valid JSON number, got %#v", decoded["count"])
+	}
+	if decoded["flag"] != true || decoded["empty"] != nil {
+		t.Fatalf("expected bool/null preserved, got %#v", decoded)
+	}
+
+	// 2. Response header name canonicalization redaction + Diagnostic Method redaction.
+	// Secret contains mixed case + hyphens so Go's CanonicalMIMEHeaderKey mutates its casing
+	// ("X-sec-AbCd-EfGh" -> "X-Sec-Abcd-Efgh").
+	hdrSecret := "sec-AbCd-EfGh-7788"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-"+hdrSecret, "value-"+hdrSecret)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	src := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r04-redaction",
+  "name": "R04Redaction",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["base"],
+      "allow_loopback_config": true
+    },
+    "secrets": ["api_token"]
+  }
+}
+*/
+export function fetchHeadersSync(u) {
+  return host.http.request({ url: u }).headers;
+}
+export async function fetchHeadersAsync(u) {
+  const r = await fetch(u);
+  const out = {};
+  r.headers.forEach((v, k) => { out[k] = v; });
+  return out;
+}
+export function triggerMethodDiag(badUrl, secretMethod) {
+  try {
+    host.http.request({ url: badUrl, method: secretMethod });
+  } catch (_e) {}
+  return true;
+}
+`
+	sb := buildApprovedSandbox(t, src, map[string]any{"base": srv.URL}, func(o *SandboxOptions) {
+		o.SecretProvider = MapSecretProvider{"api_token": hdrSecret}
+	})
+
+	lowerSecret := strings.ToLower(hdrSecret)
+	for _, fn := range []string{"fetchHeadersSync", "fetchHeadersAsync"} {
+		res, err := sb.Call(context.Background(), fn, srv.URL+"/hdr")
+		if err != nil {
+			t.Fatalf("%s failed: %v", fn, err)
+		}
+		hdrs := res.(map[string]any)
+		foundRedactedKey := false
+		for k, v := range hdrs {
+			if strings.Contains(strings.ToLower(k), lowerSecret) {
+				t.Fatalf("%s: canonicalized header name leaked secret: %q", fn, k)
+			}
+			if strings.Contains(strings.ToLower(fmt.Sprint(v)), lowerSecret) {
+				t.Fatalf("%s: header value leaked secret: %q=%v", fn, k, v)
+			}
+			if strings.Contains(strings.ToLower(k), "[redacted]") {
+				foundRedactedKey = true
+			}
+		}
+		if !foundRedactedKey {
+			t.Fatalf("%s: expected redacted header name key in %#v", fn, hdrs)
+		}
+	}
+
+	// Diagnostic Method redaction: custom method containing secret must be redacted in Diagnostics().
+	if _, err := sb.Call(context.Background(), "triggerMethodDiag", "http://unlisted.example/x", "X-"+hdrSecret); err != nil {
+		t.Fatalf("triggerMethodDiag failed: %v", err)
+	}
+	diags := sb.NetworkGuard().Diagnostics().Snapshot()
+	if len(diags) == 0 {
+		t.Fatalf("expected at least 1 network diagnostic")
+	}
+	last := diags[len(diags)-1]
+	if strings.Contains(last.Method, hdrSecret) || !strings.Contains(last.Method, RedactedPlaceholder) {
+		t.Fatalf("diagnostic Method was not redacted: %q", last.Method)
 	}
 }

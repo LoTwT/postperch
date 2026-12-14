@@ -48,9 +48,12 @@ func NewMemoryKVStore() *MemoryKVStore {
 	return &MemoryKVStore{data: make(map[string]map[string]string)}
 }
 
-func (m *MemoryKVStore) Get(_ context.Context, instanceID, key string) (string, bool, error) {
+func (m *MemoryKVStore) Get(ctx context.Context, instanceID, key string) (string, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if err := checkRunValidator(ctx); err != nil {
+		return "", false, err
+	}
 	ns, ok := m.data[instanceID]
 	if !ok {
 		return "", false, nil
@@ -59,9 +62,12 @@ func (m *MemoryKVStore) Get(_ context.Context, instanceID, key string) (string, 
 	return v, exists, nil
 }
 
-func (m *MemoryKVStore) Set(_ context.Context, instanceID, key, value string) error {
+func (m *MemoryKVStore) Set(ctx context.Context, instanceID, key, value string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := checkRunValidator(ctx); err != nil {
+		return err
+	}
 	ns, ok := m.data[instanceID]
 	if !ok {
 		ns = make(map[string]string)
@@ -71,9 +77,12 @@ func (m *MemoryKVStore) Set(_ context.Context, instanceID, key, value string) er
 	return nil
 }
 
-func (m *MemoryKVStore) Delete(_ context.Context, instanceID, key string) error {
+func (m *MemoryKVStore) Delete(ctx context.Context, instanceID, key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := checkRunValidator(ctx); err != nil {
+		return err
+	}
 	if ns, ok := m.data[instanceID]; ok {
 		delete(ns, key)
 	}
@@ -105,14 +114,20 @@ type BatchCommitter interface {
 type runState struct {
 	ctx        context.Context
 	gen        uint64
+	readOnly   bool
 	mu         sync.Mutex
 	hostErrors map[*engine.Object]error
 }
 
-func newRunState(ctx context.Context, gen uint64) *runState {
+func isReadOnlyHook(hookName string) bool {
+	return hookName == "testConnection"
+}
+
+func newRunState(ctx context.Context, gen uint64, readOnly bool) *runState {
 	return &runState{
 		ctx:        ctx,
 		gen:        gen,
+		readOnly:   readOnly,
 		hostErrors: make(map[*engine.Object]error),
 	}
 }
@@ -272,6 +287,9 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		return moejs.String(s.redactor.RedactString(val)), nil
 	}))
 	setFrozenProp(realm, kvObj, "set", rt.Function("set", 2, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if rs.readOnly {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: host.kv.set is disabled in read-only hook", ErrUnsupportedRoleCapability))
+		}
 		// Entry check before any JS conversion (which may trigger user-defined toString()).
 		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
@@ -289,21 +307,24 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		if len(key)+len(val) > s.maxDecodeBytes {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: kv entry exceeds %d bytes", ErrInputTooLarge, s.maxDecodeBytes))
 		}
-		// Write-point re-check after JS argument conversion (R1-b: catches toString() runGen drift).
+		redactedKey := s.redactor.RedactString(key)
+		redactedVal := s.redactor.RedactString(val)
+		// Write-point re-check AFTER conversion & redaction, immediately before persistence (R1-b / R02).
 		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
 		if s.kv == nil {
 			return engine.Undefined(), nil
 		}
-		redactedKey := s.redactor.RedactString(key)
-		redactedVal := s.redactor.RedactString(val)
 		if err := s.kv.Set(rs.ctx, s.instanceID, redactedKey, redactedVal); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
 		return engine.Undefined(), nil
 	}))
 	setFrozenProp(realm, kvObj, "delete", rt.Function("delete", 1, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if rs.readOnly {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: host.kv.delete is disabled in read-only hook", ErrUnsupportedRoleCapability))
+		}
 		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
@@ -311,14 +332,15 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		if err != nil {
 			return engine.Undefined(), err
 		}
-		// Write-point re-check after JS toString().
+		redactedKey := s.redactor.RedactString(keyStr.String())
+		// Write-point re-check AFTER conversion & redaction, immediately before persistence (R02).
 		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
 		if s.kv == nil {
 			return engine.Undefined(), nil
 		}
-		if err := s.kv.Delete(rs.ctx, s.instanceID, s.redactor.RedactString(keyStr.String())); err != nil {
+		if err := s.kv.Delete(rs.ctx, s.instanceID, redactedKey); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
 		return engine.Undefined(), nil
@@ -326,8 +348,8 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 	kvObj.Freeze(realm)
 	setFrozenProp(realm, hostObj, "kv", engine.ObjectValue(kvObj))
 
-	// host.commitBatch — ONLY exposed for Source role (docs/specs/moejs-plugins.md §2.1 & §2.3).
-	if s.manifest.Role == RoleSource {
+	// host.commitBatch — ONLY exposed for Source role outside read-only hooks like testConnection (R05).
+	if s.manifest.Role == RoleSource && !rs.readOnly {
 		setFrozenProp(realm, hostObj, "commitBatch", rt.Function("commitBatch", 3, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
 			return handleCommitBatch(rt, r, s, rs, args)
 		}))
@@ -572,6 +594,9 @@ func handleHostHTTPRequest(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *r
 }
 
 func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runState, args []engine.Value) (engine.Value, error) {
+	if rs.readOnly {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: host.commitBatch is disabled in read-only hook", ErrUnsupportedRoleCapability))
+	}
 	// Entry check before JS argument decoding.
 	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)

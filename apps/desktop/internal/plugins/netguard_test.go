@@ -460,6 +460,14 @@ func TestR2AControlledDecompressionAndF20Matrix(t *testing.T) {
 	member2Extra := mustGzip(t, []byte("member2-overflow"))
 	multiMemberBoundary := append(append([]byte(nil), member1Exact...), member2Extra...)
 
+	// R06: Multi-member gzip whose TOTAL compressed byte length is EXACTLY maxCompBytes + 1 (257 bytes).
+	exactPlusOneM1 := mustGzip(t, []byte("m1"))
+	exactPlusOneM2 := buildExactSizedGzipMember([]byte("m2"), int(maxCompBytes)+1-len(exactPlusOneM1))
+	multiMemberTotalExactPlusOne := append(append([]byte(nil), exactPlusOneM1...), exactPlusOneM2...)
+	if int64(len(multiMemberTotalExactPlusOne)) != maxCompBytes+1 {
+		t.Fatalf("expected multiMemberTotalExactPlusOne len=%d, got %d", maxCompBytes+1, len(multiMemberTotalExactPlusOne))
+	}
+
 	// Valid multi-member gzip well within both compressed & decompressed limits, with secret in member 2!
 	validM1 := mustGzip(t, []byte("part-one:"))
 	validM2 := mustGzip(t, []byte("part-two:"+secretToken+":end"))
@@ -490,8 +498,18 @@ func TestR2AControlledDecompressionAndF20Matrix(t *testing.T) {
 	}
 	rawFlateValid := mustRawFlate(t, []byte("raw-deflate-"+secretToken))
 
+	var upstreamHits atomic.Int64
+	var followupHits atomic.Int64
+
 	// Use raw TCP / hijacked status line for custom statusText test with secret!
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/followup" {
+			followupHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("followup"))
+			return
+		}
+		upstreamHits.Add(1)
 		switch r.URL.Path {
 		case "/identity-exact":
 			w.WriteHeader(http.StatusOK)
@@ -515,6 +533,10 @@ func TestR2AControlledDecompressionAndF20Matrix(t *testing.T) {
 			w.Header().Set("Content-Encoding", "gzip")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(gzipOverDecomp)
+		case "/gzip-multimember-exact-plus-one":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(multiMemberTotalExactPlusOne)
 		case "/gzip-multimember-boundary":
 			w.Header().Set("Content-Encoding", "gzip")
 			w.WriteHeader(http.StatusOK)
@@ -573,6 +595,22 @@ func TestR2AControlledDecompressionAndF20Matrix(t *testing.T) {
 			w.Header().Set("Content-Encoding", "br")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("fake-brotli"))
+		case "/head-valid-gzip":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+		case "/head-bad-br":
+			w.Header().Set("Content-Encoding", "br")
+			w.WriteHeader(http.StatusOK)
+		case "/no-content-bad-enc":
+			w.Header().Add("Content-Encoding", "gzip")
+			w.Header().Add("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusNoContent)
+		case "/cond-304-bad-enc":
+			w.Header().Set("Content-Encoding", "br")
+			w.WriteHeader(http.StatusNotModified)
+		case "/cond-304-valid-gzip":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusNotModified)
 		case "/status-text-secret":
 			// Hijack connection to write a custom HTTP reason phrase containing the secret!
 			hj, ok := w.(http.Hijacker)
@@ -620,6 +658,30 @@ export async function fetchReq(u) {
   const body = await r.text();
   return { status: r.status, status_text: r.statusText, body: body, len: body.length };
 }
+// R06: Verify JS receives 0 response bytes and never triggers a follow-up request on post-response rejection.
+export function syncRejectProbe(u, followupUrl) {
+  let exposedBytes = 0;
+  try {
+    const r = host.http.request({ url: u });
+    exposedBytes = r.body ? r.body.length : 1;
+    host.http.request({ url: followupUrl });
+    return { rejected: false, exposed_bytes: exposedBytes };
+  } catch (err) {
+    return { rejected: true, exposed_bytes: exposedBytes, phase: err.error_phase };
+  }
+}
+export async function fetchRejectProbe(u, followupUrl) {
+  let exposedBytes = 0;
+  try {
+    const r = await fetch(u);
+    const txt = await r.text();
+    exposedBytes = txt.length;
+    await fetch(followupUrl);
+    return { rejected: false, exposed_bytes: exposedBytes };
+  } catch (_err) {
+    return { rejected: true, exposed_bytes: exposedBytes };
+  }
+}
 `
 	sb := buildApprovedSandbox(t, src, map[string]any{"base": srv.URL}, func(o *SandboxOptions) {
 		o.MaxCompressedBytes = maxCompBytes
@@ -663,11 +725,12 @@ export async function fetchReq(u) {
 		}
 	}
 
-	// 2. Post-response size rejections (ErrResponseTooLarge, MayHaveSent == true, 0 bytes exposed to JS).
+	// 2. Post-response size rejections (ErrResponseTooLarge, MayHaveSent == true, upstream hit == 1, followup == 0, 0 bytes exposed to JS).
 	tooLargePaths := []string{
 		"/identity-over",
 		"/gzip-comp-over",
 		"/gzip-decomp-over",
+		"/gzip-multimember-exact-plus-one",
 		"/gzip-multimember-boundary",
 		"/gzip-multimember-boundary-chunked",
 		"/deflate-zlib-over",
@@ -675,6 +738,7 @@ export async function fetchReq(u) {
 	}
 	for _, p := range tooLargePaths {
 		for _, fn := range []string{"syncReq", "fetchReq"} {
+			hitsBefore := upstreamHits.Load()
 			res, err := sb.Call(context.Background(), fn, srv.URL+p)
 			if !errors.Is(err, ErrResponseTooLarge) {
 				t.Fatalf("%s(%s): expected ErrResponseTooLarge, got res=%v err=%v", fn, p, res, err)
@@ -683,10 +747,24 @@ export async function fetchReq(u) {
 			if phase != PhaseResponseTooLarge || !mayHaveSent {
 				t.Fatalf("%s(%s): expected phase=%s mayHaveSent=true, got phase=%s mayHaveSent=%v", fn, p, PhaseResponseTooLarge, phase, mayHaveSent)
 			}
+			if got := upstreamHits.Load() - hitsBefore; got != 1 {
+				t.Fatalf("%s(%s): expected upstreamHits delta=1 for post-response rejection, got %d", fn, p, got)
+			}
+		}
+		// In-JS zero-byte exposure + zero follow-up requests probe.
+		for _, probeFn := range []string{"syncRejectProbe", "fetchRejectProbe"} {
+			res, err := sb.Call(context.Background(), probeFn, srv.URL+p, srv.URL+"/followup")
+			if err != nil {
+				t.Fatalf("%s(%s) failed: %v", probeFn, p, err)
+			}
+			pm := res.(map[string]any)
+			if pm["rejected"] != true || (pm["exposed_bytes"] != int64(0) && pm["exposed_bytes"] != float64(0) && pm["exposed_bytes"] != 0) {
+				t.Fatalf("%s(%s): expected rejected=true exposed_bytes=0, got %#v", probeFn, p, pm)
+			}
 		}
 	}
 
-	// 3. F20 multi-header, comma-stacked, and unknown Content-Encoding rejections (ErrUnsupportedEncoding, MayHaveSent == true).
+	// 3. F20 multi-header, comma-stacked, and unknown Content-Encoding rejections (ErrUnsupportedEncoding, MayHaveSent == true, 0 bytes exposed).
 	badEncodingPaths := []string{
 		"/enc-multi-header-gzip-gzip",
 		"/enc-multi-header-gzip-br",
@@ -695,6 +773,7 @@ export async function fetchReq(u) {
 	}
 	for _, p := range badEncodingPaths {
 		for _, fn := range []string{"syncReq", "fetchReq"} {
+			hitsBefore := upstreamHits.Load()
 			res, err := sb.Call(context.Background(), fn, srv.URL+p)
 			if !errors.Is(err, ErrUnsupportedEncoding) {
 				t.Fatalf("%s(%s): expected ErrUnsupportedEncoding, got res=%v err=%v", fn, p, res, err)
@@ -703,6 +782,78 @@ export async function fetchReq(u) {
 			if phase != PhaseUnsupportedEncoding || !mayHaveSent {
 				t.Fatalf("%s(%s): expected phase=%s mayHaveSent=true, got phase=%s mayHaveSent=%v", fn, p, PhaseUnsupportedEncoding, phase, mayHaveSent)
 			}
+			if got := upstreamHits.Load() - hitsBefore; got != 1 {
+				t.Fatalf("%s(%s): expected upstreamHits delta=1 for post-response rejection, got %d", fn, p, got)
+			}
+		}
+		for _, probeFn := range []string{"syncRejectProbe", "fetchRejectProbe"} {
+			res, err := sb.Call(context.Background(), probeFn, srv.URL+p, srv.URL+"/followup")
+			if err != nil {
+				t.Fatalf("%s(%s) failed: %v", probeFn, p, err)
+			}
+			pm := res.(map[string]any)
+			if pm["rejected"] != true || (pm["exposed_bytes"] != int64(0) && pm["exposed_bytes"] != float64(0) && pm["exposed_bytes"] != 0) {
+				t.Fatalf("%s(%s): expected rejected=true exposed_bytes=0, got %#v", probeFn, p, pm)
+			}
+		}
+	}
+	if got := followupHits.Load(); got != 0 {
+		t.Fatalf("expected 0 follow-up requests after post-response rejections, got %d", got)
+	}
+
+	// 3b. Direct RoundTrip checks: resp.Uncompressed == true, Content-Encoding cleared, and bodyless HEAD/204/304 validate Content-Encoding (R06).
+	for _, tc := range []struct {
+		method string
+		path   string
+		hdrs   map[string]string
+	}{
+		{http.MethodGet, "/gzip-multimember-valid", nil},
+		{http.MethodGet, "/deflate-zlib-valid", nil},
+		{http.MethodHead, "/head-valid-gzip", nil},
+		{http.MethodGet, "/cond-304-valid-gzip", map[string]string{"If-None-Match": `"v1"`}},
+	} {
+		req, err := http.NewRequestWithContext(context.Background(), tc.method, srv.URL+tc.path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%s %s): %v", tc.method, tc.path, err)
+		}
+		for k, v := range tc.hdrs {
+			req.Header.Set(k, v)
+		}
+		resp, err := sb.NetworkGuard().Client().Do(req)
+		if err != nil {
+			t.Fatalf("Client.Do(%s %s): %v", tc.method, tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if !resp.Uncompressed {
+			t.Fatalf("%s %s: expected resp.Uncompressed == true", tc.method, tc.path)
+		}
+		if vals := resp.Header.Values("Content-Encoding"); len(vals) != 0 {
+			t.Fatalf("%s %s: expected Content-Encoding cleared, got %v", tc.method, tc.path, vals)
+		}
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		hdrs   map[string]string
+	}{
+		{http.MethodHead, "/head-bad-br", nil},
+		{http.MethodGet, "/no-content-bad-enc", nil},
+		{http.MethodGet, "/cond-304-bad-enc", map[string]string{"If-None-Match": `"v1"`}},
+	} {
+		req, err := http.NewRequestWithContext(context.Background(), tc.method, srv.URL+tc.path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%s %s): %v", tc.method, tc.path, err)
+		}
+		for k, v := range tc.hdrs {
+			req.Header.Set(k, v)
+		}
+		resp, err := sb.NetworkGuard().Client().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, ErrUnsupportedEncoding) {
+			t.Fatalf("%s %s: expected ErrUnsupportedEncoding on bodyless response with bad Content-Encoding, got %v", tc.method, tc.path, err)
 		}
 	}
 
@@ -720,5 +871,316 @@ export async function fetchReq(u) {
 		if !strings.Contains(st, RedactedPlaceholder) {
 			t.Fatalf("%s: expected [REDACTED] in statusText, got %q", fn, st)
 		}
+	}
+}
+
+type countingResolver struct {
+	inner IPResolver
+	calls atomic.Int64
+}
+
+func (c *countingResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	c.calls.Add(1)
+	return c.inner.LookupIPAddr(ctx, host)
+}
+
+func TestR08IsolatedRedirectPoliciesAndUnlistedDomainZeroHits(t *testing.T) {
+	var destHits atomic.Int64
+	destSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		destHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("dest"))
+	}))
+	defer destSrv.Close()
+	destURL, err := url.Parse(destSrv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse dest: %v", err)
+	}
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cred-302":
+			w.Header().Set("Location", destSrv.URL+"/leaked")
+			w.WriteHeader(http.StatusFound)
+		case "/pub-304":
+			w.Header().Set("ETag", `"rss-etag-1"`)
+			w.Header().Set("Location", destSrv.URL+"/must-not-follow")
+			w.WriteHeader(http.StatusNotModified)
+		case "/default-302":
+			w.Header().Set("Location", destSrv.URL+"/blocked")
+			w.WriteHeader(http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer originSrv.Close()
+	originURL, err := url.Parse(originSrv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse origin: %v", err)
+	}
+
+	// 1. Credentialed request MUST still block 302 EVEN WHEN allow_public_redirects is true!
+	credWithPubOnSrc := fmt.Sprintf(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r08-cred-pubon",
+  "name": "R08CredPubOn",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["urls"],
+      "allow_public_redirects": true,
+      "max_redirects": 3,
+      "allow_loopback_config": true
+    },
+    "secrets": ["pat"],
+    "auth_bindings": [
+      {
+        "secret_ref": "pat",
+        "scheme": "http",
+        "host": %q,
+        "port": %q,
+        "methods": ["GET"],
+        "exact_paths": ["/cred-302"],
+        "header_name": "Authorization",
+        "header_template": "Bearer {{secret}}"
+      }
+    ]
+  }
+}
+*/
+export function syncGet(u, hdrs) {
+  return host.http.request({ url: u, headers: hdrs || {} }).status;
+}
+export async function fetchGet(u, hdrs) {
+  const r = await fetch(u, { headers: hdrs || {} });
+  return r.status;
+}
+`, originURL.Hostname(), originURL.Port())
+
+	sbCredPubOn := buildApprovedSandbox(t, credWithPubOnSrc, map[string]any{
+		"urls": []string{originSrv.URL, destSrv.URL},
+	}, func(o *SandboxOptions) {
+		o.SecretProvider = MapSecretProvider{"pat": "tok_r08_secret_val"}
+	})
+
+	// Matched AuthBinding -> blocked despite allow_public_redirects == true.
+	for _, fn := range []string{"syncGet", "fetchGet"} {
+		if _, err := sbCredPubOn.Call(context.Background(), fn, originSrv.URL+"/cred-302", nil); !errors.Is(err, ErrRedirectBlocked) {
+			t.Fatalf("allow_public_redirects=true + AuthBinding %s: expected ErrRedirectBlocked, got %v", fn, err)
+		}
+	}
+	// Explicit Authorization header on non-bound path -> ALSO blocked despite allow_public_redirects == true.
+	for _, fn := range []string{"syncGet", "fetchGet"} {
+		if _, err := sbCredPubOn.Call(context.Background(), fn, originSrv.URL+"/default-302", map[string]any{"Authorization": "Bearer manual"}); !errors.Is(err, ErrRedirectBlocked) {
+			t.Fatalf("allow_public_redirects=true + explicit Authorization %s: expected ErrRedirectBlocked, got %v", fn, err)
+		}
+	}
+
+	// 2. Uncredentialed public source (RSS-like, allow_public_redirects: true, no secrets): conditional 304 allowed, Location not followed.
+	pubRSSSrc := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r08-pub-rss",
+  "name": "R08PubRSS",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_public_redirects": true,
+      "max_redirects": 3,
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export function syncCond(u, hdrs) {
+  return host.http.request({ url: u, headers: hdrs }).status;
+}
+export async function fetchCond(u, hdrs) {
+  const r = await fetch(u, { headers: hdrs });
+  return r.status;
+}
+`
+	sbPubRSS := buildApprovedSandbox(t, pubRSSSrc, map[string]any{"feed_url": originSrv.URL}, nil)
+	for _, hdrs := range []map[string]any{
+		{"If-None-Match": `"rss-etag-1"`},
+		{"If-Modified-Since": "Mon, 14 Dec 2026 00:00:00 GMT"},
+	} {
+		for _, fn := range []string{"syncCond", "fetchCond"} {
+			st, err := sbPubRSS.Call(context.Background(), fn, originSrv.URL+"/pub-304", hdrs)
+			if err != nil {
+				t.Fatalf("public RSS %s(%v) conditional 304 failed: %v", fn, hdrs, err)
+			}
+			if st != int64(304) && st != float64(304) && st != 304 {
+				t.Fatalf("public RSS %s expected status 304, got %#v", fn, st)
+			}
+		}
+	}
+
+	// 3. Default uncredentialed plugin (allow_public_redirects: false) blocks 302 with 0 hits on destSrv.
+	// 4. Undeclared domain mapped to a real local counter server receives 0 DNS lookups and 0 HTTP requests.
+	defaultSrc := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r08-default",
+  "name": "R08Default",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["urls"],
+      "allow_public_redirects": false,
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export function syncGet(u) { return host.http.request({ url: u }).status; }
+export async function fetchGet(u) { const r = await fetch(u); return r.status; }
+`
+	cRes := &countingResolver{
+		inner: staticResolver{
+			"unlisted-counter.example": {{IP: net.ParseIP("127.0.0.1")}},
+		},
+	}
+	sbDef := buildApprovedSandbox(t, defaultSrc, map[string]any{
+		"urls": []string{originSrv.URL, destSrv.URL},
+	}, func(o *SandboxOptions) {
+		o.Resolver = cRes
+	})
+
+	for _, fn := range []string{"syncGet", "fetchGet"} {
+		if _, err := sbDef.Call(context.Background(), fn, originSrv.URL+"/default-302"); !errors.Is(err, ErrRedirectBlocked) {
+			t.Fatalf("default uncredentialed %s: expected ErrRedirectBlocked, got %v", fn, err)
+		}
+	}
+	for _, fn := range []string{"syncGet", "fetchGet"} {
+		if _, err := sbDef.Call(context.Background(), fn, fmt.Sprintf("http://unlisted-counter.example:%s/probe", destURL.Port())); !errors.Is(err, ErrDomainDenied) {
+			t.Fatalf("unlisted domain %s: expected ErrDomainDenied, got %v", fn, err)
+		}
+	}
+
+	if got := cRes.calls.Load(); got != 0 {
+		t.Fatalf("unlisted domain must be rejected before DNS lookup, got %d resolver calls", got)
+	}
+	if got := destHits.Load(); got != 0 {
+		t.Fatalf("blocked redirect/unlisted targets must receive 0 HTTP requests, got %d", got)
+	}
+}
+
+func TestR01RunGenDriftBlocksSyncAndAsyncHTTPAndRedirectHop(t *testing.T) {
+	// R01: Verify that when ONLY runGen drifts (while runCtx remains active/uncanceled),
+	// sync host.http.request, async fetch(), and redirect hop-2 are all rejected with ErrRunExpired
+	// and the target receives 0 requests.
+	var targetHits atomic.Int64
+	var hop2Hits atomic.Int64
+	var hop1Srv *httptest.Server
+	var activeSandbox atomic.Pointer[Sandbox]
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hop2" {
+			hop2Hits.Add(1)
+		} else {
+			targetHits.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("should-not-arrive"))
+	}))
+	defer targetSrv.Close()
+
+	hop1Srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Trigger runGen drift mid-redirect BEFORE hop-2 is followed (runCtx stays valid!).
+		if sb := activeSandbox.Load(); sb != nil {
+			sb.bumpRunGenOnly()
+		}
+		w.Header().Set("Location", targetSrv.URL+"/hop2")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer hop1Srv.Close()
+
+	src := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r01-rungen-http",
+  "name": "R01RunGenHTTP",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["urls"],
+      "allow_public_redirects": true,
+      "max_redirects": 3,
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export function syncDrifted(targetUrl) {
+  return host.http.request({
+    url: {
+      toString() {
+        host.log("info", "drift-now");
+        return targetUrl;
+      }
+    }
+  }).status;
+}
+
+export async function fetchDrifted(targetUrl) {
+  host.log("info", "drift-now");
+  const r = await fetch(targetUrl);
+  return await r.text();
+}
+
+export function syncRedirectDrift(hop1Url) {
+  return host.http.request({ url: hop1Url }).body;
+}
+
+export async function fetchRedirectDrift(hop1Url) {
+  const r = await fetch(hop1Url);
+  return await r.text();
+}
+`
+	var sb *Sandbox
+	sb = buildApprovedSandbox(t, src, map[string]any{
+		"urls": []string{targetSrv.URL, hop1Srv.URL},
+	}, func(o *SandboxOptions) {
+		o.LogSink = func(entry LogEntry) {
+			if entry.Message == "drift-now" && sb != nil {
+				sb.bumpRunGenOnly()
+			}
+		}
+	})
+	activeSandbox.Store(sb)
+
+	// 1. Sync HTTP: runGen drifted during opts.url.toString() -> rejected with ErrRunExpired, 0 target hits.
+	if _, err := sb.Call(context.Background(), "syncDrifted", targetSrv.URL+"/direct"); !errors.Is(err, ErrRunExpired) {
+		t.Fatalf("syncDrifted: expected ErrRunExpired, got %v", err)
+	}
+
+	// 2. Async fetch: runGen drifted before fetch() -> rejected with ErrRunExpired, 0 target hits.
+	if _, err := sb.Call(context.Background(), "fetchDrifted", targetSrv.URL+"/direct"); !errors.Is(err, ErrRunExpired) {
+		t.Fatalf("fetchDrifted: expected ErrRunExpired, got %v", err)
+	}
+	if got := targetHits.Load(); got != 0 {
+		t.Fatalf("drifted direct HTTP target must receive 0 requests, got %d", got)
+	}
+
+	// 3. Redirect hop-2: runGen drifts during hop-1 response -> hop-2 blocked with ErrRunExpired, 0 hop2 hits.
+	if _, err := sb.Call(context.Background(), "syncRedirectDrift", hop1Srv.URL+"/hop1"); !errors.Is(err, ErrRunExpired) {
+		t.Fatalf("syncRedirectDrift: expected ErrRunExpired, got %v", err)
+	}
+	if _, err := sb.Call(context.Background(), "fetchRedirectDrift", hop1Srv.URL+"/hop1"); !errors.Is(err, ErrRunExpired) {
+		t.Fatalf("fetchRedirectDrift: expected ErrRunExpired, got %v", err)
+	}
+	if got := hop2Hits.Load(); got != 0 {
+		t.Fatalf("drifted redirect hop-2 target must receive 0 requests, got %d", got)
 	}
 }

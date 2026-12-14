@@ -1,8 +1,10 @@
 package plugins
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -139,24 +141,50 @@ func (r *Redactor) RedactStatus(status string, statusCode int) string {
 	return r.RedactString(status)
 }
 
+// RedactHeaderName redacts secrets in HTTP header names case-insensitively so Go's
+// textproto.CanonicalMIMEHeaderKey casing transformations cannot bypass redaction.
+func (r *Redactor) RedactHeaderName(name string) string {
+	if r == nil || name == "" {
+		return name
+	}
+	r.mu.RLock()
+	patterns := r.patterns
+	r.mu.RUnlock()
+	if len(patterns) == 0 {
+		return name
+	}
+	out, changed := redactBytesWithPatternsFold([]byte(name), patterns)
+	if !changed {
+		return name
+	}
+	return string(out)
+}
+
 // RedactHeaders returns a new http.Header with every key and every value redacted.
+// Header keys are matched case-insensitively to account for net/http header canonicalization,
+// and redacted keys preserve exact [REDACTED] casing rather than being re-canonicalized.
 func (r *Redactor) RedactHeaders(h http.Header) http.Header {
 	if h == nil {
 		return nil
 	}
 	out := make(http.Header, len(h))
 	for k, vals := range h {
-		rk := r.RedactString(k)
+		rk := r.RedactHeaderName(k)
 		for _, v := range vals {
-			out.Add(rk, r.RedactString(v))
+			rv := r.RedactString(v)
+			if rk == k {
+				out.Add(k, rv)
+			} else {
+				out[rk] = append(out[rk], rv)
+			}
 		}
 	}
 	return out
 }
 
-// RedactJSON redacts secrets inside raw JSON bytes while attempting to preserve valid JSON.
-// If the input is valid JSON, strings/keys are recursively redacted and re-marshaled;
-// otherwise raw text redaction is applied.
+// RedactJSON redacts secrets inside raw JSON bytes while strictly preserving valid JSON
+// structure: for valid JSON inputs, ONLY string values and object keys are redacted so
+// numbers, booleans, and nulls are never corrupted into invalid JSON tokens.
 func (r *Redactor) RedactJSON(raw json.RawMessage) json.RawMessage {
 	if r == nil || len(raw) == 0 {
 		return raw
@@ -165,10 +193,15 @@ func (r *Redactor) RedactJSON(raw json.RawMessage) json.RawMessage {
 	dec.UseNumber()
 	var parsed any
 	if err := dec.Decode(&parsed); err == nil {
-		redacted := r.RedactValue(parsed)
-		if encoded, err := json.Marshal(redacted); err == nil {
-			// Also apply a final pass in case JSON escaping split or encoded a pattern.
-			return json.RawMessage(r.RedactBytes(encoded))
+		if err2 := dec.Decode(&struct{}{}); err2 == io.EOF {
+			redacted := r.RedactValue(parsed)
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(redacted); err == nil {
+				out := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+				return json.RawMessage(out)
+			}
 		}
 	}
 	return json.RawMessage(r.RedactBytes(raw))
@@ -221,6 +254,14 @@ func (r *Redactor) RedactError(err error) error {
 }
 
 func redactBytesWithPatterns(src []byte, patterns [][]byte) ([]byte, bool) {
+	return redactBytesWithPatternsMode(src, patterns, false)
+}
+
+func redactBytesWithPatternsFold(src []byte, patterns [][]byte) ([]byte, bool) {
+	return redactBytesWithPatternsMode(src, patterns, true)
+}
+
+func redactBytesWithPatternsMode(src []byte, patterns [][]byte, foldASCII bool) ([]byte, bool) {
 	n := len(src)
 	var out []byte
 	lastEmit := 0
@@ -229,7 +270,7 @@ func redactBytesWithPatterns(src []byte, patterns [][]byte) ([]byte, bool) {
 	for i := 0; i < n; {
 		matchedEnd := -1
 		for _, pat := range patterns {
-			if end, ok := matchEncodedPattern(src, i, pat); ok {
+			if end, ok := matchEncodedPatternMode(src, i, pat, foldASCII); ok {
 				matchedEnd = end
 				break
 			}
@@ -255,16 +296,32 @@ func redactBytesWithPatterns(src []byte, patterns [][]byte) ([]byte, bool) {
 	return out, true
 }
 
-// matchEncodedPattern matches pat against src starting at pos, allowing each byte of pat
+func bytesEqualMode(a, b byte, foldASCII bool) bool {
+	if a == b {
+		return true
+	}
+	if !foldASCII {
+		return false
+	}
+	if a >= 'A' && a <= 'Z' {
+		a += 'a' - 'A'
+	}
+	if b >= 'A' && b <= 'Z' {
+		b += 'a' - 'A'
+	}
+	return a == b
+}
+
+// matchEncodedPatternMode matches pat against src starting at pos, allowing each byte of pat
 // to appear literally, as single percent-encoding (%XX, case-insensitive), or as double
 // percent-encoding (%25XX, case-insensitive). Also allows '+' for literal space 0x20.
-func matchEncodedPattern(src []byte, pos int, pat []byte) (int, bool) {
+func matchEncodedPatternMode(src []byte, pos int, pat []byte, foldASCII bool) (int, bool) {
 	if len(pat) == 0 || pos >= len(src) {
 		return 0, false
 	}
 	// Fast reject on first byte.
 	first := src[pos]
-	if first != pat[0] && first != '%' && !(pat[0] == ' ' && first == '+') {
+	if !bytesEqualMode(first, pat[0], foldASCII) && first != '%' && !(pat[0] == ' ' && first == '+') {
 		return 0, false
 	}
 	cur := pos
@@ -276,20 +333,20 @@ func matchEncodedPattern(src []byte, pos int, pat []byte) (int, bool) {
 		if b == '%' {
 			// Check double percent-encoding: %25XX
 			if cur+4 < len(src) && src[cur+1] == '2' && src[cur+2] == '5' {
-				if decoded, ok := parseHexByte(src[cur+3], src[cur+4]); ok && decoded == want {
+				if decoded, ok := parseHexByte(src[cur+3], src[cur+4]); ok && bytesEqualMode(decoded, want, foldASCII) {
 					cur += 5
 					continue
 				}
 			}
 			// Check single percent-encoding: %XX
 			if cur+2 < len(src) {
-				if decoded, ok := parseHexByte(src[cur+1], src[cur+2]); ok && decoded == want {
+				if decoded, ok := parseHexByte(src[cur+1], src[cur+2]); ok && bytesEqualMode(decoded, want, foldASCII) {
 					cur += 3
 					continue
 				}
 			}
 		}
-		if b == want {
+		if bytesEqualMode(b, want, foldASCII) {
 			cur++
 			continue
 		}

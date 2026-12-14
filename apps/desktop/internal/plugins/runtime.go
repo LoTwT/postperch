@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -299,10 +300,19 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 		cancel()
 		return nil, s.redactor.RedactError(err)
 	}
+	guardedRunCtx := withRunValidator(runCtx, func() error {
+		return s.checkRunActive(runCtx, gen)
+	})
+
 	api, err := webapi.Install(loop, webapi.Options{
-		Client:  s.netGuard.Client(),
-		Allow:   s.netGuard.AllowRequest,
-		Context: runCtx,
+		Client: s.netGuard.Client(),
+		Allow: func(req *http.Request) error {
+			if err := s.checkRunActive(runCtx, gen); err != nil {
+				return s.netGuard.recordAndWrapError(req, err)
+			}
+			return s.netGuard.AllowRequest(req)
+		},
+		Context: guardedRunCtx,
 	})
 	if err != nil {
 		s.invalidateRun(gen)
@@ -310,9 +320,9 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 		loop.Terminate()
 		return nil, s.redactor.RedactError(err)
 	}
-	api.SetContext(runCtx)
+	api.SetContext(guardedRunCtx)
 
-	rs := newRunState(runCtx, gen)
+	rs := newRunState(guardedRunCtx, gen, isReadOnlyHook(hookName))
 	if err := installHostAPI(rt, s, rs); err != nil {
 		s.invalidateRun(gen)
 		cancel()

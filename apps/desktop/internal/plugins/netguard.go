@@ -78,10 +78,37 @@ type NetworkGuard struct {
 	diagnostics          *RingBuffer[NetworkDiagnostic]
 	diagnosticHook       func(NetworkDiagnostic)
 
-	mu            sync.RWMutex
-	authBindings  []AuthBinding
-	baseTransport *http.Transport
-	client        *http.Client
+	mu               sync.RWMutex
+	approvedBindings []AuthBinding // immutable approved base bindings from Manifest
+	derivedBindings  []AuthBinding // host-verified derived path extensions constrained to approvedBindings
+	baseTransport    *http.Transport
+	client           *http.Client
+}
+
+type runValidatorContextKey struct{}
+type runValidatorFunc func() error
+
+func withRunValidator(ctx context.Context, fn runValidatorFunc) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, runValidatorContextKey{}, fn)
+}
+
+func checkRunValidator(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn, ok := ctx.Value(runValidatorContextKey{}).(runValidatorFunc); ok && fn != nil {
+		return fn()
+	}
+	return nil
 }
 
 // NewNetworkGuard creates an isolated SSRF-guarded HTTP client and RoundTripper for a plugin instance.
@@ -163,10 +190,10 @@ func NewNetworkGuard(policy NetworkPolicy) (*NetworkGuard, error) {
 
 	for _, b := range policy.AuthBindings {
 		nb := normalizeAuthBinding(b)
-		if err := validateAuthBinding(nb, nil); err != nil {
+		if err := validateAuthBinding(nb, g.declaredSecrets); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrManifestInvalid, err)
 		}
-		g.authBindings = append(g.authBindings, nb)
+		g.approvedBindings = append(g.approvedBindings, nb)
 	}
 
 	dialTimeout := policy.DialTimeout
@@ -219,29 +246,61 @@ func (g *NetworkGuard) CloseIdleConnections() {
 
 // RegisterVerifiedDerivedBinding registers a host-verified derived credential path rule
 // (for example, /repositories/<verified_repo_id>/issues after verifying GET /repos/<owner>/<repo>).
+// Derived rules are strictly constrained to extend an already-approved AuthBinding: they MUST
+// inherit SecretRef, Scheme, Host, Port, HeaderName, HeaderTemplate, a subset of Methods, and
+// a subset of AllowedQueryParams (when the approved binding constrains query params).
 func (g *NetworkGuard) RegisterVerifiedDerivedBinding(b AuthBinding) error {
 	nb := normalizeAuthBinding(b)
-	var secretSet map[string]struct{}
-	if len(g.declaredSecrets) > 0 {
-		secretSet = g.declaredSecrets
+	if _, ok := g.declaredSecrets[nb.SecretRef]; !ok {
+		return fmt.Errorf("%w: secret_ref %q is not declared in approved permissions.secrets", ErrSecretNotAuthorized, nb.SecretRef)
 	}
-	if err := validateAuthBinding(nb, secretSet); err != nil {
+	if err := validateAuthBinding(nb, g.declaredSecrets); err != nil {
 		return fmt.Errorf("%w: %v", ErrManifestInvalid, err)
 	}
 	if !g.isHostAllowed(nb.Host) {
 		return fmt.Errorf("%w: derived auth binding host %q is not in allowlist", ErrDomainDenied, nb.Host)
 	}
+
 	g.mu.Lock()
-	g.authBindings = append(g.authBindings, nb)
-	g.mu.Unlock()
+	defer g.mu.Unlock()
+	if !derivedBindingConformsToApproved(nb, g.approvedBindings) {
+		return fmt.Errorf("%w: derived binding must inherit Scheme/Host/Port/Methods/SecretRef/Header from an approved auth_binding", ErrPermissionExpanded)
+	}
+	g.derivedBindings = append(g.derivedBindings, nb)
 	return nil
 }
 
-// AllowRequest validates a request's scheme and domain allowlist before sending or redirecting.
+func derivedBindingConformsToApproved(derived AuthBinding, approved []AuthBinding) bool {
+	for _, base := range approved {
+		if base.SecretRef != derived.SecretRef ||
+			base.Scheme != derived.Scheme ||
+			base.Host != derived.Host ||
+			base.Port != derived.Port ||
+			!strings.EqualFold(base.HeaderName, derived.HeaderName) ||
+			base.HeaderTemplate != derived.HeaderTemplate {
+			continue
+		}
+		if !isSubset(derived.Methods, base.Methods) {
+			continue
+		}
+		if len(base.AllowedQueryParams) > 0 {
+			if len(derived.AllowedQueryParams) == 0 || !isSubset(derived.AllowedQueryParams, base.AllowedQueryParams) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// AllowRequest validates runCtx/runGen liveness, scheme, and domain allowlist before sending or redirecting.
 // It is used as webapi.Options.Allow as well as inside RoundTrip and CheckRedirect.
 func (g *NetworkGuard) AllowRequest(req *http.Request) error {
 	if req == nil || req.URL == nil {
 		return g.recordAndWrapError(req, fmt.Errorf("%w: missing request URL", ErrDomainDenied))
+	}
+	if err := checkRunValidator(req.Context()); err != nil {
+		return g.recordAndWrapError(req, err)
 	}
 	scheme := strings.ToLower(req.URL.Scheme)
 	if scheme != "http" && scheme != "https" {
@@ -260,8 +319,11 @@ func (g *NetworkGuard) AllowRequest(req *http.Request) error {
 	return nil
 }
 
-// CheckRedirect enforces the layered redirect policy for http.Client and webapi.fetch.
+// CheckRedirect enforces runCtx/runGen liveness and the layered redirect policy for http.Client and webapi.fetch.
 func (g *NetworkGuard) CheckRedirect(req *http.Request, via []*http.Request) error {
+	if err := checkRunValidator(req.Context()); err != nil {
+		return g.recordAndWrapError(req, err)
+	}
 	if !g.allowPublicRedirects {
 		return g.recordAndWrapError(req, fmt.Errorf("%w: redirects are disabled for this plugin", ErrRedirectBlocked))
 	}
@@ -314,6 +376,11 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
+	// Re-check runCtx & runGen right before transmitting on the wire (R01).
+	if err := checkRunValidator(outReq.Context()); err != nil {
+		return nil, g.recordAndWrapError(req, err)
+	}
+
 	resp, err := g.baseTransport.RoundTrip(outReq)
 	if err != nil {
 		return nil, g.recordAndWrapError(req, err)
@@ -341,6 +408,12 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
+	// R2-a / F20: ALWAYS validate all Content-Encoding headers even on bodyless HEAD/204/304 responses (R06).
+	if _, encErr := parseContentEncoding(resp.Header); encErr != nil {
+		_ = resp.Body.Close()
+		return nil, g.recordAndWrapError(req, encErr)
+	}
+
 	// R2-a / F20 controlled decompression with dual compressed/decompressed hard byte ceilings.
 	var decoded []byte
 	if req.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
@@ -352,6 +425,11 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err != nil {
 			return nil, g.recordAndWrapError(req, err)
 		}
+	}
+
+	// Re-check runCtx & runGen before exposing response to JS/webapi.
+	if err := checkRunValidator(outReq.Context()); err != nil {
+		return nil, g.recordAndWrapError(req, err)
 	}
 
 	// Redact statusText, all response headers, and decompressed body BEFORE exposure to JS/webapi.
@@ -368,6 +446,9 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (g *NetworkGuard) guardedDialContext(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	if err := checkRunValidator(ctx); err != nil {
+		return nil, err
+	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid dial address %q", ErrSSRFBlocked, addr)
@@ -499,6 +580,15 @@ func (g *NetworkGuard) isHostAllowed(host string) bool {
 	return false
 }
 
+func (g *NetworkGuard) allBindingsSnapshot() []AuthBinding {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	out := make([]AuthBinding, 0, len(g.approvedBindings)+len(g.derivedBindings))
+	out = append(out, g.approvedBindings...)
+	out = append(out, g.derivedBindings...)
+	return out
+}
+
 func (g *NetworkGuard) requestHasCredentials(req *http.Request) bool {
 	if req == nil {
 		return false
@@ -506,9 +596,7 @@ func (g *NetworkGuard) requestHasCredentials(req *http.Request) bool {
 	if hasExplicitAuthHeader(req.Header) {
 		return true
 	}
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	for _, b := range g.authBindings {
+	for _, b := range g.allBindingsSnapshot() {
 		if authBindingMatchesRequest(b, req) {
 			return true
 		}
@@ -517,9 +605,7 @@ func (g *NetworkGuard) requestHasCredentials(req *http.Request) bool {
 }
 
 func (g *NetworkGuard) injectCredentials(req *http.Request) (bool, error) {
-	g.mu.RLock()
-	bindings := slices.Clone(g.authBindings)
-	g.mu.RUnlock()
+	bindings := g.allBindingsSnapshot()
 
 	injected := false
 	for _, b := range bindings {
@@ -681,7 +767,7 @@ func (g *NetworkGuard) recordAndWrapError(req *http.Request, err error) error {
 
 	var method, rawURL string
 	if req != nil {
-		method = req.Method
+		method = g.redactor.RedactHeaderName(req.Method)
 		if req.URL != nil {
 			rawURL = g.redactor.RedactString(req.URL.String())
 		}

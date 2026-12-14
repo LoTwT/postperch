@@ -422,7 +422,8 @@ export async function slow() {
 
 	const segments = 4
 	const roundsPerSegment = 10
-	samples := make([]int, segments)
+	goroutineSamples := make([]int, segments)
+	heapSamples := make([]uint64, segments)
 
 	for seg := 0; seg < segments; seg++ {
 		for r := 0; r < roundsPerSegment; r++ {
@@ -440,22 +441,88 @@ export async function slow() {
 		sb.NetworkGuard().CloseIdleConnections()
 		runtime.GC()
 		time.Sleep(40 * time.Millisecond)
-		samples[seg] = runtime.NumGoroutine()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		goroutineSamples[seg] = runtime.NumGoroutine()
+		heapSamples[seg] = ms.HeapAlloc
 	}
 
-	t.Logf("goroutine samples across %d segments (%d total calls): %v", segments, segments*roundsPerSegment, samples)
-	// Verify no unbounded monotonic growth across segments (final segment must not climb linearly with calls).
-	delta := samples[segments-1] - samples[0]
-	if delta > 8 {
-		t.Fatalf("suspected goroutine leak across segments: samples=%v (delta=%d)", samples, delta)
+	t.Logf("F6 stability across %d segments (%d calls): goroutines=%v heapAlloc=%v",
+		segments, segments*roundsPerSegment, goroutineSamples, heapSamples)
+
+	// Verify goroutines do not exhibit monotonic climb or unbounded growth.
+	monotonicGoroutines := true
+	for i := 1; i < segments; i++ {
+		if goroutineSamples[i] <= goroutineSamples[i-1] {
+			monotonicGoroutines = false
+			break
+		}
+	}
+	if monotonicGoroutines || goroutineSamples[segments-1]-goroutineSamples[0] > 4 {
+		t.Fatalf("goroutine trend indicates leak: samples=%v", goroutineSamples)
 	}
 
-	// F17: verify bounded ring buffers did not exceed fixed capacity.
-	if sb.Logs().Len() > sb.Logs().Cap() || sb.Logs().Cap() != 8 {
-		t.Fatalf("log ring buffer exceeded capacity: len=%d cap=%d", sb.Logs().Len(), sb.Logs().Cap())
+	// Verify heap memory remains stable across segments (no unbounded growth).
+	if heapSamples[segments-1] > heapSamples[0]+(16<<20) {
+		t.Fatalf("heapAlloc grew unexpectedly across segments: samples=%v", heapSamples)
 	}
-	if sb.NetworkGuard().Diagnostics().Len() > sb.NetworkGuard().Diagnostics().Cap() || sb.NetworkGuard().Diagnostics().Cap() != 8 {
-		t.Fatalf("diagnostic ring buffer exceeded capacity: len=%d cap=%d", sb.NetworkGuard().Diagnostics().Len(), sb.NetworkGuard().Diagnostics().Cap())
+
+	// F17: verify ring buffers actually filled and evicted oldest entries when exceeding capacity.
+	logSnap := sb.Logs().Snapshot()
+	if len(logSnap) != 8 {
+		t.Fatalf("expected log ring buffer to be full at cap=8, got len=%d", len(logSnap))
+	}
+	diagSnap := sb.NetworkGuard().Diagnostics().Snapshot()
+	if len(diagSnap) != 8 {
+		t.Fatalf("expected diagnostic ring buffer to be full at cap=8, got len=%d", len(diagSnap))
+	}
+}
+
+func TestF17RingBufferEvictsOldestEntries(t *testing.T) {
+	src := `/* @postperch-manifest
+{"schema_version":1,"id":"postperch.f17-evict","name":"F17","version":"1.0.0","role":"source","entry_lang":"js","permissions":{"network":{}}}
+*/
+export function emitLogsAndBlocked() {
+  for (let i = 0; i < 20; i++) {
+    host.log("info", "msg-" + i);
+  }
+  for (let i = 0; i < 15; i++) {
+    try {
+      host.http.request({ url: "http://blocked-" + i + ".example/test" });
+    } catch (_e) {}
+  }
+  return true;
+}
+`
+	sb := buildApprovedSandbox(t, src, nil, func(o *SandboxOptions) {
+		o.LogCapacity = 8
+		o.DiagnosticCapacity = 6
+	})
+
+	if _, err := sb.Call(context.Background(), "emitLogsAndBlocked"); err != nil {
+		t.Fatalf("emitLogsAndBlocked failed: %v", err)
+	}
+
+	logs := sb.Logs().Snapshot()
+	if len(logs) != 8 {
+		t.Fatalf("expected 8 retained logs, got %d", len(logs))
+	}
+	for i, entry := range logs {
+		want := fmt.Sprintf("msg-%d", 12+i)
+		if entry.Message != want {
+			t.Fatalf("log[%d]: got %q, want %q (oldest entries must be evicted)", i, entry.Message, want)
+		}
+	}
+
+	diags := sb.NetworkGuard().Diagnostics().Snapshot()
+	if len(diags) != 6 {
+		t.Fatalf("expected 6 retained diagnostics, got %d", len(diags))
+	}
+	for i, d := range diags {
+		wantSub := fmt.Sprintf("blocked-%d.example", 9+i)
+		if !strings.Contains(d.URL, wantSub) {
+			t.Fatalf("diag[%d]: got URL %q, want substring %q", i, d.URL, wantSub)
+		}
 	}
 }
 
@@ -608,16 +675,24 @@ export function oomLoop() {
 }
 
 export function catchableRangeError() {
+  // Real single oversized allocation (> 2 MiB MemoryLimit) triggers catchable RangeError in moejs.
+  let u8Err = "";
   try {
-    new Array(-1);
-    return "no-error";
+    new Uint8Array(10 * 1024 * 1024);
   } catch (e) {
-    return e.name;
+    u8Err = e.name;
   }
+  let abErr = "";
+  try {
+    new ArrayBuffer(10 * 1024 * 1024);
+  } catch (e) {
+    abErr = e.name;
+  }
+  return u8Err + ":" + abErr;
 }
 
 export function uncaughtRangeError() {
-  new Array(-1);
+  new Uint8Array(10 * 1024 * 1024);
 }
 
 export function bigReturn() {
@@ -643,13 +718,13 @@ export function bigReturn() {
 		t.Fatalf("expected errors.As(err, *moejs.MemoryLimitError), got %T: %v", err, err)
 	}
 
-	// 2. Catchable RangeError (caught inside JS)
+	// 2. Catchable RangeError from real single oversized Uint8Array & ArrayBuffer allocations.
 	res, err = sb.Call(context.Background(), "catchableRangeError")
 	if err != nil {
 		t.Fatalf("catchableRangeError failed: %v", err)
 	}
-	if res != "RangeError" {
-		t.Fatalf("expected RangeError caught by JS, got %v", res)
+	if res != "RangeError:RangeError" {
+		t.Fatalf("expected RangeError:RangeError caught by JS on oversized single allocations, got %v", res)
 	}
 
 	// 3. Uncaught RangeError returns JS *moejs.Exception (not MemoryLimitError)
@@ -672,5 +747,221 @@ export function bigReturn() {
 	}
 	if strings.Contains(err.Error(), strings.Repeat("a", 500)) {
 		t.Fatalf("error message should not dump full oversized payload")
+	}
+}
+
+type lockObserverKVStore struct {
+	inner     *MemoryKVStore
+	onAttempt chan struct{}
+}
+
+func (l *lockObserverKVStore) Get(ctx context.Context, instanceID, key string) (string, bool, error) {
+	return l.inner.Get(ctx, instanceID, key)
+}
+
+func (l *lockObserverKVStore) Set(ctx context.Context, instanceID, key, value string) error {
+	select {
+	case l.onAttempt <- struct{}{}:
+	default:
+	}
+	return l.inner.Set(ctx, instanceID, key, value)
+}
+
+func (l *lockObserverKVStore) Delete(ctx context.Context, instanceID, key string) error {
+	select {
+	case l.onAttempt <- struct{}{}:
+	default:
+	}
+	return l.inner.Delete(ctx, instanceID, key)
+}
+
+func TestR02KVWriteLockWaitCancellationAndRunGenDrift(t *testing.T) {
+	// Verify that MemoryKVStore honors ctx/runGen AFTER acquiring its write lock:
+	// if cancellation or runGen drift happens while waiting for the store write lock,
+	// neither Set nor Delete mutates the underlying store.
+	t.Run("set_blocked_on_lock_then_runGen_drifts", func(t *testing.T) {
+		memKV := NewMemoryKVStore()
+		attemptCh := make(chan struct{}, 1)
+		obsKV := &lockObserverKVStore{inner: memKV, onAttempt: attemptCh}
+
+		src := `/* @postperch-manifest
+{"schema_version":1,"id":"postperch.r02-kv-set","name":"R02Set","version":"1.0.0","role":"source","entry_lang":"js","permissions":{"network":{}}}
+*/
+export function writeKV() {
+  host.kv.set("etag", "v2");
+  return "ok";
+}
+`
+		sb := buildApprovedSandbox(t, src, nil, func(o *SandboxOptions) {
+			o.KVStore = obsKV
+			o.RunTimeout = 5 * time.Second
+		})
+
+		// Hold MemoryKVStore write lock so Set blocks waiting for it.
+		memKV.mu.Lock()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := sb.Call(context.Background(), "writeKV")
+			errCh <- err
+		}()
+
+		select {
+		case <-attemptCh:
+		case <-time.After(3 * time.Second):
+			memKV.mu.Unlock()
+			t.Fatalf("timed out waiting for kv.set to reach storage lock")
+		}
+		// Give Set a brief moment to block on memKV.mu.Lock(), then drift runGen without canceling ctx.
+		time.Sleep(15 * time.Millisecond)
+		sb.bumpRunGenOnly()
+		memKV.mu.Unlock()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrRunExpired) {
+				t.Fatalf("expected ErrRunExpired when runGen drifted while waiting for KV lock, got %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for writeKV call")
+		}
+
+		if val, found, err := memKV.Get(context.Background(), sb.instanceID, "etag"); err != nil || found {
+			t.Fatalf("expected 0 persisted writes after lock-wait runGen drift, got found=%v val=%q err=%v", found, val, err)
+		}
+	})
+
+	t.Run("delete_blocked_on_lock_then_ctx_canceled", func(t *testing.T) {
+		memKV := NewMemoryKVStore()
+		attemptCh := make(chan struct{}, 1)
+		obsKV := &lockObserverKVStore{inner: memKV, onAttempt: attemptCh}
+
+		src := `/* @postperch-manifest
+{"schema_version":1,"id":"postperch.r02-kv-del","name":"R02Del","version":"1.0.0","role":"source","entry_lang":"js","permissions":{"network":{}}}
+*/
+export function deleteKV() {
+  host.kv.delete("keep_me");
+  return "ok";
+}
+`
+		sb := buildApprovedSandbox(t, src, nil, func(o *SandboxOptions) {
+			o.KVStore = obsKV
+			o.RunTimeout = 5 * time.Second
+		})
+		if err := memKV.Set(context.Background(), sb.instanceID, "keep_me", "original"); err != nil {
+			t.Fatalf("seed KV: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		memKV.mu.Lock()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := sb.Call(ctx, "deleteKV")
+			errCh <- err
+		}()
+
+		select {
+		case <-attemptCh:
+		case <-time.After(3 * time.Second):
+			memKV.mu.Unlock()
+			t.Fatalf("timed out waiting for kv.delete to reach storage lock")
+		}
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+		memKV.mu.Unlock()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled when ctx canceled while waiting for KV delete lock, got %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for deleteKV call")
+		}
+
+		val, found, err := memKV.Get(context.Background(), sb.instanceID, "keep_me")
+		if err != nil || !found || val != "original" {
+			t.Fatalf("expected pre-existing key preserved after canceled lock-wait delete, got found=%v val=%q err=%v", found, val, err)
+		}
+	})
+}
+
+func TestR05TestConnectionReadOnlyEnforcement(t *testing.T) {
+	committer := &recordingBatchCommitter{}
+	kv := NewMemoryKVStore()
+
+	src := `/* @postperch-manifest
+{"schema_version":1,"id":"postperch.r05-readonly","name":"R05","version":"1.0.0","role":"source","entry_lang":"js","permissions":{"network":{}}}
+*/
+export function sync() {
+  host.kv.set("cursor", "c1");
+  return host.commitBatch([{ external_id: "m1", title: "ok" }], { cursor: "c1" }, 0);
+}
+
+export function testConnection() {
+  const cached = host.kv.get("cursor");
+  const commitType = typeof host.commitBatch;
+  let kvSetBlocked = false;
+  try {
+    host.kv.set("cursor", "mutated");
+  } catch (_e) {
+    kvSetBlocked = true;
+  }
+  let kvDelBlocked = false;
+  try {
+    host.kv.delete("cursor");
+  } catch (_e) {
+    kvDelBlocked = true;
+  }
+  return {
+    cached: cached,
+    commit_batch_typeof: commitType,
+    kv_set_blocked: kvSetBlocked,
+    kv_del_blocked: kvDelBlocked,
+  };
+}
+`
+	sb := buildApprovedSandbox(t, src, nil, func(o *SandboxOptions) {
+		o.KVStore = kv
+		o.BatchCommitter = committer
+	})
+
+	// 1. sync() can commit batches and write KV.
+	if _, err := sb.Call(context.Background(), "sync"); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	committer.mu.Lock()
+	syncCommits := committer.calls
+	committer.mu.Unlock()
+	if syncCommits != 1 {
+		t.Fatalf("expected 1 commitBatch call during sync, got %d", syncCommits)
+	}
+
+	// 2. testConnection() MUST NOT expose commitBatch or allow KV writes.
+	res, err := sb.Call(context.Background(), "testConnection")
+	if err != nil {
+		t.Fatalf("testConnection failed: %v", err)
+	}
+	m := res.(map[string]any)
+	if m["cached"] != "c1" {
+		t.Fatalf("testConnection should still be able to read host.kv.get, got %v", m["cached"])
+	}
+	if m["commit_batch_typeof"] != "undefined" {
+		t.Fatalf("testConnection must not expose host.commitBatch, got typeof=%v", m["commit_batch_typeof"])
+	}
+	if m["kv_set_blocked"] != true || m["kv_del_blocked"] != true {
+		t.Fatalf("testConnection must block kv.set/kv.delete, got %#v", m)
+	}
+
+	committer.mu.Lock()
+	afterCommits := committer.calls
+	committer.mu.Unlock()
+	if afterCommits != 1 {
+		t.Fatalf("expected 0 commitBatch calls during testConnection, total calls=%d", afterCommits)
+	}
+	val, found, err := kv.Get(context.Background(), sb.instanceID, "cursor")
+	if err != nil || !found || val != "c1" {
+		t.Fatalf("expected KV value unchanged after testConnection, got found=%v val=%q err=%v", found, val, err)
 	}
 }
