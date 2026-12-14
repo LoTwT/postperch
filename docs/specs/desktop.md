@@ -1,0 +1,432 @@
+# PostPerch Desktop 正式规格
+
+> **状态**：已定稿（M0-B · PR-0），取代 M0-A 规格草案，作为后续 `PR-1a`–`PR-5` 实施与验收的权威基线。
+> **代码基线**：`LoTwT/postperch` `origin/main@bc2075fdc9ee9c49cc6f5e0cd9504a7344ea28b8`（当前产品版本 `0.0.1-dev.0`，暂不创建 Tag、GitHub Release 或公开发布）。
+> **关联文档**：插件宿主与安全沙箱细则见 [moejs 全插件化底座规格](moejs-plugins.md)；产品版本治理见 [版本管理与发布说明](../release.md)；现有 TS 核心架构与开发基线见 [架构说明](../architecture.md) 与 [开发与验证指南](../development.md)。
+
+## 章节导览
+
+1. [产品定位、锁定技术栈与能力对照](#1-产品定位锁定技术栈与能力对照)
+2. [目录边界、工具链隔离、版本派生与 TS 旧栈治理](#2-目录边界工具链隔离版本派生与-ts-旧栈治理)
+3. [总体架构、唯一核心所有权与系统生命周期](#3-总体架构唯一核心所有权与系统生命周期)
+4. [Desktop 独立 SQLite Schema、事务纪律与核心状态机](#4-desktop-独立-sqlite-schema事务纪律与核心状态机)
+5. [外部 MCP 安全边界与调用者权限矩阵](#5-外部-mcp-安全边界与调用者权限矩阵)
+6. [MyGo 原生 UI 规范与人机协作不变量](#6-mygo-原生-ui-规范与人机协作不变量)
+7. [资源基线、验收阈值与第三方声明归属](#7-资源基线验收阈值与第三方声明归属)
+8. [已批准的总分期路线（3 批 11 个 PR）](#8-已批准的总分期路线3-批-11-个-pr)
+
+---
+
+## 1. 产品定位、锁定技术栈与能力对照
+
+PostPerch Desktop 是面向 macOS 的纯 Go 单二进制原生桌面应用，集「单一权威核心存储与状态机、统一 `moejs` 插件宿主运行时、Paper · Sky 原生收件箱 UI、受控本地回环 MCP 服务端」于一体，消除进程分裂并彻底去除 Node.js 运行时打包依赖。
+
+### 1.1 锁定技术栈与依赖版本
+
+| 层次 | 锁定选型与精确版本 | 关键硬约束 |
+|---|---|---|
+| **语言与编译工具链** | Go `1.27.3` | 强制 `CGO_ENABLED=0`、`GOTOOLCHAIN=auto`；不引入 CGO 依赖 |
+| **原生 UI 与系统能力** | `github.com/egoist/mygo@v1.0.0-beta.2` | Signals 保留树；内置窗口、菜单栏 Tray、`Secrets`、`Power`、登录自启 |
+| **插件脚本引擎** | `github.com/MoeForge/moejs@v0.2.0-alpha.3` | 纯 Go 解释器；启动与测试断言 `moejs.JITEnabled() == false` |
+| **本地数据库** | `modernc.org/sqlite@v1.64.0` | 纯 Go SQLite 驱动，连接 DSN 强制启用 WAL/FULL/FK/busy_timeout |
+| **外部 MCP 服务端** | `github.com/modelcontextprotocol/go-sdk@v1.9.1` | 仅本地回环 Streamable HTTP，默认关闭 |
+| **非 UTF-8 字符集解码** | `golang.org/x/text@v0.45.0` | 供宿主 `host.text.decode` 支持 GBK / GB18030 / Shift_JIS / ISO-8859-1 等 |
+
+### 1.2 能力与行为对照表（零假功能红线）
+
+> **硬红线**：任何未在核心或宿主层具备真实能力的特性，严禁出现在界面、菜单栏或文案中（禁止虚构未读红点数字、禁止前端全量翻页拼凑搜索或计数、禁止用特殊标签冒充收藏）。
+
+| 分类 | 能力与行为范围 |
+|---|---|
+| **保持与 TS 相同语义的行为** | • `message_create` 按 `(source_id, external_id)` 直接去重返回 `deduplicated: true`，不比较新旧消息内容<br>• 固定 3 位毫秒 UTC 时间戳（`2006-01-02T15:04:05.000Z`）与 `(received_at DESC, id DESC)` 文本键集分页<br>• `delivery_id` 目标按剩余尝试次数重试 vs `unknown` 目标不自动重试、`max_attempts` 上限与错误码<br>• 迟到 `delivery_report` 遇已过期租约时先提交过期结算及 Outbox 事件再返 `claim_not_active`<br>• 收件箱 5 分组（待分拣 / 跟进中 / 已归档 / 已忽略 / **Agent 忽略**）+ 可叠加「仅未读」与来源/标签筛选<br>• 打开消息不自动标为已读；无损标签保护；外发幂等 `request_id` 持久化恢复与 `unknown` 二次确认<br>• Paper · Sky 亮色视觉色板与防误操作护栏（对齐 [PostPerch v0.4 规格](postperch-v0.4.md)） |
+| **Desktop 主动强化的行为** | • **唯一核心所有权**：原生 UI 与内置插件进程内直调 Go Application Service，单实例常驻菜单栏<br>• **原子分拣保护与三态补丁**：写事务内先人工保护再 `triage_revision` CAS；区分 `preserve`/`clear`/`set`；冲突返最新消息且确认覆盖仍走 CAS<br>• **交付目标强绑定（R5-a / R5-b）**：`target_configs` tombstone 软删 + 不可复用 `instance_id` + 事务内单调递增 `config_revision` + 持久化单调「可能已发送」事实 `send_attempted`<br>• **高精度 JSON 等价校验**：`delivery_report` 重复/冲突载荷与空写幂等保留大整数精度（防 `float64` 精度丢失）<br>• **外部 MCP 默认关闭与最小权限**：独立高熵 Bearer Token、轮换即断旧 SSE、仅 4 工具与 2 资源 URI 白名单<br>• **统一 `moejs` 插件宿主**：静态 Manifest 预审 + SHA-256 哈希绑定授权、IP 级 SSRF、R2-a 宿主受控解压与全出口脱敏<br>• **桌面系统能力**：登录自启（第一期底座必选）、`Power.OnResume` + `KeepRunning` 休眠保活、编译期生产/开发凭据隔离 |
+| **明确停止支持或破坏性变更的能力** | • **破坏性独立 Desktop Schema（无旧 TS `v1` 导入）**：PostPerch 此前未投入真实使用，Desktop 从头建立独立数据目录与干净 Schema，**不实现旧 TS `v1` SQLite 数据库导入或双向共写**<br>• **取消直连 SQLite 的 `stdio` MCP**：杜绝多进程争抢写锁及分裂 EventBus / 租约闹钟（若远期确有需要，仅允许极薄的 `stdio → local HTTP` 代理）<br>• **取消外部 Agent `override_human`**：外部 MCP 工具白名单彻底排除 `override_human`，且不向外部 Agent 暴露 `message_create`、`message_set_read`、`delivery_create`、`delivery_claim`、`delivery_report` |
+| **M6+ 延后能力（不在第一期底座）** | • 具体官方业务插件（RSS / 公开 GitHub / Webhook / ntfy）在底座稳定后于 M6+ 逐一实施（第一期使用外置 Canary 插件验证底座）<br>• GitHub 私有仓隔离、插件市场与在线 npm 安装<br>• 深色模式、多语言、全文搜索（FTS5）、精准未读数字红点角标、收藏、批量分拣、自主无人值守常驻分拣 Agent<br>• 自动更新、Windows / Linux 分发、SQLite 在线备份与恢复 UI、正式发布 Tag / GitHub Release |
+
+---
+
+## 2. 目录边界、工具链隔离、版本派生与 TS 旧栈治理
+
+### 2.1 目录布局与工具链隔离规范
+
+Desktop 纯 Go 模块固定位于 `apps/desktop/`（不含 `package.json`），与现有 TypeScript Monorepo 严格物理隔离。自 `PR-1a` 起须同步配置以下隔离项：
+
+| 文件 | 隔离规则与目的 |
+|---|---|
+| `pnpm-workspace.yaml` | 显式添加 `"!apps/desktop"`，防止 `pnpm --filter "./apps/*"` 将纯 Go 目录误识别为 JS/TS 工作区包 |
+| `.oxlintrc.json` | 精确排除 `apps/desktop/**`，避免 `oxlint` 误扫 Go 源码、构建目录或 `apps/desktop/testdata/canary/` 下的单文件 JS/TS 测试夹具 |
+| `.oxfmtrc.json` | 在 `ignorePatterns` 中精确排除 `apps/desktop/**`，避免 `oxfmt` 改动或误检桌面夹具与配置 |
+| `.gitignore` | 新增 `apps/desktop/build/` 与 `*.app/`，防止本地编译产物和签名包意外入库 |
+
+**Go 质量门禁约定**：
+
+- 仓库当前暂无 Go GitHub Actions 工作流，`pnpm check` 仅覆盖 TS 根包、`plugins/*` 与 `apps/web-inbox`，**不覆盖 Go 代码**。
+- 凡涉及 `apps/desktop/` 的 PR（`PR-1a`–`PR-5`），**每个 PR 合并前必须在本地强制执行并通过全套 Go 门禁**，并同步确认 `pnpm check` 零破坏：
+  ```bash
+  # 在 apps/desktop/ 目录下执行
+  gofmt -l .                                  # 必须输出为空
+  CGO_ENABLED=0 go vet ./...
+  CGO_ENABLED=0 go test -count=1 ./...
+  CGO_ENABLED=0 go tool mygo vet
+  # 在仓库根目录执行
+  pnpm check
+  ```
+
+### 2.2 产品版本单一权威来源与派生注入
+
+遵循 [版本管理与发布说明](../release.md) 的单一权威来源原则：
+
+- **唯一权威来源**：仓库根 [`package.json`](../../package.json) 的 `version` 字段（当前为 `0.0.1-dev.0`）。
+- **禁止硬编码版本**：严禁在 `apps/desktop/mygo.json`、Go 源码或 MCP `Implementation.Version` 中硬编码 `0.1.0` 等脱离根包的伪版本号。
+- **派生注入机制（`PR-2a` 落地）**：
+  1. **Go 运行时版本**：构建脚本/命令从根 `package.json` 读取精确 `version`，通过 `-ldflags "-X <pkg>.AppVersion=<semver>"` 注入到二进制中，统一供应 MCP `Implementation.Version`、诊断页面、崩溃/诊断日志头及宿主请求元信息；未注入（如裸 `go test`）时回退为带开发标识的默认值并在版本校验脚本中拦截生产构建遗漏。
+  2. **`mygo.json` 与 macOS Bundle 映射**：`mygo.json` 的 `version` 与打包产物 `Info.plist` 中的 `CFBundleShortVersionString` 由构建流程从根 `package.json` 派生同步（若 macOS 规范要求短版本段仅含数字主次修订号如 `0.0.1`，则在派生规则中显式映射 `CFBundleShortVersionString` 并在运行时与 `CFBundleGetInfoString` 完整保留 `0.0.1-dev.0` 预发布后缀）。
+  3. **发布红线**：M0–M5 全阶段保持 `0.0.1-dev.0`，未获明确批准前严禁创建 Git Tag、GitHub Release 或执行公开发布。
+
+### 2.3 TS 旧栈维护冻结与退场条件
+
+1. **维护冻结时机**：自 **`PR-1a` 合并启动起**，仓库根部 TS 核心（`src/`）及相关旧栈进入**维护冻结（Maintenance Freeze）**——仅保持 `pnpm check` 绿灯，不再同步追加 Desktop 新增特性，避免长期双核心双维护。
+2. **退场条件（Sunset Gate）**：待 **M5 底座 `.app` 验收通过** 且 **M6 官方业务插件（RSS / 公开 GitHub / Webhook）全部完成验收** 后，由用户决策是否归档或移除 TS 核心与旧版 `apps/web-inbox`。
+
+---
+
+## 3. 总体架构、唯一核心所有权与系统生命周期
+
+### 3.1 唯一核心所有权架构
+
+```text
+MyGo Native UI (Paper · Sky) ─────┐
+                                  ▼
+moejs 插件宿主 & 实例调度器 ──▶ Go Application Service（唯一权威核心）
+                                  ▲         │
+本地回环 HTTP MCP（默认关闭）──────┘         ├── 纯 Go SQLite（独立 Desktop Schema / 单写者 / BEGIN IMMEDIATE）
+                                            ├── 进程内 EventBus（释放写锁后异步/异常隔离广播）
+                                            ├── 租约单闹钟（绑定 mygo.Power.OnResume）
+                                            └── 凭据服务（编译期隔离：生产强制 mygo.Secrets）
+```
+
+- **单一所有者**：PostPerch Desktop 进程是数据库、EventBus、租约闹钟与插件调度器的唯一所有者。原生 UI 与内置插件全部进程内直调 Go Application Service，外部 MCP 关闭时应用 100% 正常工作。
+- **单实例运行**：二次启动激活已有主窗口，严禁同数据目录下拉起第二个核心实例。
+- **常驻菜单栏与优雅退出**：
+  - 点击主窗口关闭按钮默认 `PreventDefault()` 并隐藏至 macOS 菜单栏常驻；
+  - 菜单栏点击「退出 PostPerch」或收到系统退出信号时，按严格顺序清理：**① 停止插件调度与新领单 → ② 取消/等待在途插件与 Target 交付并调用 `api.Close()` 释放连接 → ③ 停止外部 MCP HTTP 服务并断开所有活跃 SSE 流 → ④ 停止租约单闹钟 → ⑤ 关闭 SQLite 连接并退出**。
+
+### 3.2 应用数据目录隔离
+
+Desktop 使用独立于旧 TS CLI 的本地应用数据目录，且**开发态与生产打包 `.app` 再次隔离**（通过独立的 App Identifier / `PathUserData` 目录区分）：
+
+- 生产打包 `.app`：`~/Library/Application Support/PostPerch/`（示例基准，由正式 Bundle Identifier 决定，开发与生产使用不同 Identifier）。
+- 开发态（`mygo dev` / 非生产构建）：独立的开发数据目录（如 `PostPerch Dev`），支持测试通过专用配置指向隔离临时目录。
+- 无论开发态还是生产态，均**绝不读取、迁移、覆盖或共写**旧 TS CLI 的 SQLite 数据库。
+
+### 3.3 登录自启、休眠唤醒与后台保活
+
+- **登录自启（第一期底座必选）**：`PR-2a` 接入 MyGo 原生登录自启系统能力，提供幂等的查询与开关接口；`PR-4c` 在「设置 → 通用」提供真实可控开关并与系统状态同步。
+- **休眠唤醒与 App Nap 防护**：
+  - 租约单闹钟与插件调度器同时订阅 `mygo.Power.OnResume`：系统从休眠唤醒后，租约闹钟**立即**触发一次过期扫描与结算，插件调度器经受控随机抖动（等待网络栈就绪）后恢复定时拉取与待发送检查；
+  - 常驻菜单栏且存在活跃插件调度或未决交付时，启用 `mygo.Power.KeepRunning` 防止 macOS App Nap 节流导致租约监控与同步停摆。
+
+### 3.4 开发态与生产态凭据隔离规范
+
+M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9–20 ms` 且无额外弹窗；而 `mygo dev` 默认 ad-hoc 签名在每次重编后都会变更二进制签名标识，导致 macOS 反复弹出 Keychain 授权框（M1 实测 `rev-2`/`rev-3` 重编读取阻塞 `6.2 s`–`12.2 s`）。据此确立以下**编译期硬隔离**规则：
+
+1. **编译期区分（禁止仅靠运行时布尔环境变量）**：
+   - 使用 Go build tag 在编译期区分生产构建（例如默认生产语义或 `-tags release`）与非生产开发构建（例如 `-tags devsecrets`）。
+2. **生产构建强制 `mygo.Secrets`**：
+   - 生产二进制**仅链接 `mygo.Secrets`（macOS Keychain）实现**，彻底不编译文件凭据后端；即使运行环境中存在 `POSTPERCH_DEV_SECRETS_FILE` 也必须**彻底忽略或显式拒绝**，绝不读写本地明文/文件凭据。
+3. **非生产开发构建护栏**：
+   - 日常开发优先推荐配置免费 Apple Development 证书（Xcode `Settings > Accounts > Manage Certificates`），保持 `mygo dev` 签名身份稳定从而无弹窗使用真实 Keychain；
+   - 未设置 `POSTPERCH_DEV_SECRETS_FILE` 时，非生产构建默认仍使用 `mygo.Secrets`，若 Keychain 调用失败**必须显式报错，严禁静默降级到文件存储**；
+   - 显式设置 `POSTPERCH_DEV_SECRETS_FILE` 指向本地开发凭据文件时，读写前必须执行 `os.Lstat` 校验：**拒绝符号链接**，且文件权限不得宽松于 `0600`（`mode & 0o077 != 0` 直接报错拒绝）；创建新文件必须以 `0600` 权限落盘。
+
+---
+
+## 4. Desktop 独立 SQLite Schema、事务纪律与核心状态机
+
+### 4.1 破坏性独立 Desktop Schema 与版本校验
+
+由于 PostPerch 此前未投入真实生产使用，Desktop 从头建立干净的独立 SQLite Schema（初始 Desktop `PRAGMA user_version = 1`，仅服务 Desktop 独立库，不兼容旧 TS 库）：
+
+- **版本校验**：打开数据库时在 `BEGIN IMMEDIATE` 事务内检查 `PRAGMA user_version`；若发现 `user_version > SupportedSchemaVersion`，**立即拒绝启动并返回 `unsupported_schema_version`**，绝不以低版本代码强行读写高版本库。
+- **核心与底座表蓝图**（完整 DDL 在 `PR-1a` / `PR-1b` / `PR-3a` 落地）：
+
+| 表名 | 职责与核心约束 |
+|---|---|
+| `messages` | 收件箱消息实体。保留 `id`、`source_id`、`external_id`、`kind`、`title`、`content`、`content_type`、`received_at`、`occurred_at`、`original_url`、`metadata_json`、`read_status`、`read_at`、`triage_status`、`labels_json`、`summary`、`triaged_by`、`triaged_at`，新增 **`triage_revision INTEGER NOT NULL DEFAULT 0`**；强约束 `UNIQUE(source_id, external_id)` 与索引 `(received_at DESC, id DESC)` |
+| `target_configs` | 交付目标配置与身份表。主键为不可复用 **`instance_id TEXT PRIMARY KEY`**，含 `target_id TEXT NOT NULL`（活跃未软删目标 `target_id` 唯一，经部分唯一索引 `WHERE deleted_at IS NULL` 保障）、`plugin_instance_id`、`destination_meta_json`（非敏感执行策略快照）、`idempotency`（`delivery_id` / `unknown`）、`max_attempts`、**严格单调递增 `config_revision INTEGER NOT NULL`**、**tombstone 软删列 `deleted_at TEXT`**、`updated_at` |
+| `deliveries` | 交付任务与状态机记录。含 `id`、`message_id REFERENCES messages(id)`、`target_id`、`request_id UNIQUE`、`status`（`pending`/`claimed`/`delivered`/`failed`/`unknown`）、`attempt_count`、`max_attempts`、`claim_id`、`lease_expires_at`、`finalized_by`、`receipt_json`、`error_json`、`created_at`、`updated_at`；新增强绑定列 **`target_instance_id TEXT NOT NULL REFERENCES target_configs(instance_id)`**、**`config_revision INTEGER NOT NULL`**、**`target_idempotency TEXT NOT NULL`** 以及持久化单调发送事实 **`send_attempted INTEGER NOT NULL DEFAULT 0`** |
+| `events` | 同事务 Outbox 事件表：`seq INTEGER PRIMARY KEY AUTOINCREMENT`、`type`、`recorded_at`、`entity_id`、`source_id`、`target_id`、`payload_json` |
+| `plugin_instances` & `plugin_authorizations` | 已安装插件实例、静态 Manifest 快照、**制品 SHA-256 哈希绑定授权记录**、配置值（不含明文密钥）、启停与调度状态（详细契约见 [moejs-plugins.md](moejs-plugins.md)） |
+| `source_checkpoints` | Source 插件检查点：`instance_id PRIMARY KEY`、`revision INTEGER NOT NULL DEFAULT 0`、`checkpoint_json`、`updated_at`（与 `messages` 同事务原子提交） |
+| `plugin_kv` | 按 `instance_id` 强隔离的轻量键值表：`(instance_id, key)` 主键、`value`、`updated_at`（用于 `ETag`/`Last-Modified` 等非关键缓存） |
+| `pending_dispatches` | Desktop 本地外发未决意图持久化表：以 `request_id` 为主键，记录 `(message_id, target_id, target_instance_id, created_at, status)`，支持同一 `(message_id, target_id)` 并存多笔独立未决意图与跨重启恢复核对 |
+
+### 4.2 连接、事务、清理回滚与 EventBus 纪律
+
+1. **每连接 PRAGMA 强制生效**：通过 `modernc.org/sqlite` 连接 DSN 为连接池中的每一个连接统一附加：
+   - `_pragma=journal_mode(WAL)`
+   - `_pragma=synchronous(FULL)`
+   - `_pragma=foreign_keys(ON)`
+   - `_pragma=busy_timeout(5000)`
+2. **单写者与 `BEGIN IMMEDIATE`**：所有写操作以及会触发惰性过期结算的读取（`message_get`、`delivery_get`、`delivery_list`）统一经进程内单写者互斥锁（`writeMu`）获取连接并显式 `BEGIN IMMEDIATE`。严禁在持锁或写事务内等待 JS 执行、网络 I/O 或 UI 交互。
+3. **独立清理上下文回滚（`R1-a`）**：事务中任意错误或调用方 `ctx` 取消时，执行 `ROLLBACK` **严禁复用可能已取消的调用方 `ctx`**，必须使用独立有界清理上下文（如 `context.WithTimeout(context.Background(), 2*time.Second)`）；若 `ROLLBACK` 自身失败，必须通过 `conn.Raw(func(any) error { return driver.ErrBadConn })` 标记并强制丢弃坏连接，防止将处于脏事务状态的连接归还连接池。
+4. **固定毫秒 UTC 时间戳**：所有持久化时间字段统一使用 `t.UTC().Truncate(time.Millisecond).Format("2006-01-02T15:04:05.000Z")`，保证文本字典序与时间序严格等价，彻底消除 RFC 3339 变长小数位导致的分页乱序。
+5. **Outbox 同事务落盘与释放锁后异常隔离广播（`F9`）**：
+   - 所有状态变更与惰性过期结算必须在同一 SQLite 事务内追加 `events` 记录；事务回滚则既无事件落盘也不广播；
+   - `COMMIT` 成功后，**先释放 `writeMu` 写锁**，再将已提交事件集合投递给进程内 EventBus（异步或带独立 `recover()` 异常隔离），杜绝监听器同步回查/写入导致死锁或监听器异常污染已提交结果。
+
+### 4.3 规范化 JSON 深度等价比较归属纠偏
+
+- **`message_create` 直接去重**：与 `origin/main` 的 `src/store/sqlite-store.ts` 保持完全一致——遇到已存在的 `(source_id, external_id)` 直接返回已有消息及 `deduplicated: true`，**不比较新旧内容**，也不报错。
+- **保留大整数精度的规范化 JSON 深度等价比较**：专门归属于：
+  1. `delivery_report` 对已接受的 `finalized_by = "sender"` 同 `claim_id` 终态执行重复/冲突载荷校验（比对 `receipt` 或 `error`）；
+  2. 空写幂等校验（判断传入载荷与已存储规范化 JSON 是否语义等价）。
+- **数值精度要求**：比较器必须使用 `json.NewDecoder` + `UseNumber()` 解析数值并按精确数值语义规范化（而非反序列化为 `float64`），保证如 `9007199254740992` 与 `9007199254740993` 等超出 IEEE 754 双精度安全整数范围的大整数不被误判为相等。
+
+### 4.4 原子分拣保护与三态字段补丁（`R6`）
+
+分拣写事务内必须严格按以下顺序执行：
+
+1. **先执行人工分拣保护**：若消息当前 `triaged_by == "human"` 且 `triage_status != "untriaged"`，当 `actor == "agent"` 时直接拒绝并返回保护冲突错误（外部 MCP 端无 `override_human` 字段，无法绕过）。
+2. **再执行 `triage_revision` 乐观锁 CAS**：校验调用方提供的 `expected_revision == current.triage_revision`（覆盖首次分拣 `0 → 1` 及后续任意修改 `N → N+1`）；不匹配时返回 `triage_conflict` 并附带当前最新 `Message` 快照（含最新 `triage_revision`）。
+3. **防第三次更新无条件覆盖**：UI 收到冲突并向用户展示最新状态后，用户点击「以本地草稿覆盖」提交的请求必须携带最新对比到的 `triage_revision` 再次走 CAS；若用户在确认期间后台发生了第三次更新，仍会再次触发 CAS 冲突提示，**严禁无条件覆盖**。
+4. **严格三态字段补丁（`FieldPatch`）**：对 `summary` 与 `labels` 严格区分三种语义，避免局部编辑误清空既有数据：
+   - `preserve`：JSON 请求中省略该键（或内部未指定），保持数据库原值不变；
+   - `clear`：显式传入 `null`（对 `labels` 还包括显式空数组 `[]`），清空该字段；
+   - `set`：显式传入非空合法值，写入新值。
+
+### 4.5 交付目标绑定与单调发送事实（`R5-a` / `R5-b`）
+
+为彻底消除「修改或删除重建 Target 后旧交付改投新地址」与「可能已发包的交付被误判 `failed` 或退回 `pending` 导致重复投递」两类安全与数据完整性风险，确立以下强制不变量：
+
+1. **目标配置身份与版本（`R5-a`）**：
+   - `target_configs` 使用 **tombstone 软删（`deleted_at`）+ 不可复用 `instance_id` + 事务内严格单调递增 `config_revision`**；
+   - 更新目标配置时，写事务内校验新 `config_revision > existing.config_revision`（或由写事务原子 `+1` 分配），拒绝回退或复用版本号；
+   - 向不存在或已软删（`deleted_at IS NOT NULL`）的目标创建交付，必须返回 `not_found`；
+   - 删除并同名重建同一 `target_id` 时，必须生成全新 `instance_id`，原 tombstone 行保留供历史交付外键与审计追溯，**旧交付绝不匹配或改投新建目标**；
+   - 创建交付时将当前活跃目标的 `(instance_id, config_revision, idempotency, max_attempts)` 原子快照写入 `deliveries`。
+2. **持久化单调「可能已发送」事实（`R5-b`）**：
+   - `deliveries` 维护单调标志 `send_attempted`（`false → true` 不可逆）。Target Runner 领单后，**在发起任何出站网络 I/O 之前**，必须先在写事务中校验目标配置仍然匹配（同 `target_instance_id`、未软删、同 `config_revision`）并持久化 `send_attempted = true`；
+   - 若发送前校验即发现目标已软删或配置已变更，则**绝不发起网络请求**，直接按未发送分支结算。
+3. **统一重试资格与配置失配结算矩阵**（`DeliveryAbandon`、租约过期结算、发送前配置失配检查与重启恢复共用同一判定函数 `evaluateRetryEligibility`）：
+
+| 当前目标配置状态 | `send_attempted` | `target_idempotency` & 尝试次数 | 统一结算结果与原因 |
+|---|---|---|---|
+| **目标已软删 / `instance_id` 失配 / `config_revision` 变更** | **`false`（确定从未发出）** | 任意 | **直接结算为 `failed`**（如 `target_config_changed` / `target_deleted`），不重试 |
+| **目标已软删 / `instance_id` 失配 / `config_revision` 变更** | **`true`（历史上可能已发出）** | 任意 | **一律结算为 `unknown`（人工核对）**，绝不退回 `pending`，也绝不误判为 `failed` |
+| **目标活跃且 `(instance_id, config_revision)` 精确匹配** | 任意 | `delivery_id` 且 `attempt_count < max_attempts` | **退回 `pending`**（释放租约，写 `delivery.pending` 事件 `reason = "lease_expired"` 或重试让位） |
+| **目标活跃且 `(instance_id, config_revision)` 精确匹配** | 任意 | `delivery_id` 且 `attempt_count >= max_attempts` | **结算为 `unknown`**（`finalized_by = "lease_expired"`，`max_attempts_exceeded`） |
+| **目标活跃且 `(instance_id, config_revision)` 精确匹配** | 任意 | `unknown` | **结算为 `unknown`**（`finalized_by = "lease_expired"`，`lease_expired`） |
+
+4. **迟到 `delivery_report` 与单闹钟协调**：
+   - `delivery_report` 收到已过期租约的报告时，必须在同一写事务内先按上表提交过期结算与 Outbox 事件，提交并释放锁后广播事件，再向调用方返回 `claim_not_active`；
+   - 租约单闹钟仅维护 1 个定时器指向全库最早 `claimed` 记录的 `lease_expires_at`（无 `claimed` 记录时 0 唤醒），并与惰性读取共享同一 `BEGIN IMMEDIATE` 结算逻辑防止重复结算。
+
+---
+
+## 5. 外部 MCP 安全边界与调用者权限矩阵
+
+### 5.1 调用者权限矩阵
+
+| 调用者 | 接入通道 | 授权边界 |
+|---|---|---|
+| **原生桌面 UI** | 进程内 Go Service 直调 | 完整人工操作（强制 `actor = "human"`），可编辑设置、授权插件、管理外发 |
+| **内置 Source 插件** | 进程内 `moejs` 宿主 API | 仅向自身 `instance_id` 批次提交消息与检查点（`commitBatch`）及隔离 KV，无权读取其他实例或发起外发 |
+| **内置 Target 插件** | 进程内 `moejs` 宿主 API | 仅执行宿主分派给自身的单笔交付 `deliver(delivery, message)`，无权自行 `claim` 或修改核心状态机 |
+| **外部 AI Agent** | 本地回环 Streamable HTTP（**默认关闭**） | 仅开放最小白名单（4 工具 + 2 资源 URI），强制高熵 Bearer Token、严格 `Host`/`Origin`、强制 `actor = "agent"` 且禁 `override_human` |
+
+### 5.2 默认关闭与传输层安全护栏
+
+1. **默认关闭**：首次启动与默认配置下外部 MCP 服务处于关闭状态，**不监听任何 TCP 端口**；UI、插件与本地交付完全独立运行。
+2. **仅回环监听**：显式开启时仅允许绑定 `127.0.0.1`、`::1` 或 `localhost`（默认 `127.0.0.1`，拒绝 `0.0.0.0`、`::` 或局域网地址）。
+3. **高熵 Bearer Token 与立即吊销（`F12`）**：
+   - 开启时自动生成密码学高熵随机 Bearer Token（至少 256-bit 熵，存储于凭据服务），校验使用 `crypto/subtle.ConstantTimeCompare`；
+   - **轮换 Token 或关闭外部 MCP 时**：服务端立即终止所有已建立的 SSE 长连接，并撤销所有旧 `Mcp-Session-Id`，此后任何携带旧 Token 或旧会话 ID 的请求一律返回 HTTP `401 Unauthorized`。
+4. **精确 `Host` 与 `Origin` 校验**：
+   - `Host` 必须精确匹配实际回环监听地址与端口（`127.0.0.1:<port>`、`localhost:<port>`、`[::1]:<port>`），否则返 `403`；
+   - `Origin` 缺失允许（兼容本地 CLI / 桌面 Agent 客户端）；若存在 `Origin` 头，拒绝 `"null"` 与一切非回环源，仅允许 `http` / `https` 协议下的回环主机（`127.0.0.1` / `localhost` / `::1`），否则返 `403`。
+5. **严格入参解码**：全部工具入参经 `json.NewDecoder` + `DisallowUnknownFields()` 校验并拒绝尾随 token；未知或禁用字段（如外部传入 `override_human`）直接返回 `invalid_argument`，绝不静默忽略。
+
+### 5.3 外部 MCP 工具白名单与资源 URI 白名单
+
+明确区分**工具（Tools）**与**资源协议（Resources）**两个独立白名单：
+
+- **工具白名单（仅 4 个，零多余工具）**：
+  1. `message_list`：只读列表查询（支持分组/未读/来源/标签/时间范围与键集游标）。
+  2. `message_get`：按 `message_id` 直接主键查询单条消息及关联交付摘要（`F11`，不退化为列表扫描）。
+  3. `message_triage`：宿主硬编码强制 `actor = "agent"`、`OverrideHuman = false`；Schema 排除 `override_human`；若客户端显式传非 `"agent"` 的 `actor` 返回错误；完整支持 `expected_revision` CAS 与 `summary`/`labels` 三态补丁（`R6`）。
+  4. `event_list`：单只读快照事务（`BEGIN`）查询 `after_seq` 增量事件并返回同快照 `latest_seq`、`next_after_seq`、`has_more`。
+  - **明确禁止暴露的工具**：`message_create`、`message_set_read`、`delivery_create`、`delivery_get`、`delivery_list`、`delivery_claim`、`delivery_report`。
+- **资源 URI 白名单（`resources/list`、`resources/read`、`resources/subscribe`、`resources/unsubscribe`）**：
+  - 仅开放 `postperch://events` 与 `postperch://inbox`（不向外部 Agent 暴露 `postperch://targets/.../pending`）；
+  - **真实单调资源水位（`F13`）**：`resources/read` 返回 `{ "uri": ..., "latest_seq": <int64> }`，其中 `latest_seq` 来自 SQLite `COALESCE(MAX(seq), 0)`（按资源语义过滤，如 `postperch://inbox` 取 `type LIKE 'message.%'` 的最大 `seq`），**严禁使用 `COUNT(*)` 冒充水位**；
+  - **统一事件驱动与防泄漏清理**：`resources/updated` 通知统一订阅核心提交后 EventBus（覆盖原生 UI、内置插件与外部 MCP 全部写入）；按 `Mcp-Session-Id` 登记订阅并在客户端异常断连、会话关闭或 Token 轮换时自动退订清理，确保零订阅句柄泄漏。
+
+---
+
+## 6. MyGo 原生 UI 规范与人机协作不变量
+
+### 6.1 Paper · Sky Desktop 视觉契约（独立 `PaperSkyTokens`）
+
+桌面端沿用 [PostPerch v0.4 规格](postperch-v0.4.md) 定稿的 **Paper · Sky 亮色单主题**，在 MyGo `v1.0.0-beta.2` 中通过独立的 `PaperSkyTokens` 构造自定义 `*ui.Theme`，**不依赖 MyGo 默认 `LightTheme`**，全站零紫色：
+
+| Token 字段 | 色值 | 语义与用途 |
+|---|---|---|
+| `SurfaceCanvas` / `SurfacePanel` | `#f8f8f7` / `#f3f2f1` | 中间列表底色 / 左侧导航栏与代码块底色 |
+| `SurfaceElevated` / `SurfaceSubtle` | `#fdfcfb` / `#eeeeed` | 右侧阅读详情、弹窗、输入框 / 分段器底槽、普通标签 |
+| `TextPrimary` / `TextSecondary` / `TextMuted` | `#161615` / `#4e4d4b` / `#646361` | 主标题与正文 / 列表摘要与次级文案 / 时间、ID 等弱元信息 |
+| `BorderSubtle` / `BorderDefault` / `BorderStrong` | `rgba(22,22,21,0.10)` / `rgba(22,22,21,0.16)` / `#85837f` | 细分割线 / 控件边框 / 聚焦边界 |
+| `AccentPrimary` / `AccentHover` / `AccentContrast` | `#1d65bd` / `#19519a` / `#fdfcfb` | Sky 主操作按钮与未读圆点 |
+| `AccentSoft` / `TextAccent` | `#ddecff` / `#19519a` | 选中导航项、选中列表行、人工分拣标签 |
+| `AgentBg` / `AgentFg` | `#e9ecef` / `#303642` | Agent 徽章与标识（Ink 墨灰，不与 Sky 混色） |
+| `Success` / `Warning` / `Danger` | `#16764f` on `#edfdf4` / `#a76107` on `#fff8e8` / `#9f2443` on `#fff0f3` | `delivered`、`unknown`、`failed` 状态徽章与提示条 |
+
+- **版式与结构克制**：4px 间距网格、最小字号 `12px`、正文 `14px`、圆角层级 `8px / 10px / 16px`、时间与 ID 使用等宽数字；**禁止左侧彩色竖线**、**禁止盒套盒与多余卡片边框**、禁止在 UI 中展示协议路径或内部字段名等元文案。
+
+### 6.2 融合标题栏、自定义三栏布局与信息架构
+
+- **融合标题栏与窗口护栏**：使用 `mygo.TitleBarHiddenInset`；默认窗口 `1280×800`，最小尺寸 `900×600`。
+- **自定义最小宽度三栏与 900px 窄窗保护**：采用自控最小宽度分栏布局（而非无护栏拖拽导致某栏坍缩），在 `900px` 窄窗下强制保障三栏可读（M1 实测基准：`nav = 224px`、`list = 315px`、`detail = 359px`），无横向溢出或控件遮挡。
+- **信息架构**：
+  ```text
+  PostPerch Desktop（主窗口）
+  ├── 收件箱（默认视图）
+  │   ├── 待分拣        (triage_status = untriaged，默认选中)
+  │   ├── 跟进中        (triage_status = triaged)
+  │   ├── 已归档        (triage_status = archived)
+  │   ├── 已忽略        (triage_status = dismissed)
+  │   └── Agent 忽略    (triage_status = dismissed AND triaged_by = agent)
+  ├── 快捷来源筛选（按活跃 Source 插件实例过滤，可与「仅未读」及标签叠加）
+  ├── 交付记录（单一核心状态筛选：unknown[默认] / failed / pending / claimed / delivered / 全部）
+  └── 设置与管理
+      ├── 插件管理      (导入本地单文件、静态 Manifest 权限审查、配置、凭据只写不回显、启停/暂停/立即同步、状态诊断)
+      ├── MCP 接入      (外部 Agent 开关、回环地址、高熵 Token 生成/轮换、只读+分拣边界说明、一键复制配置)
+      ├── 通用          (登录自启开关、关窗常驻菜单栏说明、应用数据目录位置)
+      └── 运行诊断      (核心状态、最近插件执行记录、脱敏错误摘要)
+
+  macOS 菜单栏（常驻后台入口）
+  ├── 运行状态（正常 / 同步中 / 存在异常）与外部 MCP 开启状态
+  ├── 打开 PostPerch 收件箱
+  ├── 立即同步全部已启用来源
+  ├── 各来源最近同步摘要 / 暂停与恢复
+  ├── 设置
+  └── 退出 PostPerch（触发完整优雅退出）
+  ```
+- **首次引导空态**：全新安装无插件或无消息时，提供清晰空态引导（指向「插件管理」导入并授权插件），不伪造任何示例数据写入生产数据库。
+
+### 6.3 不可破坏的人机协作与输入交互不变量
+
+1. **打开消息不自动标为已读**：点击列表项仅加载详情，已读/未读仅由用户显式切换。
+2. **「Agent 忽略」查漏闭环与退回待分拣**：人工修改「Agent 忽略」中任意消息分拣状态后，`triaged_by` 变为 `human`，消息自动移出该分组；详情区提供「退回待分拣」将 `triage_status` 置回 `untriaged`，交还 Agent 重新分拣。
+3. **连续可滚动正文阅读与安全外链**：
+   - 正文使用连续可滚动文本容器，**严禁使用虚拟化按段落拆分正文而破坏跨屏选区与复制**（M1 已验证 ≥50 KB 长文 `Cmd+A` / `Cmd+C` 55,635 bytes 精确匹配）；`PR-4a` 与 `PR-5` 须补齐真正跨视口滚动拖选、精确文本对比与后台刷新后完整选区保真验证（`F1`）；
+   - 外部消息的标题、正文（含 `text/html`）、摘要、标签、回执与错误均按不可信文本处理；原文链接仅允许 `http:` / `https:` 经 Go 宿主调用系统浏览器打开；若支持 `text/markdown` 展示，**必须禁止任何自动联网加载外链图片**。
+4. **长文快捷分拣入口（`F4`）**：详情区顶部或固定操作栏提供快捷聚焦/直达分拣与状态切换入口，避免阅读超长正文时必须滚到底部才能完成分拣。
+5. **草稿保护与原子冲突弹窗**：
+   - 后台事件到达或列表刷新时，**绝不覆盖未保存的摘要/标签草稿，也不清空正在阅读的正文选区**；切换消息时保留各自未保存草稿、不串写且清空旧消息正文选区；
+   - 遇到 `triage_conflict` 时弹出对比弹窗，展示最新消息状态并保留本地草稿；用户确认覆盖时必须使用最新 `triage_revision` 再次走 CAS（防第三次更新无条件覆盖）。
+6. **无损标签编辑（`F3`）**：
+   - 核心允许合法标签包含 `,`、`，`、换行符或首尾空格。UI **严禁使用会自动 `TrimSpace` 或按逗号切分的控件（如 MyGo 内置 `TokenField`）**；
+   - 单改摘要时不得损坏已有标签集合；标签展示须保证换行与首尾空格的视觉辨识度（防止将 `\n` 简单替换为 `↵` 与字面 `↵` 混淆），并提供精确原值查看与单条编辑能力，验收须覆盖超长单标签与 `900px` 窄窗编辑态。
+7. **外发幂等恢复与 `unknown` 二次确认**：
+   - 每次在详情页发起外发均生成独立 `request_id` 并持久化到 `pending_dispatches`（支持同一 `(message_id, target_id)` 并存多笔独立未决意图）；重启恢复后按 `request_id` 核对交付记录，**绝不自动静默重放未决写请求**；
+   - 终态 `unknown` 再次外发必须弹出二次勾选确认弹窗（明确提示下游可能已收到，本次将创建全新 `delivery_id`）；`failed` 可直接以新 `request_id` 新建发送。
+8. **中文双击行为、快捷键守卫与实机 IME/剪贴板点验（`F2`）**：
+   - 已知特性记录：M1 实测 MyGo `v1.0.0-beta.2` 在纯中文文本上双击选中单个汉字（`rune_len = 1`），无系统分词，确认可接受且不阻塞底座交付；
+   - 全局快捷键（列表上下移动、快捷分拣、`Esc` 等）必须以 **`FocusTakesText()` 守卫**，在文本输入框或中文 IME 组合输入态下严禁拦截按键；
+   - 测试中严格区分 `ui.Tester` 测试剪贴板与 macOS 系统剪贴板，`PR-5` 验收必须包含实机中文 IME 输入与 macOS 系统剪贴板跨应用粘贴点验清单。
+
+---
+
+## 7. 资源基线、验收阈值与第三方声明归属
+
+### 7.1 M1 多口径实测资源基线与阈值分级
+
+> **测量口径说明**：macOS 下 `footprint`（`phys_footprint`）反映进程真实物理内存占用（排除跨进程共享的只读 dyld/系统框架映射），而 `ps rss` 包含共享只读映射页；两者属于不同口径，规范中严格分列记录，禁止混用。冷启动耗时严格区分**窗口就绪（`OnReadyToShow`）**与**首次可交互**两个里程碑（`F15`）。
+
+| 指标 | M1 实测基线（`darwin/arm64`） | 口径类型 | 底座目标 | 回退 / 重评阈值 |
+|---|---|---|---|---|
+| **`.app` 打包体积** | `24.38 MiB`（`24.4 MB`） | 强门禁项 | `≤ 80 MiB` | `> 100 MiB` |
+| **macOS 物理内存（`Footprint`）** | `101 MB`（峰值 `105 MB`；Go `HeapAlloc ≈ 19.0–20.7 MiB`，图形/IOSurface 约 `38 MB`） | 强门禁项 | `≤ 150 MB` | `> 220 MB` |
+| **进程常驻集（`ps rss`）** | `158.23 MiB`（`162,032 KB`；隐藏态稳定约 `161.6 MiB`） | 辅助记录项 | 同口径记录趋势 | 仅作回归观察，不替代 `Footprint` |
+| **窗口就绪耗时（`OnReadyToShow`）** | 温/常态 `516–549 ms`（首次冷启 `1064 ms`，核心就绪 `4–8 ms`） | 强门禁项 | `≤ 1.5 s` | `> 3.0 s` |
+| **首次可交互耗时（首屏列表可操作）** | M5 实机独立打点补录（`F15`） | 强门禁项 | `≤ 2.0 s` | `> 3.0 s` |
+| **关窗隐藏后台 CPU** | 30 次采样均值 `0.153%`（第 3–30 次均为 `0.0%`） | 强门禁项 | `≤ 1.0%` | `> 3.0%` |
+| **多轮压测内存与协程趋势** | 200 轮 `moejs`+SQLite 压测 `goroutines 8→8`、`HeapAlloc 15.32→15.33 MB` | 强门禁项 | 多轮采样无持续单调爬升且零 SQLite 错误（`F6`/`F14`） | 出现持续泄漏趋势即阻断合并 |
+
+**构建产物溯源门禁（`R7`）**：M5 验收构建的本地 `.app` 必须来自干净最终 Head，经 `go version -m <app-binary>` 核验满足 `CGO_ENABLED=0`、`vcs.revision == Head`、`vcs.modified == false`，并留存原始可追溯的 `go test`、`mygo vet`、`pnpm check` 与 `footprint` 实测日志。
+
+### 7.2 `THIRD_PARTY_NOTICES` 依赖归属表
+
+`PR-5` 必须在仓库与 `.app` Bundle 资源内交付完整的 `THIRD_PARTY_NOTICES` 文件，逐项覆盖编译进最终二进制的全部 Go 模块及其携带的上游数据/移植代码声明（以下清单依据 M1 最终产物 `go version -m` 实际链接列表与各模块上游 LICENSE / NOTICE 核实）：
+
+#### A. 直接依赖模块（5 项）
+
+| 模块 | 锁定版本 | 许可证 | 说明与上游附带声明 |
+|---|---|---|---|
+| `github.com/egoist/mygo` | `v1.0.0-beta.2` | MIT | 原生桌面 UI 与系统能力 |
+| `github.com/MoeForge/moejs` | `v0.2.0-alpha.3` | Apache-2.0 | 纯 Go JS/TS 引擎；**编译产物携带上游 `THIRD_PARTY_NOTICES` 第 1–4 项**（见下表 C） |
+| `modernc.org/sqlite` | `v1.64.0` | BSD-3-Clause | 纯 Go SQLite 驱动；**编译产物携带上游 `LICENSE-3RD-PARTY.md` 第 1 节**（见下表 C） |
+| `github.com/modelcontextprotocol/go-sdk` | `v1.9.1` | MIT / Apache-2.0（许可证过渡双条款） | 官方 Go MCP SDK |
+| `golang.org/x/text` | `v0.45.0` | BSD-3-Clause | 字符集解码 |
+
+#### B. 实际编译入二进制的间接 Go 模块与 Go 运行时（19 个间接模块 + Go 运行时）
+
+| 模块 | 版本 | 许可证 | 引入路径 |
+|---|---|---|---|
+| `github.com/MoeForge/moego` | `v0.1.0-alpha.3` | MIT | `moejs` |
+| `github.com/dustin/go-humanize` | `v1.1.0` | MIT | `modernc.org/libc` |
+| `github.com/ebitengine/purego` | `v0.11.1` | Apache-2.0 | `mygo` |
+| `github.com/go-text/typesetting` | `v0.3.5` | Unlicense OR BSD-3-Clause | `mygo` |
+| `github.com/google/jsonschema-go` | `v0.4.3` | MIT | `modelcontextprotocol/go-sdk` |
+| `github.com/google/uuid` | `v1.6.0` | BSD-3-Clause | `modernc.org/libc` / `mygo` |
+| `github.com/mattn/go-isatty` | `v0.0.24` | MIT | `modernc.org/libc` |
+| `github.com/ncruces/go-strftime` | `v1.1.0` | MIT | `modernc.org/sqlite` |
+| `github.com/remyoudompheng/bigfft` | `v0.0.0-20230129092748-24d4a6f8daec` | BSD-3-Clause | `modernc.org/libc` / `mathutil` |
+| `github.com/segmentio/asm` | `v1.1.3` | MIT | `segmentio/encoding` |
+| `github.com/segmentio/encoding` | `v0.5.4` | MIT | `modelcontextprotocol/go-sdk` |
+| `github.com/yosida95/uritemplate/v3` | `v3.0.2` | BSD-3-Clause | `modelcontextprotocol/go-sdk` |
+| `golang.org/x/oauth2` | `v0.35.0` | BSD-3-Clause | `modelcontextprotocol/go-sdk` |
+| `golang.org/x/sync` | `v0.25.0` | BSD-3-Clause | `mygo` / `moejs` |
+| `golang.org/x/sys` | `v0.49.0` | BSD-3-Clause | `mygo` / `modernc.org/libc` |
+| `golang.org/x/time` | `v0.15.0` | BSD-3-Clause | `mygo` |
+| `modernc.org/libc` | `v1.80.1` | BSD-3-Clause | `modernc.org/sqlite` |
+| `modernc.org/mathutil` | `v1.7.1` | BSD-3-Clause | `modernc.org/libc` |
+| `modernc.org/memory` | `v1.12.1` | BSD-3-Clause | `modernc.org/libc` |
+| Go 标准库与运行时 | Go `1.27.3` | BSD-3-Clause | Go 编译器 |
+
+#### C. 随依赖编译进二进制的上游数据与移植代码声明（必带入 `THIRD_PARTY_NOTICES`）
+
+| 来源模块 | 上游组件 / 数据 | 许可证 |
+|---|---|---|
+| `github.com/MoeForge/moejs` | Unicode CLDR `48.0`（`Intl` 区域/日期/数字/时区数据表） | Unicode-3.0 |
+| `github.com/MoeForge/moejs` | Unicode Character Database & IDNA `17.0.0` | Unicode-3.0 |
+| `github.com/MoeForge/moejs` | ICU `78.3` 移植代码 | Unicode-3.0 + ICU License（1.8.1–57.1） |
+| `github.com/MoeForge/moejs` | V8（branch-heads/13.6）移植代码（日期解析与堆栈格式） | BSD-3-Clause |
+| `github.com/MoeForge/moejs` | IANA Time Zone Database `2026c` | Public Domain |
+| `modernc.org/sqlite` / `libc` | SQLite `3.54.1` 转译代码（及可选 `sqlite-vec` MIT） | Public Domain（`sqlite-vec` 为 MIT，仅导入 `vec/` 时链接） |
+| `modernc.org/libc` | `musl libc`、`NixOS/nixpkgs`、`go-netdb`、部分 Go 派生代码 | MIT / BSD-3-Clause |
+
+> 注：若 `PR-1a`–`PR-5` 期间实际依赖图有任何增删，`PR-5` 必须以最终 `go version -m` 与 `go list -m all` 重新核对并同步更新 `THIRD_PARTY_NOTICES`。
+
+---
+
+## 8. 已批准的总分期路线（3 批 11 个 PR）
+
+全套底座交付划分为 **3 批共 11 个 PR**，合并后方可启动 M6+ 官方业务插件开发：
+
+| 批次 | PR 编号 | 里程碑 | 前置依赖 / 并行关系 | 核心交付范围与退出门禁 |
+|---|---|---|---|---|
+| **第 1 批** | **`PR-0`** | M0-B | `origin/main` | 落盘 `docs/specs/desktop.md`、`docs/specs/moejs-plugins.md`，更新 `docs/index.md`；链接与 `pnpm check` 零破坏 |
+| **第 2 批** | **`PR-1a`** | M2a-1 | 依赖 `PR-0` | `apps/desktop/` Go 模块脚手架与工具链隔离（`pnpm-workspace.yaml`、`!apps/desktop`、`.oxlintrc.json`/`.oxfmtrc.json`/`.gitignore`）+ 全新破坏性 Desktop SQLite Schema（`user_version` 校验拒高版本，无旧 TS 导入）、单写者/`BEGIN IMMEDIATE` + 独立清理上下文 `ROLLBACK` 坏连接丢弃（`R1-a`）+ 消息去重/固定 `.000Z` 键集分页/原子 `triage_revision` CAS + 人工保护 + 三态补丁（`R6`）；**自此 PR 合并起 TS `src/` 进入维护冻结** |
+| **第 2 批** | **`PR-1b`** | M2a-2 | 依赖 `PR-1a` | 交付状态机（`request_id`、`R5-a` tombstone/不可复用 `instance_id`/单调 `config_revision`、`R5-b` 持久化单调 `send_attempted`、高精度 JSON `delivery_report` 重复/冲突校验、租约过期全分支与迟到报告先提交结算再返 `claim_not_active`）+ 释放写锁后异常隔离 EventBus（`F9`）+ 租约单闹钟 |
+| **第 2 批** | **`PR-2a`** | M2b-1 | 依赖 `PR-1b` | 单实例 Go 原生应用壳、开发/生产独立数据目录、编译期隔离凭据模块（生产强制 `mygo.Secrets` 拒/忽略 `POSTPERCH_DEV_SECRETS_FILE`，非生产显式 `0600` 文件开关与负向测试）、`Power.OnResume`/`KeepRunning` 接入租约闹钟、**登录自启系统能力接入**、最薄可运行 MyGo `v1.0.0-beta.2` 原生窗口与菜单栏、首次可签名 `.app` 构建骨架与根 `package.json` 版本单一来源派生注入 |
+| **第 2 批** | **`PR-2b`** | M2b-2 | 依赖 `PR-2a`（可与 `PR-3a` 并行） | 受控本地回环 Streamable HTTP MCP（`go-sdk@v1.9.1`，默认关闭、高熵 Token、轮换/关闭立即断旧 SSE 并使旧 `Mcp-Session-Id` 返 `401`、严格 `Host`/`Origin`、`DisallowUnknownFields`、4 工具白名单含按 ID 查询 `message_get`、强制 `actor="agent"` 且禁 `override_human`、2 资源 URI 白名单与真实单调水位/同快照 `event_list`、按 session 退订清理、真实 TS MCP Client 互操作） |
+| **第 2 批** | **`PR-3a`** | M3-1 | 依赖 `PR-1b`（可与 `PR-2a`/`PR-2b` 并行） | `moejs@v0.2.0-alpha.3` 沙箱运行时（无 JIT、静态 Manifest 预审 + 制品 SHA-256 绑定授权、禁动态代码、同实例互斥防重入、`runCtx`/`runGen` 写入点复验、双轨内存护栏与 `ToGoWith` 上限）+ IP 级 SSRF + 静态/动态域名 + 分层重定向 + **`R2-a` 宿主受控解压**（双阶段上限含多成员 gzip 边界、检查全部 `Header.Values("Content-Encoding")`、`statusText` 脱敏）+ 五元组凭据注入与全出口脱敏 + `host.crypto` + 非 UTF-8 解码 |
+| **第 2 批** | **`PR-3b`** | M3-2 | 依赖 `PR-2a`、`PR-3a` | 插件实例调度器（互斥、动态 `Retry-After` 退避、绑定 `Power.OnResume`）、Source `commitBatch` 原子提交 + 隔离 KV、宿主托管 Target Runner（4 态、结构化网络错误阶段、重启恢复、`R5-a/b` 协同）+ 外置单文件 Canary 制品（`apps/desktop/testdata/canary/`，不内嵌生产默认列表）打通最薄原生窗口纵切闭环 |
+| **第 3 批** | **`PR-4a`** | M4-1 | 依赖 `PR-3b` | 独立 `PaperSkyTokens` 主题 + 融合标题栏 + 自控最小宽度三栏（900px 保护）+ 收件箱 5 分组（含「Agent 忽略」）+ 叠加筛选 + 打开不自动标已读 + 连续可滚动安全正文/跨视口选区/安全外链（Markdown 禁外联图片）+ 长文快捷分拣入口/草稿保护/原子冲突弹窗（防三次更新无条件覆盖）/无损标签编辑器（原值可视/编辑）/退回待分拣 + `FocusTakesText()` 键盘导航与 IME 隔离 |
+| **第 3 批** | **`PR-4b`** | M4-2 | 依赖 `PR-4a` | 外发与交付记录 UI（单一状态筛选默认 `unknown`、消息详情发起外发、多笔独立未决意图按 `request_id` 跨重启持久化恢复、`unknown` 二次勾选确认弹窗、`failed` 直接新建发送） |
+| **第 3 批** | **`PR-4c`** | M4-3 | 依赖 `PR-4b` | Manifest 驱动的插件授权导入与管理 UI（导入本地单文件、静态权限审查、制品变更重授、配置表单、凭据只写不回显、在途配置变更提示、启停/暂停/立即同步、状态诊断）+ 外部 MCP 设置（开关/地址/Token 轮换/复制配置）+ 通用设置（含**登录自启**、关窗隐藏、数据目录）+ 运行诊断页（脱敏日志）+ 首次引导空态 + 完整菜单栏状态联动 |
+| **第 3 批** | **`PR-5`** | M5 | 依赖 `PR-4c` | 补齐完整 `THIRD_PARTY_NOTICES`、同步更新 `docs/architecture.md` 与 `docs/development.md`、在干净最终 Head 构建本地 `.app`（`CGO_ENABLED=0`、`vcs.modified=false`）并用外置 Canary 跑通完整底座端到端实机验收（同口径资源基线复测、实机中文 IME 与 macOS 系统剪贴板点验；保持 `0.0.1-dev.0` 不发布） |
+
+- **M6+ 后续阶段**：在 `PR-5` 底座验收通过后，基于已稳定的 `moejs` 插件契约逐一实施官方 RSS、只读公开 GitHub、Webhook/ntfy 插件；待全部业务插件验收完成后，由用户评估 TS 旧栈退场。
