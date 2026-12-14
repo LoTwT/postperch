@@ -20,8 +20,12 @@ func main() {
 		fmt.Printf("PostPerch %s (%s)\n", info.ProductVersion, info.CommitSHA)
 		return
 	}
-	if !mygo.App.IsPackaged() {
-		if info.IsDevBuild || mygo.IsDev() {
+	if info.IsDevBuild {
+		// Isolate app name (and thus PathUserData and single-instance lock key) even if a
+		// `-tags postperch_dev` build was packaged with the production bundle configuration.
+		mygo.App.SetName(buildinfo.DevAppName)
+	} else if !mygo.App.IsPackaged() {
+		if mygo.IsDev() {
 			mygo.App.SetName(buildinfo.DevAppName)
 		} else {
 			mygo.App.SetName(buildinfo.ProductionAppName)

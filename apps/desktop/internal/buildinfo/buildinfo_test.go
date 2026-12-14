@@ -146,3 +146,49 @@ func TestRootPackageVersionAndBuildScriptConsistency(t *testing.T) {
 		t.Fatalf("build-macos.sh SHORT_VERSION = %q, want %q", kv["SHORT_VERSION"], wantShort)
 	}
 }
+
+func TestBuildScriptRejectsUninjectedVersionAndAcceptsInjectedBinary(t *testing.T) {
+	repoRoot, desktopDir := repoPaths(t)
+	rootVersion, err := ReadRootPackageVersion(repoRoot)
+	if err != nil {
+		t.Fatalf("ReadRootPackageVersion: %v", err)
+	}
+
+	scriptPath := filepath.Join(desktopDir, "scripts", "build-macos.sh")
+	tmpDir := t.TempDir()
+
+	// 1. Negative test: a binary compiled without -ldflags ProductVersion injection prints 0.0.0-dev
+	//    and MUST be rejected by build-macos.sh --verify-binary.
+	uninjectedBin := filepath.Join(tmpDir, "postperch-uninjected")
+	buildUninjected := exec.Command("go", "build", "-o", uninjectedBin, "./cmd/postperch")
+	buildUninjected.Dir = desktopDir
+	buildUninjected.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=auto")
+	if out, err := buildUninjected.CombinedOutput(); err != nil {
+		t.Fatalf("build uninjected binary: %v\n%s", err, out)
+	}
+
+	verifyFail := exec.Command("/bin/bash", scriptPath, "--verify-binary", uninjectedBin)
+	out, err := verifyFail.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected --verify-binary to reject uninjected binary, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(string(out), DevFallbackVersion) {
+		t.Fatalf("expected rejection output to mention %q, got:\n%s", DevFallbackVersion, out)
+	}
+
+	// 2. Positive test: a binary compiled with exact root version injection passes verification.
+	injectedBin := filepath.Join(tmpDir, "postperch-injected")
+	ldflags := "-X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.ProductVersion=" + rootVersion +
+		" -X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.CommitSHA=testcommit"
+	buildInjected := exec.Command("go", "build", "-ldflags", ldflags, "-o", injectedBin, "./cmd/postperch")
+	buildInjected.Dir = desktopDir
+	buildInjected.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=auto")
+	if out, err := buildInjected.CombinedOutput(); err != nil {
+		t.Fatalf("build injected binary: %v\n%s", err, out)
+	}
+
+	verifyOK := exec.Command("/bin/bash", scriptPath, "--verify-binary", injectedBin)
+	if out, err := verifyOK.CombinedOutput(); err != nil {
+		t.Fatalf("expected --verify-binary to accept injected binary: %v\n%s", err, out)
+	}
+}

@@ -10,10 +10,13 @@ DESKTOP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${DESKTOP_DIR}/../.." && pwd)"
 ROOT_PKG_JSON="${REPO_ROOT}/package.json"
 
+BUILDINFO_PKG="github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
+
 OUT_DIR="${DESKTOP_DIR}/build"
 PLATFORM=""
 SIGN_IDENTITY="-"
 PRINT_VERSION=0
+VERIFY_BINARY=""
 
 usage() {
   cat <<'EOF'
@@ -24,6 +27,7 @@ Options:
   --platform <target>     macOS target (default: darwin/<host-goarch>, e.g. darwin/arm64)
   --sign <identity>       macOS codesign identity (default: "-" for ad-hoc)
   --print-version         Print resolved PRODUCT_VERSION and SHORT_VERSION and exit
+  --verify-binary <path>  Verify CGO_ENABLED=0, build tags, and injected version of a binary
   -h, --help              Show this help message
 EOF
 }
@@ -57,6 +61,14 @@ while [ "$#" -gt 0 ]; do
     --print-version)
       PRINT_VERSION=1
       shift
+      ;;
+    --verify-binary)
+      if [ "$#" -lt 2 ]; then
+        echo "error: missing argument for $1" >&2
+        exit 1
+      fi
+      VERIFY_BINARY="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -103,6 +115,72 @@ sys.stdout.write(v.strip())
   exit 1
 }
 
+verify_ldflags_symbols() {
+  if ! (cd "${DESKTOP_DIR}" && GOTOOLCHAIN=auto go doc "${BUILDINFO_PKG}.ProductVersion" >/dev/null 2>&1); then
+    echo "error: -ldflags target symbol ${BUILDINFO_PKG}.ProductVersion does not exist" >&2
+    exit 1
+  fi
+  if ! (cd "${DESKTOP_DIR}" && GOTOOLCHAIN=auto go doc "${BUILDINFO_PKG}.CommitSHA" >/dev/null 2>&1); then
+    echo "error: -ldflags target symbol ${BUILDINFO_PKG}.CommitSHA does not exist" >&2
+    exit 1
+  fi
+}
+
+verify_built_binary() {
+  local bin_path="$1"
+  local target_platform="$2"
+  local expected_commit="$3"
+  local host_arch=""
+  local build_meta=""
+  local actual_version_line=""
+  local expected_exact=""
+  local expected_prefix=""
+
+  if [ ! -x "${bin_path}" ]; then
+    echo "error: built binary is missing or not executable: ${bin_path}" >&2
+    exit 1
+  fi
+
+  build_meta="$(cd "${DESKTOP_DIR}" && GOTOOLCHAIN=auto go version -m "${bin_path}")"
+  if ! printf '%s\n' "${build_meta}" | grep -q 'CGO_ENABLED=0'; then
+    echo "error: built binary was not compiled with CGO_ENABLED=0: ${bin_path}" >&2
+    exit 1
+  fi
+  if printf '%s\n' "${build_meta}" | grep -q 'postperch_dev'; then
+    echo "error: refusing production binary compiled with postperch_dev tag: ${bin_path}" >&2
+    exit 1
+  fi
+
+  host_arch="$(cd "${DESKTOP_DIR}" && GOTOOLCHAIN=auto go env GOARCH)"
+  if [ -z "${target_platform}" ] || [ "${target_platform}" = "darwin/${host_arch}" ] || [ "${target_platform}" = "darwin/universal" ]; then
+    actual_version_line="$("${bin_path}" --version)"
+    if [ -n "${expected_commit}" ]; then
+      expected_exact="PostPerch ${PRODUCT_VERSION} (${expected_commit})"
+      if [ "${actual_version_line}" != "${expected_exact}" ]; then
+        echo "error: binary version mismatch: got '${actual_version_line}', want '${expected_exact}'" >&2
+        exit 1
+      fi
+    else
+      expected_prefix="PostPerch ${PRODUCT_VERSION} ("
+      case "${actual_version_line}" in
+        "${expected_prefix}"*)
+          ;;
+        *)
+          echo "error: binary version mismatch: got '${actual_version_line}', want prefix '${expected_prefix}'" >&2
+          exit 1
+          ;;
+      esac
+    fi
+  else
+    # Cross-architecture binary cannot be executed directly on this host; verify
+    # the injected version literal is linked into the compiled binary.
+    if ! strings "${bin_path}" | grep -Fq "${PRODUCT_VERSION}"; then
+      echo "error: cross-arch binary does not contain injected version '${PRODUCT_VERSION}': ${bin_path}" >&2
+      exit 1
+    fi
+  fi
+}
+
 PRODUCT_VERSION="$(read_root_version)"
 SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 if ! [[ "${PRODUCT_VERSION}" =~ ${SEMVER_RE} ]]; then
@@ -122,6 +200,11 @@ if [ "${PRINT_VERSION}" -eq 1 ]; then
   exit 0
 fi
 
+if [ -n "${VERIFY_BINARY}" ]; then
+  verify_built_binary "${VERIFY_BINARY}" "${PLATFORM}" ""
+  exit 0
+fi
+
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "error: build-macos.sh must run on macOS" >&2
   exit 1
@@ -133,6 +216,8 @@ case "${GOFLAGS:-}" in
     exit 1
     ;;
 esac
+
+verify_ldflags_symbols
 
 if [ -z "${PLATFORM}" ]; then
   HOST_ARCH="$(cd "${DESKTOP_DIR}" && GOTOOLCHAIN=auto go env GOARCH)"
@@ -160,7 +245,7 @@ case "${OUT_DIR}" in
 esac
 mkdir -p "${ABS_OUT_DIR}"
 
-MYGO_LDFLAGS="-X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.ProductVersion=${PRODUCT_VERSION} -X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.CommitSHA=${COMMIT_SHA} -X github.com/egoist/mygo.packageVersion=${PRODUCT_VERSION}"
+MYGO_LDFLAGS="-X ${BUILDINFO_PKG}.ProductVersion=${PRODUCT_VERSION} -X ${BUILDINFO_PKG}.CommitSHA=${COMMIT_SHA} -X github.com/egoist/mygo.packageVersion=${PRODUCT_VERSION}"
 
 (
   cd "${DESKTOP_DIR}"
@@ -177,6 +262,7 @@ MYGO_LDFLAGS="-X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.Prod
 
 PLATFORM_DIR="$(printf '%s' "${PLATFORM}" | tr '/' '-')"
 APP_PATH="${ABS_OUT_DIR}/${PLATFORM_DIR}/PostPerch.app"
+BIN_PATH="${APP_PATH}/Contents/MacOS/PostPerch"
 INFO_PLIST="${APP_PATH}/Contents/Info.plist"
 
 if [ ! -f "${INFO_PLIST}" ]; then
@@ -194,6 +280,17 @@ else
   codesign --force --sign "${SIGN_IDENTITY}" --options runtime --timestamp "${APP_PATH}"
 fi
 codesign --verify --strict "${APP_PATH}"
+
+# Verify Info.plist metadata and actual injected runtime version in the compiled binary.
+PLIST_SHORT="$(plutil -extract CFBundleShortVersionString raw "${INFO_PLIST}")"
+PLIST_BUNDLE="$(plutil -extract CFBundleVersion raw "${INFO_PLIST}")"
+PLIST_INFO="$(plutil -extract CFBundleGetInfoString raw "${INFO_PLIST}")"
+if [ "${PLIST_SHORT}" != "${SHORT_VERSION}" ] || [ "${PLIST_BUNDLE}" != "${SHORT_VERSION}" ] || [ "${PLIST_INFO}" != "${PRODUCT_VERSION}" ]; then
+  echo "error: Info.plist version mismatch (short=${PLIST_SHORT}, bundle=${PLIST_BUNDLE}, info=${PLIST_INFO})" >&2
+  exit 1
+fi
+
+verify_built_binary "${BIN_PATH}" "${PLATFORM}" "${COMMIT_SHA}"
 
 printf 'Built PostPerch.app\n'
 printf '  app:             %s\n' "${APP_PATH}"

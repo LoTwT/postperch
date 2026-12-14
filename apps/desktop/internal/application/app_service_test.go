@@ -210,16 +210,132 @@ func TestResolveDataPathsIsolatesProdAndDev(t *testing.T) {
 		t.Fatalf("dev dir base = %q, want %q", filepath.Base(devPaths.DataDir), buildinfo.DevAppName)
 	}
 
-	packagedDir := filepath.Join(base, "PackagedUserData")
-	pkgPaths, err := ResolveDataPaths(PathOptions{
+	packagedProdDir := filepath.Join(base, buildinfo.ProductionAppName)
+	pkgProdPaths, err := ResolveDataPaths(PathOptions{
+		IsDev:       &prodFlag,
+		IsDevBuild:  &prodFlag,
 		IsPackaged:  func() bool { return true },
-		UserDataDir: func() (string, error) { return packagedDir, nil },
+		UserDataDir: func() (string, error) { return packagedProdDir, nil },
 	})
 	if err != nil {
-		t.Fatalf("ResolveDataPaths packaged: %v", err)
+		t.Fatalf("ResolveDataPaths packaged prod: %v", err)
 	}
-	if pkgPaths.DataDir != packagedDir {
-		t.Fatalf("packaged DataDir = %q, want %q", pkgPaths.DataDir, packagedDir)
+	if pkgProdPaths.DataDir != packagedProdDir {
+		t.Fatalf("packaged prod DataDir = %q, want %q", pkgProdPaths.DataDir, packagedProdDir)
+	}
+
+	// R1: A packaged `-tags postperch_dev` build whose bundle still reports the production
+	// UserDataDir MUST be isolated away from the production data directory.
+	pkgDevBuildPaths, err := ResolveDataPaths(PathOptions{
+		IsDev:       &prodFlag, // simulates mygo.IsDev() == false in `mygo build`
+		IsDevBuild:  &devFlag,  // simulates `-tags postperch_dev`
+		IsPackaged:  func() bool { return true },
+		UserDataDir: func() (string, error) { return packagedProdDir, nil },
+	})
+	if err != nil {
+		t.Fatalf("ResolveDataPaths packaged dev build: %v", err)
+	}
+	if pkgDevBuildPaths.DataDir == packagedProdDir {
+		t.Fatalf("packaged postperch_dev build must not reuse production DataDir %q", packagedProdDir)
+	}
+	if filepath.Base(pkgDevBuildPaths.DataDir) != buildinfo.DevAppName {
+		t.Fatalf("packaged postperch_dev DataDir base = %q, want %q", filepath.Base(pkgDevBuildPaths.DataDir), buildinfo.DevAppName)
+	}
+	if !pkgDevBuildPaths.IsDev {
+		t.Fatalf("expected IsDev=true for packaged postperch_dev build")
+	}
+
+	// `mygo dev` already appends " Dev" to PathUserData; keep it without doubling the suffix.
+	packagedMyGoDevDir := filepath.Join(base, buildinfo.DevAppName)
+	pkgMyGoDevPaths, err := ResolveDataPaths(PathOptions{
+		IsDev:       &devFlag,
+		IsDevBuild:  &prodFlag,
+		IsPackaged:  func() bool { return true },
+		UserDataDir: func() (string, error) { return packagedMyGoDevDir, nil },
+	})
+	if err != nil {
+		t.Fatalf("ResolveDataPaths packaged mygo dev: %v", err)
+	}
+	if pkgMyGoDevPaths.DataDir != packagedMyGoDevDir {
+		t.Fatalf("packaged mygo dev DataDir = %q, want %q", pkgMyGoDevPaths.DataDir, packagedMyGoDevDir)
+	}
+}
+
+type strictSMAppServiceBackend struct {
+	enabled       bool
+	openedAtLogin bool
+	setCalls      int
+	nextErr       error
+}
+
+func (b *strictSMAppServiceBackend) OpenAtLogin() bool      { return b.enabled }
+func (b *strictSMAppServiceBackend) WasOpenedAtLogin() bool { return b.openedAtLogin }
+func (b *strictSMAppServiceBackend) SetOpenAtLogin(open bool) error {
+	b.setCalls++
+	if b.nextErr != nil {
+		err := b.nextErr
+		b.nextErr = nil
+		return err
+	}
+	if open && b.enabled {
+		return errors.New("kSMErrorAlreadyRegistered")
+	}
+	if !open && !b.enabled {
+		return errors.New("kSMErrorJobNotFound")
+	}
+	b.enabled = open
+	return nil
+}
+
+func TestMyGoAutostartManagerIdempotencyAndErrorPropagation(t *testing.T) {
+	backend := &strictSMAppServiceBackend{openedAtLogin: true}
+	mgr := NewAutostartManager(backend)
+
+	if !mgr.WasOpenedAtLogin() {
+		t.Fatalf("expected WasOpenedAtLogin=true")
+	}
+
+	// Repeated disable while already disabled is a no-op (0 backend calls, no error).
+	if err := mgr.SetEnabled(false); err != nil {
+		t.Fatalf("initial SetEnabled(false) failed: %v", err)
+	}
+	if backend.setCalls != 0 {
+		t.Fatalf("expected 0 backend calls when already disabled, got %d", backend.setCalls)
+	}
+
+	// First enable registers once; second enable is idempotent and avoids kSMErrorAlreadyRegistered.
+	if err := mgr.SetEnabled(true); err != nil {
+		t.Fatalf("first SetEnabled(true) failed: %v", err)
+	}
+	if err := mgr.SetEnabled(true); err != nil {
+		t.Fatalf("repeated SetEnabled(true) must be idempotent, got: %v", err)
+	}
+	if backend.setCalls != 1 {
+		t.Fatalf("expected 1 backend call across repeated enable, got %d", backend.setCalls)
+	}
+	if enabled, err := mgr.IsEnabled(); err != nil || !enabled {
+		t.Fatalf("IsEnabled = (%v, %v), want (true, nil)", enabled, err)
+	}
+
+	// First disable unregisters once; second disable is idempotent.
+	if err := mgr.SetEnabled(false); err != nil {
+		t.Fatalf("first SetEnabled(false) failed: %v", err)
+	}
+	if err := mgr.SetEnabled(false); err != nil {
+		t.Fatalf("repeated SetEnabled(false) must be idempotent, got: %v", err)
+	}
+	if backend.setCalls != 2 {
+		t.Fatalf("expected 2 backend calls total after disable, got %d", backend.setCalls)
+	}
+
+	// Real OS errors (e.g. requires user approval in System Settings) must propagate verbatim.
+	wantApprovalErr := errors.New("login item requires user approval in System Settings")
+	backend.nextErr = wantApprovalErr
+	if err := mgr.SetEnabled(true); !errors.Is(err, wantApprovalErr) {
+		t.Fatalf("SetEnabled(true) err = %v, want %v", err, wantApprovalErr)
+	}
+	if enabled, err := mgr.IsEnabled(); err != nil || enabled {
+		t.Fatalf("IsEnabled after failed registration = (%v, %v), want (false, nil)", enabled, err)
 	}
 }
 

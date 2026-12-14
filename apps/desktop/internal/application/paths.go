@@ -28,8 +28,10 @@ type DataPaths struct {
 type PathOptions struct {
 	// DataDir overrides automatic directory resolution (for tests or isolated runs).
 	DataDir string
-	// IsDev overrides automatic dev/production mode detection when non-nil.
+	// IsDev overrides automatic dev/production runtime detection when non-nil.
 	IsDev *bool
+	// IsDevBuild overrides compile-time buildinfo.IsDevBuild() detection when non-nil (for tests).
+	IsDevBuild *bool
 	// UserDataDir overrides mygo.App.Path(mygo.PathUserData) for packaged apps.
 	UserDataDir func() (string, error)
 	// AppDataDir overrides mygo.App.Path(mygo.PathAppData) for unbundled runs.
@@ -40,9 +42,13 @@ type PathOptions struct {
 
 // ResolveDataPaths resolves and creates the isolated Desktop data directory.
 func ResolveDataPaths(opts PathOptions) (DataPaths, error) {
-	isDev := buildinfo.IsDevBuild() || mygo.IsDev()
+	isDevBuild := buildinfo.IsDevBuild()
+	if opts.IsDevBuild != nil {
+		isDevBuild = *opts.IsDevBuild
+	}
+	isDev := isDevBuild || mygo.IsDev()
 	if opts.IsDev != nil {
-		isDev = *opts.IsDev
+		isDev = isDevBuild || *opts.IsDev
 	}
 
 	var dataDir string
@@ -64,7 +70,7 @@ func ResolveDataPaths(opts PathOptions) (DataPaths, error) {
 			if err != nil {
 				return DataPaths{}, fmt.Errorf("application: resolve packaged user data dir: %w", err)
 			}
-			dataDir = filepath.Clean(dir)
+			dataDir = isolatePackagedDataDir(filepath.Clean(dir), isDev)
 		} else {
 			appDataDir := opts.AppDataDir
 			if appDataDir == nil {
@@ -94,4 +100,21 @@ func ResolveDataPaths(opts PathOptions) (DataPaths, error) {
 		LockPath: filepath.Join(dataDir, lockFileName),
 		IsDev:    isDev,
 	}, nil
+}
+
+// isolatePackagedDataDir guarantees that a non-production or `-tags postperch_dev` packaged app
+// never reuses the production data directory (e.g. "~/Library/Application Support/PostPerch").
+func isolatePackagedDataDir(dir string, isDev bool) string {
+	if !isDev {
+		return dir
+	}
+	base := filepath.Base(dir)
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, " dev") || strings.HasSuffix(lower, "-dev") || strings.HasSuffix(lower, ".dev") {
+		return dir
+	}
+	if base == buildinfo.ProductionAppName {
+		return filepath.Join(filepath.Dir(dir), buildinfo.DevAppName)
+	}
+	return filepath.Join(filepath.Dir(dir), base+" Dev")
 }
