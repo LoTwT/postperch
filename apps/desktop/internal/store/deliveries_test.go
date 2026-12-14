@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -397,6 +398,28 @@ func TestDeliveryR5bMonotonicSendAttemptedAndRetryMatrix(t *testing.T) {
 				if rec.SettledCount != 1 {
 					t.Fatalf("RecoverExpiredLeases settled=%d, want 1", rec.SettledCount)
 				}
+			case "second_attempt_abandon":
+				c2, err := st.DeliveryClaim(ctx, domain.DeliveryClaimInput{TargetID: targetID})
+				if err != nil || c2.Delivery == nil || !c2.Delivery.SendAttempted {
+					t.Fatalf("claim 2 %s: (%+v, %v)", name, c2, err)
+				}
+				mutateTarget(targetID)
+				eventsBeforeAbandon := mustCountRows(t, st.db, "events")
+				settled, err := st.DeliveryAbandon(ctx, domain.DeliveryAbandonInput{
+					DeliveryID: c2.Delivery.ID,
+					ClaimID:    *c2.Delivery.ClaimID,
+				})
+				if err != nil {
+					t.Fatalf("DeliveryAbandon %s: %v", name, err)
+				}
+				if settled.Status != domain.DeliveryStatusUnknown ||
+					!settled.SendAttempted ||
+					settled.FinalizedBy == nil || *settled.FinalizedBy != domain.FinalizedBySystem {
+					t.Fatalf("DeliveryAbandon %s returned %+v, want unknown(system, send_attempted=true)", name, settled)
+				}
+				if got := mustCountRows(t, st.db, "events"); got != eventsBeforeAbandon+1 {
+					t.Fatalf("events count after abandon %s = %d, want %d", name, got, eventsBeforeAbandon+1)
+				}
 			}
 
 			finalDel, err := st.DeliveryGet(ctx, delOut.Delivery.ID)
@@ -430,6 +453,90 @@ func TestDeliveryR5bMonotonicSendAttemptedAndRetryMatrix(t *testing.T) {
 	runAttemptedThenMutated("deleted_pre_send", deleteTarget, "pre_send")
 	runAttemptedThenMutated("changed_lease_restart", updateTarget, "lease_expire_after_restart")
 	runAttemptedThenMutated("deleted_lease_restart", deleteTarget, "lease_expire_after_restart")
+	runAttemptedThenMutated("changed_second_attempt_abandon", updateTarget, "second_attempt_abandon")
+	runAttemptedThenMutated("deleted_second_attempt_abandon", deleteTarget, "second_attempt_abandon")
+
+	// Direct first-attempt DeliveryAbandon when send_attempted==true and target config changed/deleted ->
+	// MUST settle directly to unknown (never pending, never failed) with 1 delivery.unknown event.
+	for _, tc := range []struct {
+		name     string
+		mutate   func(string)
+		wantCode string
+	}{
+		{name: "direct_abandon_changed", mutate: updateTarget, wantCode: "target_config_changed"},
+		{name: "direct_abandon_deleted", mutate: deleteTarget, wantCode: "target_deleted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetID := "tgt-" + tc.name
+			if _, err := st.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+				TargetID:         targetID,
+				PluginInstanceID: "plug-" + tc.name,
+				Idempotency:      domain.TargetIdempotencyDeliveryID,
+				MaxAttempts:      3,
+			}); err != nil {
+				t.Fatalf("create %s: %v", targetID, err)
+			}
+			delOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+				MessageID: msg.ID,
+				TargetID:  targetID,
+				RequestID: "req-" + tc.name,
+			})
+			if err != nil {
+				t.Fatalf("DeliveryCreate %s: %v", tc.name, err)
+			}
+			c1, err := st.DeliveryClaim(ctx, domain.DeliveryClaimInput{TargetID: targetID})
+			if err != nil || c1.Delivery == nil {
+				t.Fatalf("claim %s: (%+v, %v)", tc.name, c1, err)
+			}
+			if _, err := st.MarkDeliverySendAttempted(ctx, c1.Delivery.ID, *c1.Delivery.ClaimID); err != nil {
+				t.Fatalf("MarkDeliverySendAttempted %s: %v", tc.name, err)
+			}
+			tc.mutate(targetID)
+
+			eventsBefore := mustCountRows(t, st.db, "events")
+			abandoned, err := st.DeliveryAbandon(ctx, domain.DeliveryAbandonInput{
+				DeliveryID: c1.Delivery.ID,
+				ClaimID:    *c1.Delivery.ClaimID,
+			})
+			if err != nil {
+				t.Fatalf("DeliveryAbandon %s: %v", tc.name, err)
+			}
+			if abandoned.Status != domain.DeliveryStatusUnknown ||
+				!abandoned.SendAttempted ||
+				abandoned.FinalizedBy == nil || *abandoned.FinalizedBy != domain.FinalizedBySystem ||
+				mustDecodeDeliveryErrorCode(t, abandoned.ErrorJSON) != tc.wantCode {
+				t.Fatalf("direct abandon %s = %+v, want unknown(system, %s, send_attempted=true)", tc.name, abandoned, tc.wantCode)
+			}
+
+			// Verify persisted SQLite row & exact event type/count (F10).
+			var dbStatus string
+			var dbSendAttempted int
+			if err := st.db.QueryRowContext(
+				ctx,
+				"SELECT status, send_attempted FROM deliveries WHERE id = ?",
+				delOut.Delivery.ID,
+			).Scan(&dbStatus, &dbSendAttempted); err != nil {
+				t.Fatalf("query persisted delivery %s: %v", tc.name, err)
+			}
+			if dbStatus != "unknown" || dbSendAttempted != 1 {
+				t.Fatalf("persisted delivery %s = (%q, %d), want (unknown, 1)", tc.name, dbStatus, dbSendAttempted)
+			}
+			if got := mustCountRows(t, st.db, "events"); got != eventsBefore+1 {
+				t.Fatalf("events count after %s = %d, want %d", tc.name, got, eventsBefore+1)
+			}
+			evList, err := st.EventList(ctx, domain.EventListInput{
+				AfterSeq: 0,
+				TargetID: domain.Ptr(targetID),
+			})
+			if err != nil {
+				t.Fatalf("EventList %s: %v", tc.name, err)
+			}
+			lastEv := evList.Events[len(evList.Events)-1]
+			if lastEv.Type != domain.EventDeliveryUnknown || lastEv.EntityID != delOut.Delivery.ID {
+				t.Fatalf("last event for %s = %+v, want delivery.unknown for %s", tc.name, lastEv, delOut.Delivery.ID)
+			}
+		})
+	}
 
 	// Scenario C: Matching config + delivery_id + attempts remaining -> lease expiry returns to pending;
 	// hitting max_attempts settles to unknown(max_attempts_exceeded).
@@ -611,6 +718,35 @@ func TestDeliveryReportPrecisionIdempotencyAndLateExpiry(t *testing.T) {
 	if reported2.Status != domain.DeliveryStatusFailed || !strings.Contains(string(reported2.ErrorJSON), "http_400") {
 		t.Fatalf("failed DeliveryReport missing ErrorJSON: %+v", reported2)
 	}
+	eventsAfterFailed := mustCountRows(t, st.db, "events")
+	// Key-reordered equivalent ErrorJSON repeat for failed -> idempotent success, 0 new events.
+	repeated2, err := st.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID: d2.Delivery.ID,
+		ClaimID:    *c2.Delivery.ClaimID,
+		Outcome:    domain.DeliveryStatusFailed,
+		ErrorJSON:  json.RawMessage(`{"trace":9007199254740992,"message":"bad request","code":"http_400"}`),
+	})
+	if err != nil {
+		t.Fatalf("idempotent repeat failed DeliveryReport: %v", err)
+	}
+	if repeated2.Status != domain.DeliveryStatusFailed || string(repeated2.ErrorJSON) != string(reported2.ErrorJSON) {
+		t.Fatalf("repeated failed DeliveryReport mismatch: %+v vs %+v", repeated2, reported2)
+	}
+	if got := mustCountRows(t, st.db, "events"); got != eventsAfterFailed {
+		t.Fatalf("events count after idempotent failed repeat = %d, want %d", got, eventsAfterFailed)
+	}
+	// Conflicting big integer in ErrorJSON (9007199254740993 vs 9007199254740992) -> conflict, 0 new events.
+	if _, err := st.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID: d2.Delivery.ID,
+		ClaimID:    *c2.Delivery.ClaimID,
+		Outcome:    domain.DeliveryStatusFailed,
+		ErrorJSON:  json.RawMessage(`{"code":"http_400","message":"bad request","trace":9007199254740993}`),
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("big-int conflict failed DeliveryReport: got %v, want conflict", err)
+	}
+	if got := mustCountRows(t, st.db, "events"); got != eventsAfterFailed {
+		t.Fatalf("events count after conflicting failed repeat = %d, want %d", got, eventsAfterFailed)
+	}
 
 	// 2b. Unknown report without error -> idempotent repeat succeeds; adding error triggers conflict.
 	d2b, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
@@ -651,6 +787,64 @@ func TestDeliveryReportPrecisionIdempotencyAndLateExpiry(t *testing.T) {
 		ErrorJSON:  json.RawMessage(`{"code":"timeout","message":"timed out"}`),
 	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
 		t.Fatalf("conflicting unknown DeliveryReport: got %v, want conflict", err)
+	}
+
+	// 2c. Unknown report WITH ErrorJSON -> deep-equal repeat succeeds (0 new events);
+	//     different big-int payload or omitted error returns conflict (0 new events).
+	d2c, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: msg.ID,
+		TargetID:  "tgt-rep",
+		RequestID: "req-rep-2c",
+	})
+	if err != nil {
+		t.Fatalf("create d2c: %v", err)
+	}
+	c2c, err := st.DeliveryClaim(ctx, domain.DeliveryClaimInput{TargetID: "tgt-rep"})
+	if err != nil || c2c.Delivery == nil {
+		t.Fatalf("claim d2c: (%+v, %v)", c2c, err)
+	}
+	repUnknownErr, err := st.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID: d2c.Delivery.ID,
+		ClaimID:    *c2c.Delivery.ClaimID,
+		Outcome:    domain.DeliveryStatusUnknown,
+		ErrorJSON:  json.RawMessage(`{"code":"timeout","message":"upstream timed out","req_seq":9007199254740992}`),
+	})
+	if err != nil || repUnknownErr.Status != domain.DeliveryStatusUnknown || !strings.Contains(string(repUnknownErr.ErrorJSON), "9007199254740992") {
+		t.Fatalf("DeliveryReport unknown with error: (%+v, %v)", repUnknownErr, err)
+	}
+	eventsAfterUnknownErr := mustCountRows(t, st.db, "events")
+	repUnknownErrDup, err := st.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID: d2c.Delivery.ID,
+		ClaimID:    *c2c.Delivery.ClaimID,
+		Outcome:    domain.DeliveryStatusUnknown,
+		ErrorJSON:  json.RawMessage(`{"req_seq":9007199254740992,"message":"upstream timed out","code":"timeout"}`),
+	})
+	if err != nil {
+		t.Fatalf("idempotent repeat unknown-with-error DeliveryReport: %v", err)
+	}
+	if repUnknownErrDup.Status != domain.DeliveryStatusUnknown || string(repUnknownErrDup.ErrorJSON) != string(repUnknownErr.ErrorJSON) {
+		t.Fatalf("repeated unknown-with-error mismatch: %+v vs %+v", repUnknownErrDup, repUnknownErr)
+	}
+	if got := mustCountRows(t, st.db, "events"); got != eventsAfterUnknownErr {
+		t.Fatalf("events count after idempotent unknown-with-error repeat = %d, want %d", got, eventsAfterUnknownErr)
+	}
+	if _, err := st.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID: d2c.Delivery.ID,
+		ClaimID:    *c2c.Delivery.ClaimID,
+		Outcome:    domain.DeliveryStatusUnknown,
+		ErrorJSON:  json.RawMessage(`{"code":"timeout","message":"upstream timed out","req_seq":9007199254740993}`),
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("big-int conflict unknown-with-error DeliveryReport: got %v, want conflict", err)
+	}
+	if _, err := st.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID: d2c.Delivery.ID,
+		ClaimID:    *c2c.Delivery.ClaimID,
+		Outcome:    domain.DeliveryStatusUnknown,
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("missing-error conflict unknown-with-error DeliveryReport: got %v, want conflict", err)
+	}
+	if got := mustCountRows(t, st.db, "events"); got != eventsAfterUnknownErr {
+		t.Fatalf("events count after conflicting unknown-with-error repeats = %d, want %d", got, eventsAfterUnknownErr)
 	}
 
 	// 3. Late report against expired lease: commits settlement + event AND broadcasts post-commit hook
@@ -921,5 +1115,183 @@ func TestDeliveryRetryYieldOrderDedupAndPendingDispatches(t *testing.T) {
 	}
 	if len(msgGetOut.Deliveries) != 1 || msgGetOut.Deliveries[0].Status != domain.DeliveryStatusPending {
 		t.Fatalf("MessageGet did not lazily settle expired delivery: %+v", msgGetOut.Deliveries)
+	}
+}
+
+func TestPendingDispatchBlocksHijackAfterTargetDeleteAndRecreate(t *testing.T) {
+	baseTime := time.Date(2026, 4, 2, 13, 30, 0, 0, time.UTC)
+	clock := newStepClock(baseTime)
+	st := openTestStore(t, Options{
+		Clock:       clock,
+		IDGenerator: newSeqIDGen("r1"),
+		LeaseTTL:    10 * time.Second,
+	})
+	ctx := context.Background()
+	msg1 := createTestMessage(t, st, "src-1", "ext-r1-1")
+	msg2 := createTestMessage(t, st, "src-1", "ext-r1-2")
+
+	// 1. Create target A and persist pending_dispatches intent bound to target A's instance_id.
+	targetA, err := st.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+		TargetID:            "webhook-shared",
+		PluginInstanceID:    "plug-a",
+		DestinationMetaJSON: json.RawMessage(`{"url":"https://dest-a.example"}`),
+		Idempotency:         domain.TargetIdempotencyDeliveryID,
+		MaxAttempts:         3,
+	})
+	if err != nil {
+		t.Fatalf("create targetA: %v", err)
+	}
+	pd, err := st.PendingDispatchCreate(ctx, domain.PendingDispatchCreateInput{
+		RequestID: "req-bound-a",
+		MessageID: msg1.ID,
+		TargetID:  "webhook-shared",
+	})
+	if err != nil {
+		t.Fatalf("PendingDispatchCreate: %v", err)
+	}
+	if pd.TargetInstanceID != targetA.InstanceID {
+		t.Fatalf("pending dispatch bound to %q, want %q", pd.TargetInstanceID, targetA.InstanceID)
+	}
+
+	// DeliveryCreate with mismatched message_id against existing pending dispatch -> conflict.
+	if _, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: msg2.ID,
+		TargetID:  "webhook-shared",
+		RequestID: "req-bound-a",
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("DeliveryCreate with mismatched message_id against pending dispatch: got %v, want conflict", err)
+	}
+
+	// 2. Delete target A and recreate same target_id as target B (new instance_id).
+	clock.Advance(time.Second)
+	if _, err := st.TargetConfigDelete(ctx, "webhook-shared"); err != nil {
+		t.Fatalf("delete targetA: %v", err)
+	}
+	clock.Advance(time.Second)
+	targetB, err := st.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+		TargetID:            "webhook-shared",
+		PluginInstanceID:    "plug-b",
+		DestinationMetaJSON: json.RawMessage(`{"url":"https://dest-b.example"}`),
+		Idempotency:         domain.TargetIdempotencyDeliveryID,
+		MaxAttempts:         3,
+	})
+	if err != nil {
+		t.Fatalf("recreate targetB: %v", err)
+	}
+	if targetB.InstanceID == targetA.InstanceID {
+		t.Fatalf("recreated target reused instance_id %q", targetA.InstanceID)
+	}
+
+	// 3. Reusing the original request_id MUST be rejected with conflict and NEVER create a delivery to target B!
+	eventsBefore := mustCountRows(t, st.db, "events")
+	if _, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: msg1.ID,
+		TargetID:  "webhook-shared",
+		RequestID: "req-bound-a",
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("DeliveryCreate reusing pending dispatch request_id on recreated target B: got %v, want conflict", err)
+	}
+	if count := mustCountRows(t, st.db, "deliveries"); count != 0 {
+		t.Fatalf("deliveries count after rejected hijack = %d, want 0", count)
+	}
+	if count := mustCountRows(t, st.db, "events"); count != eventsBefore {
+		t.Fatalf("events count after rejected hijack = %d, want %d", count, eventsBefore)
+	}
+
+	// Reconciling req-bound-a still reports Found=false without creating anything.
+	recNone, err := st.PendingDispatchReconcile(ctx, "req-bound-a")
+	if err != nil || recNone.Found || recNone.Delivery != nil || recNone.Dispatch == nil {
+		t.Fatalf("PendingDispatchReconcile before any delivery = (%+v, %v)", recNone, err)
+	}
+
+	// 4. Defense-in-depth: even if a delivery with the same request_id exists bound to targetB's
+	//    instance_id, PendingDispatchReconcile MUST reject the identity mismatch with conflict.
+	nowISO := domain.FormatUTC(clock.Now())
+	if _, err := st.db.ExecContext(
+		ctx,
+		`INSERT INTO deliveries (
+			id, message_id, target_id, target_instance_id, config_revision,
+			target_idempotency, request_id, status, attempt_count, max_attempts,
+			send_attempted, created_at, updated_at
+		) VALUES ('del-mismatched', ?, 'webhook-shared', ?, 1, 'delivery_id', 'req-bound-a', 'pending', 0, 3, 0, ?, ?)`,
+		msg1.ID,
+		targetB.InstanceID,
+		nowISO,
+		nowISO,
+	); err != nil {
+		t.Fatalf("seed mismatched delivery row: %v", err)
+	}
+	if _, err := st.PendingDispatchReconcile(ctx, "req-bound-a"); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("PendingDispatchReconcile with mismatched target_instance_id: got %v, want conflict", err)
+	}
+}
+
+func TestTargetConfigRevisionMaxInt64OverflowGuard(t *testing.T) {
+	clock := newStepClock(time.Date(2026, 4, 2, 13, 45, 0, 0, time.UTC))
+	st := openTestStore(t, Options{
+		Clock:       clock,
+		IDGenerator: newSeqIDGen("r2"),
+	})
+	ctx := context.Background()
+
+	created, err := st.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+		TargetID:         "tgt-max-rev",
+		PluginInstanceID: "plug-max",
+		Idempotency:      domain.TargetIdempotencyDeliveryID,
+		MaxAttempts:      2,
+	})
+	if err != nil {
+		t.Fatalf("TargetConfigCreate: %v", err)
+	}
+
+	// Advance explicitly to math.MaxInt64.
+	atMax, err := st.TargetConfigUpdate(ctx, domain.TargetConfigUpdateInput{
+		TargetID:         created.TargetID,
+		ExpectedRevision: 1,
+		NewRevision:      domain.Ptr(int64(math.MaxInt64)),
+	})
+	if err != nil {
+		t.Fatalf("TargetConfigUpdate to MaxInt64: %v", err)
+	}
+	if atMax.ConfigRevision != math.MaxInt64 {
+		t.Fatalf("config_revision = %d, want %d", atMax.ConfigRevision, int64(math.MaxInt64))
+	}
+
+	// Omitting NewRevision at math.MaxInt64 MUST return conflict rather than overflowing negative.
+	if _, err := st.TargetConfigUpdate(ctx, domain.TargetConfigUpdateInput{
+		TargetID:            created.TargetID,
+		ExpectedRevision:    math.MaxInt64,
+		DestinationMetaJSON: json.RawMessage(`{"url":"https://overflow.example"}`),
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("auto-increment at MaxInt64: got %v, want conflict", err)
+	}
+
+	// Explicit NewRevision == math.MaxInt64 also returns conflict.
+	if _, err := st.TargetConfigUpdate(ctx, domain.TargetConfigUpdateInput{
+		TargetID:         created.TargetID,
+		ExpectedRevision: math.MaxInt64,
+		NewRevision:      domain.Ptr(int64(math.MaxInt64)),
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("explicit MaxInt64 reuse: got %v, want conflict", err)
+	}
+
+	// Verify persisted row is completely unchanged and remains positive math.MaxInt64 (F10).
+	got, err := st.TargetConfigGet(ctx, created.TargetID)
+	if err != nil {
+		t.Fatalf("TargetConfigGet after rejected overflow: %v", err)
+	}
+	if got.ConfigRevision != math.MaxInt64 || string(got.DestinationMetaJSON) != "{}" {
+		t.Fatalf("target mutated on overflow attempt: %+v", got)
+	}
+	var rawRev int64
+	if err := st.db.QueryRowContext(
+		ctx,
+		"SELECT config_revision FROM target_configs WHERE instance_id = ?",
+		created.InstanceID,
+	).Scan(&rawRev); err != nil {
+		t.Fatalf("query raw config_revision: %v", err)
+	}
+	if rawRev != math.MaxInt64 {
+		t.Fatalf("raw config_revision = %d, want %d", rawRev, int64(math.MaxInt64))
 	}
 }

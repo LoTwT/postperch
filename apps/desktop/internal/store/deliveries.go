@@ -311,6 +311,33 @@ func (s *SQLiteStore) DeliveryCreate(
 			return fmt.Errorf("lookup delivery by request_id %q: %w", input.RequestID, err)
 		}
 
+		// R1: If a pending_dispatches intent already exists for this request_id, enforce
+		// strict identity binding against its persisted (message_id, target_id, target_instance_id)
+		// so a deleted-and-recreated target with the same target_id cannot hijack the intent.
+		var pendingIntent *domain.PendingDispatch
+		pd, pdErr := scanPendingDispatch(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+pendingDispatchSelectColumns+" FROM pending_dispatches WHERE request_id = ?",
+				input.RequestID,
+			),
+		)
+		if pdErr == nil {
+			if pd.MessageID != input.MessageID || pd.TargetID != input.TargetID {
+				return domain.Conflict(
+					fmt.Sprintf(
+						"request_id %q conflicts with pending dispatch for message %q / target %q",
+						input.RequestID,
+						pd.MessageID,
+						pd.TargetID,
+					),
+				)
+			}
+			pendingIntent = &pd
+		} else if !errors.Is(pdErr, sql.ErrNoRows) {
+			return fmt.Errorf("lookup pending dispatch by request_id %q: %w", input.RequestID, pdErr)
+		}
+
 		var sourceID string
 		if err := wtx.conn.QueryRowContext(
 			ctx,
@@ -329,6 +356,16 @@ func (s *SQLiteStore) DeliveryCreate(
 		}
 		if !found {
 			return domain.NotFound(fmt.Sprintf("active target %q not found", input.TargetID))
+		}
+		if pendingIntent != nil && target.InstanceID != pendingIntent.TargetInstanceID {
+			return domain.Conflict(
+				fmt.Sprintf(
+					"pending dispatch request_id %q is bound to target instance %q, not active instance %q",
+					input.RequestID,
+					pendingIntent.TargetInstanceID,
+					target.InstanceID,
+				),
+			)
 		}
 		if target.ConfigRevision < 1 {
 			return domain.Conflict(fmt.Sprintf("target %q has invalid config_revision %d", input.TargetID, target.ConfigRevision))

@@ -120,6 +120,36 @@ func (s *fakeScheduler) fireLatestActive(t *testing.T) {
 	target.fn()
 }
 
+// dispatchLatestActiveGated marks the active timer fired (so handle.Stop() returns false)
+// and launches its callback in a goroutine that blocks on release before entering fn.
+func (s *fakeScheduler) dispatchLatestActiveGated(t *testing.T) (release chan struct{}, entered chan struct{}, done chan struct{}) {
+	t.Helper()
+	s.mu.Lock()
+	var target *fakeTimerEntry
+	for i := len(s.entries) - 1; i >= 0; i-- {
+		e := s.entries[i]
+		if !e.cancelled && !e.fired {
+			target = e
+			e.fired = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if target == nil {
+		t.Fatalf("no active timer to dispatch")
+	}
+	release = make(chan struct{})
+	entered = make(chan struct{})
+	done = make(chan struct{})
+	go func(fn func()) {
+		defer close(done)
+		<-release
+		close(entered)
+		fn()
+	}(target.fn)
+	return release, entered, done
+}
+
 func openServiceTestStore(t *testing.T, clock domain.Clock, leaseTTL time.Duration) *store.SQLiteStore {
 	t.Helper()
 	st, err := store.Open(context.Background(), store.Options{
@@ -722,5 +752,278 @@ func TestNextDeadlineTimerConcurrentWithLazyReadsNoDuplicateSettlement(t *testin
 	unknownEventsMu.Unlock()
 	if broadcastCount != 1 {
 		t.Fatalf("EventBus delivery.unknown broadcast count = %d, want 1", broadcastCount)
+	}
+}
+
+type splitFaultLeaseStore struct {
+	mu                  sync.Mutex
+	recoverFailuresLeft int
+	nextCalls           int
+	recoverCalls        int
+	delegate            LeaseStore
+}
+
+func (f *splitFaultLeaseStore) NextLeaseExpiration(ctx context.Context) (*time.Time, error) {
+	f.mu.Lock()
+	f.nextCalls++
+	f.mu.Unlock()
+	return f.delegate.NextLeaseExpiration(ctx)
+}
+
+func (f *splitFaultLeaseStore) RecoverExpiredLeases(ctx context.Context) (domain.RecoverExpiredLeasesOutput, error) {
+	f.mu.Lock()
+	f.recoverCalls++
+	if f.recoverFailuresLeft > 0 {
+		f.recoverFailuresLeft--
+		f.mu.Unlock()
+		return domain.RecoverExpiredLeasesOutput{}, errors.New("simulated recover write failure")
+	}
+	f.mu.Unlock()
+	return f.delegate.RecoverExpiredLeases(ctx)
+}
+
+func TestNextDeadlineTimerPreservesRecoveryBackoffAcrossDeliveryNotifications(t *testing.T) {
+	baseTime := time.Date(2026, 4, 2, 17, 0, 0, 0, time.UTC)
+	clock := newStepClock(baseTime)
+	st := openServiceTestStore(t, clock, 5*time.Second)
+	ctx := context.Background()
+
+	if _, err := st.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+		TargetID:         "tgt-r3",
+		PluginInstanceID: "plug-r3",
+		Idempotency:      domain.TargetIdempotencyUnknown,
+	}); err != nil {
+		t.Fatalf("TargetConfigCreate: %v", err)
+	}
+	msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r3",
+		ExternalID:  "ext-r3",
+		Kind:        "note",
+		Title:       "R3",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate: %v", err)
+	}
+	delOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: msgOut.Message.ID,
+		TargetID:  "tgt-r3",
+		RequestID: "req-r3-1",
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreate: %v", err)
+	}
+	if _, err := st.DeliveryClaim(ctx, domain.DeliveryClaimInput{TargetID: "tgt-r3", LeaseTTL: 5 * time.Second}); err != nil {
+		t.Fatalf("DeliveryClaim: %v", err)
+	}
+
+	// Expire the lease so NextLeaseExpiration returns an already-overdue deadline while RecoverExpiredLeases fails.
+	clock.Advance(10 * time.Second)
+
+	sched := &fakeScheduler{}
+	faultStore := &splitFaultLeaseStore{
+		recoverFailuresLeft: 3,
+		delegate:            st,
+	}
+	var errCount atomic.Int32
+	timer := NewNextDeadlineTimer(NextDeadlineTimerOptions{
+		Store:           faultStore,
+		Clock:           clock,
+		Scheduler:       sched,
+		RetryBackoff:    1 * time.Second,
+		MaxRetryBackoff: 30 * time.Second,
+		OnError: func(error) {
+			errCount.Add(1)
+		},
+	})
+	defer func() {
+		timer.Stop()
+		timer.Wait()
+	}()
+
+	// Attempt #1 fails -> arms 1s recovery backoff.
+	timer.OnResume()
+	active := sched.activeEntries()
+	if len(active) != 1 || active[0].delay != 1*time.Second {
+		t.Fatalf("after failure #1 active timers = %+v, want single 1s backoff", active)
+	}
+
+	// Ordinary NotifyDeliveryChanged() calls MUST NOT reset consecutiveErrors or compress backoff to 1ms!
+	timer.NotifyDeliveryChanged()
+	timer.NotifyDeliveryChanged()
+	active = sched.activeEntries()
+	if len(active) != 1 || active[0].delay != 1*time.Second {
+		t.Fatalf("NotifyDeliveryChanged bypassed 1s backoff: active = %+v", active)
+	}
+
+	// Backoff attempt #2 fails -> arms 2s backoff; interleaved NotifyDeliveryChanged still preserves 2s!
+	sched.fireLatestActive(t)
+	active = sched.activeEntries()
+	if len(active) != 1 || active[0].delay != 2*time.Second {
+		t.Fatalf("after failure #2 active timers = %+v, want single 2s backoff", active)
+	}
+	timer.NotifyDeliveryChanged()
+	active = sched.activeEntries()
+	if len(active) != 1 || active[0].delay != 2*time.Second {
+		t.Fatalf("NotifyDeliveryChanged bypassed 2s backoff: active = %+v", active)
+	}
+
+	// Backoff attempt #3 fails -> arms 4s backoff.
+	sched.fireLatestActive(t)
+	active = sched.activeEntries()
+	if len(active) != 1 || active[0].delay != 4*time.Second {
+		t.Fatalf("after failure #3 active timers = %+v, want single 4s backoff", active)
+	}
+
+	// Backoff attempt #4 succeeds -> settles expired delivery, resets backoff, disarms (0 active timers).
+	sched.fireLatestActive(t)
+	if active := sched.activeEntries(); len(active) != 0 {
+		t.Fatalf("expected 0 active timers after recovery succeeded, got %+v", active)
+	}
+	evOut, err := st.EventList(ctx, domain.EventListInput{
+		AfterSeq: 0,
+		Types:    []domain.EventType{domain.EventDeliveryUnknown},
+	})
+	if err != nil {
+		t.Fatalf("EventList after recovery: %v", err)
+	}
+	if len(evOut.Events) != 1 || evOut.Events[0].EntityID != delOut.Delivery.ID {
+		t.Fatalf("recovery did not settle expired delivery: %+v", evOut.Events)
+	}
+
+	// Subsequent recovery failure MUST start fresh at 1s (not 8s), proving consecutiveErrors reset ONLY after real recovery.
+	faultStore.mu.Lock()
+	faultStore.recoverFailuresLeft = 1
+	faultStore.mu.Unlock()
+	timer.OnResume()
+	active = sched.activeEntries()
+	if len(active) != 1 || active[0].delay != 1*time.Second {
+		t.Fatalf("backoff did not reset to 1s after recovery success: active = %+v", active)
+	}
+	if errCount.Load() != 4 {
+		t.Fatalf("OnError count = %d, want 4", errCount.Load())
+	}
+}
+
+func TestNextDeadlineTimerStopWaitSynchronizesWithDispatchedCallback(t *testing.T) {
+	baseTime := time.Date(2026, 4, 2, 18, 0, 0, 0, time.UTC)
+	clock := newStepClock(baseTime)
+	st := openServiceTestStore(t, clock, 10*time.Second)
+	ctx := context.Background()
+
+	if _, err := st.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+		TargetID:         "tgt-r4",
+		PluginInstanceID: "plug-r4",
+		Idempotency:      domain.TargetIdempotencyUnknown,
+	}); err != nil {
+		t.Fatalf("TargetConfigCreate: %v", err)
+	}
+	msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r4",
+		ExternalID:  "ext-r4",
+		Kind:        "note",
+		Title:       "R4",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate: %v", err)
+	}
+	if _, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: msgOut.Message.ID,
+		TargetID:  "tgt-r4",
+		RequestID: "req-r4",
+	}); err != nil {
+		t.Fatalf("DeliveryCreate: %v", err)
+	}
+	if _, err := st.DeliveryClaim(ctx, domain.DeliveryClaimInput{TargetID: "tgt-r4", LeaseTTL: 10 * time.Second}); err != nil {
+		t.Fatalf("DeliveryClaim: %v", err)
+	}
+
+	// Part 1: Stopping an UNFIRED armed timer pairs Stop()==true with Done() so Wait() returns immediately.
+	schedCancel := &fakeScheduler{}
+	timerCancel := NewNextDeadlineTimer(NextDeadlineTimerOptions{
+		Store:     st,
+		Clock:     clock,
+		Scheduler: schedCancel,
+	})
+	timerCancel.NotifyDeliveryChanged()
+	if len(schedCancel.activeEntries()) != 1 {
+		t.Fatalf("expected 1 armed timer before Stop")
+	}
+	timerCancel.Stop()
+	cancelWaitDone := make(chan struct{})
+	go func() {
+		timerCancel.Wait()
+		close(cancelWaitDone)
+	}()
+	select {
+	case <-cancelWaitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Wait() blocked after stopping an unfired timer")
+	}
+
+	// Part 2: Callback has been dispatched (handle.Stop() returns false) but has NOT entered fn yet.
+	// Stop(); Wait() MUST block until the dispatched callback actually executes and finishes!
+	schedDispatched := &fakeScheduler{}
+	timerDispatched := NewNextDeadlineTimer(NextDeadlineTimerOptions{
+		Store:     st,
+		Clock:     clock,
+		Scheduler: schedDispatched,
+	})
+	timerDispatched.NotifyDeliveryChanged()
+	if len(schedDispatched.activeEntries()) != 1 {
+		t.Fatalf("expected 1 armed timer before dispatch")
+	}
+
+	clock.Advance(15 * time.Second)
+	release, entered, cbDone := schedDispatched.dispatchLatestActiveGated(t)
+
+	// Stop while callback is dispatched (fired=true -> handle.Stop()==false) and blocked before fn.
+	timerDispatched.Stop()
+
+	waitDone := make(chan struct{})
+	go func() {
+		timerDispatched.Wait()
+		close(waitDone)
+	}()
+
+	select {
+	case <-waitDone:
+		close(release)
+		t.Fatalf("Wait() returned prematurely before dispatched callback ran")
+	case <-time.After(40 * time.Millisecond):
+		// Expected: Wait() is still waiting on the dispatched callback's lifecycle count.
+	}
+
+	// Allow callback to enter and exit (it sees stopped==true and performs no settlement).
+	close(release)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("dispatched callback did not enter")
+	}
+	select {
+	case <-cbDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("dispatched callback did not finish")
+	}
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Wait() did not unblock after dispatched callback finished")
+	}
+
+	// Verify stopped callback did NOT settle the delivery.
+	evOut, err := st.EventList(ctx, domain.EventListInput{
+		AfterSeq: 0,
+		Types:    []domain.EventType{domain.EventDeliveryUnknown},
+	})
+	if err != nil {
+		t.Fatalf("EventList after stopped callback: %v", err)
+	}
+	if len(evOut.Events) != 0 {
+		t.Fatalf("stopped callback unexpectedly settled delivery: %+v", evOut.Events)
 	}
 }

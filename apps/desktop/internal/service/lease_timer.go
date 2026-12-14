@@ -72,6 +72,7 @@ type NextDeadlineTimer struct {
 	handle            TimerHandle
 	armedGen          uint64
 	consecutiveErrors int
+	backoffActive     bool
 	settling          bool
 	reschedulePending bool
 	resumePending     bool
@@ -165,6 +166,12 @@ func (t *NextDeadlineTimer) trigger(settleNow bool) {
 		t.mu.Unlock()
 		return
 	}
+	// Preserve active recovery backoff across ordinary delivery change notifications.
+	// Only an explicit OnResume (settleNow=true) or the backoff timer itself retries recovery.
+	if !settleNow && t.backoffActive {
+		t.mu.Unlock()
+		return
+	}
 	if t.settling {
 		t.reschedulePending = true
 		if settleNow {
@@ -201,9 +208,8 @@ func (t *NextDeadlineTimer) runLoop(ctx context.Context, settleNow bool) {
 		if err != nil {
 			if !t.isStopped() {
 				t.reportError(err)
-				t.scheduleBackoff()
 			}
-			t.finishSettling()
+			t.scheduleBackoffAndFinishSettling()
 			return
 		}
 
@@ -216,14 +222,28 @@ func (t *NextDeadlineTimer) runLoop(ctx context.Context, settleNow bool) {
 			t.mu.Unlock()
 			return
 		}
-		t.consecutiveErrors = 0
+		if settleNow {
+			t.consecutiveErrors = 0
+			t.backoffActive = false
+		}
 		if t.reschedulePending || t.resumePending {
-			settleNow = t.resumePending
+			nextSettle := t.resumePending
 			t.reschedulePending = false
 			t.resumePending = false
+			if !nextSettle && t.backoffActive {
+				t.settling = false
+				t.mu.Unlock()
+				return
+			}
+			settleNow = nextSettle
 			ctx = t.ctx
 			t.mu.Unlock()
 			continue
+		}
+		if !settleNow && t.backoffActive {
+			t.settling = false
+			t.mu.Unlock()
+			return
 		}
 		t.armForDeadlineLocked(nextDeadline)
 		t.settling = false
@@ -248,9 +268,6 @@ func (t *NextDeadlineTimer) armForDeadlineLocked(deadline *time.Time) {
 }
 
 func (t *NextDeadlineTimer) onDeadlineTimerFired(gen uint64, targetDeadline time.Time) {
-	t.callbackWG.Add(1)
-	defer t.callbackWG.Done()
-
 	t.mu.Lock()
 	if t.stopped || gen != t.armedGen {
 		t.mu.Unlock()
@@ -258,6 +275,10 @@ func (t *NextDeadlineTimer) onDeadlineTimerFired(gen uint64, targetDeadline time
 	}
 	t.handle = nil
 	settleNow := !t.clock.Now().Before(targetDeadline)
+	if !settleNow && t.backoffActive {
+		t.mu.Unlock()
+		return
+	}
 	if t.settling {
 		t.reschedulePending = true
 		if settleNow {
@@ -273,15 +294,19 @@ func (t *NextDeadlineTimer) onDeadlineTimerFired(gen uint64, targetDeadline time
 	t.runLoop(ctx, settleNow)
 }
 
-func (t *NextDeadlineTimer) scheduleBackoff() {
+func (t *NextDeadlineTimer) scheduleBackoffAndFinishSettling() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.settling = false
+	t.reschedulePending = false
+	t.resumePending = false
 	if t.stopped {
 		t.stopTimerLocked()
 		return
 	}
 	t.consecutiveErrors++
+	t.backoffActive = true
 	delay := computeBackoffDelay(t.retryBackoff, t.maxRetryBackoff, t.consecutiveErrors)
 	t.armTimerLocked(delay, func(gen uint64) {
 		t.onBackoffTimerFired(gen)
@@ -289,9 +314,6 @@ func (t *NextDeadlineTimer) scheduleBackoff() {
 }
 
 func (t *NextDeadlineTimer) onBackoffTimerFired(gen uint64) {
-	t.callbackWG.Add(1)
-	defer t.callbackWG.Done()
-
 	t.mu.Lock()
 	if t.stopped || gen != t.armedGen {
 		t.mu.Unlock()
@@ -317,7 +339,9 @@ func (t *NextDeadlineTimer) armTimerLocked(delay time.Duration, fn func(gen uint
 		return
 	}
 	gen := t.armedGen
+	t.callbackWG.Add(1)
 	t.handle = t.scheduler.AfterFunc(delay, func() {
+		defer t.callbackWG.Done()
 		fn(gen)
 	})
 }
@@ -325,8 +349,11 @@ func (t *NextDeadlineTimer) armTimerLocked(delay time.Duration, fn func(gen uint
 func (t *NextDeadlineTimer) stopTimerLocked() {
 	t.armedGen++
 	if t.handle != nil {
-		t.handle.Stop()
+		handle := t.handle
 		t.handle = nil
+		if handle.Stop() {
+			t.callbackWG.Done()
+		}
 	}
 }
 

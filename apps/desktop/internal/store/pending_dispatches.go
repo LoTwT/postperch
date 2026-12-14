@@ -260,6 +260,21 @@ func (s *SQLiteStore) PendingDispatchReconcile(
 			),
 		)
 		if err == nil {
+			if dispatchPtr != nil &&
+				(del.MessageID != dispatchPtr.MessageID ||
+					del.TargetID != dispatchPtr.TargetID ||
+					del.TargetInstanceID != dispatchPtr.TargetInstanceID) {
+				return domain.Conflict(
+					fmt.Sprintf(
+						"delivery %q for request_id %q does not match pending dispatch identity (bound to message %q, target %q, instance %q)",
+						del.ID,
+						requestID,
+						dispatchPtr.MessageID,
+						dispatchPtr.TargetID,
+						dispatchPtr.TargetInstanceID,
+					),
+				)
+			}
 			settled, _, settleErr := s.settleDeliveryIfLeaseExpiredTx(ctx, wtx, del, s.clock.Now())
 			if settleErr != nil {
 				return settleErr

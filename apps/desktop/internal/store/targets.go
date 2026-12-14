@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -185,7 +186,7 @@ func (s *SQLiteStore) TargetConfigUpdate(
 			)
 		}
 
-		nextRevision := current.ConfigRevision + 1
+		var nextRevision int64
 		if input.NewRevision != nil {
 			if *input.NewRevision <= current.ConfigRevision {
 				return domain.Conflict(
@@ -198,6 +199,13 @@ func (s *SQLiteStore) TargetConfigUpdate(
 				)
 			}
 			nextRevision = *input.NewRevision
+		} else {
+			if current.ConfigRevision == math.MaxInt64 {
+				return domain.Conflict(
+					fmt.Sprintf("target %q config_revision reached maximum int64 value", current.TargetID),
+				)
+			}
+			nextRevision = current.ConfigRevision + 1
 		}
 
 		nextPluginInstanceID := current.PluginInstanceID
