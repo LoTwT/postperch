@@ -14,6 +14,8 @@
 - 了解、实现或验收 `v0.3` 里程碑的最小闭环、进程外插件契约与参考插件（`target-worker` / `webhook-target` / `rss-source`，历史开发里程碑，非已发布版本）时，查阅 [PostPerch v0.3 规格](specs/postperch-v0.3.md)。
 - 设计、实现或验收 `v0.4` 里程碑的本地 Web 收件箱（`apps/web-inbox`）、薄 BFF 安全边界与 Paper · Sky 视觉定稿（历史开发里程碑，非已发布版本）时，查阅 [PostPerch v0.4 规格](specs/postperch-v0.4.md)。
 - 配置、使用、实现或验收只读 GitHub.com 来源插件（`plugins/github-source` / `@postperch/github-source`）的权限边界、增量同步算法、检查点与限制时，查阅 [GitHub 只读来源插件规格](specs/github-source.md)。
+- 设计、实现或验收 PostPerch Desktop 原生桌面端（`apps/desktop`）的总体架构、独立 SQLite Schema 与核心状态机、外部 MCP 安全边界、MyGo 原生 UI 规范、凭据与版本治理、资源基线及 3 批 11 个 PR 分期路线时，查阅 [PostPerch Desktop 正式规格](specs/desktop.md)。
+- 设计、实现或验收基于 `MoeForge/moejs` 的插件宿主运行时、静态 Manifest 预审与制品 SHA-256 绑定、安全网络与受控解压、凭据注入与全出口脱敏、Source / Target 生命周期、三大真实插件映射、Canary 隔离及历史发现追溯时，查阅 [moejs 全插件化底座正式规格](specs/moejs-plugins.md)。
 
 ## 目录约定
 
