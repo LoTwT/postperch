@@ -1,14 +1,19 @@
 import { createHash } from "node:crypto"
+import { redactSecret } from "./github-api.js"
 import {
   DEFAULT_MAX_CONTENT_BYTES,
   GITHUB_WEB_ORIGIN,
   type GitHubRepoSpec,
+  MIN_MAX_CONTENT_BYTES,
   type NormalizedIssueSnapshot,
   type NormalizedPrSnapshot,
   type NormalizedSnapshot,
+  type PendingMessagePayload,
 } from "./types.js"
 
 const MAX_TITLE_CHARS = 240
+const MAX_AUTHOR_CHARS = 39
+const MAX_STATUS_REASON_CHARS = 32
 
 export interface GitHubRepoMeta {
   id: number
@@ -38,16 +43,7 @@ export interface ParsedGitHubPullRequest {
   snapshot: NormalizedPrSnapshot
 }
 
-export interface FormattedGitHubMessage {
-  external_id: string
-  kind: "github.issue" | "github.pull_request"
-  title: string
-  content: string
-  content_type: "text/plain"
-  occurred_at?: string
-  original_url: string
-  metadata: Record<string, unknown>
-}
+export type FormattedGitHubMessage = PendingMessagePayload
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -167,11 +163,11 @@ export function isPullRequestOnIssuesEndpoint(raw: unknown): boolean {
   )
 }
 
-function extractAuthorLogin(rawUser: unknown): string {
+function extractAuthorLogin(rawUser: unknown, token?: string): string {
   if (isPlainRecord(rawUser) && typeof rawUser.login === "string") {
-    const clean = sanitizeSingleLine(rawUser.login)
+    const clean = sanitizeSingleLine(redactSecret(rawUser.login, token))
     if (clean.length > 0) {
-      return clean
+      return truncateChars(clean, MAX_AUTHOR_CHARS)
     }
   }
   return "unknown"
@@ -188,7 +184,10 @@ function normalizeState(rawState: unknown): "open" | "closed" {
   return lower
 }
 
-export function parseIssueItem(raw: unknown): ParsedGitHubIssue {
+export function parseIssueItem(
+  raw: unknown,
+  token?: string,
+): ParsedGitHubIssue {
   if (!isPlainRecord(raw)) {
     throw new Error("Invalid GitHub issue payload: expected object")
   }
@@ -205,20 +204,30 @@ export function parseIssueItem(raw: unknown): ParsedGitHubIssue {
   const state = normalizeState(raw.state)
   const rawReason =
     typeof raw.state_reason === "string" && raw.state_reason.trim().length > 0
-      ? sanitizeSingleLine(raw.state_reason).toLowerCase()
+      ? truncateChars(
+          sanitizeSingleLine(
+            redactSecret(raw.state_reason, token),
+          ).toLowerCase(),
+          MAX_STATUS_REASON_CHARS,
+        )
       : null
+  const rawTitle =
+    typeof raw.title === "string"
+      ? sanitizeSingleLine(redactSecret(raw.title, token))
+      : ""
   const title =
-    typeof raw.title === "string" && sanitizeSingleLine(raw.title).length > 0
-      ? sanitizeSingleLine(raw.title)
-      : `(untitled issue #${String(num)})`
-  const body = typeof raw.body === "string" ? sanitizeBodyText(raw.body) : ""
+    rawTitle.length > 0 ? rawTitle : `(untitled issue #${String(num)})`
+  const body =
+    typeof raw.body === "string"
+      ? sanitizeBodyText(redactSecret(raw.body, token))
+      : ""
   const createdAt = parseNonEmptyIsoTimestamp(raw.created_at)
 
   const result: ParsedGitHubIssue = {
     number: num,
     title,
     body,
-    author: extractAuthorLogin(raw.user),
+    author: extractAuthorLogin(raw.user, token),
     updatedAt,
     snapshot: {
       kind: "issue",
@@ -235,14 +244,16 @@ export function parseIssueItem(raw: unknown): ParsedGitHubIssue {
   return result
 }
 
-function normalizeReviewerLogins(rawList: unknown): string[] {
+function normalizeReviewerLogins(rawList: unknown, token?: string): string[] {
   if (!Array.isArray(rawList)) {
     return []
   }
   const set = new Set<string>()
   for (const entry of rawList) {
     if (isPlainRecord(entry) && typeof entry.login === "string") {
-      const normalized = sanitizeSingleLine(entry.login).toLowerCase()
+      const normalized = sanitizeSingleLine(
+        redactSecret(entry.login, token),
+      ).toLowerCase()
       if (normalized.length > 0) {
         set.add(normalized)
       }
@@ -251,7 +262,7 @@ function normalizeReviewerLogins(rawList: unknown): string[] {
   return [...set].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 }
 
-function normalizeRequestedTeams(rawList: unknown): string[] {
+function normalizeRequestedTeams(rawList: unknown, token?: string): string[] {
   if (!Array.isArray(rawList)) {
     return []
   }
@@ -266,7 +277,9 @@ function normalizeRequestedTeams(rawList: unknown): string[] {
         : typeof entry.name === "string"
           ? entry.name
           : ""
-    const normalized = sanitizeSingleLine(rawSlug).toLowerCase()
+    const normalized = sanitizeSingleLine(
+      redactSecret(rawSlug, token),
+    ).toLowerCase()
     if (normalized.length > 0) {
       set.add(normalized)
     }
@@ -274,7 +287,10 @@ function normalizeRequestedTeams(rawList: unknown): string[] {
   return [...set].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 }
 
-export function parsePullRequestItem(raw: unknown): ParsedGitHubPullRequest {
+export function parsePullRequestItem(
+  raw: unknown,
+  token?: string,
+): ParsedGitHubPullRequest {
   if (!isPlainRecord(raw)) {
     throw new Error("Invalid GitHub pull request payload: expected object")
   }
@@ -294,20 +310,27 @@ export function parsePullRequestItem(raw: unknown): ParsedGitHubPullRequest {
   const merged =
     typeof raw.merged_at === "string" && raw.merged_at.trim().length > 0
   const draft = raw.draft === true
-  const requestedReviewers = normalizeReviewerLogins(raw.requested_reviewers)
-  const requestedTeams = normalizeRequestedTeams(raw.requested_teams)
-  const title =
-    typeof raw.title === "string" && sanitizeSingleLine(raw.title).length > 0
-      ? sanitizeSingleLine(raw.title)
-      : `(untitled PR #${String(num)})`
-  const body = typeof raw.body === "string" ? sanitizeBodyText(raw.body) : ""
+  const requestedReviewers = normalizeReviewerLogins(
+    raw.requested_reviewers,
+    token,
+  )
+  const requestedTeams = normalizeRequestedTeams(raw.requested_teams, token)
+  const rawTitle =
+    typeof raw.title === "string"
+      ? sanitizeSingleLine(redactSecret(raw.title, token))
+      : ""
+  const title = rawTitle.length > 0 ? rawTitle : `(untitled PR #${String(num)})`
+  const body =
+    typeof raw.body === "string"
+      ? sanitizeBodyText(redactSecret(raw.body, token))
+      : ""
   const createdAt = parseNonEmptyIsoTimestamp(raw.created_at)
 
   const result: ParsedGitHubPullRequest = {
     number: num,
     title,
     body,
-    author: extractAuthorLogin(raw.user),
+    author: extractAuthorLogin(raw.user, token),
     updatedAt,
     snapshot: {
       kind: "pull_request",
@@ -362,14 +385,16 @@ export function computeSnapshotHash(snapshot: NormalizedSnapshot): string {
     .slice(0, 16)
 }
 
-export function buildStableExternalId(
-  repoKey: string,
-  kind: "issue" | "pr",
-  number: number,
-  seq: number,
-  snapshot: NormalizedSnapshot,
-): string {
-  return `github:v1:${repoKey}:${kind}:${String(number)}:seq:${String(seq)}:${computeSnapshotHash(snapshot)}`
+export function buildStableExternalId(params: {
+  repoId: number
+  baselineEpoch: number
+  repoKey: string
+  kind: "issue" | "pr"
+  number: number
+  seq: number
+  snapshot: NormalizedSnapshot
+}): string {
+  return `github:v1:repo:${String(params.repoId)}:e${String(params.baselineEpoch)}:${params.repoKey}:${params.kind}:${String(params.number)}:seq:${String(params.seq)}:${computeSnapshotHash(params.snapshot)}`
 }
 
 export function resolveSafeGitHubHtmlUrl(
@@ -424,6 +449,7 @@ export interface TransitionDescription {
   effectiveStatus: string
   changeTypes: string[]
   changeSummary: string
+  compactChangeSummary: string
 }
 
 export function describeIssueTransition(
@@ -441,6 +467,7 @@ export function describeIssueTransition(
         effectiveStatus,
         changeTypes: ["opened"],
         changeSummary: "新增 Issue",
+        compactChangeSummary: "新增 Issue",
       }
     }
     const reasonSuffix =
@@ -449,6 +476,7 @@ export function describeIssueTransition(
       effectiveStatus,
       changeTypes: ["closed"],
       changeSummary: `已关闭 Issue 快照${reasonSuffix}`,
+      compactChangeSummary: "已关闭快照",
     }
   }
 
@@ -459,6 +487,7 @@ export function describeIssueTransition(
       effectiveStatus,
       changeTypes: ["closed"],
       changeSummary: `已关闭${reasonSuffix}`,
+      compactChangeSummary: "已关闭",
     }
   }
 
@@ -467,6 +496,7 @@ export function describeIssueTransition(
       effectiveStatus,
       changeTypes: ["reopened"],
       changeSummary: "已重新打开",
+      compactChangeSummary: "已重开",
     }
   }
 
@@ -474,6 +504,7 @@ export function describeIssueTransition(
     effectiveStatus,
     changeTypes: ["state_reason_changed"],
     changeSummary: `关闭原因变更（${prev.state_reason ?? "none"} -> ${next.state_reason ?? "none"}）`,
+    compactChangeSummary: "关闭原因变更",
   }
 }
 
@@ -497,51 +528,64 @@ export function describePrTransition(
   if (prev === undefined) {
     const changeTypes: string[] = []
     const parts: string[] = []
+    const compactParts: string[] = []
     if (next.merged) {
       changeTypes.push("merged")
       parts.push("已合并 PR 快照")
+      compactParts.push("已合并")
     } else if (next.state === "closed") {
       changeTypes.push("closed")
       parts.push("已关闭 PR 快照")
+      compactParts.push("已关闭")
     } else if (next.draft) {
       changeTypes.push("opened_draft")
       parts.push("新增草稿 PR")
+      compactParts.push("新增草稿")
     } else {
       changeTypes.push("opened")
       parts.push("新增 PR")
+      compactParts.push("新增 PR")
     }
     if (nextTargets.length > 0) {
       changeTypes.push("review_requested")
       parts.push(`请求评审: ${nextTargets.join(", ")}`)
+      compactParts.push(`评审(${String(nextTargets.length)})`)
     }
     return {
       effectiveStatus,
       changeTypes,
       changeSummary: parts.join("；"),
+      compactChangeSummary: compactParts.join("+"),
     }
   }
 
   const changeTypes: string[] = []
   const parts: string[] = []
+  const compactParts: string[] = []
 
   if (!prev.merged && next.merged) {
     changeTypes.push("merged")
     parts.push("已合并")
+    compactParts.push("已合并")
   } else if (prev.state === "open" && next.state === "closed" && !next.merged) {
     changeTypes.push("closed")
     parts.push("已关闭")
+    compactParts.push("已关闭")
   } else if (prev.state === "closed" && next.state === "open") {
     changeTypes.push("reopened")
     parts.push(next.draft ? "已重新打开（草稿）" : "已重新打开")
+    compactParts.push("已重开")
   }
 
   if (prev.state === "open" && next.state === "open") {
     if (prev.draft && !next.draft) {
       changeTypes.push("ready_for_review")
       parts.push("草稿转为就绪")
+      compactParts.push("转为就绪")
     } else if (!prev.draft && next.draft) {
       changeTypes.push("converted_to_draft")
       parts.push("转为草稿")
+      compactParts.push("转为草稿")
     }
   }
 
@@ -560,38 +604,92 @@ export function describePrTransition(
   }
   if (added.length > 0 && removed.length === 0) {
     parts.push(`请求评审: ${added.join(", ")}`)
+    compactParts.push(`+评审(${String(added.length)})`)
   } else if (added.length === 0 && removed.length > 0) {
     parts.push(`移除评审请求: ${removed.join(", ")}`)
+    compactParts.push(`-评审(${String(removed.length)})`)
   } else if (added.length > 0 && removed.length > 0) {
     const diff = [
       ...added.map((entry) => `+${entry}`),
       ...removed.map((entry) => `-${entry}`),
     ]
     parts.push(`评审请求变更: ${diff.join(", ")}`)
+    compactParts.push(`评审+${String(added.length)}/-${String(removed.length)}`)
   }
 
   if (parts.length === 0) {
     changeTypes.push("updated")
     parts.push("状态已更新")
+    compactParts.push("已更新")
   }
 
   return {
     effectiveStatus,
     changeTypes,
     changeSummary: parts.join("；"),
+    compactChangeSummary: compactParts.join("+"),
   }
+}
+
+function buildGuaranteedFirstLine(params: {
+  visibilityLabel: string
+  canonicalFullName: string
+  number: number
+  typeLabel: string
+  effectiveStatus: string
+  author: string
+  changeSummary: string
+  compactChangeSummary: string
+  safeUrl: string
+  maxContentBytes: number
+}): string {
+  const prefix = `[${params.visibilityLabel}] ${params.canonicalFullName}#${String(params.number)} | ${params.typeLabel} | 状态: ${params.effectiveStatus} | 作者: @${params.author} | 变化: `
+  const suffix = ` | 链接: ${params.safeUrl}`
+  const fixedBytes = Buffer.byteLength(prefix + suffix, "utf8")
+  const availableForChange = params.maxContentBytes - fixedBytes
+
+  if (availableForChange <= 0) {
+    throw new Error(
+      `maxContentBytes (${String(params.maxContentBytes)}) is too small to preserve mandatory plain-text first line and complete original_url (requires at least ${String(fixedBytes + 16)} bytes)`,
+    )
+  }
+
+  let fittedChange: string
+  if (Buffer.byteLength(params.changeSummary, "utf8") <= availableForChange) {
+    fittedChange = params.changeSummary
+  } else if (
+    Buffer.byteLength(params.compactChangeSummary, "utf8") <= availableForChange
+  ) {
+    fittedChange = params.compactChangeSummary
+  } else {
+    fittedChange = truncateUtf8(params.compactChangeSummary, availableForChange)
+  }
+
+  return `${prefix}${fittedChange}${suffix}`
 }
 
 export function formatGitHubMessage(params: {
   spec: GitHubRepoSpec
+  repoId: number
+  baselineEpoch: number
   canonicalFullName: string
   isPrivate: boolean
   item: ParsedGitHubIssue | ParsedGitHubPullRequest
   prevSnapshot: NormalizedSnapshot | undefined
   seq: number
   maxContentBytes?: number
+  token?: string
 }): FormattedGitHubMessage {
   const maxContentBytes = params.maxContentBytes ?? DEFAULT_MAX_CONTENT_BYTES
+  if (
+    !Number.isInteger(maxContentBytes) ||
+    maxContentBytes < MIN_MAX_CONTENT_BYTES
+  ) {
+    throw new Error(
+      `Invalid maxContentBytes (${String(maxContentBytes)}): must be an integer >= ${String(MIN_MAX_CONTENT_BYTES)} bytes`,
+    )
+  }
+
   const snapshot = params.item.snapshot
   const isIssue = snapshot.kind === "issue"
   const shortKind: "issue" | "pr" = isIssue ? "issue" : "pr"
@@ -621,75 +719,122 @@ export function formatGitHubMessage(params: {
     params.item.number,
   )
 
-  const externalId = buildStableExternalId(
-    params.spec.key,
-    shortKind,
-    params.item.number,
-    params.seq,
-    params.item.snapshot,
+  const externalId = buildStableExternalId({
+    repoId: params.repoId,
+    baselineEpoch: params.baselineEpoch,
+    repoKey: params.spec.key,
+    kind: shortKind,
+    number: params.item.number,
+    seq: params.seq,
+    snapshot,
+  })
+
+  // Redact BEFORE truncating so secrets straddling any truncation boundary cannot leak.
+  const redactedItemTitle = sanitizeSingleLine(
+    redactSecret(params.item.title, params.token),
+  )
+  const redactedBody = sanitizeBodyText(
+    redactSecret(params.item.body, params.token),
+  )
+  const redactedAuthor = truncateChars(
+    sanitizeSingleLine(redactSecret(params.item.author, params.token)) ||
+      "unknown",
+    MAX_AUTHOR_CHARS,
+  )
+  const redactedChangeSummary = redactSecret(
+    transition.changeSummary,
+    params.token,
+  )
+  const redactedCompactChange = redactSecret(
+    transition.compactChangeSummary,
+    params.token,
   )
 
   const visibilityBadge = params.isPrivate ? "[私有] " : ""
   const visibilityLabel = params.isPrivate ? "私有仓库" : "公开仓库"
-  const rawTitle = `${visibilityBadge}${params.canonicalFullName}#${String(params.item.number)} [${typeLabel}/${transition.effectiveStatus}] ${transition.changeSummary} — ${params.item.title}`
+  const rawTitle = `${visibilityBadge}${params.canonicalFullName}#${String(params.item.number)} [${typeLabel}/${transition.effectiveStatus}] ${redactedChangeSummary} — ${redactedItemTitle}`
   const title = truncateChars(rawTitle, MAX_TITLE_CHARS)
 
-  const firstLine = `[${visibilityLabel}] ${params.canonicalFullName}#${String(params.item.number)} | ${typeLabel} | 状态: ${transition.effectiveStatus} | 作者: @${params.item.author} | 变化: ${transition.changeSummary} | 链接: ${safeUrl}`
+  // Always preserve the complete mandatory first line (including intact safeUrl).
+  const firstLine = buildGuaranteedFirstLine({
+    visibilityLabel,
+    canonicalFullName: params.canonicalFullName,
+    number: params.item.number,
+    typeLabel,
+    effectiveStatus: transition.effectiveStatus,
+    author: redactedAuthor,
+    changeSummary: redactedChangeSummary,
+    compactChangeSummary: redactedCompactChange,
+    safeUrl,
+    maxContentBytes,
+  })
 
-  const headerLines = [firstLine]
-  if (params.item.snapshot.kind === "pull_request") {
-    const reviewers = formatReviewerEntries(
-      params.item.snapshot.requested_reviewers,
-      params.item.snapshot.requested_teams,
-    )
-    if (reviewers.length > 0) {
-      headerLines.push(`当前请求评审: ${reviewers.join(", ")}`)
+  let content = firstLine
+  const appendLineIfFits = (line: string): void => {
+    const candidate = `${content}\n${line}`
+    if (Buffer.byteLength(candidate, "utf8") <= maxContentBytes) {
+      content = candidate
+      return
+    }
+    const remaining =
+      maxContentBytes - Buffer.byteLength(`${content}\n`, "utf8")
+    if (remaining >= 16) {
+      content = `${content}\n${truncateUtf8(line, remaining)}`
     }
   }
-  headerLines.push(`标题: ${params.item.title}`)
 
-  const headerText = headerLines.join("\n")
-  let content: string
-  if (params.item.body.length === 0) {
-    content = truncateUtf8(headerText, maxContentBytes)
-  } else {
+  if (snapshot.kind === "pull_request") {
+    const reviewers = formatReviewerEntries(
+      snapshot.requested_reviewers,
+      snapshot.requested_teams,
+    )
+    if (reviewers.length > 0) {
+      appendLineIfFits(
+        `当前请求评审: ${redactSecret(reviewers.join(", "), params.token)}`,
+      )
+    }
+  }
+  appendLineIfFits(`标题: ${redactedItemTitle}`)
+
+  if (redactedBody.length > 0) {
     const separator = "\n\n---\n"
-    const headerBytes = Buffer.byteLength(headerText + separator, "utf8")
-    if (headerBytes >= maxContentBytes) {
-      content = truncateUtf8(headerText, maxContentBytes)
-    } else {
-      const remaining = maxContentBytes - headerBytes
-      const truncatedBody = truncateUtf8(params.item.body, remaining)
-      content = `${headerText}${separator}${truncatedBody}`
+    const sepBytes = Buffer.byteLength(content + separator, "utf8")
+    if (sepBytes < maxContentBytes) {
+      const remaining = maxContentBytes - sepBytes
+      if (remaining >= 16) {
+        content = `${content}${separator}${truncateUtf8(redactedBody, remaining)}`
+      }
     }
   }
 
   const metadata: Record<string, unknown> = {
     provider: "github.com",
+    repo_id: params.repoId,
     repo: params.canonicalFullName,
     private: params.isPrivate,
-    kind: params.item.snapshot.kind,
+    baseline_epoch: params.baselineEpoch,
+    kind: snapshot.kind,
     number: params.item.number,
-    state: params.item.snapshot.state,
+    state: snapshot.state,
     effective_status: transition.effectiveStatus,
-    author: params.item.author,
+    author: redactedAuthor,
     change_types: transition.changeTypes,
     transition_seq: params.seq,
   }
-  if (params.item.snapshot.kind === "issue") {
-    metadata.state_reason = params.item.snapshot.state_reason
+  if (snapshot.kind === "issue") {
+    metadata.state_reason = snapshot.state_reason
   } else {
-    metadata.draft = params.item.snapshot.draft
-    metadata.merged = params.item.snapshot.merged
-    metadata.requested_reviewers = params.item.snapshot.requested_reviewers
-    metadata.requested_teams = params.item.snapshot.requested_teams
+    metadata.draft = snapshot.draft
+    metadata.merged = snapshot.merged
+    metadata.requested_reviewers = snapshot.requested_reviewers
+    metadata.requested_teams = snapshot.requested_teams
   }
 
   return {
     external_id: externalId,
     kind: messageKind,
-    title,
-    content,
+    title: redactSecret(title, params.token),
+    content: redactSecret(content, params.token),
     content_type: "text/plain",
     occurred_at: params.item.updatedAt,
     original_url: safeUrl,

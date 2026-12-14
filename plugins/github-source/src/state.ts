@@ -3,18 +3,22 @@ import {
   chmodSync,
   closeSync,
   constants as fsConstants,
-  fstatSync,
+  existsSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs"
 import { hostname } from "node:os"
-import { dirname, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
+import { containsSecret } from "./github-api.js"
 import {
   CHECKPOINT_VERSION,
   type CheckpointState,
@@ -23,6 +27,7 @@ import {
 
 const FILE_MODE = 0o600
 const DIR_MODE = 0o700
+const OWNER_FILE_RE = /^owner\.[0-9a-f]{24}\.json$/
 
 export class CheckpointLockError extends Error {
   constructor(message: string) {
@@ -38,6 +43,14 @@ interface LockFileRecord {
   source_id: string
   acquired_at: string
 }
+
+interface ActiveLockInternal {
+  readonly store: CheckpointStore
+  readonly ownerFilePath: string
+  released: boolean
+}
+
+const ACTIVE_LOCKS = new WeakMap<CheckpointLockHandle, ActiveLockInternal>()
 
 export interface CheckpointLockHandle {
   readonly lockPath: string
@@ -69,14 +82,18 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function ensureSafeFilePath(filePath: string, label: string): void {
+function ensureSafeStateFilePath(filePath: string): void {
   try {
     const st = lstatSync(filePath)
     if (st.isSymbolicLink()) {
-      throw new Error(`${label} "${filePath}" must not be a symbolic link`)
+      throw new Error(
+        `Checkpoint state file "${filePath}" must not be a symbolic link`,
+      )
     }
     if (st.isDirectory()) {
-      throw new Error(`${label} "${filePath}" must not be a directory`)
+      throw new Error(
+        `Checkpoint state file "${filePath}" must not be a directory`,
+      )
     }
   } catch (error) {
     if (isErrno(error, "ENOENT")) {
@@ -86,9 +103,34 @@ function ensureSafeFilePath(filePath: string, label: string): void {
   }
 }
 
-function tryReadLockRecord(lockPath: string): LockFileRecord | undefined {
+function ensureSafeLockDirPath(lockDirPath: string): void {
   try {
-    const raw = readFileSync(lockPath, "utf8")
+    const st = lstatSync(lockDirPath)
+    if (st.isSymbolicLink()) {
+      throw new Error(
+        `Checkpoint lock path "${lockDirPath}" must not be a symbolic link`,
+      )
+    }
+    if (!st.isDirectory()) {
+      throw new Error(
+        `Checkpoint lock path "${lockDirPath}" must be a directory (found non-directory file)`,
+      )
+    }
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) {
+      return
+    }
+    throw error
+  }
+}
+
+function tryReadLockRecord(ownerFilePath: string): LockFileRecord | undefined {
+  try {
+    const st = lstatSync(ownerFilePath)
+    if (st.isSymbolicLink() || st.isDirectory()) {
+      return undefined
+    }
+    const raw = readFileSync(ownerFilePath, "utf8")
     const parsed: unknown = JSON.parse(raw)
     if (!isPlainRecord(parsed)) {
       return undefined
@@ -116,22 +158,47 @@ function tryReadLockRecord(lockPath: string): LockFileRecord | undefined {
   }
 }
 
-function tryReclaimStaleLock(lockPath: string): boolean {
-  let beforeStat
+interface InspectedLockHolder {
+  ownerFileName?: string
+  record?: LockFileRecord
+}
+
+function inspectLockDir(lockDirPath: string): InspectedLockHolder {
   try {
-    beforeStat = lstatSync(lockPath)
+    const entries = readdirSync(lockDirPath)
+    if (entries.length !== 1) {
+      return {}
+    }
+    const only = entries[0]
+    if (only === undefined || !OWNER_FILE_RE.test(only)) {
+      return {}
+    }
+    const record = tryReadLockRecord(join(lockDirPath, only))
+    if (record === undefined || only !== `owner.${record.lock_id}.json`) {
+      return { ownerFileName: only }
+    }
+    return { ownerFileName: only, record }
   } catch {
+    return {}
+  }
+}
+
+/**
+ * Race-free stale lock reclamation: only unlinks the exact unique dead-owner file
+ * (`owner.<deadLockId>.json`) inside `lockDirPath`. Because a newer concurrent winner
+ * atomically renames its own staging directory with a DIFFERENT `owner.<newLockId>.json`
+ * over `lockDirPath`, this unlink can NEVER remove another live writer's lock file, and a
+ * subsequent `renameSync(stagingDir, lockDirPath)` will atomically fail with `ENOTEMPTY`
+ * if another writer won first.
+ */
+function tryUnlinkDeadOwnerFile(lockDirPath: string): boolean {
+  const inspected = inspectLockDir(lockDirPath)
+  if (inspected.ownerFileName === undefined || inspected.record === undefined) {
     return false
   }
-  if (beforeStat.isSymbolicLink() || beforeStat.isDirectory()) {
-    return false
-  }
-  const record = tryReadLockRecord(lockPath)
-  if (record === undefined) {
-    return false
-  }
-  // Never reclaim a lock owned by this process (blocks concurrent writers in-process)
-  // or by a different host or a still-running process.
+  const { record, ownerFileName } = inspected
+  // Never reclaim a lock owned by the current process (blocks concurrent same-process writers),
+  // a different host, or a still-alive PID.
   if (record.hostname !== hostname() || record.pid === process.pid) {
     return false
   }
@@ -139,11 +206,7 @@ function tryReclaimStaleLock(lockPath: string): boolean {
     return false
   }
   try {
-    const afterStat = lstatSync(lockPath)
-    if (afterStat.ino !== beforeStat.ino || afterStat.dev !== beforeStat.dev) {
-      return false
-    }
-    unlinkSync(lockPath)
+    unlinkSync(join(lockDirPath, ownerFileName))
     return true
   } catch {
     return false
@@ -181,6 +244,56 @@ export function createEmptyCheckpointState(sourceId: string): CheckpointState {
     version: CHECKPOINT_VERSION,
     source_id: sourceId,
     repos: {},
+  }
+}
+
+function validatePendingEmission(
+  rawPending: unknown,
+  repoKey: string,
+  stateFilePath: string,
+): void {
+  if (!isPlainRecord(rawPending)) {
+    throw new Error(
+      `Corrupted checkpoint file "${stateFilePath}": repo "${repoKey}" has invalid pending entry`,
+    )
+  }
+  if (
+    typeof rawPending.repo_id !== "number" ||
+    !Number.isSafeInteger(rawPending.repo_id) ||
+    rawPending.repo_id <= 0 ||
+    typeof rawPending.private !== "boolean" ||
+    typeof rawPending.baseline_epoch !== "number" ||
+    !Number.isInteger(rawPending.baseline_epoch) ||
+    rawPending.baseline_epoch < 1 ||
+    (rawPending.stream !== "issues" && rawPending.stream !== "pulls") ||
+    typeof rawPending.item_key !== "string" ||
+    rawPending.item_key.trim().length === 0 ||
+    typeof rawPending.seq !== "number" ||
+    !Number.isInteger(rawPending.seq) ||
+    rawPending.seq < 1 ||
+    !isPlainRecord(rawPending.snapshot) ||
+    !isPlainRecord(rawPending.message)
+  ) {
+    throw new Error(
+      `Corrupted checkpoint file "${stateFilePath}": repo "${repoKey}" pending entry is malformed`,
+    )
+  }
+  const msg = rawPending.message
+  if (
+    typeof msg.external_id !== "string" ||
+    msg.external_id.trim().length === 0 ||
+    (msg.kind !== "github.issue" && msg.kind !== "github.pull_request") ||
+    typeof msg.title !== "string" ||
+    msg.title.trim().length === 0 ||
+    typeof msg.content !== "string" ||
+    msg.content_type !== "text/plain" ||
+    typeof msg.original_url !== "string" ||
+    msg.original_url.trim().length === 0 ||
+    !isPlainRecord(msg.metadata)
+  ) {
+    throw new Error(
+      `Corrupted checkpoint file "${stateFilePath}": repo "${repoKey}" pending message payload is malformed`,
+    )
   }
 }
 
@@ -230,6 +343,16 @@ function validateCheckpointState(
         `Corrupted checkpoint file "${stateFilePath}": repo "${repoKey}" is missing issues/pulls/items`,
       )
     }
+    if (
+      repoVal.baseline_epoch !== undefined &&
+      (typeof repoVal.baseline_epoch !== "number" ||
+        !Number.isInteger(repoVal.baseline_epoch) ||
+        repoVal.baseline_epoch < 1)
+    ) {
+      throw new Error(
+        `Corrupted checkpoint file "${stateFilePath}": repo "${repoKey}" has invalid baseline_epoch`,
+      )
+    }
     for (const streamName of ["issues", "pulls"] as const) {
       const streamObj = repoVal[streamName] as Record<string, unknown>
       if (
@@ -240,6 +363,9 @@ function validateCheckpointState(
         throw new Error(
           `Corrupted checkpoint file "${stateFilePath}": repo "${repoKey}" stream "${streamName}" has invalid consecutive_errors`,
         )
+      }
+      if (streamObj.pending !== undefined) {
+        validatePendingEmission(streamObj.pending, repoKey, stateFilePath)
       }
     }
     for (const [itemKey, itemVal] of Object.entries(repoVal.items)) {
@@ -264,8 +390,13 @@ export class CheckpointStore {
   readonly stateFilePath: string
   readonly lockFilePath: string
   private readonly sourceId: string
+  private readonly secretToken: string | undefined
 
-  constructor(stateFilePath: string, sourceId: string) {
+  constructor(
+    stateFilePath: string,
+    sourceId: string,
+    options?: { secretToken?: string },
+  ) {
     const trimmedPath = stateFilePath.trim()
     if (trimmedPath.length === 0) {
       throw new Error("Missing required checkpoint stateFilePath")
@@ -276,15 +407,24 @@ export class CheckpointStore {
     this.stateFilePath = resolve(trimmedPath)
     this.lockFilePath = `${this.stateFilePath}.lock`
     this.sourceId = sourceId
+    this.secretToken =
+      options?.secretToken !== undefined && options.secretToken.length > 0
+        ? options.secretToken
+        : undefined
   }
 
   acquireLock(): CheckpointLockHandle {
     const dir = dirname(this.stateFilePath)
     mkdirSync(dir, { recursive: true, mode: DIR_MODE })
-    ensureSafeFilePath(this.stateFilePath, "Checkpoint state file")
-    ensureSafeFilePath(this.lockFilePath, "Checkpoint lock file")
+    ensureSafeStateFilePath(this.stateFilePath)
+    ensureSafeLockDirPath(this.lockFilePath)
 
     const lockId = randomBytes(12).toString("hex")
+    const ownerFileName = `owner.${lockId}.json`
+    const stagingDir = `${this.lockFilePath}.tmp.${String(process.pid)}.${lockId}`
+    const stagingOwnerPath = join(stagingDir, ownerFileName)
+    const liveOwnerPath = join(this.lockFilePath, ownerFileName)
+
     const record: LockFileRecord = {
       pid: process.pid,
       hostname: hostname(),
@@ -293,86 +433,120 @@ export class CheckpointStore {
       acquired_at: new Date().toISOString(),
     }
 
+    mkdirSync(stagingDir, { mode: DIR_MODE })
     let fd: number | undefined
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        fd = openSync(
-          this.lockFilePath,
-          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR,
-          FILE_MODE,
-        )
-        break
-      } catch (error) {
-        if (!isErrno(error, "EEXIST")) {
-          throw error
-        }
-        if (attempt === 0 && tryReclaimStaleLock(this.lockFilePath)) {
-          continue
-        }
-        const holder = tryReadLockRecord(this.lockFilePath)
-        const holderInfo =
-          holder !== undefined
-            ? ` (pid=${String(holder.pid)}, source_id=${holder.source_id}, acquired_at=${holder.acquired_at})`
-            : ""
-        throw new CheckpointLockError(
-          `Checkpoint state file "${this.stateFilePath}" is already locked by another writer${holderInfo}`,
-        )
-      }
-    }
-
-    if (fd === undefined) {
-      throw new CheckpointLockError(
-        `Failed to acquire exclusive lock for "${this.stateFilePath}"`,
-      )
-    }
-
-    let lockIno: number
-    let lockDev: number
     try {
-      const stat = fstatSync(fd)
-      lockIno = stat.ino
-      lockDev = stat.dev
+      fd = openSync(
+        stagingOwnerPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+        FILE_MODE,
+      )
       writeFileSync(fd, `${JSON.stringify(record, null, 2)}\n`, "utf8")
       fsyncSync(fd)
-      chmodSync(this.lockFilePath, FILE_MODE)
+      closeSync(fd)
+      fd = undefined
+      chmodSync(stagingOwnerPath, FILE_MODE)
+
+      let acquired = false
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          // Atomically publishes populated stagingDir -> lockFilePath.
+          // Fails atomically with ENOTEMPTY/EEXIST if lockFilePath is non-empty.
+          renameSync(stagingDir, this.lockFilePath)
+          acquired = true
+          break
+        } catch (error) {
+          if (!isErrno(error, "ENOTEMPTY") && !isErrno(error, "EEXIST")) {
+            throw error
+          }
+          if (attempt === 0 && tryUnlinkDeadOwnerFile(this.lockFilePath)) {
+            continue
+          }
+          const holder = inspectLockDir(this.lockFilePath).record
+          const holderInfo =
+            holder !== undefined
+              ? ` (pid=${String(holder.pid)}, source_id=${holder.source_id}, acquired_at=${holder.acquired_at})`
+              : ""
+          throw new CheckpointLockError(
+            `Checkpoint state file "${this.stateFilePath}" is already locked by another writer${holderInfo}`,
+          )
+        }
+      }
+
+      if (!acquired) {
+        throw new CheckpointLockError(
+          `Failed to acquire exclusive lock for "${this.stateFilePath}"`,
+        )
+      }
+      chmodSync(this.lockFilePath, DIR_MODE)
+      syncDirectoryBestEffort(dir)
     } catch (error) {
-      try {
-        closeSync(fd)
-      } catch {
-        // Ignore close error.
+      if (fd !== undefined) {
+        try {
+          closeSync(fd)
+        } catch {
+          // Ignore close error.
+        }
       }
       try {
-        unlinkSync(this.lockFilePath)
+        rmSync(stagingDir, { recursive: true, force: true })
       } catch {
         // Ignore cleanup error.
       }
       throw error
     }
 
-    closeSync(fd)
-    let released = false
+    const internal: ActiveLockInternal = {
+      store: this,
+      ownerFilePath: liveOwnerPath,
+      released: false,
+    }
 
-    return {
+    const handle: CheckpointLockHandle = {
       lockPath: this.lockFilePath,
       release: () => {
-        if (released) {
+        if (internal.released) {
           return
         }
-        released = true
+        internal.released = true
         try {
-          const current = lstatSync(this.lockFilePath)
-          if (current.ino === lockIno && current.dev === lockDev) {
-            unlinkSync(this.lockFilePath)
-          }
+          unlinkSync(internal.ownerFilePath)
         } catch {
-          // Lock file already removed or inaccessible.
+          // Owner file already removed.
+        }
+        try {
+          rmdirSync(this.lockFilePath)
+        } catch {
+          // ENOTEMPTY is safe if another writer atomically claimed the directory after unlink.
         }
       },
     }
+
+    ACTIVE_LOCKS.set(handle, internal)
+    return handle
   }
 
-  load(): CheckpointState {
-    ensureSafeFilePath(this.stateFilePath, "Checkpoint state file")
+  assertLockValid(handle: CheckpointLockHandle): void {
+    const internal = ACTIVE_LOCKS.get(handle)
+    if (
+      internal === undefined ||
+      internal.store !== this ||
+      internal.released
+    ) {
+      throw new CheckpointLockError(
+        `Invalid or released checkpoint lock handle for "${this.stateFilePath}"`,
+      )
+    }
+    if (!existsSync(internal.ownerFilePath)) {
+      throw new CheckpointLockError(
+        `Checkpoint lock for "${this.stateFilePath}" is no longer active on disk`,
+      )
+    }
+  }
+
+  load(lock: CheckpointLockHandle): CheckpointState {
+    this.assertLockValid(lock)
+    ensureSafeStateFilePath(this.stateFilePath)
     let raw: string
     try {
       raw = readFileSync(this.stateFilePath, "utf8")
@@ -395,14 +569,21 @@ export class CheckpointStore {
     return validateCheckpointState(parsed, this.sourceId, this.stateFilePath)
   }
 
-  saveAtomic(state: CheckpointState): void {
+  saveAtomic(state: CheckpointState, lock: CheckpointLockHandle): void {
+    this.assertLockValid(lock)
     validateCheckpointState(state, this.sourceId, this.stateFilePath)
     const dir = dirname(this.stateFilePath)
     mkdirSync(dir, { recursive: true, mode: DIR_MODE })
-    ensureSafeFilePath(this.stateFilePath, "Checkpoint state file")
+    ensureSafeStateFilePath(this.stateFilePath)
+
+    const payload = `${JSON.stringify(state, null, 2)}\n`
+    if (containsSecret(payload, this.secretToken)) {
+      throw new Error(
+        "Refusing to write checkpoint state: detected secret token in serialized state payload",
+      )
+    }
 
     const tmpPath = `${this.stateFilePath}.tmp.${String(process.pid)}.${randomBytes(8).toString("hex")}`
-    const payload = `${JSON.stringify(state, null, 2)}\n`
 
     let fd: number | undefined
     try {

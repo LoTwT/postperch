@@ -8,6 +8,7 @@ export const DEFAULT_OVERLAP_MS = 60 * 1000
 export const DEFAULT_PER_PAGE = 100
 export const DEFAULT_MAX_PAGES_PER_STREAM = 5
 export const DEFAULT_MAX_CONTENT_BYTES = 2048
+export const MIN_MAX_CONTENT_BYTES = 512
 export const DEFAULT_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 export const DEFAULT_FETCH_TIMEOUT_MS = 15_000
 export const CHECKPOINT_VERSION = 1
@@ -45,10 +46,40 @@ export interface TrackedItemState {
   snapshot: NormalizedSnapshot
 }
 
+export interface PendingMessagePayload {
+  external_id: string
+  kind: "github.issue" | "github.pull_request"
+  title: string
+  content: string
+  content_type: "text/plain"
+  occurred_at?: string
+  original_url: string
+  metadata: Record<string, unknown>
+}
+
+export interface PendingEmission {
+  repo_id: number
+  private: boolean
+  baseline_epoch: number
+  stream: GitHubStreamKind
+  item_key: string
+  seq: number
+  snapshot: NormalizedSnapshot
+  message: PendingMessagePayload
+}
+
 export interface IssuesResumeState {
+  mode: "scan" | "verify_anchor"
   next_url: string
   sweep_since: string
+  page_index: number
   candidate_watermark?: string
+  /** Item numbers already observed at `sweep_since` when paging past page 1 on a same-second tie */
+  anchor_seen_numbers?: number[]
+  /** Whether the current verification pass discovered a shifted-left item at `sweep_since` */
+  verify_saw_new?: boolean
+  /** Next timestamp (`> sweep_since`) to advance to once anchor verification succeeds */
+  next_after_verify?: string
 }
 
 export interface PullsResumeState {
@@ -61,6 +92,7 @@ export interface IssuesStreamState {
   history_floor?: string
   watermark?: string
   resume?: IssuesResumeState
+  pending?: PendingEmission
   backoff_until?: string
   consecutive_errors: number
 }
@@ -69,6 +101,7 @@ export interface PullsStreamState {
   history_floor?: string
   watermark?: string
   resume?: PullsResumeState
+  pending?: PendingEmission
   backoff_until?: string
   consecutive_errors: number
 }
@@ -77,6 +110,7 @@ export interface RepoCheckpointState {
   repo_id?: number
   canonical_name?: string
   private?: boolean
+  baseline_epoch?: number
   meta_backoff_until?: string
   meta_consecutive_errors?: number
   issues: IssuesStreamState

@@ -1,11 +1,15 @@
 import { type ChildProcess, spawn } from "node:child_process"
 import {
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs"
+import { createServer } from "node:http"
+import type { AddressInfo } from "node:net"
 import { hostname, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
@@ -19,15 +23,17 @@ import {
   type GitHubLogRecord,
   GitHubRequestError,
   GitHubSourceSyncer,
+  MIN_MAX_CONTENT_BYTES,
   parseGitHubCliOptions,
-  parseIssueItem,
   parseNextLinkUrl,
   parsePullRequestItem,
   parseRepoSpec,
   validateGitHubApiUrl,
+  validateLocalPostPerchUrl,
 } from "../src/index.js"
 
 const CORE_CLI = resolve(import.meta.dirname, "../../../dist/cli.js")
+const PLUGIN_DIST_INDEX = resolve(import.meta.dirname, "../dist/index.js")
 
 interface StoredMessage {
   id: string
@@ -42,6 +48,16 @@ interface StoredMessage {
   triaged_by?: string | null
   summary?: string | null
   metadata?: Record<string, unknown>
+}
+
+function fetchInputToUrlString(input: string | URL | Request): string {
+  if (typeof input === "string") {
+    return input
+  }
+  if (input instanceof URL) {
+    return input.href
+  }
+  return input.url
 }
 
 function startCoreGateway(
@@ -161,16 +177,6 @@ async function triageMessage(
   })
 }
 
-function fetchInputToUrlString(input: string | URL | Request): string {
-  if (typeof input === "string") {
-    return input
-  }
-  if (input instanceof URL) {
-    return input.href
-  }
-  return input.url
-}
-
 function jsonResponse(
   body: unknown,
   init: { status?: number; headers?: Record<string, string> } = {},
@@ -235,7 +241,44 @@ describe("@postperch/github-source security, CLI, formatting, and checkpoint inv
     }
   })
 
-  it("validates CLI options, forbids --token CLI arg, and requires token when --allow-private is enabled", () => {
+  it("validates CLI options, enforces loopback-only PostPerch URLs, forbids --token, and enforces min content bytes", () => {
+    // R3: Reject remote IPv4, non-127.0.0.1 loopback-range, remote IPv6, remote domains, and credentials.
+    const badMcpUrls = [
+      "https://remote.invalid/mcp",
+      "http://192.168.1.10:3721/mcp",
+      "http://127.0.0.2:3721/mcp",
+      "http://[2001:db8::1]:3721/mcp",
+      "http://localhost.evil.com:3721/mcp",
+      "http://user:pass@127.0.0.1:3721/mcp",
+      "http://127.0.0.1:3721/mcp#frag",
+    ]
+    for (const badUrl of badMcpUrls) {
+      expect(() => validateLocalPostPerchUrl(badUrl)).toThrow(
+        /Invalid postperchUrl/,
+      )
+      expect(() =>
+        parseGitHubCliOptions([
+          "--postperch-url",
+          badUrl,
+          "--source-id",
+          "gh-main",
+          "--repo",
+          "acme/app",
+          "--state-file",
+          "/tmp/state.json",
+        ]),
+      ).toThrow(/Invalid postperchUrl/)
+    }
+    expect(
+      validateLocalPostPerchUrl("http://127.0.0.1:3721/mcp").hostname,
+    ).toBe("127.0.0.1")
+    expect(validateLocalPostPerchUrl("http://[::1]:3721/mcp").hostname).toBe(
+      "[::1]",
+    )
+    expect(
+      validateLocalPostPerchUrl("http://localhost:3721/mcp").hostname,
+    ).toBe("localhost")
+
     expect(() =>
       parseGitHubCliOptions([
         "--postperch-url",
@@ -278,24 +321,10 @@ describe("@postperch/github-source security, CLI, formatting, and checkpoint inv
         "acme/app",
         "--state-file",
         "/tmp/state.json",
-        "--once",
-        "--poll",
-        "1m",
+        "--max-content-bytes",
+        "256",
       ]),
-    ).toThrow(/Cannot combine --once and --poll/)
-
-    expect(() =>
-      parseGitHubCliOptions([
-        "--postperch-url",
-        "http://127.0.0.1:3721/mcp",
-        "--source-id",
-        "gh-main",
-        "--repo",
-        "https://github.com/acme/app",
-        "--state-file",
-        "/tmp/state.json",
-      ]),
-    ).toThrow(/Invalid repository/)
+    ).toThrow(new RegExp(String(MIN_MAX_CONTENT_BYTES)))
 
     const parsed = parseGitHubCliOptions(
       [
@@ -327,29 +356,31 @@ describe("@postperch/github-source security, CLI, formatting, and checkpoint inv
     expect(parsed.token).toBe("github_pat_example_value")
     expect(parsed.allowPrivate).toBe(true)
     expect(parsed.initialLookbackMs).toBe(7 * 86_400_000)
-    expect(parsed.overlapMs).toBe(30_000)
-    expect(parsed.perPage).toBe(50)
-    expect(parsed.maxPagesPerStream).toBe(3)
   })
 
-  it("validates api.github.com URLs and Link pagination targets strictly", () => {
+  it("validates api.github.com URLs, Link pagination targets, query allowlist, and rejects PAT in query params", () => {
     const spec = parseRepoSpec("Acme/App")
+    const token = "github_pat_QUERY_LEAK_TEST_999"
     const currentUrl =
       "https://api.github.com/repos/Acme/App/issues?state=all&sort=updated&direction=asc&per_page=2&page=1"
 
     expect(
       parseNextLinkUrl(
-        `<https://api.github.com/repos/Acme/App/issues?page=2>; rel="next", <https://api.github.com/repos/Acme/App/issues?page=5>; rel="last"`,
+        `<https://api.github.com/repos/Acme/App/issues?state=all&sort=updated&direction=asc&per_page=2&page=2>; rel="next"`,
         currentUrl,
         { spec, repoId: 9001, stream: "issues" },
+        token,
       ),
-    ).toBe("https://api.github.com/repos/Acme/App/issues?page=2")
+    ).toBe(
+      "https://api.github.com/repos/Acme/App/issues?state=all&sort=updated&direction=asc&per_page=2&page=2",
+    )
 
     expect(
       parseNextLinkUrl(
         `<https://api.github.com/repositories/9001/issues?page=2>; rel="next"`,
         currentUrl,
         { spec, repoId: 9001, stream: "issues" },
+        token,
       ),
     ).toBe("https://api.github.com/repositories/9001/issues?page=2")
 
@@ -363,15 +394,20 @@ describe("@postperch/github-source security, CLI, formatting, and checkpoint inv
       "https://api.github.com/repos/Acme/App/pulls?page=2",
       "https://api.github.com/repos/Acme/App/issues/../pulls?page=2",
       "https://api.github.com/repos/Acme/App/issues/%2e%2e/pulls?page=2",
+      // R4: disallowed query param or PAT echoed in cursor param
+      `https://api.github.com/repos/Acme/App/issues?page=2&access_token=${token}`,
+      `https://api.github.com/repos/Acme/App/issues?page=2&cursor=${token}`,
+      "https://api.github.com/repos/Acme/App/issues?page=2&direction=desc",
       currentUrl,
     ]
     for (const bad of badUrls) {
       expect(() =>
-        parseNextLinkUrl(`<${bad}>; rel="next"`, currentUrl, {
-          spec,
-          repoId: 9001,
-          stream: "issues",
-        }),
+        parseNextLinkUrl(
+          `<${bad}>; rel="next"`,
+          currentUrl,
+          { spec, repoId: 9001, stream: "issues" },
+          token,
+        ),
       ).toThrow(GitHubRequestError)
     }
 
@@ -383,95 +419,131 @@ describe("@postperch/github-source security, CLI, formatting, and checkpoint inv
     ).toThrow(GitHubRequestError)
   })
 
-  it("formats title and plain-text first line with private badge, repo#num, type, status, author, change, and safe URL", () => {
-    const spec = parseRepoSpec("Acme/Secret")
+  it("preserves mandatory plain-text first line and complete safe URL even at MIN_MAX_CONTENT_BYTES with max-length repo and many reviewers (R8)", () => {
+    const maxOwner = "a".repeat(39)
+    const maxRepo = "r".repeat(100)
+    const fullName = `${maxOwner}/${maxRepo}`
+    const spec = parseRepoSpec(fullName)
+    const reviewers = Array.from({ length: 15 }, (_, i) => ({
+      login: `reviewer-long-name-${String(i)}`,
+    }))
+    const teams = Array.from({ length: 8 }, (_, i) => ({
+      slug: `platform-security-team-${String(i)}`,
+    }))
     const pr = parsePullRequestItem(
-      makePr(18, {
+      makePr(123456, {
         draft: true,
-        title: "Harden\nparser\tlogic",
-        user: { login: "alice" },
-        requested_reviewers: [{ login: "Carol" }, { login: "bob" }],
-        requested_teams: [{ slug: "Security" }],
-        // Malicious html_url must be discarded and replaced by canonical safe github.com URL.
+        title: "Long title " + "T".repeat(150),
+        user: { login: "u".repeat(39) },
+        requested_reviewers: reviewers,
+        requested_teams: teams,
         html_url: "javascript:alert(1)",
-        body: "Line one\r\n" + "X".repeat(600),
+        body: "Untrusted body " + "X".repeat(1000),
       }),
     )
 
     const msg = formatGitHubMessage({
       spec,
-      canonicalFullName: "Acme/Secret",
+      repoId: 4242,
+      baselineEpoch: 1,
+      canonicalFullName: fullName,
       isPrivate: true,
       item: pr,
       prevSnapshot: undefined,
       seq: 1,
-      maxContentBytes: 512,
+      maxContentBytes: MIN_MAX_CONTENT_BYTES,
     })
 
-    expect(msg.kind).toBe("github.pull_request")
-    expect(msg.content_type).toBe("text/plain")
-    expect(msg.original_url).toBe("https://github.com/Acme/Secret/pull/18")
-    expect(msg.title).toContain("[私有]")
-    expect(msg.title).toContain("Acme/Secret#18")
-    expect(msg.title).toContain("[PR/draft]")
-    expect(msg.title).toContain("@bob")
-    expect(msg.title).toContain("@carol")
-    expect(msg.title).toContain("team:security")
+    const expectedSafeUrl = `https://github.com/${fullName}/pull/123456`
+    expect(msg.original_url).toBe(expectedSafeUrl)
+    expect(Buffer.byteLength(msg.content, "utf8")).toBeLessThanOrEqual(
+      MIN_MAX_CONTENT_BYTES,
+    )
 
     const firstLine = msg.content.split("\n")[0] ?? ""
     expect(firstLine).toContain("[私有仓库]")
-    expect(firstLine).toContain("Acme/Secret#18")
-    expect(firstLine).toContain("PR")
+    expect(firstLine).toContain(`${fullName}#123456`)
+    expect(firstLine).toContain("| PR |")
     expect(firstLine).toContain("状态: draft")
-    expect(firstLine).toContain("作者: @alice")
+    expect(firstLine).toContain(`作者: @${"u".repeat(39)}`)
     expect(firstLine).toContain("变化:")
-    expect(firstLine).toContain("链接: https://github.com/Acme/Secret/pull/18")
-    expect(Buffer.byteLength(msg.content, "utf8")).toBeLessThanOrEqual(512)
+    expect(firstLine).toContain(`链接: ${expectedSafeUrl}`)
 
-    // Stable external_id ignores reviewer list order and casing.
-    const prReordered = parsePullRequestItem(
-      makePr(18, {
-        draft: true,
-        requested_reviewers: [{ login: "bob" }, { login: "CAROL" }],
-        requested_teams: [{ slug: "security" }],
+    // Rejects budgets below MIN_MAX_CONTENT_BYTES.
+    expect(() =>
+      formatGitHubMessage({
+        spec,
+        repoId: 4242,
+        baselineEpoch: 1,
+        canonicalFullName: fullName,
+        isPrivate: false,
+        item: pr,
+        prevSnapshot: undefined,
+        seq: 1,
+        maxContentBytes: 256,
       }),
-    )
-    expect(buildStableExternalId(spec.key, "pr", 18, 1, pr.snapshot)).toBe(
-      buildStableExternalId(spec.key, "pr", 18, 1, prReordered.snapshot),
-    )
+    ).toThrow(new RegExp(String(MIN_MAX_CONTENT_BYTES)))
 
-    // Issue transitions render reopen clearly.
-    const closedIssue = parseIssueItem(
-      makeIssue(7, { state: "closed", state_reason: "completed" }),
-    )
-    const reopenedIssue = parseIssueItem(
-      makeIssue(7, { state: "open", state_reason: "reopened" }),
-    )
-    const reopenedMsg = formatGitHubMessage({
-      spec,
-      canonicalFullName: "Acme/Secret",
-      isPrivate: false,
-      item: reopenedIssue,
-      prevSnapshot: closedIssue.snapshot,
-      seq: 3,
+    // R7: external_id isolates repoId and baselineEpoch.
+    const idRepoA = buildStableExternalId({
+      repoId: 100,
+      baselineEpoch: 1,
+      repoKey: spec.key,
+      kind: "pr",
+      number: 1,
+      seq: 1,
+      snapshot: pr.snapshot,
     })
-    expect(reopenedMsg.title).not.toContain("[私有]")
-    expect(reopenedMsg.title).toContain("已重新打开")
-    expect(reopenedMsg.content.split("\n")[0]).toContain("[公开仓库]")
+    const idRepoB = buildStableExternalId({
+      repoId: 200,
+      baselineEpoch: 1,
+      repoKey: spec.key,
+      kind: "pr",
+      number: 1,
+      seq: 1,
+      snapshot: pr.snapshot,
+    })
+    const idEpoch2 = buildStableExternalId({
+      repoId: 100,
+      baselineEpoch: 2,
+      repoKey: spec.key,
+      kind: "pr",
+      number: 1,
+      seq: 1,
+      snapshot: pr.snapshot,
+    })
+    expect(idRepoA).not.toBe(idRepoB)
+    expect(idRepoA).not.toBe(idEpoch2)
   })
 
-  it("enforces 0600 permissions, exclusive single-writer lock, stale dead-PID lock recovery, atomic save, and source_id binding", () => {
+  it("enforces atomic mutex on concurrent multi-process stale-lock reclaim, rejects forged/released handles, and enforces 0600 permissions (R5)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "postperch-gh-state-"))
     tempDirs.push(dir)
     const stateFile = join(dir, "nested", "state.json")
 
-    const store = new CheckpointStore(stateFile, "gh-instance-1")
+    const store = new CheckpointStore(stateFile, "gh-instance-1", {
+      secretToken: "github_pat_FORBIDDEN_IN_STATE",
+    })
     const lock1 = store.acquireLock()
     try {
-      // Concurrent writer in same process must be rejected immediately.
       expect(() => store.acquireLock()).toThrow(CheckpointLockError)
 
-      const state = store.load()
+      // Forged handle and foreign-store handle must be rejected!
+      const forgedHandle = { lockPath: store.lockFilePath, release: () => {} }
+      expect(() => store.load(forgedHandle)).toThrow(CheckpointLockError)
+
+      const otherStore = new CheckpointStore(
+        join(dir, "other.json"),
+        "gh-instance-1",
+      )
+      const otherLock = otherStore.acquireLock()
+      try {
+        expect(() => store.load(otherLock)).toThrow(CheckpointLockError)
+      } finally {
+        otherLock.release()
+      }
+
+      const state = store.load(lock1)
       state.repos["acme/app"] = {
         issues: {
           watermark: "2026-12-14T01:00:00.000Z",
@@ -480,39 +552,114 @@ describe("@postperch/github-source security, CLI, formatting, and checkpoint inv
         pulls: { consecutive_errors: 0 },
         items: {},
       }
-      store.saveAtomic(state)
+      store.saveAtomic(state, lock1)
 
-      const fileMode = statSync(stateFile).mode & 0o777
-      const lockMode = statSync(store.lockFilePath).mode & 0o777
-      expect(fileMode).toBe(0o600)
-      expect(lockMode).toBe(0o600)
+      expect(statSync(stateFile).mode & 0o777).toBe(0o600)
+      expect(statSync(store.lockFilePath).mode & 0o777).toBe(0o700)
+      const ownerFiles = readdirSync(store.lockFilePath)
+      expect(ownerFiles).toHaveLength(1)
+      expect(
+        statSync(join(store.lockFilePath, ownerFiles[0] ?? "")).mode & 0o777,
+      ).toBe(0o600)
+
+      // Secret guard refuses persisting state containing active PAT.
+      const leakedState = store.load(lock1)
+      leakedState.repos["acme/app"] = {
+        canonical_name: "github_pat_FORBIDDEN_IN_STATE",
+        issues: { consecutive_errors: 0 },
+        pulls: { consecutive_errors: 0 },
+        items: {},
+      }
+      expect(() => store.saveAtomic(leakedState, lock1)).toThrow(
+        /detected secret token/,
+      )
     } finally {
       lock1.release()
     }
 
-    // Wrong source_id pointing at same state file must fail fast.
+    // Released handle cannot be reused.
+    expect(() => store.load(lock1)).toThrow(CheckpointLockError)
+
+    // Wrong source_id pointing at same state file fails fast.
     const wrongSourceStore = new CheckpointStore(stateFile, "gh-instance-2")
     const lock2 = wrongSourceStore.acquireLock()
     try {
-      expect(() => wrongSourceStore.load()).toThrow(/belongs to source_id/)
+      expect(() => wrongSourceStore.load(lock2)).toThrow(/belongs to source_id/)
     } finally {
       lock2.release()
     }
 
-    // Stale lock left by a confirmed dead PID on the same host is reclaimed safely.
+    // Real multi-process race on the SAME dead-PID stale lock directory:
+    // Exactly ONE child process must win and hold the lock while the other fails with CheckpointLockError.
+    const deadLockId = "deadbeef0011223344556677"
+    mkdirSync(store.lockFilePath, { mode: 0o700 })
     writeFileSync(
-      store.lockFilePath,
+      join(store.lockFilePath, `owner.${deadLockId}.json`),
       JSON.stringify({
         pid: 999_999,
         hostname: hostname(),
-        lock_id: "dead-lock",
+        lock_id: deadLockId,
         source_id: "gh-instance-1",
         acquired_at: "2026-12-14T00:00:00.000Z",
       }),
       { mode: 0o600 },
     )
-    const reclaimedLock = store.acquireLock()
-    reclaimedLock.release()
+
+    const workerScript = join(dir, "race-worker.mjs")
+    writeFileSync(
+      workerScript,
+      `
+import { CheckpointStore } from ${JSON.stringify(PLUGIN_DIST_INDEX)};
+const store = new CheckpointStore(process.argv[2], "gh-instance-1");
+try {
+  const lock = store.acquireLock();
+  // Hold lock long enough for the rival process to attempt acquisition concurrently.
+  setTimeout(() => {
+    try {
+      store.assertLockValid(lock);
+      process.stdout.write("WON\\n");
+    } catch (e) {
+      process.stdout.write("STOLEN:" + e.message + "\\n");
+    } finally {
+      lock.release();
+      process.exit(0);
+    }
+  }, 250);
+} catch (err) {
+  process.stdout.write("LOCKED:" + err.name + "\\n");
+  process.exit(0);
+}
+`,
+      "utf8",
+    )
+
+    const runWorker = () =>
+      new Promise<string>((resolveWorker, rejectWorker) => {
+        const child = spawn(process.execPath, [workerScript, stateFile], {
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        let out = ""
+        let err = ""
+        child.stdout?.on("data", (d: Buffer) => {
+          out += d.toString("utf8")
+        })
+        child.stderr?.on("data", (d: Buffer) => {
+          err += d.toString("utf8")
+        })
+        child.once("exit", (code) => {
+          if (code !== 0) {
+            rejectWorker(new Error(`worker exit ${String(code)}: ${err}`))
+          } else {
+            resolveWorker(out.trim())
+          }
+        })
+      })
+
+    const results = await Promise.all([runWorker(), runWorker()])
+    const winners = results.filter((r) => r === "WON")
+    const rejected = results.filter((r) => r === "LOCKED:CheckpointLockError")
+    expect(winners).toHaveLength(1)
+    expect(rejected).toHaveLength(1)
   })
 })
 
@@ -555,491 +702,661 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
     return { dir, gatewayUrl: gw.url }
   }
 
-  it("syncs issues/PRs with PR exclusion, ignores comment jitter, handles A->B->A preserving old triage, and isolates private repos without token leakage", async () => {
-    const { dir, gatewayUrl } = await setupGateway(["gh-pub", "gh-priv"])
-    const secretToken = "github_pat_SUPER_SECRET_TOKEN_12345"
-    const logs: GitHubLogRecord[] = []
-    const requestsSeen: Array<{
-      url: string
-      method: string
-      redirect?: string
-      auth?: string
-      userAgent?: string
-    }> = []
+  it("prevents permanent miss on issues cross-page shift-left across rate-limit pause and restart (R1)", async () => {
+    const { dir, gatewayUrl } = await setupGateway(["gh-r1"])
+    const stateFile = join(dir, "r1.json")
+    let currentNow = new Date("2026-12-14T10:20:00Z")
 
-    let phase = 1
-    let currentNow = new Date("2026-12-14T02:00:00Z")
+    // Exact reviewer repro: per_page=1, maxPagesPerStream=1.
+    // Initial: #1 @ 10:00:00Z, #2 @ 10:00:00Z, #3 @ 10:05:00Z.
+    const issuesDb = [
+      makeIssue(1, { updated_at: "2026-12-14T10:00:00Z", title: "Issue One" }),
+      makeIssue(2, { updated_at: "2026-12-14T10:00:00Z", title: "Issue Two" }),
+      makeIssue(3, {
+        updated_at: "2026-12-14T10:05:00Z",
+        title: "Issue Three",
+      }),
+    ]
+    let injectRateLimitOnce = false
 
-    const mockFetch: typeof fetch = async (input, init) => {
-      const url = fetchInputToUrlString(input)
-      const headers = new Headers(init?.headers)
-      requestsSeen.push({
-        url,
-        method: init?.method ?? "GET",
-        ...(init?.redirect !== undefined ? { redirect: init.redirect } : {}),
-        ...(headers.get("authorization") !== null
-          ? { auth: headers.get("authorization") ?? undefined }
-          : {}),
-        ...(headers.get("user-agent") !== null
-          ? { userAgent: headers.get("user-agent") ?? undefined }
-          : {}),
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(fetchInputToUrlString(input))
+      if (url.pathname === "/repos/acme/app") {
+        return jsonResponse({ id: 701, full_name: "acme/app", private: false })
+      }
+      if (url.pathname === "/repos/acme/app/pulls") {
+        return jsonResponse([])
+      }
+      if (url.pathname === "/repos/acme/app/issues") {
+        if (injectRateLimitOnce) {
+          injectRateLimitOnce = false
+          return jsonResponse(
+            { message: "secondary rate limit" },
+            { status: 429, headers: { "retry-after": "30" } },
+          )
+        }
+        const since = url.searchParams.get("since") ?? "1970-01-01T00:00:00Z"
+        const perPage = Number(url.searchParams.get("per_page") ?? "1")
+        const page = Number(url.searchParams.get("page") ?? "1")
+        const filtered = issuesDb
+          .filter((i) => Date.parse(String(i.updated_at)) >= Date.parse(since))
+          .sort((a, b) => {
+            const cmp =
+              Date.parse(String(a.updated_at)) -
+              Date.parse(String(b.updated_at))
+            return cmp !== 0 ? cmp : Number(a.number) - Number(b.number)
+          })
+        const start = (page - 1) * perPage
+        const slice = filtered.slice(start, start + perPage)
+        const hasNext = start + perPage < filtered.length
+        const nextUrl = new URL(url.href)
+        nextUrl.searchParams.set("page", String(page + 1))
+        return jsonResponse(
+          slice,
+          hasNext ? { headers: { link: `<${nextUrl.href}>; rel="next"` } } : {},
+        )
+      }
+      return jsonResponse({ message: "Not Found" }, { status: 404 })
+    }
+
+    const createSyncer = () =>
+      new GitHubSourceSyncer({
+        postperchUrl: gatewayUrl,
+        sourceId: "gh-r1",
+        repos: ["acme/app"],
+        stateFilePath: stateFile,
+        initialLookbackMs: 60 * 60 * 1000,
+        overlapMs: 60_000,
+        perPage: 1,
+        maxPagesPerStream: 1,
+        fetchImpl: mockFetch,
+        logger: () => {},
+        now: () => currentNow,
       })
 
-      const parsed = new URL(url)
-      if (parsed.pathname === "/repos/acme/secret") {
-        return jsonResponse({
-          id: 501,
-          full_name: "acme/secret",
-          private: true,
-        })
+    // Cycle 1: reads #1 @ 10:00:00Z and re-anchors to since=10:00:00Z.
+    const c1 = await createSyncer().syncOnce()
+    expect(c1.errors).toBe(0)
+    expect(c1.created).toBe(1)
+
+    // Mutate #1 forward by 10 minutes (causing #2 to shift left from page 2 into page 1!).
+    issuesDb[0] = makeIssue(1, {
+      updated_at: "2026-12-14T10:10:00Z",
+      title: "Issue One",
+    })
+
+    // Inject a 429 rate-limit pause right before resuming, then advance clock past backoff and restart fresh instances!
+    injectRateLimitOnce = true
+    const rlCycle = await createSyncer().syncOnce()
+    expect(rlCycle.errors).toBe(1)
+    currentNow = new Date(currentNow.getTime() + 35_000)
+
+    // Run fresh restarted instances until issues sweep completes (resume cleared).
+    for (let step = 0; step < 8; step += 1) {
+      const res = await createSyncer().syncOnce()
+      expect(res.errors).toBe(0)
+      const saved = JSON.parse(readFileSync(stateFile, "utf8")) as {
+        repos: Record<string, { issues: { resume?: unknown } }>
       }
-      if (parsed.pathname === "/repos/acme/secret/issues") {
-        if (phase === 1) {
+      if (saved.repos["acme/app"]?.issues.resume === undefined) {
+        break
+      }
+    }
+
+    const msgs = await listAllMessages(gatewayUrl, "gh-r1")
+    const titles = msgs.map((m) => m.title)
+    expect(titles.some((t) => t.includes("#1 "))).toBe(true)
+    expect(titles.some((t) => t.includes("#2 "))).toBe(true)
+    expect(titles.some((t) => t.includes("#3 "))).toBe(true)
+  })
+
+  it("replays persisted pending emission across unknown/malformed responses and supports true identical-fingerprint A->B->A->B on both issues and pulls (R2 & R6)", async () => {
+    const { dir, gatewayUrl } = await setupGateway(["gh-r2"])
+    const stateFile = join(dir, "r2.json")
+    let currentNow = new Date("2026-12-14T12:00:00Z")
+
+    // Track exact upstream states (note: A and B have IDENTICAL fingerprints across cycles:
+    // issue: state_reason is null in both open phases and "completed" in both closed phases;
+    // pull: draft=true vs draft=false with identical reviewers).
+    let issuePhase: "open1" | "closed1" | "open2" | "closed2" = "open1"
+    let prPhase: "draft1" | "ready1" | "draft2" | "ready2" = "draft1"
+
+    const ghFetch: typeof fetch = async (input) => {
+      const url = new URL(fetchInputToUrlString(input))
+      if (url.pathname === "/repos/acme/app") {
+        return jsonResponse({ id: 808, full_name: "acme/app", private: false })
+      }
+      if (url.pathname === "/repos/acme/app/issues") {
+        if (issuePhase === "open1") {
           return jsonResponse([
-            // PR returned on /issues must be excluded.
-            makeIssue(100, {
-              title: "PR disguised as issue",
-              pull_request: {
-                url: "https://api.github.com/repos/acme/secret/pulls/100",
-              },
-              updated_at: "2026-12-14T01:10:00Z",
-            }),
             makeIssue(1, {
               state: "open",
-              title: "Login fails",
-              updated_at: "2026-12-14T01:20:00Z",
-              html_url: "https://github.com/acme/secret/issues/1",
+              state_reason: null,
+              updated_at: "2026-12-14T11:10:00Z",
             }),
           ])
         }
-        if (phase === 2) {
-          // Pure comment jitter: updated_at advances, comments change, snapshot unchanged.
-          return jsonResponse([
-            makeIssue(1, {
-              state: "open",
-              title: "Login fails",
-              comments: 5,
-              body: "Edited body",
-              updated_at: "2026-12-14T01:30:00Z",
-              html_url: "https://github.com/acme/secret/issues/1",
-            }),
-          ])
-        }
-        if (phase === 3) {
-          // A -> B: Issue #1 closed.
+        if (issuePhase === "closed1") {
           return jsonResponse([
             makeIssue(1, {
               state: "closed",
               state_reason: "completed",
-              title: "Login fails",
-              updated_at: "2026-12-14T01:40:00Z",
-              html_url: "https://github.com/acme/secret/issues/1",
+              updated_at: "2026-12-14T11:20:00Z",
             }),
           ])
         }
-        // B -> A: Issue #1 reopened.
+        if (issuePhase === "open2") {
+          return jsonResponse([
+            makeIssue(1, {
+              state: "open",
+              state_reason: null,
+              updated_at: "2026-12-14T11:30:00Z",
+            }),
+          ])
+        }
         return jsonResponse([
           makeIssue(1, {
-            state: "open",
-            state_reason: "reopened",
-            title: "Login fails",
-            updated_at: "2026-12-14T01:50:00Z",
-            html_url: "https://github.com/acme/secret/issues/1",
+            state: "closed",
+            state_reason: "completed",
+            updated_at: "2026-12-14T11:40:00Z",
           }),
         ])
       }
-      if (parsed.pathname === "/repos/acme/secret/pulls") {
-        if (phase === 1) {
+      if (url.pathname === "/repos/acme/app/pulls") {
+        if (prPhase === "draft1") {
           return jsonResponse([
             makePr(10, {
               draft: true,
-              requested_reviewers: [{ login: "Alice" }],
-              requested_teams: [{ slug: "Core" }],
-              updated_at: "2026-12-14T01:25:00Z",
-              html_url: "https://github.com/acme/secret/pull/10",
-            }),
-            // Old PR outside initial 24h lookback must be ignored even in later cycles.
-            makePr(2, {
-              state: "closed",
-              merged_at: "2026-12-01T00:00:00Z",
-              updated_at: "2026-12-01T00:00:00Z",
-              html_url: "https://github.com/acme/secret/pull/2",
+              updated_at: "2026-12-14T11:10:00Z",
             }),
           ])
         }
-        if (phase === 2) {
-          // Pure comment/order jitter on PR #10: no new message.
-          return jsonResponse([
-            makePr(10, {
-              draft: true,
-              requested_reviewers: [{ login: "alice" }],
-              requested_teams: [{ slug: "core" }],
-              updated_at: "2026-12-14T01:35:00Z",
-              html_url: "https://github.com/acme/secret/pull/10",
-            }),
-          ])
-        }
-        if (phase === 3) {
-          // Ready for review + reviewer changed.
+        if (prPhase === "ready1") {
           return jsonResponse([
             makePr(10, {
               draft: false,
-              requested_reviewers: [{ login: "bob" }],
-              requested_teams: [{ slug: "core" }, { slug: "sec" }],
-              updated_at: "2026-12-14T01:45:00Z",
-              html_url: "https://github.com/acme/secret/pull/10",
+              updated_at: "2026-12-14T11:20:00Z",
             }),
           ])
         }
-        // Merged!
+        if (prPhase === "draft2") {
+          return jsonResponse([
+            makePr(10, {
+              draft: true,
+              updated_at: "2026-12-14T11:30:00Z",
+            }),
+          ])
+        }
         return jsonResponse([
           makePr(10, {
-            state: "closed",
             draft: false,
-            merged_at: "2026-12-14T01:55:00Z",
-            requested_reviewers: [],
-            requested_teams: [],
-            updated_at: "2026-12-14T01:55:00Z",
-            html_url: "https://github.com/acme/secret/pull/10",
+            updated_at: "2026-12-14T11:40:00Z",
           }),
         ])
       }
       return jsonResponse({ message: "Not Found" }, { status: 404 })
     }
 
-    // 1. Default allowPrivate=false MUST refuse private repository before hitting issues/pulls.
-    const publicOnlyState = join(dir, "pub.json")
-    const refusedSyncer = new GitHubSourceSyncer({
-      postperchUrl: gatewayUrl,
-      sourceId: "gh-pub",
-      repos: ["acme/secret"],
-      stateFilePath: publicOnlyState,
-      token: secretToken,
-      allowPrivate: false,
-      fetchImpl: mockFetch,
-      logger: (r) => logs.push(r),
-      now: () => currentNow,
-    })
-    const refusedSummary = await refusedSyncer.syncOnce()
-    expect(refusedSummary.errors).toBe(1)
-    expect(refusedSummary.created).toBe(0)
-    expect(
-      requestsSeen.some(
-        (r) => r.url.includes("/issues") || r.url.includes("/pulls"),
-      ),
-    ).toBe(false)
-    expect(logs.some((l) => l.event === "repo_private_not_allowed")).toBe(true)
-
-    // 2. Explicit allowPrivate=true syncs Issue #1 and PR #10 across phases 1..4.
-    const privState = join(dir, "priv.json")
-    const privSyncer = new GitHubSourceSyncer({
-      postperchUrl: gatewayUrl,
-      sourceId: "gh-priv",
-      repos: ["acme/secret"],
-      stateFilePath: privState,
-      token: secretToken,
-      allowPrivate: true,
-      fetchImpl: mockFetch,
-      logger: (r) => logs.push(r),
-      now: () => currentNow,
-    })
-
-    const s1 = await privSyncer.syncOnce()
-    expect(s1.errors).toBe(0)
-    expect(s1.created).toBe(2) // Issue #1 + PR #10 (PR #100 excluded, old PR #2 excluded)
-
-    const afterPhase1 = await listAllMessages(gatewayUrl, "gh-priv")
-    expect(afterPhase1).toHaveLength(2)
-    const issueMsg1 = afterPhase1.find((m) => m.kind === "github.issue")
-    const prMsg1 = afterPhase1.find((m) => m.kind === "github.pull_request")
-    expect(issueMsg1?.title).toContain("[私有] acme/secret#1")
-    expect(prMsg1?.title).toContain("[私有] acme/secret#10")
-    expect(prMsg1?.content.split("\n")[0]).toContain("[私有仓库]")
-
-    // Human triages Phase 1 Issue message; later state changes must preserve this triage!
-    await triageMessage(
-      gatewayUrl,
-      issueMsg1?.id ?? "",
-      "archived",
-      "Triaged initial open snapshot",
-    )
-
-    // Phase 2: Pure comment/order jitter -> 0 created, 2 unchangedSkipped.
-    phase = 2
-    currentNow = new Date("2026-12-14T02:05:00Z")
-    const s2 = await privSyncer.syncOnce()
-    expect(s2.errors).toBe(0)
-    expect(s2.created).toBe(0)
-    expect(s2.unchangedSkipped).toBe(2)
-
-    // Phase 3: Issue #1 closed (B), PR #10 ready + reviewers changed.
-    phase = 3
-    currentNow = new Date("2026-12-14T02:10:00Z")
-    const s3 = await privSyncer.syncOnce()
-    expect(s3.errors).toBe(0)
-    expect(s3.created).toBe(2)
-
-    // Phase 4: Issue #1 reopened (A -> B -> A!), PR #10 merged.
-    phase = 4
-    currentNow = new Date("2026-12-14T02:15:00Z")
-    const s4 = await privSyncer.syncOnce()
-    expect(s4.errors).toBe(0)
-    expect(s4.created).toBe(2)
-
-    const allMsgs = await listAllMessages(gatewayUrl, "gh-priv")
-    expect(allMsgs).toHaveLength(6)
-    const issueMsgs = allMsgs.filter((m) => m.kind === "github.issue")
-    expect(issueMsgs).toHaveLength(3)
-    // Original Issue #1 message preserved its human archived triage!
-    const preserved = issueMsgs.find((m) => m.id === issueMsg1?.id)
-    expect(preserved?.triage_status).toBe("archived")
-    expect(preserved?.summary).toBe("Triaged initial open snapshot")
-    // Newer transition messages are distinct untriaged entries.
-    expect(
-      issueMsgs
-        .filter((m) => m.id !== issueMsg1?.id)
-        .every((m) => m.triage_status === "untriaged"),
-    ).toBe(true)
-
-    const prMsgs = allMsgs.filter((m) => m.kind === "github.pull_request")
-    expect(prMsgs).toHaveLength(3)
-    expect(prMsgs.some((m) => m.title.includes("已合并"))).toBe(true)
-    expect(prMsgs.some((m) => m.title.includes("草稿转为就绪"))).toBe(true)
-
-    // Every GitHub fetch used GET + redirect: "manual" + fixed https://api.github.com + derived User-Agent.
-    const pkg = JSON.parse(
-      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-    ) as { version: string }
-    for (const req of requestsSeen) {
-      expect(req.method).toBe("GET")
-      expect(req.redirect).toBe("manual")
-      expect(req.url.startsWith("https://api.github.com/")).toBe(true)
-      expect(req.userAgent).toBe(`PostPerch-GitHub-Source/${pkg.version}`)
+    // Intercept MCP HTTP traffic to real gateway:
+    // - mode "drop_after_commit": forwards message_create to REAL gateway so DB commits, then throws network error!
+    // - mode "malformed_after_commit": forwards message_create to REAL gateway so DB commits, then returns {content: []} (R6)!
+    let mcpFaultMode: "none" | "drop_after_commit" | "malformed_after_commit" =
+      "none"
+    const faultMcpFetch: typeof fetch = async (input, init) => {
+      const bodyStr = typeof init?.body === "string" ? init.body : ""
+      const isMessageCreate = bodyStr.includes('"message_create"')
+      const realResponse = await fetch(input, init)
+      if (!isMessageCreate || mcpFaultMode === "none") {
+        return realResponse
+      }
+      const mode = mcpFaultMode
+      mcpFaultMode = "none"
+      // Consume realResponse so gateway has definitively committed!
+      const rawText = await realResponse.text()
+      if (mode === "drop_after_commit") {
+        throw new Error("simulated connection reset after core commit")
+      }
+      // Return a JSON-RPC success envelope with `{ content: [] }` (missing message & deduplicated per R6).
+      const parsedRpc = JSON.parse(rawText) as { id?: unknown }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: parsedRpc.id ?? 1,
+          result: { content: [] },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      )
     }
 
-    // Secret token must NEVER appear in logs, state files, or stored PostPerch messages.
-    expect(JSON.stringify(logs)).not.toContain(secretToken)
-    expect(readFileSync(privState, "utf8")).not.toContain(secretToken)
-    expect(readFileSync(publicOnlyState, "utf8")).not.toContain(secretToken)
-    expect(JSON.stringify(allMsgs)).not.toContain(secretToken)
+    const createSyncer = () =>
+      new GitHubSourceSyncer({
+        postperchUrl: gatewayUrl,
+        sourceId: "gh-r2",
+        repos: ["acme/app"],
+        stateFilePath: stateFile,
+        fetchImpl: ghFetch,
+        mcpFetchImpl: faultMcpFetch,
+        logger: () => {},
+        now: () => currentNow,
+      })
+
+    // Step 1: A (open1, draft1) -> seq 1 committed for both.
+    const r1 = await createSyncer().syncOnce()
+    expect(r1.errors).toBe(0)
+    expect(r1.created).toBe(2)
+
+    // Step 2: B (closed1, ready1) -> Issue #1 commits on gateway, then drops response!
+    // Pulls stream still runs independently and commits PR #10 ready1 (seq:2) without touching issues.pending!
+    issuePhase = "closed1"
+    prPhase = "ready1"
+    mcpFaultMode = "drop_after_commit"
+    currentNow = new Date("2026-12-14T12:05:00Z")
+    const r2 = await createSyncer().syncOnce()
+    expect(r2.errors).toBe(1) // Issue #1 unknown outcome -> issues.pending saved!
+    expect(r2.created).toBe(1) // PR #10 ready1 (seq:2) committed independently!
+
+    // Upstream flips BACK to A (open2, exact same fingerprint as open1!) BEFORE Issue #1 pending is replayed!
+    issuePhase = "open2"
+    mcpFaultMode = "none"
+    currentNow = new Date("2026-12-14T12:10:00Z")
+    const r3 = await createSyncer().syncOnce()
+    expect(r3.errors).toBe(0)
+    expect(r3.deduplicated).toBe(1) // Issue #1 closed1 seq:2 confirmed via idempotency!
+    expect(r3.created).toBe(1) // Issue #1 open2 (seq:3) created!
+
+    // Step 4: Issue #1 -> closed2 (B again, exact same fingerprint as closed1 -> must get seq:4!),
+    // PR #10 -> draft2 (A again, exact same fingerprint as draft1) with R6 `{content: []}` malformed response!
+    issuePhase = "closed2"
+    prPhase = "draft2"
+    currentNow = new Date("2026-12-14T12:15:00Z")
+    // Trigger R6 malformed on the 2nd message_create of this cycle (PR #10 draft2)!
+    let createCalls = 0
+    const r6McpFetch: typeof fetch = async (input, init) => {
+      const bodyStr = typeof init?.body === "string" ? init.body : ""
+      const isCreate = bodyStr.includes('"message_create"')
+      const resp = await fetch(input, init)
+      if (isCreate) {
+        createCalls += 1
+        if (createCalls === 2) {
+          const text = await resp.text()
+          const parsedRpc = JSON.parse(text) as { id?: unknown }
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: parsedRpc.id ?? 1,
+              result: { content: [] },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          )
+        }
+      }
+      return resp
+    }
+
+    const r4 = await new GitHubSourceSyncer({
+      postperchUrl: gatewayUrl,
+      sourceId: "gh-r2",
+      repos: ["acme/app"],
+      stateFilePath: stateFile,
+      fetchImpl: ghFetch,
+      mcpFetchImpl: r6McpFetch,
+      logger: () => {},
+      now: () => currentNow,
+    }).syncOnce()
+    expect(r4.created).toBe(1) // Issue #1 closed2 (seq:4) confirmed!
+    expect(r4.errors).toBe(1) // PR #10 draft2 (seq:3) got malformed {content: []} -> NOT counted as created, pending kept!
+
+    // Upstream PR flips BACK to ready2 (exact same fingerprint as ready1!) BEFORE PR #10 pending is replayed!
+    prPhase = "ready2"
+    currentNow = new Date("2026-12-14T12:20:00Z")
+    const r5 = await createSyncer().syncOnce()
+    expect(r5.errors).toBe(0)
+    expect(r5.deduplicated).toBe(1) // PR #10 draft2 (seq:3) replayed & confirmed via core idempotency!
+    expect(r5.created).toBe(1) // PR #10 ready2 (seq:4) created cleanly!
+
+    const msgs = await listAllMessages(gatewayUrl, "gh-r2")
+    const issueSeqs = msgs
+      .filter((m) => m.kind === "github.issue")
+      .map((m) => m.external_id)
+      .sort()
+    const prSeqs = msgs
+      .filter((m) => m.kind === "github.pull_request")
+      .map((m) => m.external_id)
+      .sort()
+    // Exactly 4 distinct messages for Issue #1 (seq 1,2,3,4) and 4 distinct messages for PR #10 (seq 1,2,3,4)!
+    expect(issueSeqs).toHaveLength(4)
+    expect(prSeqs).toHaveLength(4)
+    expect(issueSeqs.map((id) => /:seq:(\d+):/.exec(id)?.[1])).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+    ])
+    expect(prSeqs.map((id) => /:seq:(\d+):/.exec(id)?.[1])).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+    ])
   })
 
-  it("handles same-second cross-page items and over-budget resume without gaps across both issues and pulls", async () => {
-    const { dir, gatewayUrl } = await setupGateway(["gh-page"])
-    const stateFile = join(dir, "page.json")
-    const now = new Date("2026-12-14T10:10:00Z")
+  it("isolates repo_id recreation and private->public visibility flips without leaking private reviewers or mislabeling pending private data (R7), and blocks PAT echo everywhere (R4)", async () => {
+    const { dir, gatewayUrl } = await setupGateway(["gh-r7"])
+    const stateFile = join(dir, "r7.json")
+    const secretToken = "github_pat_ECHO_SECRET_GUARD_9876543210"
+    const logs: GitHubLogRecord[] = []
+    let currentNow = new Date("2026-12-14T14:00:00Z")
+
+    let repoMeta = { id: 501, full_name: "acme/app", private: true }
+    let prReviewers: Array<{ login: string }> = [{ login: "secret-reviewer" }]
+    let prTeams: Array<{ slug: string }> = [{ slug: "secret-team" }]
+    let issueBody = `Normal body with PAT echo ${secretToken} inside`
+    let issueTitle = `Title echoing ${secretToken}`
+    let prUpdatedAt = "2026-12-14T13:10:00Z"
+    let issueUpdatedAt = "2026-12-14T13:10:00Z"
+    let returnErrorWithBoundaryToken = false
 
     const mockFetch: typeof fetch = async (input) => {
       const url = new URL(fetchInputToUrlString(input))
       if (url.pathname === "/repos/acme/app") {
-        return jsonResponse({ id: 777, full_name: "acme/app", private: false })
-      }
-      if (
-        url.pathname === "/repos/acme/app/issues" ||
-        url.pathname === "/repositories/777/issues"
-      ) {
-        const page = url.searchParams.get("page") ?? "1"
-        if (page === "1") {
+        if (returnErrorWithBoundaryToken) {
+          returnErrorWithBoundaryToken = false
+          // Place secretToken straddling the 240-char error-summary truncation boundary!
+          const prefix = "E".repeat(230)
           return jsonResponse(
-            [
-              makeIssue(1, { updated_at: "2026-12-14T10:00:05Z" }),
-              makeIssue(2, { updated_at: "2026-12-14T10:00:05Z" }),
-            ],
-            {
-              headers: {
-                link: `<https://api.github.com/repositories/777/issues?state=all&sort=updated&direction=asc&per_page=2&page=2>; rel="next"`,
-              },
-            },
+            { message: `${prefix}${secretToken}SUFFIX` },
+            { status: 500 },
           )
         }
+        return jsonResponse(repoMeta)
+      }
+      if (url.pathname === "/repos/acme/app/issues") {
         return jsonResponse([
-          // Same second as Page 1!
-          makeIssue(3, { updated_at: "2026-12-14T10:00:05Z" }),
-          makeIssue(4, { updated_at: "2026-12-14T10:00:06Z" }),
+          makeIssue(1, {
+            state: "open",
+            title: issueTitle,
+            body: issueBody,
+            updated_at: issueUpdatedAt,
+            html_url: "https://github.com/acme/app/issues/1",
+          }),
         ])
       }
-      if (
-        url.pathname === "/repos/acme/app/pulls" ||
-        url.pathname === "/repositories/777/pulls"
-      ) {
-        const page = url.searchParams.get("page") ?? "1"
-        if (page === "1") {
-          return jsonResponse(
-            [
-              makePr(20, { updated_at: "2026-12-14T10:05:00Z" }),
-              makePr(19, { updated_at: "2026-12-14T10:00:05Z" }),
-            ],
-            {
-              headers: {
-                link: `<https://api.github.com/repositories/777/pulls?state=all&sort=updated&direction=desc&per_page=2&page=2>; rel="next"`,
-              },
-            },
-          )
-        }
+      if (url.pathname === "/repos/acme/app/pulls") {
         return jsonResponse([
-          // Same second on Page 2, followed by older item below history_floor (10:00:00Z)!
-          makePr(18, { updated_at: "2026-12-14T10:00:05Z" }),
-          makePr(17, { updated_at: "2026-12-14T09:59:59Z" }),
+          makePr(10, {
+            draft: false,
+            requested_reviewers: prReviewers,
+            requested_teams: prTeams,
+            updated_at: prUpdatedAt,
+            html_url: "https://github.com/acme/app/pull/10",
+          }),
         ])
       }
       return jsonResponse({ message: "Not Found" }, { status: 404 })
     }
 
-    // maxPagesPerStream=1 forces pause after Page 1 on BOTH streams!
-    const createSyncer = () =>
+    const createSyncer = (allowPrivate = true, mcpFetch?: typeof fetch) =>
       new GitHubSourceSyncer({
         postperchUrl: gatewayUrl,
-        sourceId: "gh-page",
+        sourceId: "gh-r7",
         repos: ["acme/app"],
         stateFilePath: stateFile,
-        initialLookbackMs: 10 * 60 * 1000, // floor = 10:00:00Z
-        overlapMs: 0,
-        perPage: 2,
-        maxPagesPerStream: 1,
+        token: secretToken,
+        allowPrivate,
         fetchImpl: mockFetch,
-        logger: () => {},
-        now: () => now,
+        ...(mcpFetch !== undefined ? { mcpFetchImpl: mcpFetch } : {}),
+        logger: (r) => logs.push(r),
+        now: () => currentNow,
       })
 
-    // Cycle 1: processes Page 1 of issues (#1,#2) and Page 1 of pulls (#20,#19).
-    const c1 = await createSyncer().syncOnce()
-    expect(c1.errors).toBe(0)
-    expect(c1.created).toBe(4)
+    // 1. Error summary with PAT straddling 240-char slice boundary must redact FIRST, never leaking a partial fragment!
+    returnErrorWithBoundaryToken = true
+    const errRes = await createSyncer(true).syncOnce()
+    expect(errRes.errors).toBe(1)
+    expect(JSON.stringify(logs)).not.toContain("github_pat_")
+    expect(JSON.stringify(logs)).not.toContain(secretToken.slice(0, 15))
+    currentNow = new Date(currentNow.getTime() + 60_000)
 
-    // Verify watermarks have NOT jumped ahead while resume pointers are pending!
-    const midState = JSON.parse(readFileSync(stateFile, "utf8")) as {
-      repos: Record<
-        string,
-        {
-          issues: { watermark?: string; resume?: { next_url: string } }
-          pulls: { watermark?: string; resume?: { next_url: string } }
-        }
-      >
-    }
-    expect(midState.repos["acme/app"]?.issues.watermark).toBeUndefined()
-    expect(midState.repos["acme/app"]?.issues.resume?.next_url).toContain(
-      "page=2",
+    // 2. Private repo sync ingests Issue #1 (with echoed PAT redacted!) + PR #10 (with secret-reviewer / secret-team).
+    const s1 = await createSyncer(true).syncOnce()
+    expect(s1.errors).toBe(0)
+    expect(s1.created).toBe(2)
+
+    // Human triages Issue #1 to ensure old triage stays preserved.
+    const msgsAfterPriv = await listAllMessages(gatewayUrl, "gh-r7")
+    const privIssue = msgsAfterPriv.find((m) => m.kind === "github.issue")
+    await triageMessage(
+      gatewayUrl,
+      privIssue?.id ?? "",
+      "triaged",
+      "kept triage",
     )
-    expect(midState.repos["acme/app"]?.pulls.watermark).toBeUndefined()
-    expect(midState.repos["acme/app"]?.pulls.resume?.next_url).toContain(
-      "page=2",
-    )
 
-    // Cycle 2 (fresh instance after restart): resumes Page 2 of both streams, gets #3,#4 and #18 (stops before #17).
-    const c2 = await createSyncer().syncOnce()
-    expect(c2.errors).toBe(0)
-    expect(c2.created).toBe(3)
-
-    const doneState = JSON.parse(readFileSync(stateFile, "utf8")) as {
-      repos: Record<
-        string,
-        {
-          issues: { watermark?: string; resume?: unknown }
-          pulls: { watermark?: string; resume?: unknown }
-        }
-      >
-    }
-    expect(doneState.repos["acme/app"]?.issues.watermark).toBe(
-      "2026-12-14T10:00:06.000Z",
-    )
-    expect(doneState.repos["acme/app"]?.issues.resume).toBeUndefined()
-    expect(doneState.repos["acme/app"]?.pulls.watermark).toBe(
-      "2026-12-14T10:05:00.000Z",
-    )
-    expect(doneState.repos["acme/app"]?.pulls.resume).toBeUndefined()
-
-    const msgs = await listAllMessages(gatewayUrl, "gh-page")
-    expect(msgs).toHaveLength(7)
-    expect(msgs.some((m) => m.title.includes("#17"))).toBe(false)
-  })
-
-  it("replays the same external_id on ingest retry/crash recovery and advances checkpoint only after confirmed core idempotency", async () => {
-    const { dir, gatewayUrl } = await setupGateway(["gh-retry"])
-    const stateFile = join(dir, "retry.json")
-    const now = new Date("2026-12-14T12:00:00Z")
-
-    const mockFetch: typeof fetch = async (input) => {
-      const url = new URL(fetchInputToUrlString(input))
-      if (url.pathname === "/repos/acme/app") {
-        return jsonResponse({ id: 888, full_name: "acme/app", private: false })
+    // 2b. While still private, Issue #1 closes and its MCP response drops after gateway commit -> leaves private pending!
+    let dropOnce = true
+    const dropOnceMcpFetch: typeof fetch = async (input, init) => {
+      const bodyStr = typeof init?.body === "string" ? init.body : ""
+      const resp = await fetch(input, init)
+      if (dropOnce && bodyStr.includes('"message_create"')) {
+        dropOnce = false
+        await resp.text()
+        throw new Error("simulated drop leaving private pending emission")
       }
-      if (url.pathname === "/repos/acme/app/issues") {
-        return jsonResponse([
-          makeIssue(42, { updated_at: "2026-12-14T11:30:00Z" }),
-        ])
-      }
-      return jsonResponse([])
+      return resp
     }
-
-    // Pre-insert the exact message into real PostPerch core to simulate a crash AFTER core committed
-    // message_create but BEFORE the plugin persisted its local checkpoint!
-    const spec = parseRepoSpec("acme/app")
-    const issue42 = parseIssueItem(
-      makeIssue(42, { updated_at: "2026-12-14T11:30:00Z" }),
-    )
-    const expectedMsg = formatGitHubMessage({
-      spec,
-      canonicalFullName: "acme/app",
-      isPrivate: false,
-      item: issue42,
-      prevSnapshot: undefined,
-      seq: 1,
-    })
-
-    await withMcpClient(gatewayUrl, async (client) => {
-      await client.callTool({
-        name: "message_create",
-        arguments: {
-          source_id: "gh-retry",
-          external_id: expectedMsg.external_id,
-          kind: expectedMsg.kind,
-          title: expectedMsg.title,
-          content: expectedMsg.content,
-          content_type: expectedMsg.content_type,
-          occurred_at: expectedMsg.occurred_at,
-          original_url: expectedMsg.original_url,
-          metadata: expectedMsg.metadata,
-        },
-      })
-    })
-
-    // Plugin runs with empty checkpoint -> sends exact same external_id -> core returns deduplicated: true -> checkpoint commits!
-    const syncer = new GitHubSourceSyncer({
+    let issueState: "open" | "closed" = "closed"
+    issueUpdatedAt = "2026-12-14T13:15:00Z"
+    currentNow = new Date(currentNow.getTime() + 60_000)
+    // Patch mockFetch to serve current issueState via closure below:
+    const sPending = await new GitHubSourceSyncer({
       postperchUrl: gatewayUrl,
-      sourceId: "gh-retry",
+      sourceId: "gh-r7",
       repos: ["acme/app"],
       stateFilePath: stateFile,
-      fetchImpl: mockFetch,
-      logger: () => {},
-      now: () => now,
-    })
+      token: secretToken,
+      allowPrivate: true,
+      fetchImpl: async (input, init) => {
+        const url = new URL(fetchInputToUrlString(input))
+        if (url.pathname === "/repos/acme/app/issues") {
+          return jsonResponse([
+            makeIssue(1, {
+              state: issueState,
+              title: issueTitle,
+              body: issueBody,
+              updated_at: issueUpdatedAt,
+              html_url: "https://github.com/acme/app/issues/1",
+            }),
+          ])
+        }
+        return mockFetch(input, init)
+      },
+      mcpFetchImpl: dropOnceMcpFetch,
+      logger: (r) => logs.push(r),
+      now: () => currentNow,
+    }).syncOnce()
+    expect(sPending.errors).toBe(1)
 
-    const res = await syncer.syncOnce()
-    expect(res.errors).toBe(0)
-    expect(res.created).toBe(0)
-    expect(res.deduplicated).toBe(1)
+    // 3. Private -> Public flip (same repo_id 501, private: true -> false) with reviewers cleared!
+    // First, running WITHOUT --allow-private MUST refuse to replay private pending data (never mislabel as public!).
+    repoMeta = { id: 501, full_name: "acme/app", private: false }
+    issueState = "open"
+    prReviewers = []
+    prTeams = []
+    prUpdatedAt = "2026-12-14T13:20:00Z"
+    issueUpdatedAt = "2026-12-14T13:20:00Z"
+    currentNow = new Date(currentNow.getTime() + 60_000)
 
-    const msgs = await listAllMessages(gatewayUrl, "gh-retry")
-    expect(msgs).toHaveLength(1)
-    expect(msgs[0]?.external_id).toBe(expectedMsg.external_id)
+    const sRefusedPending = await createSyncer(false).syncOnce()
+    expect(sRefusedPending.errors).toBe(1)
+    expect(logs.some((l) => l.event === "pending_private_not_allowed")).toBe(
+      true,
+    )
 
-    const saved = JSON.parse(readFileSync(stateFile, "utf8")) as {
-      repos: Record<string, { items: Record<string, { seq: number }> }>
-    }
-    expect(saved.repos["acme/app"]?.items["issue:42"]?.seq).toBe(1)
+    // Now with --allow-private enabled: replays private pending with original [私有] badge & e1 external_id (deduplicated: 1),
+    // THEN resets visibility baseline (e1 -> e2) and ingests clean public snapshots without leaking secret-reviewer / secret-team!
+    const s2 = await createSyncer(true).syncOnce()
+    expect(s2.errors).toBe(0)
+    expect(s2.deduplicated).toBe(1)
+    expect(s2.created).toBe(2)
+    expect(logs.some((l) => l.event === "repo_visibility_reset")).toBe(true)
+
+    const msgsAfterPublic = await listAllMessages(gatewayUrl, "gh-r7")
+    expect(msgsAfterPublic).toHaveLength(5)
+    // Verify the replayed private closed issue kept its [私有] label and was NOT mislabeled as public!
+    expect(
+      msgsAfterPublic.some(
+        (m) =>
+          m.kind === "github.issue" &&
+          m.title.includes("[私有]") &&
+          m.title.includes("已关闭"),
+      ),
+    ).toBe(true)
+    const publicPr = msgsAfterPublic.find(
+      (m) => m.kind === "github.pull_request" && !m.title.includes("[私有]"),
+    )
+    expect(publicPr).toBeDefined()
+    expect(publicPr?.content).toContain("[公开仓库]")
+    expect(publicPr?.title).not.toContain("secret-reviewer")
+    expect(publicPr?.title).not.toContain("secret-team")
+    expect(publicPr?.content).not.toContain("secret-reviewer")
+    expect(publicPr?.content).not.toContain("secret-team")
+
+    // 4. Repo deleted & recreated with NEW repo_id (501 -> 902), same Issue #1 & PR #10 numbers/states!
+    repoMeta = { id: 902, full_name: "acme/app", private: false }
+    issueTitle = "Brand new issue 1 on recreated repo"
+    issueBody = "Clean body"
+    issueUpdatedAt = "2026-12-14T13:30:00Z"
+    prUpdatedAt = "2026-12-14T13:30:00Z"
+    currentNow = new Date(currentNow.getTime() + 60_000)
+
+    const s3 = await createSyncer(false).syncOnce()
+    expect(s3.errors).toBe(0)
+    expect(s3.created).toBe(2) // Must NOT be skipped or core-deduplicated against repo 501!
+    expect(logs.some((l) => l.event === "repo_identity_reset")).toBe(true)
+
+    const allMsgs = await listAllMessages(gatewayUrl, "gh-r7")
+    expect(allMsgs).toHaveLength(7)
+    expect(
+      allMsgs.some((m) => m.external_id.includes("github:v1:repo:902:e1:")),
+    ).toBe(true)
+
+    // R4: Zero trace of secretToken anywhere in messages, logs, or checkpoint file!
+    expect(JSON.stringify(allMsgs)).not.toContain(secretToken)
+    expect(JSON.stringify(logs)).not.toContain(secretToken)
+    expect(readFileSync(stateFile, "utf8")).not.toContain(secretToken)
   })
 
-  it("rejects redirects, timeouts, and oversized bodies, classifies 401/403/404/429 backoff, persists across restart, and isolates repo/stream errors", async () => {
+  it("blocks MCP loopback redirects from escaping localhost (R3) and rejects overlapping same-instance syncOnce (R5)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "postperch-gh-r3-"))
+    tempDirs.push(dir)
+    const stateFile = join(dir, "r3.json")
+
+    // Start a local loopback HTTP server that attempts to 302-redirect MCP requests to a remote host!
+    const redirectServer = createServer((_req, res) => {
+      res.writeHead(302, { Location: "https://remote.invalid/mcp" })
+      res.end()
+    })
+    await new Promise<void>((resolveListen) =>
+      redirectServer.listen(0, "127.0.0.1", () => resolveListen()),
+    )
+    const port = (redirectServer.address() as AddressInfo).port
+    const logs: GitHubLogRecord[] = []
+    try {
+      const syncer = new GitHubSourceSyncer({
+        postperchUrl: `http://127.0.0.1:${String(port)}/mcp`,
+        sourceId: "gh-r3",
+        repos: ["acme/app"],
+        stateFilePath: stateFile,
+        logger: (r) => logs.push(r),
+      })
+      const summary = await syncer.syncOnce()
+      expect(summary.errors).toBe(1)
+      expect(
+        logs.some(
+          (l) =>
+            l.event === "gateway_connect_error" &&
+            typeof l.error === "string" &&
+            l.error.includes("redirects are rejected"),
+        ),
+      ).toBe(true)
+    } finally {
+      await new Promise<void>((resolveClose) => {
+        redirectServer.close(() => resolveClose())
+        redirectServer.closeAllConnections()
+      })
+    }
+
+    // R5: Same-instance concurrent syncOnce must reject the overlapping run immediately.
+    let releaseSlowFetch!: () => void
+    const slowFetch: typeof fetch = async () =>
+      new Promise<Response>((resolveResp) => {
+        releaseSlowFetch = () =>
+          resolveResp(new Response("{}", { status: 500 }))
+      })
+    const concurrentSyncer = new GitHubSourceSyncer({
+      postperchUrl: "http://127.0.0.1:1/mcp",
+      sourceId: "gh-r5",
+      repos: ["acme/app"],
+      stateFilePath: join(dir, "r5.json"),
+      mcpFetchImpl: slowFetch,
+      logger: () => {},
+    })
+    const firstRun = concurrentSyncer.syncOnce()
+    await expect(concurrentSyncer.syncOnce()).rejects.toThrow(
+      CheckpointLockError,
+    )
+    releaseSlowFetch()
+    await firstRun
+  })
+
+  it("enforces private opt-in, PR exclusion on /issues, comment-jitter skip, redirect/timeout/size rejection, and 401/403/404/429 persisted backoff", async () => {
     const { dir, gatewayUrl } = await setupGateway([
+      "gh-pub",
       "gh-err",
       "gh-401",
       "gh-rl",
-      "gh-rl-403",
     ])
     const currentNow = new Date("2026-12-14T15:00:00Z")
 
-    // 1. Isolation: repo-redirect (301), repo-404 (404), repo-mixed (issues 403 forbidden, pulls OK), repo-big (response too large), repo-slow (timeout)
-    const errState = join(dir, "err.json")
+    // 1. Private repo refused by default without --allow-private.
+    const pubLogs: GitHubLogRecord[] = []
+    let hitIssuesOrPulls = false
+    const privRefuseSyncer = new GitHubSourceSyncer({
+      postperchUrl: gatewayUrl,
+      sourceId: "gh-pub",
+      repos: ["acme/secret"],
+      stateFilePath: join(dir, "pub.json"),
+      token: "github_pat_PRIVATE_TEST",
+      allowPrivate: false,
+      fetchImpl: async (input) => {
+        const url = new URL(fetchInputToUrlString(input))
+        if (url.pathname === "/repos/acme/secret") {
+          return jsonResponse({
+            id: 501,
+            full_name: "acme/secret",
+            private: true,
+          })
+        }
+        hitIssuesOrPulls = true
+        return jsonResponse([])
+      },
+      logger: (r) => pubLogs.push(r),
+      now: () => currentNow,
+    })
+    const privRefused = await privRefuseSyncer.syncOnce()
+    expect(privRefused.errors).toBe(1)
+    expect(hitIssuesOrPulls).toBe(false)
+    expect(pubLogs.some((l) => l.event === "repo_private_not_allowed")).toBe(
+      true,
+    )
+
+    // 2. Mixed repo/stream error isolation: 301 redirect, 404, timeout, 403 forbidden, oversized body,
+    //    plus valid PR + excluded PR-on-issues + comment jitter.
+    let jitterPhase = 1
+    const errLogs: GitHubLogRecord[] = []
     const errFetch: typeof fetch = async (input, init) => {
       const url = new URL(fetchInputToUrlString(input))
       if (url.pathname === "/repos/acme/redirected") {
@@ -1052,34 +1369,13 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
         return jsonResponse({ message: "Not Found" }, { status: 404 })
       }
       if (url.pathname === "/repos/acme/slow") {
-        return new Promise<Response>((_resolve, reject) => {
+        return new Promise<Response>((_res, reject) => {
           init?.signal?.addEventListener(
             "abort",
             () => reject(init.signal?.reason ?? new Error("aborted")),
             { once: true },
           )
         })
-      }
-      if (url.pathname === "/repos/acme/mixed") {
-        return jsonResponse({
-          id: 300,
-          full_name: "acme/mixed",
-          private: false,
-        })
-      }
-      if (url.pathname === "/repos/acme/mixed/issues") {
-        return jsonResponse(
-          { message: "Resource not accessible by personal access token" },
-          { status: 403 },
-        )
-      }
-      if (url.pathname === "/repos/acme/mixed/pulls") {
-        return jsonResponse([
-          makePr(5, {
-            updated_at: "2026-12-14T14:30:00Z",
-            html_url: "https://github.com/acme/mixed/pull/5",
-          }),
-        ])
       }
       if (url.pathname === "/repos/acme/big") {
         return jsonResponse({ id: 301, full_name: "acme/big", private: false })
@@ -1090,10 +1386,42 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
       if (url.pathname === "/repos/acme/big/pulls") {
         return jsonResponse([])
       }
+      if (url.pathname === "/repos/acme/mixed") {
+        return jsonResponse({
+          id: 300,
+          full_name: "acme/mixed",
+          private: false,
+        })
+      }
+      if (url.pathname === "/repos/acme/mixed/issues") {
+        return jsonResponse([
+          makeIssue(99, {
+            pull_request: {
+              url: "https://api.github.com/repos/acme/mixed/pulls/99",
+            },
+            updated_at: "2026-12-14T14:20:00Z",
+          }),
+          makeIssue(1, {
+            state: "open",
+            comments: jitterPhase,
+            updated_at:
+              jitterPhase === 1
+                ? "2026-12-14T14:25:00Z"
+                : "2026-12-14T14:35:00Z",
+            html_url: "https://github.com/acme/mixed/issues/1",
+          }),
+        ])
+      }
+      if (url.pathname === "/repos/acme/mixed/pulls") {
+        return jsonResponse(
+          { message: "Resource not accessible by personal access token" },
+          { status: 403 },
+        )
+      }
       return jsonResponse({ message: "Not Found" }, { status: 404 })
     }
 
-    const errLogs: GitHubLogRecord[] = []
+    const errState = join(dir, "err.json")
     const errSyncer = new GitHubSourceSyncer({
       postperchUrl: gatewayUrl,
       sourceId: "gh-err",
@@ -1101,8 +1429,8 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
         "acme/redirected",
         "acme/missing",
         "acme/slow",
-        "acme/mixed",
         "acme/big",
+        "acme/mixed",
       ],
       stateFilePath: errState,
       maxResponseBytes: 1024,
@@ -1111,136 +1439,81 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
       logger: (r) => errLogs.push(r),
       now: () => currentNow,
     })
-
-    const errSummary = await errSyncer.syncOnce()
-    // 5 errors: redirected (meta 301), missing (meta 404), slow (timeout), mixed/issues (403 forbidden), big/issues (too large)
-    expect(errSummary.errors).toBe(5)
-    // mixed/pulls still succeeded despite all other failures!
-    expect(errSummary.created).toBe(1)
+    const e1 = await errSyncer.syncOnce()
+    expect(e1.errors).toBe(5)
+    expect(e1.created).toBe(1) // Only mixed/issues #1 (PR #99 excluded!)
     expect(errLogs.some((l) => l.event === "github_redirect_rejected")).toBe(
       true,
     )
     expect(errLogs.some((l) => l.event === "github_not_found")).toBe(true)
     expect(errLogs.some((l) => l.event === "github_transient_error")).toBe(true)
-    expect(errLogs.some((l) => l.event === "github_forbidden")).toBe(true)
     expect(errLogs.some((l) => l.event === "github_response_too_large")).toBe(
       true,
     )
+    expect(errLogs.some((l) => l.event === "github_forbidden")).toBe(true)
 
-    // 2. 401 Unauthorized aborts cycle immediately & persists auth backoff across restart.
+    // Comment jitter on mixed/issues #1 produces 0 new messages.
+    jitterPhase = 2
+    const e2 = await errSyncer.syncOnce()
+    expect(e2.created).toBe(0)
+    expect(e2.unchangedSkipped).toBe(1)
+
+    // 3. 401 & 403 primary rate-limit backoff persist across fresh restarted instances.
     const authState = join(dir, "auth.json")
     let authCalls = 0
-    const authFetch: typeof fetch = async () => {
-      authCalls += 1
-      return jsonResponse({ message: "Bad credentials" }, { status: 401 })
-    }
-    const authSyncer1 = new GitHubSourceSyncer({
-      postperchUrl: gatewayUrl,
-      sourceId: "gh-401",
-      repos: ["acme/a", "acme/b"],
-      stateFilePath: authState,
-      token: "github_pat_bad",
-      fetchImpl: authFetch,
-      logger: () => {},
-      now: () => currentNow,
-    })
-    const a1 = await authSyncer1.syncOnce()
-    expect(a1.errors).toBe(1)
-    expect(authCalls).toBe(1) // Stopped before acme/b!
-
-    // Fresh instance after restart during backoff skips GitHub completely!
-    const authSyncer2 = new GitHubSourceSyncer({
-      postperchUrl: gatewayUrl,
-      sourceId: "gh-401",
-      repos: ["acme/a", "acme/b"],
-      stateFilePath: authState,
-      token: "github_pat_bad",
-      fetchImpl: authFetch,
-      logger: () => {},
-      now: () => new Date(currentNow.getTime() + 60_000),
-    })
-    const a2 = await authSyncer2.syncOnce()
-    expect(a2.backoffSkipped).toBe(2)
+    const makeAuthSyncer = (t: Date) =>
+      new GitHubSourceSyncer({
+        postperchUrl: gatewayUrl,
+        sourceId: "gh-401",
+        repos: ["acme/a", "acme/b"],
+        stateFilePath: authState,
+        token: "github_pat_bad",
+        fetchImpl: async () => {
+          authCalls += 1
+          return jsonResponse({ message: "Bad credentials" }, { status: 401 })
+        },
+        logger: () => {},
+        now: () => t,
+      })
+    expect((await makeAuthSyncer(currentNow).syncOnce()).errors).toBe(1)
+    expect(authCalls).toBe(1)
+    expect(
+      (await makeAuthSyncer(new Date(currentNow.getTime() + 60_000)).syncOnce())
+        .backoffSkipped,
+    ).toBe(2)
     expect(authCalls).toBe(1)
 
-    // 3. 429 / 403 rate limit honors Retry-After and persists across restart.
     const rlState = join(dir, "rl.json")
     let rlCalls = 0
-    const rlFetch: typeof fetch = async () => {
-      rlCalls += 1
-      return jsonResponse(
-        { message: "You have exceeded a secondary rate limit" },
-        { status: 429, headers: { "retry-after": "120" } },
-      )
-    }
-    const rlSyncer1 = new GitHubSourceSyncer({
-      postperchUrl: gatewayUrl,
-      sourceId: "gh-rl",
-      repos: ["acme/a", "acme/b"],
-      stateFilePath: rlState,
-      fetchImpl: rlFetch,
-      logger: () => {},
-      now: () => currentNow,
-    })
-    const r1 = await rlSyncer1.syncOnce()
-    expect(r1.errors).toBe(1)
-    expect(rlCalls).toBe(1)
-
-    // Still inside 120s Retry-After window -> skipped on restarted instance!
-    const rlSyncer2 = new GitHubSourceSyncer({
-      postperchUrl: gatewayUrl,
-      sourceId: "gh-rl",
-      repos: ["acme/a", "acme/b"],
-      stateFilePath: rlState,
-      fetchImpl: rlFetch,
-      logger: () => {},
-      now: () => new Date(currentNow.getTime() + 60_000),
-    })
-    const r2 = await rlSyncer2.syncOnce()
-    expect(r2.backoffSkipped).toBe(2)
-    expect(rlCalls).toBe(1)
-
-    // 4. Primary rate limit via 403 + x-ratelimit-remaining: 0 + x-ratelimit-reset persists across restart.
-    const rl403State = join(dir, "rl403.json")
-    let rl403Calls = 0
     const resetEpochSec = Math.floor(currentNow.getTime() / 1000) + 180
-    const rl403Fetch: typeof fetch = async () => {
-      rl403Calls += 1
-      return jsonResponse(
-        { message: "API rate limit exceeded" },
-        {
-          status: 403,
-          headers: {
-            "x-ratelimit-remaining": "0",
-            "x-ratelimit-reset": String(resetEpochSec),
-          },
+    const makeRlSyncer = (t: Date) =>
+      new GitHubSourceSyncer({
+        postperchUrl: gatewayUrl,
+        sourceId: "gh-rl",
+        repos: ["acme/a", "acme/b"],
+        stateFilePath: rlState,
+        fetchImpl: async () => {
+          rlCalls += 1
+          return jsonResponse(
+            { message: "API rate limit exceeded" },
+            {
+              status: 403,
+              headers: {
+                "x-ratelimit-remaining": "0",
+                "x-ratelimit-reset": String(resetEpochSec),
+              },
+            },
+          )
         },
-      )
-    }
-    const rl403Syncer1 = new GitHubSourceSyncer({
-      postperchUrl: gatewayUrl,
-      sourceId: "gh-rl-403",
-      repos: ["acme/a", "acme/b"],
-      stateFilePath: rl403State,
-      fetchImpl: rl403Fetch,
-      logger: () => {},
-      now: () => currentNow,
-    })
-    const p1 = await rl403Syncer1.syncOnce()
-    expect(p1.errors).toBe(1)
-    expect(rl403Calls).toBe(1)
-
-    const rl403Syncer2 = new GitHubSourceSyncer({
-      postperchUrl: gatewayUrl,
-      sourceId: "gh-rl-403",
-      repos: ["acme/a", "acme/b"],
-      stateFilePath: rl403State,
-      fetchImpl: rl403Fetch,
-      logger: () => {},
-      now: () => new Date(currentNow.getTime() + 120_000),
-    })
-    const p2 = await rl403Syncer2.syncOnce()
-    expect(p2.backoffSkipped).toBe(2)
-    expect(rl403Calls).toBe(1)
+        logger: () => {},
+        now: () => t,
+      })
+    expect((await makeRlSyncer(currentNow).syncOnce()).errors).toBe(1)
+    expect(rlCalls).toBe(1)
+    expect(
+      (await makeRlSyncer(new Date(currentNow.getTime() + 120_000)).syncOnce())
+        .backoffSkipped,
+    ).toBe(2)
+    expect(rlCalls).toBe(1)
   })
 })

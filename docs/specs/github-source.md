@@ -19,7 +19,7 @@
 
 - **独立进程外来源插件**：遵循与 `@postperch/rss-source` 相同的进程外插件契约，不 `import` 核心 `src/`，不直连 SQLite，不修改 PostPerch 核心、数据库 schema、MCP 协议或 Web 收件箱。
 - **版本治理**：统一遵循仓库根 `package.json` 的产品版本（当前 `0.0.1-dev.0`、`private: true`），运行时从自身 `package.json` 派生 MCP 客户端版本与 `User-Agent`（`PostPerch-GitHub-Source/<version>`）。
-- **只读入库**：仅通过本地 Streamable HTTP MCP 调用 `message_create` 写入 PostPerch 收件箱；**不**自动调用 `delivery_create` 外发，**不**调用 `message_triage`，也**不**向 GitHub 发起任何写请求。
+- **只读且仅限本地入库**：仅允许连接本机回环地址（`127.0.0.1`、`::1`、`localhost`，禁止内嵌凭据或非回环主机，MCP HTTP 传输同样强制 `redirect: "manual"` 拒绝重定向逃逸）并通过 Streamable HTTP MCP 调用 `message_create` 写入 PostPerch 收件箱；**不**自动调用 `delivery_create` 外发，**不**调用 `message_triage`，也**不**向 GitHub 发起任何写请求。
 
 ---
 
@@ -49,11 +49,13 @@
 
 - **仅白名单仓库**：只允许抓取显式配置的 GitHub.com `<owner>/<repo>`，启动时严格校验格式并去重。
 - **固定 `https://api.github.com` GET**：API 源地址写死在代码内，不提供 CLI/环境变量覆盖；仅发送 HTTP `GET` 请求，附带 `Accept: application/vnd.github+json` 与 `X-GitHub-Api-Version: 2022-11-28`。
-- **手动拒绝重定向**：所有请求固定 `redirect: "manual"`；任何 `3xx` 响应（如仓库改名/迁移产生的 `301`）一律直接拒绝，绝不跟随 `Location`，避免凭据泄露到其他主机或非白名单路径。
-- **分页目标与路径校验**：解析 `Link: rel="next"` 后严格验证：
+- **手动拒绝重定向（仅条件元数据请求接受 `304`）**：所有请求固定 `redirect: "manual"`；除带 `If-None-Match` 的仓库元数据条件请求可按缓存命中接受 `304 Not Modified` 外，任何重定向响应（`301`/`302`/`303`/`307`/`308` 等其他 `3xx` 或 `opaqueredirect`）一律直接拒绝，绝不跟随 `Location`，避免凭据泄露到其他主机或非白名单路径。
+- **本地 MCP 回环边界**：`--postperch-url` 仅接受 `http://` 或 `https://` 下的本地回环主机（`127.0.0.1`、`[::1]`、`localhost`），拒绝远端 IPv4/IPv6/域名、内嵌 `user:pass@` 与 URL fragment；MCP 客户端每次请求前复验回环目标并强制 `redirect: "manual"` 拒绝 `3xx` 重定向。
+- **分页目标与路径/参数白名单校验**：解析 `Link: rel="next"` 后严格验证：
   - 必须为 `https://api.github.com`（无自定义端口、无 userinfo、无 fragment）；
   - 原始路径不得含 `..`、`%2e`、`%2f`、`%5c`、`\` 或双斜杠；
   - 路径必须严格匹配当前白名单仓与当前流：`/repos/{owner}/{repo}/{stream}` 或经 `GET /repos/{owner}/{repo}` 核实仓库 `id` 后的 `/repositories/{repo_id}/{stream}`；
+  - 查询参数仅允许白名单分页参数（`state`/`sort`/`direction`/`per_page`/`since`/`page`/`after`/`before`/`cursor`）并校验取值合法性，拒绝携带当前 PAT（原文或 URL 编码）或未知参数的链接；
   - 禁止指向自身导致分页死循环。
 - **超时与响应体上限**：单次请求超时（`--timeout`，默认 `15s`）与流式字节上限（`--max-response-bytes`，默认 `5 MiB`），超限立即取消读取并报错。
 
@@ -64,17 +66,21 @@
   - `Pull requests`: **Read-only**
   - `Metadata`: **Read-only**（GitHub 自动必需，用于核实仓库 `id`、`full_name` 与 `private` 标记）
 - **无需 classic PAT，无需任何写权限**：插件不依赖 `X-OAuth-Scopes`，也绝不请求写操作。
-- **凭据来源与零泄露**：
+- **凭据来源与全链路防回显**：
   - 必须通过专用环境变量提供（默认 `POSTPERCH_GITHUB_TOKEN`，可通过 `--token-env <NAME>` 指定不同变量名）；
   - **显式禁止 `--token` 命令行参数**（避免在进程列表 `ps` 中暴露）；
   - 凭据仅在验证通过的 `https://api.github.com` GET 请求中通过 `Authorization: Bearer <token>` 发送，绝不发往 PostPerch 网关或其他地址；
-  - 凭据绝不写入日志、错误信息（日志与异常均执行脱敏替换）、本地检查点文件或 `message_create` 的标题/正文/元数据。
+  - **全链路先脱敏再截断**：上游标题、正文、作者、评审列表、异常与 HTTP 错误摘要均先执行 PAT（含 URL 编码形式）脱敏替换，再进行截断；分页链接拒绝含凭据参数；检查点落盘前对序列化 JSON 执行 fail-closed 密钥检测，防止凭据进入日志、状态文件或入库消息。
 
 ### 3.3 实例隔离、私有仓开关与部署警示
 
 - **一实例一身份**：每个 `github-source` 实例绑定独立的 `source_id`、独立的 `--state-file` 与一枚 PAT。检查点文件会持久化 `source_id`，若误将不同 `source_id` 指向同一状态文件会在启动时直接拒绝。
 - **跨私有 Owner 分实例**：GitHub Fine-grained PAT 绑定单一 Resource Owner（个人账号或单个组织）；如需同步多个不同私有 Owner 的仓库，应分别运行独立实例（各自配置独立的 `source_id`、状态文件与 `--token-env`）。
 - **私有仓显式开启**：默认 `allowPrivate = false`。同步前先核实 `GET /repos/{owner}/{repo}` 返回的 `private` 字段；若仓库为私有且未显式传入 `--allow-private`（或 `POSTPERCH_GITHUB_ALLOW_PRIVATE=true`），插件会拒绝同步该仓的 Issue 与 PR。启用 `--allow-private` 时强制要求对应环境变量中存在非空 PAT。
+- **仓库身份与可见性变更隔离**：
+  - 若同名仓库被删除重建导致数字 `repo_id` 变更，或仓库在私有/公开之间切换（`private` 变更），插件在完成既有待确认消息重放后自动重置该仓的快照基线与水位，并递增 `baseline_epoch`（`repo_id` 变更则以新 `repo_id` 重置为 `e1`）；
+  - `external_id` 同时绑定 `repo_id` 与 `baseline_epoch`，避免重建仓库在核心侧误去重，并彻底阻止私仓转公开后把历史私有评审人/团队名带入公开变更摘要；
+  - 若存在尚未确认的私有待重放消息而当前关闭了 `--allow-private`，插件会拒绝重放该私有消息，绝不将其改标为公开消息。
 - **共享网关无 ACL 警告**：PostPerch 当前共享 HTTP 网关对 loopback 客户端不提供按会话 ACL 或多租户隔离，接入同一网关的任意本地客户端（Web 收件箱、MCP Agent、目标插件等）均可读取该数据库中的全部消息。
 - **私有仓库部署建议**：
   1. 为私有仓库部署**独立的 SQLite 数据库与独立的 PostPerch HTTP 网关实例**，与公开信息源隔离；
@@ -93,49 +99,50 @@
 2. **Issues 流**：`GET /repos/{owner}/{repo}/issues?state=all&sort=updated&direction=asc&per_page=<N>&since=<ISO>`
    - 官方 REST API 的 `/issues` 会同时返回 Issue 与 PR，插件通过检查 `pull_request` 字段是否存在来**排除 PR**；
    - 按 `updated_at` 升序分页，每轮新扫描从 `max(watermark - overlap, history_floor)` 开始（默认重叠 `--overlap 60s`），覆盖时钟偏移与边界更新；
-   - 即使某一页全部为被排除的 PR，仍会继续跟随 `Link: rel="next"` 直到末页或页预算上限。
+   - 即使某一页全部为被排除的 PR，仍会继续翻页直到末页或页预算上限。
 3. **Pulls 流**：`GET /repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=<N>`
    - 官方 REST API 的 `/pulls` **不支持 `since` 参数**，且按 `updated_at` 降序从新到旧分页；
    - 新扫描设定截断阈值 `stopBefore = max(watermark - overlap, history_floor)`，仅在遇到严格早于阈值（`updated_at < stopBefore`）的 PR 或到达末页时才算本轮完成。
 
-### 4.2 首拉历史、同秒跨页与超预算续跑
+### 4.2 首拉历史、同秒跨页、前页左移防护与超预算续跑
 
 - **首拉历史限制**：首次运行某个流时，按 `--initial-lookback`（默认 `24h`）计算并持久化 `history_floor`，将首拉范围限定在最近时间窗口内，且后续重叠回退绝不越过 `history_floor` 重新拉入陈年历史。
-- **不跳过同秒跨页**：
-  - `issues` 流遇到多页共享同一 `updated_at` 秒时，直接持久化经校验的 `resume.next_url` 继续翻页；
-  - `pulls` 流使用严格小于（`updated_at < stopBefore`）作为终止条件，同一秒跨页的 PR 不会被提前截断。
+- **Issues 稳定锚点重扫与同秒校验（防左移漏采）**：
+  - 当单页扫描时间戳推进（`pageMaxUpdatedAt > sweep_since`）且存在下一页时，在 `page_index === 1` 下直接将下一轮锚点重定为 `since = pageMaxUpdatedAt` 第 1 页，避免依赖脆弱的 `page=2` 偏移而因前页条目更新移至队尾导致后续条目左移漏采；
+  - 当整页落在同一秒 `sweep_since` 而需要翻至 `page >= 2` 时，持久化已见条目编号集合并在跨过该秒或到达末页前，回到 `since = sweep_since` 第 1 页执行 `verify_anchor` 复扫校验，确认无左移遗漏后才推进锚点或提交 `watermark`。
+- **Pulls 不跳过同秒跨页**：降序扫描使用严格小于（`updated_at < stopBefore`）作为终止条件，同一秒跨页的 PR 不会被提前截断；降序中旧条目更新只会移至首页造成后页重复（由快照对比去重），不会造成左移漏采。
 - **超预算续跑且不越过缺口**：
   - 每轮每个 `(repo, stream)` 最多抓取 `--max-pages-per-stream` 页（默认 `5` 页）；
-  - 达到页预算仍未扫完时，将当前已验证的 `resume.next_url` 与本轮候选水位持久化到检查点，**绝不提前推进已确认 `watermark`**；下一轮从断点继续，直到扫完边界才提交新的 `watermark` 并清除 `resume`。
+  - 达到页预算或遭遇限流/故障中断时，将断点状态持久化到检查点，**绝不提前推进已确认 `watermark`**；下一轮（或重启后）从断点继续，直到扫完边界并校验通过才提交新的 `watermark` 并清除 `resume`。
 
-### 4.3 关键字段快照对比、A→B→A 与幂等推进
+### 4.3 关键字段快照对比、A→B→A、待确认重放与严格响应校验
 
 - **`updated_at` 仅驱动扫描**：不把 `updated_at` 变化等同于业务变化。对每个已扫描条目提取规范化关键字段快照：
   - Issue：`{ kind: "issue", state, state_reason }`
-  - PR：`{ kind: "pull_request", state, draft, merged, requested_reviewers, requested_teams }`（评审人与团队名均去除控制字符、转小写、去重并字典序排序）
+  - PR：`{ kind: "pull_request", state, draft, merged, requested_reviewers, requested_teams }`（评审人与团队名均去除控制字符、脱敏、转小写、去重并字典序排序）
 - **忽略纯评论与时间抖动**：仅评论新增、正文微调或评审列表顺序抖动不会改变规范化快照，直接跳过，不生成噪音消息。
 - **真实变化新建消息与 A→B→A**：
   - 检查点为每个 `(repo, kind, number)` 记录上次已确认入库的 `{ seq, snapshot }`；
   - 当新快照与已确认快照不同，计算 `nextSeq = prev.seq + 1` 与稳定 `external_id`：
-    `github:v1:<owner/repo小写>:<issue|pr>:<number>:seq:<nextSeq>:<sha256(规范化快照)前16位>`
-  - 因为每次真实变化分配新的 `seq`，已观察到的 `A → B → A`（例如打开 → 关闭 → 重开，或请求评审 → 移除 → 再次请求）每次均会作为**全新消息**入库，**完整保留历史消息的已读与人工/Agent 分拣状态**。
-- **失败重放幂等与确认后推进**：
-  - 调用 `message_create` 期间若失败或崩溃，检查点中该条目的 `(seq, snapshot)` 与当前分页游标均不推进；
-  - 下次重试将对同一变更计算出**完全相同的 `external_id`**，若核心侧此前已落库则返回 `deduplicated: true`；
-  - 仅在收到 `message_create` 成功响应（新建或核心幂等去重）后，才更新条目状态并原子写入检查点。
+    `github:v1:repo:<repo_id>:e<baseline_epoch>:<owner/repo小写>:<issue|pr>:<number>:seq:<nextSeq>:<sha256(规范化快照)前16位>`
+  - 因为每次真实变化分配新的 `seq`，已观察到的 `A → B → A`（即使两次 `A` 或两次 `B` 具有完全相同的规范化指纹）每次均会作为**全新消息**入库，**完整保留历史消息的已读与人工/Agent 分拣状态**。
+- **调用前待确认落盘与严格确认校验**：
+  - 两条流统一在调用 `message_create` **之前**将安全脱敏后的待确认记录 `pending`（含 `repo_id`、`private`、`baseline_epoch`、`item_key`、`seq`、`snapshot` 与必要入库载荷）原子写入检查点；
+  - 严格校验核心 `message_create` 返回：必须非 `isError`，必须含布尔值 `deduplicated` 与 `message` 对象，且 `message.id` 非空、`message.source_id` / `message.external_id` / `message.kind` 与请求完全一致；任何字段缺失、格式异常或网络中断一律按未知结果处理，保留 `pending` 且不推进项状态与水位；
+  - 下次运行或重启时**优先重放 `pending`**（沿用原 `external_id`），即使期间上游 GitHub 状态已再次翻转（例如 `open → closed(未知) → open → closed`），仍会先通过核心幂等确认原变更并推进至 `seq`，再正常消费后续快照，绝不丢失中间转换或误去重。
 
 ### 4.4 失败与限流分类退避
 
 | 分类 | 触发条件 | 退避与隔离策略 |
 | --- | --- | --- |
 | `auth_failed` | HTTP `401` | 立即中止本轮剩余仓库请求；记录全局 `auth_backoff_until`（`5m` 起指数退避至 `60m`）并持久化 |
-| `rate_limited` | HTTP `429`，或带 `Retry-After` / `X-RateLimit-Remaining: 0` / 限流消息的 `403` | 立即中止本轮剩余请求；按 `Retry-After`、次选 `X-RateLimit-Reset + 1s`、保底 `60s` 设置全局 `rate_limit_until` 并持久化 |
+| `rate_limited` | HTTP `429`，或带 `Retry-After` / `X-RateLimit-Remaining: 0` / 限流消息的 `403` | 立即中止本轮剩余请求；优先采用 `Retry-After`；若无 `Retry-After` 且 `X-RateLimit-Remaining === "0"`（主配额耗尽）则采用 `X-RateLimit-Reset + 1s`；其余限流场景（如无 `Retry-After` 的二级限流）保底退避 `60s`，设置全局 `rate_limit_until` 并持久化 |
 | `forbidden` | 非限流 HTTP `403` | 仅对当前流（或元数据）记录指数退避（`60s` 起至 `30m`），不阻断同仓其他流或其他仓库 |
 | `not_found` / `stream_disabled` | HTTP `404` / `410`（如关闭 Issues 功能） | 仅对当前流（或仓库）记录指数退避（`60s` 起至 `30m`），不阻断其他流或仓库 |
-| `redirect_rejected` / `invalid_pagination_target` | `3xx` 重定向或非法 `Link` 目标 | 拒绝跟随，仅对当前流记录指数退避并报错 |
+| `redirect_rejected` / `invalid_pagination_target` | 非 `304` 条件命中的 `3xx` 重定向或非法 `Link` 目标/查询参数 | 拒绝跟随，仅对当前流记录指数退避并报错 |
 | `transient_error` / `response_too_large` / `invalid_response` | `5xx`、`408`、超时、网络错误、超限体或非法 JSON | 仅对当前流记录较短指数退避（`5s` 起至 `15m`），保留断点游标待下次续跑 |
 
-所有退避时间戳与分页断点均持久化在本地检查点文件中，进程重启后仍然生效（重启安全）。
+所有退避时间戳、待确认记录与分页断点均持久化在本地检查点文件中，进程重启后仍然生效（重启安全）。
 
 ---
 
@@ -143,29 +150,29 @@
 
 为保证人类在 Web 收件箱列表/详情与 MCP Agent 在不读取 `metadata` 的情况下即可直接判断优先级与来源安全级别：
 
-- **`title`**（单行清洗并限制在 240 字符内）：
+- **`title`**（单行清洗、先脱敏后截断至 240 字符内）：
   - 私有仓库：`[私有] owner/repo#42 [PR/draft] 新增草稿 PR；请求评审: @alice, team:security — 标题`
   - 公开仓库：`owner/repo#42 [Issue/open] 已重新打开 — 标题`
-- **`content`**（`content_type: "text/plain"`，受 `--max-content-bytes` 限制，默认 `2048` 字节，保留首行仅截断正文摘录）：
-  - **纯文本首行**固定包含：私有/公开标识、仓库#号、类型、当前状态、作者、关键变化与安全原文网页链接：
+- **`content`**（`content_type: "text/plain"`，受 `--max-content-bytes` 限制，默认 `2048` 字节，**下限 `512` 字节**）：
+  - **纯文本首行受预算优先保护**：优先为私有/公开标识、仓库#号、类型、状态、作者及**完整安全原文网页链接**预留空间，仅在预算紧张时压缩“变化”摘要，确保即使在最长合法仓库名（39 字符 owner + 100 字符 repo）与大量评审人场景下仍完整保留首行全部必要字段与完整 `original_url`：
     ```text
     [私有仓库] owner/repo#42 | PR | 状态: draft | 作者: @bob | 变化: 新增草稿 PR；请求评审: @alice, team:security | 链接: https://github.com/owner/repo/pull/42
     ```
-  - 后续行依次为当前请求评审（PR 非空时）、条目原始标题，以及以 `---` 分隔的正文纯文本摘录。
-- **安全原文网页链接（`original_url`）**：严格校验 API 返回的 `html_url` 必须为 `https://github.com/{owner}/{repo}/(issues|pull)/{number}`（无端口/凭据/非目标仓路径）；若异常或缺失，则回退构造规范的 `https://github.com/<canonical_full_name>/(issues|pull)/<number>`。
-- **`metadata`**：提供结构化镜像字段（`provider`、`repo`、`private`、`kind`、`number`、`state`、`effective_status`、`author`、`change_types`、`transition_seq` 等），仅作辅助，不含凭据或本地路径。
+  - 剩余预算再依次追加当前请求评审（PR 非空时）、条目原始标题，以及以 `---` 分隔的正文纯文本摘录。
+- **安全原文网页链接（`original_url`）**：严格校验 API 返回的 `html_url` 必须为 `https://github.com/{owner}/{repo}/(issues|pull)/{number}`（无端口/凭据/非目标仓路径）；若异常或缺失，则回退构造规范的 `https://github.com/<canonical_full_name>/(issues|pull)/{number}`。
+- **`metadata`**：提供结构化镜像字段（`provider`、`repo_id`、`repo`、`private`、`baseline_epoch`、`kind`、`number`、`state`、`effective_status`、`author`、`change_types`、`transition_seq` 等），仅作辅助，不含凭据或本地路径。
 
 ---
 
 ## 6. 本地检查点文件与并发控制
 
 - **显式路径**：必须通过 `--state-file <path>`（或 `POSTPERCH_GITHUB_STATE_FILE`）显式指定，不隐式写入主目录或临时目录；拒绝指向目录或符号链接。
-- **受限权限**：检查点文件与锁文件均以 `0600` 权限创建/维护，自动创建的新父目录使用 `0700` 权限。
-- **独占单写锁**：在 `<state-file>.lock` 上以 `O_CREAT | O_EXCL` 获取独占锁：
-  - `--once` 模式覆盖整轮同步周期；
-  - `--poll` 模式在常驻进程整个生命周期内持有锁，防止重复启动并发写入；
-  - 同进程或活跃进程持锁时立即以 `CheckpointLockError` 失败退出；仅当锁记录明确属于本机且对应 PID 经 `kill(pid, 0)` 确认已退出时，才会安全回收孤儿残留锁。
-- **原子替换**：每次保存先写入同目录临时文件 `<state-file>.tmp.<pid>.<rand>`（`0600`），调用 `fsync` 落盘后通过 `rename` 原子替换目标文件，并尽力同步父目录；避免进程意外中断导致检查点文件损坏。
+- **受限权限**：检查点文件与锁内归属记录文件均以 `0600` 权限创建/维护，锁目录与自动创建的新父目录使用 `0700` 权限。
+- **原子目录重命名独占单写锁**：在 `<state-file>.lock` 目录上采用“预填唯一 `owner.<lockId>.json` 的临时目录 → `rename` 原子发布”的互斥协议：
+  - `--once` 模式通过 `syncOnce()` 独占本轮周期，`--poll` 模式通过 `runPolling()` 在常驻进程整个生命周期内持锁，公开 API 不接受外部传入锁句柄，并禁止同实例并发执行；
+  - 检查点 `load`/`saveAtomic` 均校验内部不可伪造的锁句柄归属、未释放状态与磁盘锁文件存活；
+  - 若旧进程异常退出留下孤儿锁，仅当同主机且经 `kill(pid, 0)` 确认 PID 已退出时，才只删除该死锁对应的精确 `owner.<deadLockId>.json` 并重试原子 `rename`；多进程同时回收时由内核 `rename` 保证最多一个胜出者，绝不会误删新胜出者的锁文件。
+- **原子替换与密钥守卫**：每次保存前校验序列化 JSON 不含当前 PAT，再写入同目录临时文件 `<state-file>.tmp.<pid>.<rand>`（`0600`），调用 `fsync` 落盘后通过 `rename` 原子替换目标文件，并尽力同步父目录。
 
 ---
 
@@ -175,7 +182,7 @@
 
 | 参数 | 环境变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `--postperch-url <url>` | `POSTPERCH_URL` | 是 | - | PostPerch 本地 HTTP MCP 端点（如 `http://127.0.0.1:3721/mcp`） |
+| `--postperch-url <url>` | `POSTPERCH_URL` | 是 | - | PostPerch 本地回环 HTTP MCP 端点（仅允许 `127.0.0.1`、`[::1]`、`localhost`，如 `http://127.0.0.1:3721/mcp`） |
 | `--source-id <id>` | `POSTPERCH_SOURCE_ID` | 是 | - | PostPerch 已配置的 `source_id`（单实例唯一） |
 | `--repo <owner/repo>` | `GITHUB_REPOS`（逗号分隔） | 是 | - | 白名单 GitHub.com 仓库，可重复传入 |
 | `--state-file <path>` | `POSTPERCH_GITHUB_STATE_FILE` | 是 | - | 显式本地检查点文件路径（单实例唯一） |
@@ -187,7 +194,7 @@
 | `--overlap <duration>` | - | 否 | `60s` | 水位重叠回扫窗口（支持 `0s`） |
 | `--per-page <n>` | - | 否 | `100` | GitHub REST 单页条数（`1..100`） |
 | `--max-pages-per-stream <n>` | - | 否 | `5` | 单轮每仓每流最大翻页预算（`1..50`） |
-| `--max-content-bytes <n>` | - | 否 | `2048` | 消息正文最大 UTF-8 字节数（`>= 256`） |
+| `--max-content-bytes <n>` | - | 否 | `2048` | 消息正文最大 UTF-8 字节数（`>= 512`，保证首行与完整链接） |
 | `--max-response-bytes <n>` | - | 否 | `5242880` | 单次 GitHub HTTP 响应最大字节数（`>= 1024`） |
 | `--timeout <duration>` | - | 否 | `15s` | 单次 GitHub HTTP 请求超时 |
 
@@ -250,7 +257,7 @@ node plugins/github-source/dist/cli.js \
 ## 8. 已知限制
 
 1. **轮询延迟与轮询间隔内瞬态变化不可见**：本插件基于 REST 轮询快照而非 Webhook 实时事件流。若同一 Issue/PR 在两次轮询之间发生瞬态往返变化（例如 `open → closed → open` 在一次轮询间隔内完成），轮询仅能观察到当前最终快照，中间态无法捕获。
-2. **丢失或删除检查点文件的后果**：若本地 `--state-file` 被删除或重建，插件会失去历史 `watermark` 与条目 `(seq, snapshot)` 基线，重新按 `--initial-lookback` 拉取最近窗口内的条目并从 `seq: 1` 生成快照消息；其中与此前 `seq: 1` 相同快照的条目会被核心 `(source_id, external_id)` 幂等去重，但此前已经历多次变更（如 `seq >= 2`）的条目在状态丢失后可能再次生成一条新的快照消息。建议妥善备份并避免手动篡改状态文件。
-3. **跨周期分页期间的上游并发变更**：当单个流的变更超过 `--max-pages-per-stream` 跨越多个轮询周期续跑时，`pulls`（降序）新增活动只会将旧条目向后推移并由快照对比自动去重，而 `issues`（升序）若前页老条目在两轮间隔内被重新修改并移至队尾，理论上可能使下页首条左移一格；常规轮询下随后的 `--overlap` 重叠扫描可缓解大部分近期更新，若仓库单次活跃量极大可适当调高 `--max-pages-per-stream`。
+2. **丢失或删除检查点文件的后果**：若本地 `--state-file` 被删除或重建，插件会失去历史 `watermark`、`baseline_epoch`、待确认记录与条目 `(seq, snapshot)` 基线，重新按 `--initial-lookback` 拉取最近窗口内的条目并从 `seq: 1` 生成快照消息；其中与此前 `seq: 1` 相同快照的条目会被核心 `(source_id, external_id)` 幂等去重，但此前已经历多次变更（如 `seq >= 2`）的条目在状态丢失后可能再次生成一条新的快照消息。建议妥善备份并避免手动篡改状态文件。
+3. **极端高频同秒更新的额外复扫成本**：当某个仓库在同一秒内集中产生超过单页容量且跨多个轮询周期的 Issue 更新时，为保证不因前页条目更新移至队尾而永久漏采，插件会在推进锚点前触发一次 `verify_anchor` 复扫，带来少量额外只读请求（普通单页场景零额外请求）。
 4. **共享网关无会话级 ACL**：如第 3.3 节所述，多客户端共享同一个 PostPerch HTTP 网关时不具备按客户端/来源隔离权限的能力，私有仓库务必通过独立网关实例与独立 DB 实现物理隔离。
 5. **只读增量追加语义**：插件只向 PostPerch 追加新状态快照消息，不会删除、修改或覆盖历史已入库消息（例如仓库后续被删除或 Issue 被迁移时，已入库记录保持不变）。

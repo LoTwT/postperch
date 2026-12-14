@@ -2,7 +2,11 @@
 import { realpathSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
-import { parseRepoWhitelist, redactSecret } from "./github-api.js"
+import {
+  parseRepoWhitelist,
+  redactSecret,
+  validateLocalPostPerchUrl,
+} from "./github-api.js"
 import { GitHubSourceSyncer } from "./sync.js"
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
@@ -13,6 +17,7 @@ import {
   DEFAULT_OVERLAP_MS,
   DEFAULT_PER_PAGE,
   DEFAULT_TOKEN_ENV,
+  MIN_MAX_CONTENT_BYTES,
 } from "./types.js"
 
 const DURATION_PATTERN = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/
@@ -129,6 +134,7 @@ export function parseGitHubCliOptions(
   if (!postperchUrl || postperchUrl.trim().length === 0) {
     throw new Error("Missing required --postperch-url <url> (or POSTPERCH_URL)")
   }
+  const validatedPostperchUrl = validateLocalPostPerchUrl(postperchUrl)
 
   const sourceId = values["source-id"] ?? env.POSTPERCH_SOURCE_ID
   if (!sourceId || sourceId.trim().length === 0) {
@@ -214,9 +220,12 @@ export function parseGitHubCliOptions(
     values["max-content-bytes"] !== undefined
       ? Number(values["max-content-bytes"])
       : DEFAULT_MAX_CONTENT_BYTES
-  if (!Number.isInteger(maxContentBytes) || maxContentBytes < 256) {
+  if (
+    !Number.isInteger(maxContentBytes) ||
+    maxContentBytes < MIN_MAX_CONTENT_BYTES
+  ) {
     throw new Error(
-      "Invalid --max-content-bytes: must be an integer >= 256 bytes",
+      `Invalid --max-content-bytes: must be an integer >= ${String(MIN_MAX_CONTENT_BYTES)} bytes`,
     )
   }
 
@@ -236,7 +245,7 @@ export function parseGitHubCliOptions(
       : DEFAULT_FETCH_TIMEOUT_MS
 
   const result: GitHubCliOptions = {
-    postperchUrl: postperchUrl.trim(),
+    postperchUrl: validatedPostperchUrl.href,
     sourceId: sourceId.trim(),
     repos: validatedRepos.map((spec) => spec.fullName),
     stateFilePath: stateFilePath.trim(),
@@ -292,13 +301,8 @@ async function main(): Promise<void> {
   })
 
   const stopController = new AbortController()
-  let timer: ReturnType<typeof setTimeout> | undefined
   const onSignal = () => {
     stopController.abort()
-    if (timer !== undefined) {
-      clearTimeout(timer)
-      timer = undefined
-    }
   }
   process.once("SIGINT", onSignal)
   process.once("SIGTERM", onSignal)
@@ -311,47 +315,7 @@ async function main(): Promise<void> {
     return
   }
 
-  const daemonLock = syncer.acquireInstanceLock()
-  try {
-    while (!stopController.signal.aborted) {
-      try {
-        await syncer.syncOnce(stopController.signal, { heldLock: daemonLock })
-      } catch (error) {
-        console.error(
-          JSON.stringify({
-            ts: new Date().toISOString(),
-            level: "error",
-            event: "poll_cycle_failed",
-            source_id: options.sourceId,
-            error: redactSecret(
-              error instanceof Error ? error.message : String(error),
-              options.token,
-            ),
-          }),
-        )
-      }
-      if (stopController.signal.aborted) {
-        break
-      }
-      await new Promise<void>((resolveWait) => {
-        const onAbort = () => {
-          if (timer !== undefined) {
-            clearTimeout(timer)
-            timer = undefined
-          }
-          resolveWait()
-        }
-        stopController.signal.addEventListener("abort", onAbort, { once: true })
-        timer = setTimeout(() => {
-          timer = undefined
-          stopController.signal.removeEventListener("abort", onAbort)
-          resolveWait()
-        }, options.pollIntervalMs)
-      })
-    }
-  } finally {
-    daemonLock.release()
-  }
+  await syncer.runPolling(options.pollIntervalMs, stopController.signal)
 }
 
 function isDirectEntrypoint(): boolean {
@@ -368,7 +332,11 @@ function isDirectEntrypoint(): boolean {
 
 if (isDirectEntrypoint()) {
   main().catch((error: unknown) => {
-    console.error(error instanceof Error ? error.message : String(error))
+    const tokenEnv =
+      process.env.POSTPERCH_GITHUB_TOKEN_ENV?.trim() || DEFAULT_TOKEN_ENV
+    const rawToken = process.env[tokenEnv]?.trim()
+    const message = error instanceof Error ? error.message : String(error)
+    console.error(redactSecret(message, rawToken))
     process.exit(1)
   })
 }

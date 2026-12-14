@@ -7,8 +7,8 @@ import {
   GITHUB_SOURCE_VERSION,
   GitHubApiClient,
   GitHubRequestError,
-  parseNextLinkUrl,
   parseRepoWhitelist,
+  validateLocalPostPerchUrl,
 } from "./github-api.js"
 import {
   type FormattedGitHubMessage,
@@ -21,6 +21,7 @@ import {
   snapshotsEqual,
 } from "./snapshot.js"
 import {
+  CheckpointLockError,
   type CheckpointLockHandle,
   CheckpointStore,
   createEmptyRepoState,
@@ -37,7 +38,10 @@ import {
   type GitHubLogger,
   type GitHubLogRecord,
   type GitHubRepoSpec,
+  type GitHubStreamKind,
   type GitHubSyncSummary,
+  MIN_MAX_CONTENT_BYTES,
+  type NormalizedSnapshot,
   type RepoCheckpointState,
 } from "./types.js"
 
@@ -50,6 +54,10 @@ const AUTH_MAX_BACKOFF_MS = 60 * 60 * 1000
 
 function defaultLogger(record: GitHubLogRecord): void {
   console.error(JSON.stringify({ ts: new Date().toISOString(), ...record }))
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function compareIso(a: string, b: string): number {
@@ -71,6 +79,19 @@ function maxIso(...values: Array<string | undefined>): string | undefined {
       continue
     }
     if (best === undefined || compareIso(value, best) > 0) {
+      best = value
+    }
+  }
+  return best
+}
+
+function minIso(...values: Array<string | undefined>): string | undefined {
+  let best: string | undefined
+  for (const value of values) {
+    if (value === undefined) {
+      continue
+    }
+    if (best === undefined || compareIso(value, best) < 0) {
       best = value
     }
   }
@@ -103,15 +124,41 @@ function computeExponentialBackoffMs(
 }
 
 function extractRawUpdatedAt(raw: unknown): string | undefined {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+  if (!isPlainRecord(raw)) {
     return undefined
   }
-  const value = (raw as Record<string, unknown>).updated_at
+  const value = raw.updated_at
   if (typeof value !== "string" || value.trim().length === 0) {
     return undefined
   }
   const ms = Date.parse(value)
   return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined
+}
+
+function createLoopbackMcpFetch(baseFetch: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url
+    validateLocalPostPerchUrl(rawUrl)
+    const response = await baseFetch(input, {
+      ...init,
+      redirect: "manual",
+    })
+    if (
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(
+        `PostPerch MCP gateway returned redirect HTTP ${String(response.status)}; redirects are rejected`,
+      )
+    }
+    return response
+  }
 }
 
 export interface GitHubSyncerOptions {
@@ -129,6 +176,7 @@ export interface GitHubSyncerOptions {
   maxResponseBytes?: number
   fetchTimeoutMs?: number
   fetchImpl?: typeof fetch
+  mcpFetchImpl?: typeof fetch
   logger?: GitHubLogger
   now?: () => Date
 }
@@ -139,6 +187,7 @@ export class GitHubSourceSyncer {
   private readonly postperchUrl: URL
   private readonly sourceId: string
   private readonly repos: GitHubRepoSpec[]
+  private readonly token: string | undefined
   private readonly allowPrivate: boolean
   private readonly initialLookbackMs: number
   private readonly overlapMs: number
@@ -146,23 +195,15 @@ export class GitHubSourceSyncer {
   private readonly maxPagesPerStream: number
   private readonly maxContentBytes: number
   private readonly apiClient: GitHubApiClient
+  private readonly mcpFetchImpl: typeof fetch
   private readonly store: CheckpointStore
   private readonly logger: GitHubLogger
   private readonly now: () => Date
   private readonly repoMetaEtags = new Map<string, string>()
+  private activeRun = false
 
   constructor(options: GitHubSyncerOptions) {
-    let parsedUrl: URL
-    try {
-      parsedUrl = new URL(options.postperchUrl)
-    } catch {
-      throw new Error(`Invalid postperchUrl "${options.postperchUrl}"`)
-    }
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      throw new Error(
-        `Invalid postperchUrl "${options.postperchUrl}": expected http or https`,
-      )
-    }
+    const parsedUrl = validateLocalPostPerchUrl(options.postperchUrl)
     if (options.sourceId.trim().length === 0) {
       throw new Error("Invalid sourceId: must be a non-empty string")
     }
@@ -171,10 +212,11 @@ export class GitHubSourceSyncer {
     this.allowPrivate = options.allowPrivate ?? false
 
     const trimmedToken = options.token?.trim()
-    if (
-      this.allowPrivate &&
-      (trimmedToken === undefined || trimmedToken.length === 0)
-    ) {
+    this.token =
+      trimmedToken !== undefined && trimmedToken.length > 0
+        ? trimmedToken
+        : undefined
+    if (this.allowPrivate && this.token === undefined) {
       throw new Error(
         "Private repositories (--allow-private) require a non-empty GitHub token via the dedicated environment variable",
       )
@@ -216,9 +258,12 @@ export class GitHubSourceSyncer {
     }
 
     this.maxContentBytes = options.maxContentBytes ?? DEFAULT_MAX_CONTENT_BYTES
-    if (!Number.isInteger(this.maxContentBytes) || this.maxContentBytes < 256) {
+    if (
+      !Number.isInteger(this.maxContentBytes) ||
+      this.maxContentBytes < MIN_MAX_CONTENT_BYTES
+    ) {
       throw new Error(
-        "Invalid maxContentBytes: must be an integer >= 256 bytes",
+        `Invalid maxContentBytes: must be an integer >= ${String(MIN_MAX_CONTENT_BYTES)} bytes`,
       )
     }
 
@@ -238,7 +283,12 @@ export class GitHubSourceSyncer {
     this.postperchUrl = parsedUrl
     this.sourceId = options.sourceId.trim()
     this.now = options.now ?? (() => new Date())
-    this.store = new CheckpointStore(options.stateFilePath, this.sourceId)
+    this.mcpFetchImpl = createLoopbackMcpFetch(options.mcpFetchImpl ?? fetch)
+    this.store = new CheckpointStore(
+      options.stateFilePath,
+      this.sourceId,
+      this.token !== undefined ? { secretToken: this.token } : undefined,
+    )
 
     const apiOptions: {
       token?: string
@@ -251,8 +301,8 @@ export class GitHubSourceSyncer {
       maxResponseBytes,
       now: this.now,
     }
-    if (trimmedToken !== undefined && trimmedToken.length > 0) {
-      apiOptions.token = trimmedToken
+    if (this.token !== undefined) {
+      apiOptions.token = this.token
     }
     if (options.fetchImpl !== undefined) {
       apiOptions.fetchImpl = options.fetchImpl
@@ -276,13 +326,77 @@ export class GitHubSourceSyncer {
     }
   }
 
-  acquireInstanceLock(): CheckpointLockHandle {
-    return this.store.acquireLock()
+  async syncOnce(signal?: AbortSignal): Promise<GitHubSyncSummary> {
+    if (this.activeRun) {
+      throw new CheckpointLockError(
+        `Syncer for source_id "${this.sourceId}" already has an active run in progress`,
+      )
+    }
+    this.activeRun = true
+    const lock = this.store.acquireLock()
+    try {
+      return await this.syncOnceLocked(lock, signal)
+    } finally {
+      lock.release()
+      this.activeRun = false
+    }
   }
 
-  async syncOnce(
+  async runPolling(
+    pollIntervalMs: number,
     signal?: AbortSignal,
-    options?: { heldLock?: CheckpointLockHandle },
+  ): Promise<void> {
+    if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
+      throw new Error("Invalid pollIntervalMs: must be > 0")
+    }
+    if (this.activeRun) {
+      throw new CheckpointLockError(
+        `Syncer for source_id "${this.sourceId}" already has an active run in progress`,
+      )
+    }
+    this.activeRun = true
+    const daemonLock = this.store.acquireLock()
+    try {
+      while (!signal?.aborted) {
+        try {
+          await this.syncOnceLocked(daemonLock, signal)
+        } catch (error) {
+          this.logger({
+            level: "error",
+            event: "poll_cycle_failed",
+            source_id: this.sourceId,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+        if (signal?.aborted) {
+          break
+        }
+        await new Promise<void>((resolveWait) => {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const onAbort = () => {
+            if (timer !== undefined) {
+              clearTimeout(timer)
+              timer = undefined
+            }
+            resolveWait()
+          }
+          signal?.addEventListener("abort", onAbort, { once: true })
+          timer = setTimeout(() => {
+            timer = undefined
+            signal?.removeEventListener("abort", onAbort)
+            resolveWait()
+          }, pollIntervalMs)
+        })
+      }
+    } finally {
+      daemonLock.release()
+      this.activeRun = false
+    }
+  }
+
+  private async syncOnceLocked(
+    lock: CheckpointLockHandle,
+    signal?: AbortSignal,
   ): Promise<GitHubSyncSummary> {
     const summary: GitHubSyncSummary = {
       reposChecked: this.repos.length,
@@ -299,123 +413,138 @@ export class GitHubSourceSyncer {
       return summary
     }
 
-    const ownLock =
-      options?.heldLock === undefined ? this.store.acquireLock() : undefined
+    const state = this.store.load(lock)
+    const nowMs = this.now().getTime()
+
+    if (isBackoffActive(state.auth_backoff_until, nowMs)) {
+      summary.backoffSkipped += this.repos.length
+      this.logger({
+        level: "warn",
+        event: "auth_backoff_active",
+        source_id: this.sourceId,
+        backoff_until: state.auth_backoff_until,
+      })
+      return summary
+    }
+
+    if (isBackoffActive(state.rate_limit_until, nowMs)) {
+      summary.backoffSkipped += this.repos.length
+      this.logger({
+        level: "warn",
+        event: "rate_limit_backoff_active",
+        source_id: this.sourceId,
+        backoff_until: state.rate_limit_until,
+      })
+      return summary
+    }
+
+    const client = new Client({
+      name: "postperch-github-source",
+      version: GITHUB_SOURCE_VERSION,
+    })
+    const transport = new StreamableHTTPClientTransport(this.postperchUrl, {
+      fetch: this.mcpFetchImpl,
+      requestInit: { redirect: "manual" },
+    })
 
     try {
-      const state = this.store.load()
-      const nowMs = this.now().getTime()
-
-      if (isBackoffActive(state.auth_backoff_until, nowMs)) {
-        summary.backoffSkipped += this.repos.length
-        this.logger({
-          level: "warn",
-          event: "auth_backoff_active",
-          source_id: this.sourceId,
-          backoff_until: state.auth_backoff_until,
-        })
-        return summary
-      }
-
-      if (isBackoffActive(state.rate_limit_until, nowMs)) {
-        summary.backoffSkipped += this.repos.length
-        this.logger({
-          level: "warn",
-          event: "rate_limit_backoff_active",
-          source_id: this.sourceId,
-          backoff_until: state.rate_limit_until,
-        })
-        return summary
-      }
-
-      const client = new Client({
-        name: "postperch-github-source",
-        version: GITHUB_SOURCE_VERSION,
-      })
-      const transport = new StreamableHTTPClientTransport(this.postperchUrl)
-
       try {
-        try {
-          await client.connect(transport)
-        } catch (error) {
+        await client.connect(transport)
+      } catch (error) {
+        summary.errors += 1
+        this.logger({
+          level: "error",
+          event: "gateway_connect_error",
+          source_id: this.sourceId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return summary
+      }
+
+      for (const spec of this.repos) {
+        if (signal?.aborted) {
+          break
+        }
+        const repoState = this.getOrCreateRepoState(state, spec.key)
+        const metaResult = await this.fetchAndValidateRepoMeta(
+          spec,
+          state,
+          repoState,
+          lock,
+          summary,
+          signal,
+        )
+        if (metaResult.control === "stop_cycle") {
+          break
+        }
+        if (metaResult.meta === undefined) {
+          continue
+        }
+
+        if (metaResult.meta.private && !this.allowPrivate) {
           summary.errors += 1
           this.logger({
             level: "error",
-            event: "gateway_connect_error",
+            event: "repo_private_not_allowed",
             source_id: this.sourceId,
-            error: error instanceof Error ? error.message : String(error),
+            repo: metaResult.meta.fullName,
+            message:
+              "Private repository refused because --allow-private is not enabled",
           })
-          return summary
+          continue
         }
 
-        for (const spec of this.repos) {
-          if (signal?.aborted) {
-            break
-          }
-          const repoState = this.getOrCreateRepoState(state, spec.key)
-          const metaResult = await this.fetchAndValidateRepoMeta(
-            spec,
-            state,
-            repoState,
-            summary,
-            signal,
-          )
-          if (metaResult.control === "stop_cycle") {
-            break
-          }
-          if (metaResult.meta === undefined) {
-            continue
-          }
-
-          if (metaResult.meta.private && !this.allowPrivate) {
-            summary.errors += 1
-            this.logger({
-              level: "error",
-              event: "repo_private_not_allowed",
-              source_id: this.sourceId,
-              repo: metaResult.meta.fullName,
-              message:
-                "Private repository refused because --allow-private is not enabled",
-            })
-            continue
-          }
-
-          const issuesControl = await this.syncIssuesStream(
-            client,
-            spec,
-            metaResult.meta,
-            state,
-            repoState,
-            summary,
-            signal,
-          )
-          if (issuesControl === "stop_cycle" || signal?.aborted) {
-            break
-          }
-
-          const pullsControl = await this.syncPullsStream(
-            client,
-            spec,
-            metaResult.meta,
-            state,
-            repoState,
-            summary,
-            signal,
-          )
-          if (pullsControl === "stop_cycle" || signal?.aborted) {
-            break
-          }
+        // Flush any unknown-outcome pending emissions across both streams BEFORE baseline resets or
+        // scanning GitHub, preserving each pending record's original repo_id, visibility badge, and external_id.
+        const flushedAll = await this.flushRepoPendingEmissions(
+          client,
+          metaResult.meta.fullName,
+          state,
+          repoState,
+          lock,
+          summary,
+        )
+        if (!flushedAll) {
+          continue
         }
-      } finally {
-        try {
-          await transport.terminateSession()
-        } catch {
-          // Best-effort session cleanup.
+
+        this.reconcileRepoBaseline(metaResult.meta, state, repoState, lock)
+
+        const issuesControl = await this.syncIssuesStream(
+          client,
+          spec,
+          metaResult.meta,
+          state,
+          repoState,
+          lock,
+          summary,
+          signal,
+        )
+        if (issuesControl === "stop_cycle" || signal?.aborted) {
+          break
         }
-        await Promise.allSettled([client.close(), transport.close()])
+
+        const pullsControl = await this.syncPullsStream(
+          client,
+          spec,
+          metaResult.meta,
+          state,
+          repoState,
+          lock,
+          summary,
+          signal,
+        )
+        if (pullsControl === "stop_cycle" || signal?.aborted) {
+          break
+        }
       }
     } finally {
-      ownLock?.release()
+      try {
+        await transport.terminateSession()
+      } catch {
+        // Best-effort session cleanup.
+      }
+      await Promise.allSettled([client.close(), transport.close()])
     }
 
     this.logger({
@@ -439,13 +568,82 @@ export class GitHubSourceSyncer {
     return repoState
   }
 
+  private reconcileRepoBaseline(
+    meta: GitHubRepoMeta,
+    state: CheckpointState,
+    repoState: RepoCheckpointState,
+    lock: CheckpointLockHandle,
+  ): void {
+    const repoIdChanged =
+      repoState.repo_id !== undefined && repoState.repo_id !== meta.id
+    const visibilityChanged =
+      repoState.private !== undefined && repoState.private !== meta.private
+
+    if (repoIdChanged) {
+      const previousRepoId = repoState.repo_id
+      repoState.repo_id = meta.id
+      repoState.canonical_name = meta.fullName
+      repoState.private = meta.private
+      repoState.baseline_epoch = 1
+      repoState.issues = { consecutive_errors: 0 }
+      repoState.pulls = { consecutive_errors: 0 }
+      repoState.items = {}
+      this.store.saveAtomic(state, lock)
+      this.logger({
+        level: "warn",
+        event: "repo_identity_reset",
+        source_id: this.sourceId,
+        repo: meta.fullName,
+        previous_repo_id: previousRepoId,
+        repo_id: meta.id,
+      })
+      return
+    }
+
+    if (visibilityChanged) {
+      const previousPrivate = repoState.private
+      repoState.repo_id = meta.id
+      repoState.canonical_name = meta.fullName
+      repoState.private = meta.private
+      repoState.baseline_epoch = (repoState.baseline_epoch ?? 1) + 1
+      repoState.issues = { consecutive_errors: 0 }
+      repoState.pulls = { consecutive_errors: 0 }
+      repoState.items = {}
+      this.store.saveAtomic(state, lock)
+      this.logger({
+        level: "warn",
+        event: "repo_visibility_reset",
+        source_id: this.sourceId,
+        repo: meta.fullName,
+        previous_private: previousPrivate,
+        private: meta.private,
+        baseline_epoch: repoState.baseline_epoch,
+      })
+      return
+    }
+
+    const needsInit =
+      repoState.repo_id !== meta.id ||
+      repoState.canonical_name !== meta.fullName ||
+      repoState.private !== meta.private ||
+      repoState.baseline_epoch === undefined
+    if (needsInit) {
+      repoState.repo_id = meta.id
+      repoState.canonical_name = meta.fullName
+      repoState.private = meta.private
+      repoState.baseline_epoch = repoState.baseline_epoch ?? 1
+      this.store.saveAtomic(state, lock)
+    }
+  }
+
   private handleGitHubError(
     error: unknown,
     context: {
       spec: GitHubRepoSpec
-      stream: "meta" | "issues" | "pulls"
+      stream: "meta" | GitHubStreamKind
       state: CheckpointState
       repoState: RepoCheckpointState
+      lock: CheckpointLockHandle
       summary: GitHubSyncSummary
     },
   ): CycleControl {
@@ -468,7 +666,7 @@ export class GitHubSourceSyncer {
       )
       context.state.auth_consecutive_errors = nextCount
       context.state.auth_backoff_until = new Date(nowMs + waitMs).toISOString()
-      this.store.saveAtomic(context.state)
+      this.store.saveAtomic(context.state, context.lock)
       this.logger({
         level: "error",
         event: "github_auth_error",
@@ -485,7 +683,7 @@ export class GitHubSourceSyncer {
     if (ghError.category === "rate_limited") {
       const waitMs = ghError.retryAfterMs ?? HARD_BASE_BACKOFF_MS
       context.state.rate_limit_until = new Date(nowMs + waitMs).toISOString()
-      this.store.saveAtomic(context.state)
+      this.store.saveAtomic(context.state, context.lock)
       this.logger({
         level: "warn",
         event: "github_rate_limited",
@@ -527,7 +725,7 @@ export class GitHubSourceSyncer {
       streamState.backoff_until = backoffUntil
     }
 
-    this.store.saveAtomic(context.state)
+    this.store.saveAtomic(context.state, context.lock)
     this.logger({
       level: "error",
       event: `github_${ghError.category}`,
@@ -545,6 +743,7 @@ export class GitHubSourceSyncer {
     spec: GitHubRepoSpec,
     state: CheckpointState,
     repoState: RepoCheckpointState,
+    lock: CheckpointLockHandle,
     summary: GitHubSyncSummary,
     signal?: AbortSignal,
   ): Promise<{ control: CycleControl; meta?: GitHubRepoMeta }> {
@@ -619,10 +818,6 @@ export class GitHubSourceSyncer {
       if (res.etag !== null && res.etag.length > 0) {
         this.repoMetaEtags.set(spec.key, res.etag)
       }
-      repoState.repo_id = meta.id
-      repoState.canonical_name = meta.fullName
-      repoState.private = meta.private
-      this.store.saveAtomic(state)
       return { control: "continue", meta }
     } catch (error) {
       if (signal?.aborted) {
@@ -633,13 +828,14 @@ export class GitHubSourceSyncer {
         stream: "meta",
         state,
         repoState,
+        lock,
         summary,
       })
       return { control }
     }
   }
 
-  private async ingestMessage(
+  private async ingestMessageStrict(
     client: Client,
     message: FormattedGitHubMessage,
     summary: GitHubSyncSummary,
@@ -662,13 +858,23 @@ export class GitHubSourceSyncer {
       name: "message_create",
       arguments: args,
     })
+
     const contentList = Array.isArray(res.content) ? res.content : []
     const first = contentList[0] as { type?: string; text?: string } | undefined
-    const payload: unknown =
-      res.structuredContent ??
-      (first?.type === "text" && typeof first.text === "string"
-        ? JSON.parse(first.text)
-        : undefined)
+    let payload: unknown = res.structuredContent
+    if (
+      payload === undefined &&
+      first?.type === "text" &&
+      typeof first.text === "string"
+    ) {
+      try {
+        payload = JSON.parse(first.text)
+      } catch {
+        throw new Error(
+          `Invalid message_create response JSON for "${message.external_id}"`,
+        )
+      }
+    }
 
     if (res.isError) {
       throw new Error(
@@ -676,12 +882,156 @@ export class GitHubSourceSyncer {
       )
     }
 
-    const parsed = payload as { deduplicated?: boolean } | undefined
-    if (parsed?.deduplicated === true) {
+    if (!isPlainRecord(payload)) {
+      throw new Error(
+        `Unconfirmed message_create response for "${message.external_id}": missing response payload`,
+      )
+    }
+    if (typeof payload.deduplicated !== "boolean") {
+      throw new Error(
+        `Unconfirmed message_create response for "${message.external_id}": missing boolean deduplicated`,
+      )
+    }
+    if (!isPlainRecord(payload.message)) {
+      throw new Error(
+        `Unconfirmed message_create response for "${message.external_id}": missing message object`,
+      )
+    }
+    const confirmed = payload.message
+    if (
+      typeof confirmed.id !== "string" ||
+      confirmed.id.trim().length === 0 ||
+      confirmed.source_id !== this.sourceId ||
+      confirmed.external_id !== message.external_id ||
+      confirmed.kind !== message.kind
+    ) {
+      throw new Error(
+        `Unconfirmed message_create response for "${message.external_id}": returned message identity mismatch`,
+      )
+    }
+
+    if (payload.deduplicated) {
       summary.deduplicated += 1
     } else {
       summary.created += 1
     }
+  }
+
+  private async flushRepoPendingEmissions(
+    client: Client,
+    repoFullName: string,
+    state: CheckpointState,
+    repoState: RepoCheckpointState,
+    lock: CheckpointLockHandle,
+    summary: GitHubSyncSummary,
+  ): Promise<boolean> {
+    for (const streamName of ["issues", "pulls"] as const) {
+      const streamState = repoState[streamName]
+      const pending = streamState.pending
+      if (pending === undefined) {
+        continue
+      }
+      if (pending.private && !this.allowPrivate) {
+        summary.errors += 1
+        this.logger({
+          level: "error",
+          event: "pending_private_not_allowed",
+          source_id: this.sourceId,
+          repo: repoFullName,
+          stream: streamName,
+          message:
+            "Refusing to replay pending private-repository message while --allow-private is disabled",
+        })
+        return false
+      }
+      try {
+        await this.ingestMessageStrict(client, pending.message, summary)
+      } catch (ingestError) {
+        summary.errors += 1
+        this.logger({
+          level: "error",
+          event: "pending_replay_error",
+          source_id: this.sourceId,
+          repo: repoFullName,
+          stream: pending.stream,
+          external_id: pending.message.external_id,
+          error:
+            ingestError instanceof Error
+              ? ingestError.message
+              : String(ingestError),
+        })
+        return false
+      }
+
+      repoState.items[pending.item_key] = {
+        seq: pending.seq,
+        snapshot: pending.snapshot,
+      }
+      delete streamState.pending
+      this.store.saveAtomic(state, lock)
+    }
+    return true
+  }
+
+  private async emitWithConfirmation(params: {
+    client: Client
+    meta: GitHubRepoMeta
+    baselineEpoch: number
+    stream: GitHubStreamKind
+    itemKey: string
+    seq: number
+    snapshot: NormalizedSnapshot
+    message: FormattedGitHubMessage
+    state: CheckpointState
+    repoState: RepoCheckpointState
+    lock: CheckpointLockHandle
+    summary: GitHubSyncSummary
+  }): Promise<boolean> {
+    const streamState = params.repoState[params.stream]
+    // Persist the exact pending emission on this stream BEFORE calling message_create so an unknown
+    // outcome or crash can always replay the exact same external_id even if GitHub changes afterward.
+    streamState.pending = {
+      repo_id: params.meta.id,
+      private: params.meta.private,
+      baseline_epoch: params.baselineEpoch,
+      stream: params.stream,
+      item_key: params.itemKey,
+      seq: params.seq,
+      snapshot: params.snapshot,
+      message: params.message,
+    }
+    this.store.saveAtomic(params.state, params.lock)
+
+    try {
+      await this.ingestMessageStrict(
+        params.client,
+        params.message,
+        params.summary,
+      )
+    } catch (ingestError) {
+      params.summary.errors += 1
+      this.logger({
+        level: "error",
+        event: "item_ingest_error",
+        source_id: this.sourceId,
+        repo: params.meta.fullName,
+        stream: params.stream,
+        external_id: params.message.external_id,
+        error:
+          ingestError instanceof Error
+            ? ingestError.message
+            : String(ingestError),
+      })
+      return false
+    }
+
+    params.repoState.items[params.itemKey] = {
+      seq: params.seq,
+      snapshot: params.snapshot,
+    }
+    delete streamState.pending
+    this.store.saveAtomic(params.state, params.lock)
+    return true
   }
 
   private async syncIssuesStream(
@@ -690,12 +1040,14 @@ export class GitHubSourceSyncer {
     meta: GitHubRepoMeta,
     state: CheckpointState,
     repoState: RepoCheckpointState,
+    lock: CheckpointLockHandle,
     summary: GitHubSyncSummary,
     signal?: AbortSignal,
   ): Promise<CycleControl> {
     const nowIso = this.now().toISOString()
     const nowMs = Date.parse(nowIso)
     const streamState = repoState.issues
+    const baselineEpoch = repoState.baseline_epoch ?? 1
 
     if (isBackoffActive(streamState.backoff_until, nowMs)) {
       summary.backoffSkipped += 1
@@ -710,14 +1062,24 @@ export class GitHubSourceSyncer {
       return "continue"
     }
 
+    let mode: "scan" | "verify_anchor"
     let currentUrl: string
     let sweepSince: string
+    let pageIndex: number
     let candidateWatermark: string | undefined
+    let anchorSeenNumbers: Set<number>
+    let verifySawNew: boolean
+    let nextAfterVerify: string | undefined
 
     if (streamState.resume !== undefined) {
+      mode = streamState.resume.mode
       currentUrl = streamState.resume.next_url
       sweepSince = streamState.resume.sweep_since
+      pageIndex = streamState.resume.page_index
       candidateWatermark = streamState.resume.candidate_watermark
+      anchorSeenNumbers = new Set(streamState.resume.anchor_seen_numbers ?? [])
+      verifySawNew = streamState.resume.verify_saw_new ?? false
+      nextAfterVerify = streamState.resume.next_after_verify
     } else {
       const historyFloor =
         streamState.history_floor ??
@@ -730,11 +1092,40 @@ export class GitHubSourceSyncer {
               historyFloor,
             ) ?? historyFloor)
           : historyFloor
+      mode = "scan"
+      pageIndex = 1
       currentUrl = buildIssuesPageUrl(spec, {
         since: sweepSince,
         perPage: this.perPage,
       })
       candidateWatermark = streamState.watermark
+      anchorSeenNumbers = new Set()
+      verifySawNew = false
+      nextAfterVerify = undefined
+    }
+
+    const persistResume = (targetUrl: string): void => {
+      const resumeState: NonNullable<typeof streamState.resume> = {
+        mode,
+        next_url: targetUrl,
+        sweep_since: sweepSince,
+        page_index: pageIndex,
+      }
+      if (candidateWatermark !== undefined) {
+        resumeState.candidate_watermark = candidateWatermark
+      }
+      if (anchorSeenNumbers.size > 0) {
+        resumeState.anchor_seen_numbers = [...anchorSeenNumbers].sort(
+          (a, b) => a - b,
+        )
+      }
+      if (mode === "verify_anchor") {
+        resumeState.verify_saw_new = verifySawNew
+      }
+      if (nextAfterVerify !== undefined) {
+        resumeState.next_after_verify = nextAfterVerify
+      }
+      streamState.resume = resumeState
     }
 
     for (
@@ -765,7 +1156,7 @@ export class GitHubSourceSyncer {
             "GitHub issues response must be a JSON array",
           )
         }
-        nextUrl = parseNextLinkUrl(res.linkHeader, currentUrl, {
+        nextUrl = this.apiClient.parseNextLink(res.linkHeader, currentUrl, {
           spec,
           repoId: meta.id,
           stream: "issues",
@@ -779,12 +1170,14 @@ export class GitHubSourceSyncer {
           stream: "issues",
           state,
           repoState,
+          lock,
           summary,
         })
       }
 
       summary.pagesFetched += 1
       let pageMaxUpdatedAt: string | undefined
+      let firstUpdatedAfterAnchor: string | undefined
 
       for (const rawItem of res.data) {
         if (signal?.aborted) {
@@ -792,14 +1185,27 @@ export class GitHubSourceSyncer {
         }
         const rawUpdated = extractRawUpdatedAt(rawItem)
         pageMaxUpdatedAt = maxIso(pageMaxUpdatedAt, rawUpdated)
+        if (
+          rawUpdated !== undefined &&
+          compareIso(rawUpdated, sweepSince) > 0
+        ) {
+          firstUpdatedAfterAnchor = minIso(firstUpdatedAfterAnchor, rawUpdated)
+        }
 
         if (isPullRequestOnIssuesEndpoint(rawItem)) {
+          if (
+            mode === "verify_anchor" &&
+            rawUpdated !== undefined &&
+            compareIso(rawUpdated, sweepSince) > 0
+          ) {
+            break
+          }
           continue
         }
 
         let item
         try {
-          item = parseIssueItem(rawItem)
+          item = parseIssueItem(rawItem, this.token)
         } catch (parseError) {
           return this.handleGitHubError(
             new GitHubRequestError(
@@ -809,12 +1215,29 @@ export class GitHubSourceSyncer {
                 : String(parseError),
               { cause: parseError },
             ),
-            { spec, stream: "issues", state, repoState, summary },
+            { spec, stream: "issues", state, repoState, lock, summary },
           )
         }
 
-        summary.itemsScanned += 1
         pageMaxUpdatedAt = maxIso(pageMaxUpdatedAt, item.updatedAt)
+        const cmpAnchor = compareIso(item.updatedAt, sweepSince)
+        if (cmpAnchor > 0) {
+          firstUpdatedAfterAnchor = minIso(
+            firstUpdatedAfterAnchor,
+            item.updatedAt,
+          )
+          if (mode === "verify_anchor") {
+            // Reached timestamps strictly past sweepSince; anchor verification for this pass is complete.
+            break
+          }
+        } else if (cmpAnchor === 0) {
+          if (mode === "verify_anchor" && !anchorSeenNumbers.has(item.number)) {
+            verifySawNew = true
+          }
+          anchorSeenNumbers.add(item.number)
+        }
+
+        summary.itemsScanned += 1
 
         const itemKey = `issue:${String(item.number)}`
         const prev = repoState.items[itemKey]
@@ -826,70 +1249,109 @@ export class GitHubSourceSyncer {
         const nextSeq = (prev?.seq ?? 0) + 1
         const message = formatGitHubMessage({
           spec,
+          repoId: meta.id,
+          baselineEpoch,
           canonicalFullName: meta.fullName,
           isPrivate: meta.private,
           item,
           prevSnapshot: prev?.snapshot,
           seq: nextSeq,
           maxContentBytes: this.maxContentBytes,
+          ...(this.token !== undefined ? { token: this.token } : {}),
         })
 
-        try {
-          await this.ingestMessage(client, message, summary)
-        } catch (ingestError) {
-          summary.errors += 1
-          streamState.resume = {
-            next_url: currentUrl,
-            sweep_since: sweepSince,
-            ...(candidateWatermark !== undefined
-              ? { candidate_watermark: candidateWatermark }
-              : {}),
-          }
-          this.store.saveAtomic(state)
-          this.logger({
-            level: "error",
-            event: "item_ingest_error",
-            source_id: this.sourceId,
-            repo: meta.fullName,
-            stream: "issues",
-            external_id: message.external_id,
-            error:
-              ingestError instanceof Error
-                ? ingestError.message
-                : String(ingestError),
-          })
-          return "continue"
-        }
-
-        repoState.items[itemKey] = {
+        // Save current page cursor alongside pending emission before calling message_create.
+        persistResume(currentUrl)
+        const ok = await this.emitWithConfirmation({
+          client,
+          meta,
+          baselineEpoch,
+          stream: "issues",
+          itemKey,
           seq: nextSeq,
           snapshot: item.snapshot,
+          message,
+          state,
+          repoState,
+          lock,
+          summary,
+        })
+        if (!ok) {
+          return "continue"
         }
-        streamState.resume = {
-          next_url: currentUrl,
-          sweep_since: sweepSince,
-          ...(candidateWatermark !== undefined
-            ? { candidate_watermark: candidateWatermark }
-            : {}),
-        }
-        this.store.saveAtomic(state)
       }
 
-      candidateWatermark = maxIso(candidateWatermark, pageMaxUpdatedAt)
       streamState.consecutive_errors = 0
       delete streamState.backoff_until
 
-      if (nextUrl !== undefined) {
-        streamState.resume = {
-          next_url: nextUrl,
-          sweep_since: sweepSince,
-          ...(candidateWatermark !== undefined
-            ? { candidate_watermark: candidateWatermark }
-            : {}),
+      if (mode === "verify_anchor") {
+        if (firstUpdatedAfterAnchor !== undefined || nextUrl === undefined) {
+          const advanceTarget = minIso(nextAfterVerify, firstUpdatedAfterAnchor)
+          if (verifySawNew) {
+            // Discovered shifted-left item(s) at sweepSince; run one more verification pass from page 1.
+            pageIndex = 1
+            verifySawNew = false
+            nextAfterVerify = advanceTarget
+            currentUrl = buildIssuesPageUrl(spec, {
+              since: sweepSince,
+              perPage: this.perPage,
+            })
+            persistResume(currentUrl)
+            this.store.saveAtomic(state, lock)
+            continue
+          }
+          if (advanceTarget !== undefined) {
+            mode = "scan"
+            sweepSince = advanceTarget
+            pageIndex = 1
+            anchorSeenNumbers = new Set()
+            verifySawNew = false
+            nextAfterVerify = undefined
+            currentUrl = buildIssuesPageUrl(spec, {
+              since: sweepSince,
+              perPage: this.perPage,
+            })
+            persistResume(currentUrl)
+            this.store.saveAtomic(state, lock)
+            continue
+          }
+          streamState.watermark =
+            maxIso(
+              streamState.watermark,
+              candidateWatermark,
+              sweepSince,
+              streamState.history_floor,
+            ) ?? nowIso
+          delete streamState.resume
+          this.store.saveAtomic(state, lock)
+          break
         }
-        this.store.saveAtomic(state)
+
+        pageIndex += 1
         currentUrl = nextUrl
-      } else {
+        persistResume(currentUrl)
+        this.store.saveAtomic(state, lock)
+        continue
+      }
+
+      // mode === "scan"
+      candidateWatermark = maxIso(candidateWatermark, pageMaxUpdatedAt)
+
+      if (nextUrl === undefined) {
+        if (pageIndex > 1) {
+          // Verify sweepSince from page 1 before committing watermark past a multi-page same-second span.
+          mode = "verify_anchor"
+          pageIndex = 1
+          verifySawNew = false
+          nextAfterVerify = firstUpdatedAfterAnchor
+          currentUrl = buildIssuesPageUrl(spec, {
+            since: sweepSince,
+            perPage: this.perPage,
+          })
+          persistResume(currentUrl)
+          this.store.saveAtomic(state, lock)
+          continue
+        }
         streamState.watermark =
           maxIso(
             streamState.watermark,
@@ -897,9 +1359,47 @@ export class GitHubSourceSyncer {
             streamState.history_floor,
           ) ?? nowIso
         delete streamState.resume
-        this.store.saveAtomic(state)
+        this.store.saveAtomic(state, lock)
         break
       }
+
+      if (
+        pageMaxUpdatedAt !== undefined &&
+        compareIso(pageMaxUpdatedAt, sweepSince) > 0
+      ) {
+        if (pageIndex === 1) {
+          // Single atomic page already observed every item < pageMaxUpdatedAt.
+          // Re-anchor to page 1 at since = pageMaxUpdatedAt so earlier-item updates cannot shift unseen items left past us.
+          sweepSince = pageMaxUpdatedAt
+          pageIndex = 1
+          anchorSeenNumbers = new Set()
+          currentUrl = buildIssuesPageUrl(spec, {
+            since: sweepSince,
+            perPage: this.perPage,
+          })
+          persistResume(currentUrl)
+          this.store.saveAtomic(state, lock)
+          continue
+        }
+        // Crossed past a multi-page same-second span at sweepSince: verify page 1 of sweepSince before advancing.
+        mode = "verify_anchor"
+        pageIndex = 1
+        verifySawNew = false
+        nextAfterVerify = firstUpdatedAfterAnchor ?? pageMaxUpdatedAt
+        currentUrl = buildIssuesPageUrl(spec, {
+          since: sweepSince,
+          perPage: this.perPage,
+        })
+        persistResume(currentUrl)
+        this.store.saveAtomic(state, lock)
+        continue
+      }
+
+      // Entire page stayed on the same second `sweepSince`; advance offset page while tracking seen numbers.
+      pageIndex += 1
+      currentUrl = nextUrl
+      persistResume(currentUrl)
+      this.store.saveAtomic(state, lock)
     }
 
     return "continue"
@@ -911,12 +1411,14 @@ export class GitHubSourceSyncer {
     meta: GitHubRepoMeta,
     state: CheckpointState,
     repoState: RepoCheckpointState,
+    lock: CheckpointLockHandle,
     summary: GitHubSyncSummary,
     signal?: AbortSignal,
   ): Promise<CycleControl> {
     const nowIso = this.now().toISOString()
     const nowMs = Date.parse(nowIso)
     const streamState = repoState.pulls
+    const baselineEpoch = repoState.baseline_epoch ?? 1
 
     if (isBackoffActive(streamState.backoff_until, nowMs)) {
       summary.backoffSkipped += 1
@@ -986,7 +1488,7 @@ export class GitHubSourceSyncer {
             "GitHub pulls response must be a JSON array",
           )
         }
-        nextUrl = parseNextLinkUrl(res.linkHeader, currentUrl, {
+        nextUrl = this.apiClient.parseNextLink(res.linkHeader, currentUrl, {
           spec,
           repoId: meta.id,
           stream: "pulls",
@@ -1000,6 +1502,7 @@ export class GitHubSourceSyncer {
           stream: "pulls",
           state,
           repoState,
+          lock,
           summary,
         })
       }
@@ -1009,7 +1512,7 @@ export class GitHubSourceSyncer {
       const parsedItems = []
       try {
         for (const rawItem of res.data) {
-          parsedItems.push(parsePullRequestItem(rawItem))
+          parsedItems.push(parsePullRequestItem(rawItem, this.token))
         }
       } catch (parseError) {
         return this.handleGitHubError(
@@ -1020,7 +1523,7 @@ export class GitHubSourceSyncer {
               : String(parseError),
             { cause: parseError },
           ),
-          { spec, stream: "pulls", state, repoState, summary },
+          { spec, stream: "pulls", state, repoState, lock, summary },
         )
       }
 
@@ -1071,49 +1574,39 @@ export class GitHubSourceSyncer {
         const nextSeq = (prev?.seq ?? 0) + 1
         const message = formatGitHubMessage({
           spec,
+          repoId: meta.id,
+          baselineEpoch,
           canonicalFullName: meta.fullName,
           isPrivate: meta.private,
           item,
           prevSnapshot: prev?.snapshot,
           seq: nextSeq,
           maxContentBytes: this.maxContentBytes,
+          ...(this.token !== undefined ? { token: this.token } : {}),
         })
 
-        try {
-          await this.ingestMessage(client, message, summary)
-        } catch (ingestError) {
-          summary.errors += 1
-          streamState.resume = {
-            next_url: currentUrl,
-            stop_before: stopBefore,
-            candidate_watermark: candidateWatermark,
-          }
-          this.store.saveAtomic(state)
-          this.logger({
-            level: "error",
-            event: "item_ingest_error",
-            source_id: this.sourceId,
-            repo: meta.fullName,
-            stream: "pulls",
-            external_id: message.external_id,
-            error:
-              ingestError instanceof Error
-                ? ingestError.message
-                : String(ingestError),
-          })
-          return "continue"
-        }
-
-        repoState.items[itemKey] = {
-          seq: nextSeq,
-          snapshot: item.snapshot,
-        }
         streamState.resume = {
           next_url: currentUrl,
           stop_before: stopBefore,
           candidate_watermark: candidateWatermark,
         }
-        this.store.saveAtomic(state)
+        const ok = await this.emitWithConfirmation({
+          client,
+          meta,
+          baselineEpoch,
+          stream: "pulls",
+          itemKey,
+          seq: nextSeq,
+          snapshot: item.snapshot,
+          message,
+          state,
+          repoState,
+          lock,
+          summary,
+        })
+        if (!ok) {
+          return "continue"
+        }
       }
 
       streamState.consecutive_errors = 0
@@ -1123,7 +1616,7 @@ export class GitHubSourceSyncer {
         streamState.watermark =
           maxIso(streamState.watermark, candidateWatermark) ?? nowIso
         delete streamState.resume
-        this.store.saveAtomic(state)
+        this.store.saveAtomic(state, lock)
         break
       }
 
@@ -1132,7 +1625,7 @@ export class GitHubSourceSyncer {
         stop_before: stopBefore,
         candidate_watermark: candidateWatermark,
       }
-      this.store.saveAtomic(state)
+      this.store.saveAtomic(state, lock)
       currentUrl = nextUrl
     }
 

@@ -12,6 +12,19 @@ const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/
 const UNSAFE_PATH_RE = /(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c|\\|\/\//i
 const ERROR_BODY_MAX_BYTES = 64 * 1024
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
+const ALLOWED_PAGINATION_PARAMS = new Set([
+  "state",
+  "sort",
+  "direction",
+  "per_page",
+  "since",
+  "page",
+  "after",
+  "before",
+  "cursor",
+])
+const POSITIVE_INT_RE = /^[1-9]\d{0,9}$/
 
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -79,6 +92,20 @@ export class GitHubRequestError extends Error {
   }
 }
 
+export function containsSecret(text: string, token?: string): boolean {
+  if (token === undefined || token.length === 0) {
+    return false
+  }
+  if (text.includes(token)) {
+    return true
+  }
+  const encoded = encodeURIComponent(token)
+  if (encoded !== token && text.includes(encoded)) {
+    return true
+  }
+  return false
+}
+
 export function redactSecret(text: string, token?: string): string {
   if (token === undefined || token.length === 0) {
     return text
@@ -89,6 +116,37 @@ export function redactSecret(text: string, token?: string): string {
     sanitized = sanitized.replaceAll(encoded, "[REDACTED]")
   }
   return sanitized
+}
+
+export function validateLocalPostPerchUrl(rawUrl: string): URL {
+  const trimmed = rawUrl.trim()
+  if (trimmed.length === 0 || hasControlChar(trimmed)) {
+    throw new Error(`Invalid postperchUrl "${rawUrl}"`)
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error(`Invalid postperchUrl "${rawUrl}"`)
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid postperchUrl "${rawUrl}": expected http or https`)
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(
+      "Invalid postperchUrl: embedded credentials are not allowed",
+    )
+  }
+  if (parsed.hash !== "") {
+    throw new Error("Invalid postperchUrl: URL fragments are not allowed")
+  }
+  const hostLower = parsed.hostname.toLowerCase()
+  if (!LOOPBACK_HOSTNAMES.has(hostLower)) {
+    throw new Error(
+      `Invalid postperchUrl "${rawUrl}": only local loopback hosts (127.0.0.1, ::1, localhost) are allowed`,
+    )
+  }
+  return parsed
 }
 
 export function parseRepoSpec(raw: string): GitHubRepoSpec {
@@ -173,14 +231,112 @@ export interface ExpectedGitHubTarget {
   stream: "meta" | GitHubStreamKind
 }
 
+function validatePaginationQueryParams(
+  parsed: URL,
+  rawUrl: string,
+  stream: GitHubStreamKind,
+  token?: string,
+): void {
+  if (containsSecret(rawUrl, token)) {
+    throw new GitHubRequestError(
+      "invalid_pagination_target",
+      "GitHub API pagination URL must not contain credentials",
+    )
+  }
+
+  for (const [key, value] of parsed.searchParams.entries()) {
+    const lowerKey = key.toLowerCase()
+    if (!ALLOWED_PAGINATION_PARAMS.has(lowerKey)) {
+      throw new GitHubRequestError(
+        "invalid_pagination_target",
+        `Disallowed query parameter "${key}" in GitHub API URL`,
+      )
+    }
+    if (containsSecret(key, token) || containsSecret(value, token)) {
+      throw new GitHubRequestError(
+        "invalid_pagination_target",
+        "GitHub API pagination URL query parameter must not contain credentials",
+      )
+    }
+    if (hasControlChar(key) || hasControlChar(value)) {
+      throw new GitHubRequestError(
+        "invalid_pagination_target",
+        "GitHub API pagination URL query parameter contains control characters",
+      )
+    }
+    if (lowerKey === "state" && value !== "all") {
+      throw new GitHubRequestError(
+        "invalid_pagination_target",
+        `Unexpected state parameter "${value}" in pagination URL`,
+      )
+    }
+    if (lowerKey === "sort" && value !== "updated") {
+      throw new GitHubRequestError(
+        "invalid_pagination_target",
+        `Unexpected sort parameter "${value}" in pagination URL`,
+      )
+    }
+    if (lowerKey === "direction") {
+      const expectedDir = stream === "issues" ? "asc" : "desc"
+      if (value !== expectedDir) {
+        throw new GitHubRequestError(
+          "invalid_pagination_target",
+          `Unexpected direction parameter "${value}" for ${stream} stream`,
+        )
+      }
+    }
+    if (lowerKey === "per_page") {
+      const n = Number(value)
+      if (!POSITIVE_INT_RE.test(value) || n < 1 || n > 100) {
+        throw new GitHubRequestError(
+          "invalid_pagination_target",
+          `Invalid per_page parameter "${value}" in pagination URL`,
+        )
+      }
+    }
+    if (lowerKey === "page" && !POSITIVE_INT_RE.test(value)) {
+      throw new GitHubRequestError(
+        "invalid_pagination_target",
+        `Invalid page parameter "${value}" in pagination URL`,
+      )
+    }
+    if (lowerKey === "since") {
+      if (stream !== "issues" || !Number.isFinite(Date.parse(value))) {
+        throw new GitHubRequestError(
+          "invalid_pagination_target",
+          `Invalid since parameter in ${stream} pagination URL`,
+        )
+      }
+    }
+    if (
+      (lowerKey === "after" ||
+        lowerKey === "before" ||
+        lowerKey === "cursor") &&
+      (value.length === 0 || value.length > 256)
+    ) {
+      throw new GitHubRequestError(
+        "invalid_pagination_target",
+        `Invalid cursor parameter "${key}" in pagination URL`,
+      )
+    }
+  }
+}
+
 export function validateGitHubApiUrl(
   rawUrl: string,
   expected: ExpectedGitHubTarget,
+  token?: string,
 ): URL {
   if (rawUrl.length === 0 || hasControlChar(rawUrl) || /\s/.test(rawUrl)) {
     throw new GitHubRequestError(
       "invalid_pagination_target",
       "GitHub API URL contains whitespace or control characters",
+    )
+  }
+  if (containsSecret(rawUrl, token)) {
+    throw new GitHubRequestError(
+      "invalid_pagination_target",
+      "GitHub API URL must not contain credentials",
     )
   }
   if (!rawUrl.startsWith(`${GITHUB_API_ORIGIN}/`)) {
@@ -228,10 +384,10 @@ export function validateGitHubApiUrl(
 
   const lowerPath = parsed.pathname.toLowerCase()
   if (expected.stream === "meta") {
-    if (lowerPath !== `/repos/${expected.spec.key}`) {
+    if (lowerPath !== `/repos/${expected.spec.key}` || parsed.search !== "") {
       throw new GitHubRequestError(
         "invalid_pagination_target",
-        `Unexpected repository metadata path "${parsed.pathname}"`,
+        `Unexpected repository metadata URL "${parsed.pathname}"`,
       )
     }
     return parsed
@@ -252,6 +408,7 @@ export function validateGitHubApiUrl(
     )
   }
 
+  validatePaginationQueryParams(parsed, rawUrl, expected.stream, token)
   return parsed
 }
 
@@ -293,6 +450,7 @@ export function parseNextLinkUrl(
   linkHeader: string | null,
   currentUrl: string,
   expected: { spec: GitHubRepoSpec; repoId?: number; stream: GitHubStreamKind },
+  token?: string,
 ): string | undefined {
   if (linkHeader === null || linkHeader.trim().length === 0) {
     return undefined
@@ -317,7 +475,7 @@ export function parseNextLinkUrl(
     if (!relTokens.includes("next")) {
       continue
     }
-    const validated = validateGitHubApiUrl(candidateUrl, expected)
+    const validated = validateGitHubApiUrl(candidateUrl, expected, token)
     if (validated.href === currentUrl) {
       throw new GitHubRequestError(
         "invalid_pagination_target",
@@ -422,11 +580,13 @@ async function readErrorSummary(
   token?: string,
 ): Promise<string> {
   try {
-    const body = await readBoundedText(
+    const rawBody = await readBoundedText(
       response,
       Math.min(maxBytes, ERROR_BODY_MAX_BYTES),
       () => new Error("error body truncated"),
     )
+    // Always redact BEFORE parsing or truncating so a secret straddling the slice boundary cannot leak.
+    const body = redactSecret(rawBody, token)
     if (body.trim().length === 0) {
       return ""
     }
@@ -436,12 +596,12 @@ async function readErrorSummary(
         typeof parsed.message === "string" &&
         parsed.message.trim().length > 0
       ) {
-        return redactSecret(parsed.message.trim().slice(0, 240), token)
+        return redactSecret(parsed.message.trim(), token).slice(0, 240)
       }
     } catch {
       // Non-JSON error body; keep a bounded redacted excerpt.
     }
-    return redactSecret(body.replace(/\s+/g, " ").trim().slice(0, 240), token)
+    return redactSecret(body.replace(/\s+/g, " ").trim(), token).slice(0, 240)
   } catch {
     return ""
   }
@@ -489,8 +649,24 @@ export class GitHubApiClient {
     return this.token !== undefined
   }
 
+  containsToken(text: string): boolean {
+    return containsSecret(text, this.token)
+  }
+
   redact(text: string): string {
     return redactSecret(text, this.token)
+  }
+
+  parseNextLink(
+    linkHeader: string | null,
+    currentUrl: string,
+    expected: {
+      spec: GitHubRepoSpec
+      repoId?: number
+      stream: GitHubStreamKind
+    },
+  ): string | undefined {
+    return parseNextLinkUrl(linkHeader, currentUrl, expected, this.token)
   }
 
   async fetchJson<T>(
@@ -501,7 +677,11 @@ export class GitHubApiClient {
       signal?: AbortSignal
     },
   ): Promise<GitHubFetchResult<T>> {
-    const validatedUrl = validateGitHubApiUrl(rawUrl, options.expected)
+    const validatedUrl = validateGitHubApiUrl(
+      rawUrl,
+      options.expected,
+      this.token,
+    )
 
     const headers: Record<string, string> = {
       "Accept": "application/vnd.github+json",
