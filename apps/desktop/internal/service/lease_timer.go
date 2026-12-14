@@ -166,17 +166,19 @@ func (t *NextDeadlineTimer) trigger(settleNow bool) {
 		t.mu.Unlock()
 		return
 	}
-	// Preserve active recovery backoff across ordinary delivery change notifications.
-	// Only an explicit OnResume (settleNow=true) or the backoff timer itself retries recovery.
-	if !settleNow && t.backoffActive {
-		t.mu.Unlock()
-		return
-	}
+	// Check settling before backoffActive so notifications arriving during an active recovery
+	// pass (e.g. a post-commit hook synchronously re-claiming a delivery with a fresh lease)
+	// coalesce into reschedulePending instead of being dropped.
 	if t.settling {
 		t.reschedulePending = true
 		if settleNow {
 			t.resumePending = true
 		}
+		t.mu.Unlock()
+		return
+	}
+	// Only ignore ordinary notifications while idle and waiting for a recovery backoff alarm.
+	if !settleNow && t.backoffActive {
 		t.mu.Unlock()
 		return
 	}
@@ -275,15 +277,15 @@ func (t *NextDeadlineTimer) onDeadlineTimerFired(gen uint64, targetDeadline time
 	}
 	t.handle = nil
 	settleNow := !t.clock.Now().Before(targetDeadline)
-	if !settleNow && t.backoffActive {
-		t.mu.Unlock()
-		return
-	}
 	if t.settling {
 		t.reschedulePending = true
 		if settleNow {
 			t.resumePending = true
 		}
+		t.mu.Unlock()
+		return
+	}
+	if !settleNow && t.backoffActive {
 		t.mu.Unlock()
 		return
 	}

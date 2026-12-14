@@ -1027,3 +1027,149 @@ func TestNextDeadlineTimerStopWaitSynchronizesWithDispatchedCallback(t *testing.
 		t.Fatalf("stopped callback unexpectedly settled delivery: %+v", evOut.Events)
 	}
 }
+
+func TestNextDeadlineTimerReentrantClaimDuringBackoffRecoveryArmsNewLease(t *testing.T) {
+	baseTime := time.Date(2026, 4, 2, 19, 0, 0, 0, time.UTC)
+	clock := newStepClock(baseTime)
+	st := openServiceTestStore(t, clock, 10*time.Second)
+	ctx := context.Background()
+
+	if _, err := st.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+		TargetID:         "tgt-reclaim",
+		PluginInstanceID: "plug-reclaim",
+		Idempotency:      domain.TargetIdempotencyDeliveryID,
+		MaxAttempts:      3,
+	}); err != nil {
+		t.Fatalf("TargetConfigCreate: %v", err)
+	}
+	msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-reclaim",
+		ExternalID:  "ext-reclaim",
+		Kind:        "note",
+		Title:       "Reentrant Backoff Reclaim",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate: %v", err)
+	}
+	delOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: msgOut.Message.ID,
+		TargetID:  "tgt-reclaim",
+		RequestID: "req-reclaim",
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreate: %v", err)
+	}
+	if _, err := st.DeliveryClaim(ctx, domain.DeliveryClaimInput{
+		TargetID: "tgt-reclaim",
+		LeaseTTL: 10 * time.Second,
+	}); err != nil {
+		t.Fatalf("initial DeliveryClaim: %v", err)
+	}
+
+	// Expire the initial 10s lease.
+	clock.Advance(15 * time.Second)
+
+	sched := &fakeScheduler{}
+	faultStore := &splitFaultLeaseStore{
+		recoverFailuresLeft: 1,
+		delegate:            st,
+	}
+	timer := NewNextDeadlineTimer(NextDeadlineTimerOptions{
+		Store:           faultStore,
+		Clock:           clock,
+		Scheduler:       sched,
+		RetryBackoff:    1 * time.Second,
+		MaxRetryBackoff: 30 * time.Second,
+	})
+	defer func() {
+		timer.Stop()
+		timer.Wait()
+	}()
+
+	detachTimer := timer.AttachStore(st)
+	defer detachTimer()
+
+	// Synchronous post-commit listener: as soon as backoff recovery settles the expired lease
+	// back to pending (while RecoverExpiredLeases has not yet returned to NextDeadlineTimer),
+	// synchronously re-claim the delivery with a fresh 5s lease. That claim commits and triggers
+	// timer.NotifyDeliveryChanged() while settling==true and backoffActive==true.
+	var (
+		reclaimedOnce atomic.Bool
+		reclaimErrCh  = make(chan error, 1)
+	)
+	unsubReclaim := st.RegisterCommitHook(func(events []domain.DomainEvent) {
+		for _, ev := range events {
+			if ev.Type != domain.EventDeliveryPending {
+				continue
+			}
+			var payload struct {
+				Reason domain.PendingReason `json:"reason"`
+			}
+			if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+				reclaimErrCh <- fmt.Errorf("unmarshal delivery.pending payload: %w", err)
+				return
+			}
+			if payload.Reason != domain.PendingReasonLeaseExpired {
+				continue
+			}
+			if !reclaimedOnce.CompareAndSwap(false, true) {
+				return
+			}
+			claimed, err := st.DeliveryClaim(ctx, domain.DeliveryClaimInput{
+				TargetID: "tgt-reclaim",
+				LeaseTTL: 5 * time.Second,
+			})
+			if err != nil {
+				reclaimErrCh <- fmt.Errorf("re-entrant DeliveryClaim: %w", err)
+				return
+			}
+			if claimed.Delivery == nil || claimed.Delivery.ID != delOut.Delivery.ID {
+				reclaimErrCh <- fmt.Errorf("re-entrant DeliveryClaim returned %+v, want %s", claimed.Delivery, delOut.Delivery.ID)
+				return
+			}
+		}
+	})
+	defer unsubReclaim()
+
+	// Step 1: OnResume fails RecoverExpiredLeases #1 -> enters recovery backoff (1s timer).
+	timer.OnResume()
+	active := sched.activeEntries()
+	if len(active) != 1 || active[0].delay != 1*time.Second {
+		t.Fatalf("after initial recover failure, active timers = %+v, want single 1s backoff", active)
+	}
+
+	// Step 2: Backoff timer fires -> RecoverExpiredLeases succeeds, commit hook synchronously
+	// re-claims a 5s lease before RecoverExpiredLeases returns NextLeaseExpires==nil.
+	sched.fireLatestActive(t)
+
+	select {
+	case err := <-reclaimErrCh:
+		t.Fatalf("re-entrant claim hook error: %v", err)
+	default:
+	}
+	if !reclaimedOnce.Load() {
+		t.Fatalf("expected re-entrant claim hook to run during backoff recovery")
+	}
+
+	// Step 3: Timer MUST have re-queried NextLeaseExpiration and armed exactly 1 alarm for 5s!
+	active = sched.activeEntries()
+	if len(active) != 1 || active[0].delay != 5*time.Second {
+		t.Fatalf("active timers after re-entrant claim during backoff recovery = %+v, want single 5s timer", active)
+	}
+
+	// Verify firing that 5s timer at +5s settles the newly claimed attempt cleanly.
+	clock.Advance(5 * time.Second)
+	sched.fireLatestActive(t)
+	got, err := st.DeliveryGet(ctx, delOut.Delivery.ID)
+	if err != nil {
+		t.Fatalf("DeliveryGet after 5s timer fired: %v", err)
+	}
+	if got.Status != domain.DeliveryStatusPending || got.AttemptCount != 2 {
+		t.Fatalf("delivery after 5s timer fired = %+v, want pending(attempt=2)", got)
+	}
+	if active := sched.activeEntries(); len(active) != 0 {
+		t.Fatalf("expected 0 active timers after second attempt settled, got %+v", active)
+	}
+}
