@@ -177,23 +177,24 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 			return nil
 		}
 
-		// version == 0: reject non-desktop application_id or any pre-existing user table.
-		// Escape '_' literally so tables like "sqliteX" are not misclassified as SQLite internals.
+		// version == 0: reject non-desktop application_id or any pre-existing user schema object
+		// (table, view, index, trigger). Escape '_' literally so objects like "sqliteX" are not
+		// misclassified as SQLite internals.
 		if appID != 0 {
 			return domain.UnsupportedSchema(
 				fmt.Sprintf("unversioned database has unexpected application_id=0x%08x", uint32(appID)),
 			)
 		}
 
-		var existingTables int
+		var existingObjects int
 		if err := wtx.conn.QueryRowContext(
 			ctx,
-			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'`,
-		).Scan(&existingTables); err != nil {
-			return fmt.Errorf("inspect existing tables: %w", err)
+			`SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\'`,
+		).Scan(&existingObjects); err != nil {
+			return fmt.Errorf("inspect existing schema objects: %w", err)
 		}
-		if existingTables > 0 {
-			return domain.UnsupportedSchema("unversioned database already contains existing tables")
+		if existingObjects > 0 {
+			return domain.UnsupportedSchema("unversioned database already contains existing schema objects")
 		}
 
 		if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1SQL); err != nil {

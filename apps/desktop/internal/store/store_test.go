@@ -281,6 +281,83 @@ func TestConnectionPragmasForeignKeysAndSchemaVersion(t *testing.T) {
 		t.Fatalf("expected unsupported_schema_version for unversioned sqliteX DB, got %v", err)
 	}
 
+	// R1 (view-only DB): Unversioned DB containing only a user view must be rejected without
+	// modifying the view, user_version, application_id, or creating Desktop tables.
+	viewOnlyPath := filepath.Join(t.TempDir(), "view-only.sqlite")
+	viewOnlyDB, err := sql.Open("sqlite", viewOnlyPath)
+	if err != nil {
+		t.Fatalf("open view-only db: %v", err)
+	}
+	if _, err := viewOnlyDB.ExecContext(ctx, "CREATE VIEW legacy_report AS SELECT 1 AS value;"); err != nil {
+		_ = viewOnlyDB.Close()
+		t.Fatalf("create legacy_report view: %v", err)
+	}
+	if err := viewOnlyDB.Close(); err != nil {
+		t.Fatalf("close view-only db: %v", err)
+	}
+	if viewStore, err := Open(ctx, Options{DBPath: viewOnlyPath}); err == nil {
+		_ = viewStore.Close()
+		t.Fatalf("expected unsupported_schema_version for view-only DB, got nil")
+	} else if !domain.IsErrorCode(err, domain.ErrCodeUnsupportedSchemaVersion) {
+		t.Fatalf("expected unsupported_schema_version for view-only DB, got %v", err)
+	}
+
+	verifyViewDB, err := sql.Open("sqlite", viewOnlyPath)
+	if err != nil {
+		t.Fatalf("reopen view-only db for inspection: %v", err)
+	}
+	defer func() { _ = verifyViewDB.Close() }()
+
+	var viewVal int
+	if err := verifyViewDB.QueryRowContext(ctx, "SELECT value FROM legacy_report").Scan(&viewVal); err != nil {
+		t.Fatalf("verify legacy_report view intact: %v", err)
+	}
+	if viewVal != 1 {
+		t.Fatalf("legacy_report value = %d, want 1", viewVal)
+	}
+	var viewUserVer int
+	if err := verifyViewDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&viewUserVer); err != nil {
+		t.Fatalf("read view-only user_version: %v", err)
+	}
+	var viewAppID int32
+	if err := verifyViewDB.QueryRowContext(ctx, "PRAGMA application_id").Scan(&viewAppID); err != nil {
+		t.Fatalf("read view-only application_id: %v", err)
+	}
+	if viewUserVer != 0 || viewAppID != 0 {
+		t.Fatalf("view-only DB metadata mutated: user_version=%d application_id=0x%08x, want (0, 0)", viewUserVer, uint32(viewAppID))
+	}
+	var userTableCount int
+	if err := verifyViewDB.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'`,
+	).Scan(&userTableCount); err != nil {
+		t.Fatalf("count user tables in view-only db: %v", err)
+	}
+	if userTableCount != 0 {
+		t.Fatalf("desktop tables leaked into view-only db: count=%d, want 0", userTableCount)
+	}
+
+	// Truly blank pre-existing SQLite file (0 user objects, user_version=0, application_id=0) must initialize cleanly.
+	blankPath := filepath.Join(t.TempDir(), "blank.sqlite")
+	blankRawDB, err := sql.Open("sqlite", blankPath)
+	if err != nil {
+		t.Fatalf("open blank sqlite: %v", err)
+	}
+	if err := blankRawDB.PingContext(ctx); err != nil {
+		_ = blankRawDB.Close()
+		t.Fatalf("ping blank sqlite: %v", err)
+	}
+	if err := blankRawDB.Close(); err != nil {
+		t.Fatalf("close blank sqlite: %v", err)
+	}
+	blankStore, err := Open(ctx, Options{DBPath: blankPath})
+	if err != nil {
+		t.Fatalf("Open truly blank sqlite failed: %v", err)
+	}
+	if err := blankStore.Close(); err != nil {
+		t.Fatalf("close blank desktop store: %v", err)
+	}
+
 	// R8: In-memory database rejects unsupported MaxOpenConns > 1 and works with single connection.
 	if memMulti, err := Open(ctx, Options{DBPath: ":memory:", MaxOpenConns: 2}); err == nil {
 		_ = memMulti.Close()
