@@ -18,6 +18,7 @@ import (
 const (
 	defaultBusyTimeout     = 5 * time.Second
 	defaultRollbackTimeout = 2 * time.Second
+	defaultLeaseTTL        = 30 * time.Second
 	defaultFileMaxConns    = 4
 )
 
@@ -31,6 +32,7 @@ type Options struct {
 	IDGenerator     domain.IDGenerator
 	BusyTimeout     time.Duration
 	RollbackTimeout time.Duration
+	LeaseTTL        time.Duration
 	MaxOpenConns    int
 	OnHookPanic     func(recovered any)
 }
@@ -47,6 +49,7 @@ type SQLiteStore struct {
 	clock           domain.Clock
 	idGen           domain.IDGenerator
 	rollbackTimeout time.Duration
+	leaseTTL        time.Duration
 	onHookPanic     func(recovered any)
 
 	writeMu sync.Mutex
@@ -87,6 +90,13 @@ func Open(ctx context.Context, opts Options) (*SQLiteStore, error) {
 	rollbackTimeout := opts.RollbackTimeout
 	if rollbackTimeout <= 0 {
 		rollbackTimeout = defaultRollbackTimeout
+	}
+	if opts.LeaseTTL < 0 || (opts.LeaseTTL > 0 && opts.LeaseTTL < time.Millisecond) {
+		return nil, domain.InvalidArgument("lease_ttl must be 0 (default) or at least 1ms")
+	}
+	leaseTTL := opts.LeaseTTL
+	if leaseTTL == 0 {
+		leaseTTL = defaultLeaseTTL
 	}
 
 	clock := opts.Clock
@@ -133,6 +143,7 @@ func Open(ctx context.Context, opts Options) (*SQLiteStore, error) {
 		clock:           clock,
 		idGen:           idGen,
 		rollbackTimeout: rollbackTimeout,
+		leaseTTL:        leaseTTL,
 		onHookPanic:     opts.OnHookPanic,
 	}
 
@@ -231,14 +242,25 @@ func (s *SQLiteStore) dispatchCommitHooks(events []domain.DomainEvent) {
 }
 
 // invokeCommitHookSafe isolates panics per listener inside an independent function scope
-// so a failing listener cannot crash the process or prevent subsequent listeners from running.
+// so a failing listener (or failing diagnostic callback) cannot crash the process or prevent
+// subsequent listeners from running.
 func invokeCommitHookSafe(hook CommitHook, events []domain.DomainEvent, onPanic func(any)) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			if onPanic != nil {
-				onPanic(recovered)
-			}
+			invokeCommitHookPanicHandlerSafe(onPanic, recovered)
 		}
 	}()
 	hook(events)
+}
+
+func invokeCommitHookPanicHandlerSafe(onPanic func(any), recovered any) {
+	if onPanic == nil {
+		return
+	}
+	defer func() {
+		if secondary := recover(); secondary != nil {
+			_ = secondary
+		}
+	}()
+	onPanic(recovered)
 }

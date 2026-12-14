@@ -1,6 +1,9 @@
 package domain
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 type ContentType string
 
@@ -98,17 +101,37 @@ type FinalizedBy string
 const (
 	FinalizedBySender       FinalizedBy = "sender"
 	FinalizedByLeaseExpired FinalizedBy = "lease_expired"
+	FinalizedBySystem       FinalizedBy = "system"
 )
 
 func (f FinalizedBy) IsValid() bool {
-	return f == FinalizedBySender || f == FinalizedByLeaseExpired
+	return f == FinalizedBySender || f == FinalizedByLeaseExpired || f == FinalizedBySystem
+}
+
+type PendingDispatchStatus string
+
+const (
+	PendingDispatchStatusPending   PendingDispatchStatus = "pending"
+	PendingDispatchStatusResolved  PendingDispatchStatus = "resolved"
+	PendingDispatchStatusAbandoned PendingDispatchStatus = "abandoned"
+)
+
+func (s PendingDispatchStatus) IsValid() bool {
+	switch s {
+	case PendingDispatchStatusPending, PendingDispatchStatusResolved, PendingDispatchStatusAbandoned:
+		return true
+	default:
+		return false
+	}
 }
 
 const (
-	DefaultMessageListLimit = 20
-	DefaultEventListLimit   = 50
-	MinListLimit            = 1
-	MaxListLimit            = 100
+	DefaultMessageListLimit  = 20
+	DefaultDeliveryListLimit = 20
+	DefaultEventListLimit    = 50
+	DefaultMaxAttempts       = 3
+	MinListLimit             = 1
+	MaxListLimit             = 100
 )
 
 // Message represents a persisted inbox item in PostPerch Desktop.
@@ -250,6 +273,178 @@ type EventListOutput struct {
 	NextAfterSeq int64         `json:"next_after_seq"`
 	HasMore      bool          `json:"has_more"`
 	LatestSeq    int64         `json:"latest_seq"`
+}
+
+// TargetConfig represents a delivery target identity and versioned configuration (R5-a).
+type TargetConfig struct {
+	InstanceID          string            `json:"instance_id"`
+	TargetID            string            `json:"target_id"`
+	PluginInstanceID    string            `json:"plugin_instance_id"`
+	DestinationMetaJSON json.RawMessage   `json:"destination_meta_json"`
+	Idempotency         TargetIdempotency `json:"idempotency"`
+	MaxAttempts         int               `json:"max_attempts"`
+	ConfigRevision      int64             `json:"config_revision"`
+	DeletedAt           *string           `json:"deleted_at,omitempty"`
+	UpdatedAt           string            `json:"updated_at"`
+}
+
+func (t TargetConfig) Clone() TargetConfig {
+	out := t
+	out.DeletedAt = clonePtr(t.DeletedAt)
+	if t.DestinationMetaJSON != nil {
+		out.DestinationMetaJSON = append(json.RawMessage(nil), t.DestinationMetaJSON...)
+	}
+	return out
+}
+
+type TargetConfigCreateInput struct {
+	TargetID            string            `json:"target_id"`
+	PluginInstanceID    string            `json:"plugin_instance_id"`
+	DestinationMetaJSON json.RawMessage   `json:"destination_meta_json,omitempty"`
+	Idempotency         TargetIdempotency `json:"idempotency"`
+	MaxAttempts         int               `json:"max_attempts,omitempty"`
+}
+
+type TargetConfigUpdateInput struct {
+	TargetID            string             `json:"target_id"`
+	InstanceID          string             `json:"instance_id,omitempty"`
+	ExpectedRevision    int64              `json:"expected_revision"`
+	NewRevision         *int64             `json:"new_revision,omitempty"`
+	PluginInstanceID    *string            `json:"plugin_instance_id,omitempty"`
+	DestinationMetaJSON json.RawMessage    `json:"destination_meta_json,omitempty"`
+	Idempotency         *TargetIdempotency `json:"idempotency,omitempty"`
+	MaxAttempts         *int               `json:"max_attempts,omitempty"`
+}
+
+// PendingDispatch records a local outbound dispatch intent keyed by request_id so
+// multiple intents for the same (message_id, target_id) can coexist and be reconciled across restarts.
+type PendingDispatch struct {
+	RequestID        string                `json:"request_id"`
+	MessageID        string                `json:"message_id"`
+	TargetID         string                `json:"target_id"`
+	TargetInstanceID string                `json:"target_instance_id"`
+	CreatedAt        string                `json:"created_at"`
+	Status           PendingDispatchStatus `json:"status"`
+}
+
+type PendingDispatchCreateInput struct {
+	RequestID        string `json:"request_id"`
+	MessageID        string `json:"message_id"`
+	TargetID         string `json:"target_id"`
+	TargetInstanceID string `json:"target_instance_id,omitempty"`
+}
+
+type PendingDispatchListInput struct {
+	MessageID *string                `json:"message_id,omitempty"`
+	TargetID  *string                `json:"target_id,omitempty"`
+	Status    *PendingDispatchStatus `json:"status,omitempty"`
+}
+
+type PendingDispatchReconcileResult struct {
+	Dispatch *PendingDispatch `json:"dispatch,omitempty"`
+	Delivery *Delivery        `json:"delivery,omitempty"`
+	Found    bool             `json:"found"`
+}
+
+// DeliveryError is the structured error object persisted in deliveries.error_json.
+type DeliveryError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// Delivery represents a persisted outbound delivery task and its state machine record.
+type Delivery struct {
+	ID                string            `json:"id"`
+	MessageID         string            `json:"message_id"`
+	TargetID          string            `json:"target_id"`
+	TargetInstanceID  string            `json:"target_instance_id"`
+	ConfigRevision    int64             `json:"config_revision"`
+	TargetIdempotency TargetIdempotency `json:"target_idempotency"`
+	RequestID         string            `json:"request_id"`
+	Status            DeliveryStatus    `json:"status"`
+	AttemptCount      int               `json:"attempt_count"`
+	MaxAttempts       int               `json:"max_attempts"`
+	SendAttempted     bool              `json:"send_attempted"`
+	ClaimID           *string           `json:"claim_id,omitempty"`
+	LeaseExpiresAt    *string           `json:"lease_expires_at,omitempty"`
+	FinalizedBy       *FinalizedBy      `json:"finalized_by,omitempty"`
+	ReceiptJSON       json.RawMessage   `json:"receipt,omitempty"`
+	ErrorJSON         json.RawMessage   `json:"error,omitempty"`
+	CreatedAt         string            `json:"created_at"`
+	UpdatedAt         string            `json:"updated_at"`
+}
+
+func (d Delivery) Clone() Delivery {
+	out := d
+	out.ClaimID = clonePtr(d.ClaimID)
+	out.LeaseExpiresAt = clonePtr(d.LeaseExpiresAt)
+	out.FinalizedBy = clonePtr(d.FinalizedBy)
+	if d.ReceiptJSON != nil {
+		out.ReceiptJSON = append(json.RawMessage(nil), d.ReceiptJSON...)
+	}
+	if d.ErrorJSON != nil {
+		out.ErrorJSON = append(json.RawMessage(nil), d.ErrorJSON...)
+	}
+	return out
+}
+
+type MessageGetOutput struct {
+	Message    Message    `json:"message"`
+	Deliveries []Delivery `json:"deliveries"`
+}
+
+type DeliveryCreateInput struct {
+	MessageID string `json:"message_id"`
+	TargetID  string `json:"target_id"`
+	RequestID string `json:"request_id"`
+}
+
+type DeliveryCreateOutput struct {
+	Delivery     Delivery `json:"delivery"`
+	Deduplicated bool     `json:"deduplicated"`
+}
+
+type DeliveryListInput struct {
+	MessageID   *string         `json:"message_id,omitempty"`
+	TargetID    *string         `json:"target_id,omitempty"`
+	Status      *DeliveryStatus `json:"status,omitempty"`
+	FinalizedBy *FinalizedBy    `json:"finalized_by,omitempty"`
+	Limit       *int            `json:"limit,omitempty"`
+	Cursor      *string         `json:"cursor,omitempty"`
+}
+
+type DeliveryListOutput struct {
+	Deliveries []Delivery `json:"deliveries"`
+	NextCursor *string    `json:"next_cursor"`
+}
+
+type DeliveryClaimInput struct {
+	TargetID string        `json:"target_id"`
+	LeaseTTL time.Duration `json:"lease_ttl,omitempty"`
+}
+
+type DeliveryClaimOutput struct {
+	Delivery *Delivery `json:"delivery"`
+	Message  *Message  `json:"message"`
+}
+
+type DeliveryAbandonInput struct {
+	DeliveryID string          `json:"delivery_id"`
+	ClaimID    string          `json:"claim_id"`
+	ErrorJSON  json.RawMessage `json:"error,omitempty"`
+}
+
+type DeliveryReportInput struct {
+	DeliveryID  string          `json:"delivery_id"`
+	ClaimID     string          `json:"claim_id"`
+	Outcome     DeliveryStatus  `json:"outcome"`
+	ReceiptJSON json.RawMessage `json:"receipt,omitempty"`
+	ErrorJSON   json.RawMessage `json:"error,omitempty"`
+}
+
+type RecoverExpiredLeasesOutput struct {
+	SettledCount     int        `json:"settled_count"`
+	NextLeaseExpires *time.Time `json:"next_lease_expires,omitempty"`
 }
 
 // Ptr returns a pointer to a copy of v.

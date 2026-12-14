@@ -1,9 +1,11 @@
 package domain
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 type ValidatedMessageListInput struct {
@@ -302,4 +304,270 @@ func ValidateEventListInput(in EventListInput) (ValidatedEventListInput, error) 
 	}
 
 	return out, nil
+}
+
+type ValidatedTargetConfigCreateInput struct {
+	TargetID            string
+	PluginInstanceID    string
+	DestinationMetaJSON json.RawMessage
+	Idempotency         TargetIdempotency
+	MaxAttempts         int
+}
+
+func ValidateTargetConfigCreateInput(in TargetConfigCreateInput) (ValidatedTargetConfigCreateInput, error) {
+	if err := requireNonEmptyString("target_id", in.TargetID); err != nil {
+		return ValidatedTargetConfigCreateInput{}, err
+	}
+	if err := requireNonEmptyString("plugin_instance_id", in.PluginInstanceID); err != nil {
+		return ValidatedTargetConfigCreateInput{}, err
+	}
+	if !in.Idempotency.IsValid() {
+		return ValidatedTargetConfigCreateInput{}, InvalidArgument(`idempotency must be "delivery_id" or "unknown"`)
+	}
+	if in.MaxAttempts < 0 {
+		return ValidatedTargetConfigCreateInput{}, InvalidArgument("max_attempts must be a positive integer (>= 1)")
+	}
+
+	var maxAttempts int
+	if in.Idempotency == TargetIdempotencyUnknown {
+		if in.MaxAttempts > 1 {
+			return ValidatedTargetConfigCreateInput{}, InvalidArgument(`target with idempotency "unknown" only allows max_attempts to be omitted or 1`)
+		}
+		maxAttempts = 1
+	} else {
+		if in.MaxAttempts == 0 {
+			maxAttempts = DefaultMaxAttempts
+		} else {
+			maxAttempts = in.MaxAttempts
+		}
+	}
+
+	destMeta := json.RawMessage(`{}`)
+	if len(in.DestinationMetaJSON) > 0 {
+		if err := ValidateJSONObject(in.DestinationMetaJSON); err != nil {
+			return ValidatedTargetConfigCreateInput{}, InvalidArgument("destination_meta_json must be a JSON object")
+		}
+		destMeta = append(json.RawMessage(nil), in.DestinationMetaJSON...)
+	}
+
+	return ValidatedTargetConfigCreateInput{
+		TargetID:            in.TargetID,
+		PluginInstanceID:    in.PluginInstanceID,
+		DestinationMetaJSON: destMeta,
+		Idempotency:         in.Idempotency,
+		MaxAttempts:         maxAttempts,
+	}, nil
+}
+
+func ValidateTargetConfigUpdateInput(in TargetConfigUpdateInput) error {
+	if err := requireNonEmptyString("target_id", in.TargetID); err != nil {
+		return err
+	}
+	if in.InstanceID != "" {
+		if err := requireNonEmptyString("instance_id", in.InstanceID); err != nil {
+			return err
+		}
+	}
+	if in.ExpectedRevision <= 0 {
+		return InvalidArgument("expected_revision must be a positive integer (>= 1)")
+	}
+	if in.NewRevision != nil && *in.NewRevision <= 0 {
+		return InvalidArgument("new_revision must be a positive integer (>= 1)")
+	}
+	if in.PluginInstanceID != nil {
+		if err := requireNonEmptyString("plugin_instance_id", *in.PluginInstanceID); err != nil {
+			return err
+		}
+	}
+	if len(in.DestinationMetaJSON) > 0 {
+		if err := ValidateJSONObject(in.DestinationMetaJSON); err != nil {
+			return InvalidArgument("destination_meta_json must be a JSON object")
+		}
+	}
+	if in.Idempotency != nil && !in.Idempotency.IsValid() {
+		return InvalidArgument(`idempotency must be "delivery_id" or "unknown"`)
+	}
+	if in.MaxAttempts != nil && *in.MaxAttempts < 1 {
+		return InvalidArgument("max_attempts must be a positive integer (>= 1)")
+	}
+	return nil
+}
+
+func ValidatePendingDispatchCreateInput(in PendingDispatchCreateInput) error {
+	if err := requireNonEmptyString("request_id", in.RequestID); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("message_id", in.MessageID); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("target_id", in.TargetID); err != nil {
+		return err
+	}
+	if in.TargetInstanceID != "" {
+		if err := requireNonEmptyString("target_instance_id", in.TargetInstanceID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ValidatePendingDispatchListInput(in PendingDispatchListInput) error {
+	if in.MessageID != nil {
+		if err := requireNonEmptyString("message_id", *in.MessageID); err != nil {
+			return err
+		}
+	}
+	if in.TargetID != nil {
+		if err := requireNonEmptyString("target_id", *in.TargetID); err != nil {
+			return err
+		}
+	}
+	if in.Status != nil && !in.Status.IsValid() {
+		return InvalidArgument(`status must be "pending", "resolved", or "abandoned"`)
+	}
+	return nil
+}
+
+func ValidateDeliveryCreateInput(in DeliveryCreateInput) error {
+	if err := requireNonEmptyString("message_id", in.MessageID); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("target_id", in.TargetID); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("request_id", in.RequestID); err != nil {
+		return err
+	}
+	return nil
+}
+
+type ValidatedDeliveryListInput struct {
+	MessageID   *string
+	TargetID    *string
+	Status      *DeliveryStatus
+	FinalizedBy *FinalizedBy
+	Limit       int
+	Cursor      *KeysetCursor
+	CursorTSUTC string
+}
+
+func ValidateDeliveryListInput(in DeliveryListInput) (ValidatedDeliveryListInput, error) {
+	limit, err := validateLimit(in.Limit, DefaultDeliveryListLimit)
+	if err != nil {
+		return ValidatedDeliveryListInput{}, err
+	}
+	out := ValidatedDeliveryListInput{
+		Limit: limit,
+	}
+	if in.MessageID != nil {
+		if err := requireNonEmptyString("message_id", *in.MessageID); err != nil {
+			return ValidatedDeliveryListInput{}, err
+		}
+		out.MessageID = clonePtr(in.MessageID)
+	}
+	if in.TargetID != nil {
+		if err := requireNonEmptyString("target_id", *in.TargetID); err != nil {
+			return ValidatedDeliveryListInput{}, err
+		}
+		out.TargetID = clonePtr(in.TargetID)
+	}
+	if in.Status != nil {
+		if !in.Status.IsValid() {
+			return ValidatedDeliveryListInput{}, InvalidArgument(`status must be "pending", "claimed", "delivered", "failed", or "unknown"`)
+		}
+		out.Status = clonePtr(in.Status)
+	}
+	if in.FinalizedBy != nil {
+		if !in.FinalizedBy.IsValid() {
+			return ValidatedDeliveryListInput{}, InvalidArgument(`finalized_by must be "sender", "lease_expired", or "system"`)
+		}
+		out.FinalizedBy = clonePtr(in.FinalizedBy)
+	}
+	if in.Cursor != nil {
+		cursor, err := DecodeKeysetCursor(CursorKindDelivery, *in.Cursor)
+		if err != nil {
+			return ValidatedDeliveryListInput{}, err
+		}
+		cursorTSUTC, err := FormatUpperBoundUTC(cursor.TS)
+		if err != nil {
+			return ValidatedDeliveryListInput{}, InvalidArgument("cursor is malformed")
+		}
+		out.Cursor = &cursor
+		out.CursorTSUTC = cursorTSUTC
+	}
+	return out, nil
+}
+
+func ValidateDeliveryClaimInput(in DeliveryClaimInput) error {
+	if err := requireNonEmptyString("target_id", in.TargetID); err != nil {
+		return err
+	}
+	if in.LeaseTTL < 0 || (in.LeaseTTL > 0 && in.LeaseTTL < time.Millisecond) {
+		return InvalidArgument("lease_ttl must be 0 (default) or at least 1ms")
+	}
+	return nil
+}
+
+func ValidateDeliveryAbandonInput(in DeliveryAbandonInput) error {
+	if err := requireNonEmptyString("delivery_id", in.DeliveryID); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("claim_id", in.ClaimID); err != nil {
+		return err
+	}
+	if len(in.ErrorJSON) > 0 {
+		if err := ValidateDeliveryErrorJSON(in.ErrorJSON); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ValidateDeliveryReportInput(in DeliveryReportInput) error {
+	if err := requireNonEmptyString("delivery_id", in.DeliveryID); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("claim_id", in.ClaimID); err != nil {
+		return err
+	}
+
+	hasReceipt := len(in.ReceiptJSON) > 0
+	hasError := len(in.ErrorJSON) > 0
+
+	switch in.Outcome {
+	case DeliveryStatusDelivered:
+		if !hasReceipt {
+			return InvalidArgument(`outcome "delivered" requires a non-empty JSON object receipt`)
+		}
+		if err := ValidateNonEmptyJSONObject(in.ReceiptJSON); err != nil {
+			return InvalidArgument(`outcome "delivered" requires a non-empty JSON object receipt`)
+		}
+		if hasError {
+			return InvalidArgument(`outcome "delivered" must not include error`)
+		}
+		return nil
+	case DeliveryStatusFailed:
+		if !hasError {
+			return InvalidArgument(`outcome "failed" requires error`)
+		}
+		if err := ValidateDeliveryErrorJSON(in.ErrorJSON); err != nil {
+			return err
+		}
+		if hasReceipt {
+			return InvalidArgument(`outcome "failed" must not include receipt`)
+		}
+		return nil
+	case DeliveryStatusUnknown:
+		if hasReceipt {
+			return InvalidArgument(`outcome "unknown" must not include receipt`)
+		}
+		if hasError {
+			if err := ValidateDeliveryErrorJSON(in.ErrorJSON); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return InvalidArgument(`outcome must be one of "delivered", "failed", or "unknown"`)
+	}
 }

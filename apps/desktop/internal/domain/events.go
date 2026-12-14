@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"net/url"
 	"strings"
 )
 
@@ -23,6 +24,14 @@ const (
 	ResourceURIInbox  = "postperch://inbox"
 )
 
+type PendingReason string
+
+const (
+	PendingReasonCreated      PendingReason = "created"
+	PendingReasonLeaseExpired PendingReason = "lease_expired"
+	PendingReasonAbandoned    PendingReason = "abandoned"
+)
+
 func IsValidEventType(t EventType) bool {
 	switch t {
 	case EventMessageReceived,
@@ -41,6 +50,48 @@ func IsValidEventType(t EventType) bool {
 
 func IsMessageEvent(t EventType) bool {
 	return strings.HasPrefix(string(t), "message.")
+}
+
+func IsDeliveryEvent(t EventType) bool {
+	return strings.HasPrefix(string(t), "delivery.")
+}
+
+// BuildTargetPendingURI constructs the internal resource URI for a target's pending queue.
+// External MCP servers must still enforce their own 2-URI whitelist (events + inbox).
+func BuildTargetPendingURI(targetID string) string {
+	return "postperch://targets/" + url.PathEscape(targetID) + "/pending"
+}
+
+// AffectedResourceURIs returns the deduplicated set of resource URIs affected by a batch of
+// committed events, preserving deterministic order:
+//   - postperch://events for any non-empty event batch
+//   - postperch://inbox for any message.* event
+//   - postperch://targets/<target_id>/pending for any delivery.pending event with a target_id
+func AffectedResourceURIs(events []DomainEvent) []string {
+	if len(events) == 0 {
+		return nil
+	}
+
+	seen := map[string]struct{}{
+		ResourceURIEvents: {},
+	}
+	uris := []string{ResourceURIEvents}
+
+	for _, ev := range events {
+		if IsMessageEvent(ev.Type) {
+			if _, ok := seen[ResourceURIInbox]; !ok {
+				seen[ResourceURIInbox] = struct{}{}
+				uris = append(uris, ResourceURIInbox)
+			}
+		} else if ev.Type == EventDeliveryPending && ev.TargetID != nil && *ev.TargetID != "" {
+			uri := BuildTargetPendingURI(*ev.TargetID)
+			if _, ok := seen[uri]; !ok {
+				seen[uri] = struct{}{}
+				uris = append(uris, uri)
+			}
+		}
+	}
+	return uris
 }
 
 func NewMessageReceivedEvent(msg Message) (NewDomainEvent, error) {
@@ -121,6 +172,206 @@ func NewMessageTriagedEvent(msg Message, recordedAt string) (NewDomainEvent, err
 		RecordedAt: recordedAt,
 		EntityID:   msg.ID,
 		SourceID:   msg.SourceID,
+		Payload:    payload,
+	}, nil
+}
+
+func NewDeliveryPendingEvent(
+	delivery Delivery,
+	sourceID string,
+	reason PendingReason,
+	recordedAt string,
+) (NewDomainEvent, error) {
+	payload, err := json.Marshal(struct {
+		DeliveryID       string        `json:"delivery_id"`
+		MessageID        string        `json:"message_id"`
+		TargetID         string        `json:"target_id"`
+		TargetInstanceID string        `json:"target_instance_id"`
+		ConfigRevision   int64         `json:"config_revision"`
+		Reason           PendingReason `json:"reason"`
+		AttemptCount     int           `json:"attempt_count"`
+		MaxAttempts      int           `json:"max_attempts"`
+	}{
+		DeliveryID:       delivery.ID,
+		MessageID:        delivery.MessageID,
+		TargetID:         delivery.TargetID,
+		TargetInstanceID: delivery.TargetInstanceID,
+		ConfigRevision:   delivery.ConfigRevision,
+		Reason:           reason,
+		AttemptCount:     delivery.AttemptCount,
+		MaxAttempts:      delivery.MaxAttempts,
+	})
+	if err != nil {
+		return NewDomainEvent{}, err
+	}
+	return NewDomainEvent{
+		Type:       EventDeliveryPending,
+		RecordedAt: recordedAt,
+		EntityID:   delivery.ID,
+		SourceID:   sourceID,
+		TargetID:   Ptr(delivery.TargetID),
+		Payload:    payload,
+	}, nil
+}
+
+func NewDeliveryClaimedEvent(
+	delivery Delivery,
+	sourceID string,
+	recordedAt string,
+) (NewDomainEvent, error) {
+	payload, err := json.Marshal(struct {
+		DeliveryID       string  `json:"delivery_id"`
+		MessageID        string  `json:"message_id"`
+		TargetID         string  `json:"target_id"`
+		TargetInstanceID string  `json:"target_instance_id"`
+		ConfigRevision   int64   `json:"config_revision"`
+		ClaimID          *string `json:"claim_id,omitempty"`
+		AttemptCount     int     `json:"attempt_count"`
+		MaxAttempts      int     `json:"max_attempts"`
+		LeaseExpiresAt   *string `json:"lease_expires_at,omitempty"`
+	}{
+		DeliveryID:       delivery.ID,
+		MessageID:        delivery.MessageID,
+		TargetID:         delivery.TargetID,
+		TargetInstanceID: delivery.TargetInstanceID,
+		ConfigRevision:   delivery.ConfigRevision,
+		ClaimID:          delivery.ClaimID,
+		AttemptCount:     delivery.AttemptCount,
+		MaxAttempts:      delivery.MaxAttempts,
+		LeaseExpiresAt:   delivery.LeaseExpiresAt,
+	})
+	if err != nil {
+		return NewDomainEvent{}, err
+	}
+	return NewDomainEvent{
+		Type:       EventDeliveryClaimed,
+		RecordedAt: recordedAt,
+		EntityID:   delivery.ID,
+		SourceID:   sourceID,
+		TargetID:   Ptr(delivery.TargetID),
+		Payload:    payload,
+	}, nil
+}
+
+func NewDeliveryDeliveredEvent(
+	delivery Delivery,
+	sourceID string,
+	recordedAt string,
+) (NewDomainEvent, error) {
+	payload, err := json.Marshal(struct {
+		DeliveryID       string          `json:"delivery_id"`
+		MessageID        string          `json:"message_id"`
+		TargetID         string          `json:"target_id"`
+		TargetInstanceID string          `json:"target_instance_id"`
+		ConfigRevision   int64           `json:"config_revision"`
+		ClaimID          *string         `json:"claim_id,omitempty"`
+		Receipt          json.RawMessage `json:"receipt"`
+	}{
+		DeliveryID:       delivery.ID,
+		MessageID:        delivery.MessageID,
+		TargetID:         delivery.TargetID,
+		TargetInstanceID: delivery.TargetInstanceID,
+		ConfigRevision:   delivery.ConfigRevision,
+		ClaimID:          delivery.ClaimID,
+		Receipt:          delivery.ReceiptJSON,
+	})
+	if err != nil {
+		return NewDomainEvent{}, err
+	}
+	return NewDomainEvent{
+		Type:       EventDeliveryDelivered,
+		RecordedAt: recordedAt,
+		EntityID:   delivery.ID,
+		SourceID:   sourceID,
+		TargetID:   Ptr(delivery.TargetID),
+		Payload:    payload,
+	}, nil
+}
+
+func NewDeliveryFailedEvent(
+	delivery Delivery,
+	sourceID string,
+	recordedAt string,
+) (NewDomainEvent, error) {
+	var errRaw *json.RawMessage
+	if len(delivery.ErrorJSON) > 0 {
+		copied := append(json.RawMessage(nil), delivery.ErrorJSON...)
+		errRaw = &copied
+	}
+	payload, err := json.Marshal(struct {
+		DeliveryID       string           `json:"delivery_id"`
+		MessageID        string           `json:"message_id"`
+		TargetID         string           `json:"target_id"`
+		TargetInstanceID string           `json:"target_instance_id"`
+		ConfigRevision   int64            `json:"config_revision"`
+		ClaimID          *string          `json:"claim_id,omitempty"`
+		FinalizedBy      *FinalizedBy     `json:"finalized_by,omitempty"`
+		Error            *json.RawMessage `json:"error,omitempty"`
+	}{
+		DeliveryID:       delivery.ID,
+		MessageID:        delivery.MessageID,
+		TargetID:         delivery.TargetID,
+		TargetInstanceID: delivery.TargetInstanceID,
+		ConfigRevision:   delivery.ConfigRevision,
+		ClaimID:          delivery.ClaimID,
+		FinalizedBy:      delivery.FinalizedBy,
+		Error:            errRaw,
+	})
+	if err != nil {
+		return NewDomainEvent{}, err
+	}
+	return NewDomainEvent{
+		Type:       EventDeliveryFailed,
+		RecordedAt: recordedAt,
+		EntityID:   delivery.ID,
+		SourceID:   sourceID,
+		TargetID:   Ptr(delivery.TargetID),
+		Payload:    payload,
+	}, nil
+}
+
+func NewDeliveryUnknownEvent(
+	delivery Delivery,
+	sourceID string,
+	recordedAt string,
+) (NewDomainEvent, error) {
+	var errRaw *json.RawMessage
+	if len(delivery.ErrorJSON) > 0 {
+		copied := append(json.RawMessage(nil), delivery.ErrorJSON...)
+		errRaw = &copied
+	}
+	payload, err := json.Marshal(struct {
+		DeliveryID       string           `json:"delivery_id"`
+		MessageID        string           `json:"message_id"`
+		TargetID         string           `json:"target_id"`
+		TargetInstanceID string           `json:"target_instance_id"`
+		ConfigRevision   int64            `json:"config_revision"`
+		ClaimID          *string          `json:"claim_id,omitempty"`
+		FinalizedBy      *FinalizedBy     `json:"finalized_by,omitempty"`
+		AttemptCount     int              `json:"attempt_count"`
+		MaxAttempts      int              `json:"max_attempts"`
+		Error            *json.RawMessage `json:"error,omitempty"`
+	}{
+		DeliveryID:       delivery.ID,
+		MessageID:        delivery.MessageID,
+		TargetID:         delivery.TargetID,
+		TargetInstanceID: delivery.TargetInstanceID,
+		ConfigRevision:   delivery.ConfigRevision,
+		ClaimID:          delivery.ClaimID,
+		FinalizedBy:      delivery.FinalizedBy,
+		AttemptCount:     delivery.AttemptCount,
+		MaxAttempts:      delivery.MaxAttempts,
+		Error:            errRaw,
+	})
+	if err != nil {
+		return NewDomainEvent{}, err
+	}
+	return NewDomainEvent{
+		Type:       EventDeliveryUnknown,
+		RecordedAt: recordedAt,
+		EntityID:   delivery.ID,
+		SourceID:   sourceID,
+		TargetID:   Ptr(delivery.TargetID),
 		Payload:    payload,
 	}, nil
 }

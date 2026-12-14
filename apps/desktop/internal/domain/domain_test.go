@@ -253,3 +253,156 @@ func TestFieldPatchJSONAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestDeepJSONEqualAndAffectedResourceURIs(t *testing.T) {
+	eq, err := domain.DeepJSONEqual([]byte(`{"id":9007199254740992,"a":1}`), []byte(`{"a":1,"id":9007199254740992}`))
+	if err != nil || !eq {
+		t.Fatalf("DeepJSONEqual equivalent big int = (%v, %v), want (true, nil)", eq, err)
+	}
+	eq, err = domain.DeepJSONEqual([]byte(`{"id":9007199254740992}`), []byte(`{"id":9007199254740993}`))
+	if err != nil || eq {
+		t.Fatalf("DeepJSONEqual distinct big ints = (%v, %v), want (false, nil)", eq, err)
+	}
+
+	if uris := domain.AffectedResourceURIs(nil); len(uris) != 0 {
+		t.Fatalf("AffectedResourceURIs(nil) = %v, want empty", uris)
+	}
+
+	tgtA := "webhook/a"
+	tgtB := "webhook-b"
+	uris := domain.AffectedResourceURIs([]domain.DomainEvent{
+		{Type: domain.EventMessageReceived},
+		{Type: domain.EventMessageTriaged},
+		{Type: domain.EventDeliveryPending, TargetID: &tgtA},
+		{Type: domain.EventDeliveryPending, TargetID: &tgtA},
+		{Type: domain.EventDeliveryClaimed, TargetID: &tgtB},
+		{Type: domain.EventDeliveryPending, TargetID: &tgtB},
+	})
+	want := []string{
+		domain.ResourceURIEvents,
+		domain.ResourceURIInbox,
+		"postperch://targets/webhook%2Fa/pending",
+		"postperch://targets/webhook-b/pending",
+	}
+	if len(uris) != len(want) {
+		t.Fatalf("AffectedResourceURIs = %v, want %v", uris, want)
+	}
+	for i := range want {
+		if uris[i] != want[i] {
+			t.Fatalf("AffectedResourceURIs[%d] = %q, want %q", i, uris[i], want[i])
+		}
+	}
+}
+
+func TestEvaluateRetryEligibilityMatrix(t *testing.T) {
+	nowISO := "2026-04-01T12:00:00.000Z"
+	activeTarget := &domain.TargetConfig{
+		InstanceID:     "inst-1",
+		TargetID:       "tgt-1",
+		Idempotency:    domain.TargetIdempotencyDeliveryID,
+		MaxAttempts:    3,
+		ConfigRevision: 2,
+	}
+	changedTarget := &domain.TargetConfig{
+		InstanceID:     "inst-1",
+		TargetID:       "tgt-1",
+		Idempotency:    domain.TargetIdempotencyDeliveryID,
+		MaxAttempts:    3,
+		ConfigRevision: 3,
+	}
+	deletedTarget := &domain.TargetConfig{
+		InstanceID:     "inst-1",
+		TargetID:       "tgt-1",
+		Idempotency:    domain.TargetIdempotencyDeliveryID,
+		MaxAttempts:    3,
+		ConfigRevision: 2,
+		DeletedAt:      domain.Ptr("2026-04-01T11:59:00.000Z"),
+	}
+
+	baseDelivery := domain.Delivery{
+		ID:                "del-1",
+		MessageID:         "msg-1",
+		TargetID:          "tgt-1",
+		TargetInstanceID:  "inst-1",
+		ConfigRevision:    2,
+		TargetIdempotency: domain.TargetIdempotencyDeliveryID,
+		RequestID:         "req-1",
+		Status:            domain.DeliveryStatusClaimed,
+		AttemptCount:      1,
+		MaxAttempts:       3,
+		ClaimID:           domain.Ptr("claim-1"),
+		LeaseExpiresAt:    domain.Ptr("2026-04-01T11:55:00.000Z"),
+	}
+
+	t.Run("config mismatch + !send_attempted -> failed", func(t *testing.T) {
+		for _, target := range []*domain.TargetConfig{changedTarget, deletedTarget, nil} {
+			s, err := domain.EvaluateRetryEligibility(baseDelivery, target, domain.RetryTriggerPreSendConfigMismatch, nil, nowISO)
+			if err != nil {
+				t.Fatalf("EvaluateRetryEligibility failed: %v", err)
+			}
+			if s.Delivery.Status != domain.DeliveryStatusFailed {
+				t.Fatalf("status = %q, want failed", s.Delivery.Status)
+			}
+		}
+	})
+
+	t.Run("config mismatch + send_attempted -> unknown", func(t *testing.T) {
+		attempted := baseDelivery.Clone()
+		attempted.SendAttempted = true
+		for _, target := range []*domain.TargetConfig{changedTarget, deletedTarget, nil} {
+			s, err := domain.EvaluateRetryEligibility(attempted, target, domain.RetryTriggerLeaseExpired, nil, nowISO)
+			if err != nil {
+				t.Fatalf("EvaluateRetryEligibility failed: %v", err)
+			}
+			if s.Delivery.Status != domain.DeliveryStatusUnknown {
+				t.Fatalf("status = %q, want unknown", s.Delivery.Status)
+			}
+			if !s.Delivery.SendAttempted {
+				t.Fatalf("send_attempted regressed to false")
+			}
+		}
+	})
+
+	t.Run("matching config + delivery_id + attempts remaining -> pending preserving send_attempted", func(t *testing.T) {
+		attempted := baseDelivery.Clone()
+		attempted.SendAttempted = true
+		s, err := domain.EvaluateRetryEligibility(attempted, activeTarget, domain.RetryTriggerLeaseExpired, nil, nowISO)
+		if err != nil {
+			t.Fatalf("EvaluateRetryEligibility failed: %v", err)
+		}
+		if s.Delivery.Status != domain.DeliveryStatusPending || s.PendingReason != domain.PendingReasonLeaseExpired {
+			t.Fatalf("unexpected settlement: %+v", s)
+		}
+		if !s.Delivery.SendAttempted {
+			t.Fatalf("send_attempted must remain true across retry")
+		}
+		if s.Delivery.ClaimID != nil || s.Delivery.LeaseExpiresAt != nil {
+			t.Fatalf("pending settlement must clear claim_id and lease_expires_at: %+v", s.Delivery)
+		}
+	})
+
+	t.Run("matching config + delivery_id + max_attempts reached -> unknown", func(t *testing.T) {
+		exhausted := baseDelivery.Clone()
+		exhausted.AttemptCount = 3
+		s, err := domain.EvaluateRetryEligibility(exhausted, activeTarget, domain.RetryTriggerLeaseExpired, nil, nowISO)
+		if err != nil {
+			t.Fatalf("EvaluateRetryEligibility failed: %v", err)
+		}
+		if s.Delivery.Status != domain.DeliveryStatusUnknown || s.Delivery.FinalizedBy == nil || *s.Delivery.FinalizedBy != domain.FinalizedByLeaseExpired {
+			t.Fatalf("unexpected exhausted settlement: %+v", s.Delivery)
+		}
+	})
+
+	t.Run("matching config + unknown idempotency -> unknown", func(t *testing.T) {
+		nonIdem := baseDelivery.Clone()
+		nonIdem.TargetIdempotency = domain.TargetIdempotencyUnknown
+		nonIdem.MaxAttempts = 1
+		s, err := domain.EvaluateRetryEligibility(nonIdem, activeTarget, domain.RetryTriggerLeaseExpired, nil, nowISO)
+		if err != nil {
+			t.Fatalf("EvaluateRetryEligibility failed: %v", err)
+		}
+		if s.Delivery.Status != domain.DeliveryStatusUnknown || s.Delivery.FinalizedBy == nil || *s.Delivery.FinalizedBy != domain.FinalizedByLeaseExpired {
+			t.Fatalf("unexpected non-idempotent settlement: %+v", s.Delivery)
+		}
+	})
+}
