@@ -85,19 +85,6 @@ function maxIso(...values: Array<string | undefined>): string | undefined {
   return best
 }
 
-function minIso(...values: Array<string | undefined>): string | undefined {
-  let best: string | undefined
-  for (const value of values) {
-    if (value === undefined) {
-      continue
-    }
-    if (best === undefined || compareIso(value, best) < 0) {
-      best = value
-    }
-  }
-  return best
-}
-
 function subtractMsIso(iso: string, deltaMs: number): string {
   const ms = Math.max(0, Date.parse(iso) - deltaMs)
   return new Date(ms).toISOString()
@@ -106,6 +93,11 @@ function subtractMsIso(iso: string, deltaMs: number): string {
 function floorToSecondIso(iso: string): string {
   const ms = Math.floor(Date.parse(iso) / 1000) * 1000
   return new Date(Math.max(0, ms)).toISOString()
+}
+
+function addSecondsIso(iso: string, seconds: number): string {
+  const flooredMs = Math.floor(Date.parse(iso) / 1000) * 1000
+  return new Date(Math.max(0, flooredMs + seconds * 1000)).toISOString()
 }
 
 function toGitHubSinceParam(logicalSinceIso: string): string {
@@ -1213,7 +1205,7 @@ export class GitHubSourceSyncer {
 
       summary.pagesFetched += 1
       let pageMaxUpdatedAt: string | undefined
-      let firstUpdatedAfterAnchor: string | undefined
+      let pageMaxAtOrBeforeAnchor: string | undefined
       let crossedAnchorOnMultiPage = false
 
       for (const rawItem of res.data) {
@@ -1227,19 +1219,21 @@ export class GitHubSourceSyncer {
         if (rawUpdated !== undefined) {
           const cmpAnchor = compareIso(rawUpdated, logicalSince)
           if (cmpAnchor > 0) {
-            firstUpdatedAfterAnchor = minIso(
-              firstUpdatedAfterAnchor,
-              rawUpdated,
-            )
             // On a multi-page pass over `<= logicalSince`, stop at the first item `> logicalSince`
-            // so we validate the complete anchor set before advancing to `firstUpdatedAfterAnchor`.
+            // without jumping to this cross-page timestamp (which could skip left-shifted items).
             if (pageIndex > 1) {
               crossedAnchorOnMultiPage = true
               break
             }
-          } else if (rawNum !== undefined) {
-            // Track every raw item number (both issues and PRs) occupying slots in `<= logicalSince`.
-            currentPassIds.add(rawNum)
+          } else {
+            pageMaxAtOrBeforeAnchor = maxIso(
+              pageMaxAtOrBeforeAnchor,
+              rawUpdated,
+            )
+            if (rawNum !== undefined) {
+              // Track every raw item number (both issues and PRs) occupying slots in `<= logicalSince`.
+              currentPassIds.add(rawNum)
+            }
           }
         }
 
@@ -1266,16 +1260,14 @@ export class GitHubSourceSyncer {
         pageMaxUpdatedAt = maxIso(pageMaxUpdatedAt, item.updatedAt)
         const cmpAnchor = compareIso(item.updatedAt, logicalSince)
         if (cmpAnchor <= 0) {
-          currentPassIds.add(item.number)
-        } else {
-          firstUpdatedAfterAnchor = minIso(
-            firstUpdatedAfterAnchor,
+          pageMaxAtOrBeforeAnchor = maxIso(
+            pageMaxAtOrBeforeAnchor,
             item.updatedAt,
           )
-          if (pageIndex > 1) {
-            crossedAnchorOnMultiPage = true
-            break
-          }
+          currentPassIds.add(item.number)
+        } else if (pageIndex > 1) {
+          crossedAnchorOnMultiPage = true
+          break
         }
 
         // Items returned from the `logical_since - 1s` query buffer older than `history_floor`
@@ -1369,6 +1361,7 @@ export class GitHubSourceSyncer {
       }
 
       // Multi-page pass (`pageIndex >= 2`) over `<= logicalSince`.
+      candidateWatermark = maxIso(candidateWatermark, pageMaxAtOrBeforeAnchor)
       if (crossedAnchorOnMultiPage || nextUrl === undefined) {
         const sortedCurrent = [...currentPassIds].sort((a, b) => a - b)
         const converged =
@@ -1390,10 +1383,12 @@ export class GitHubSourceSyncer {
           continue
         }
 
-        // Fixed point reached: zero items vanished from `<= logicalSince` during the previous pass.
-        candidateWatermark = maxIso(candidateWatermark, logicalSince)
-        if (firstUpdatedAfterAnchor !== undefined) {
-          logicalSince = floorToSecondIso(firstUpdatedAfterAnchor)
+        // Fixed point reached for `<= logicalSince`.
+        // Never jump to a cross-page timestamp observed on page >= 2 (which could have skipped an item
+        // if an anchor item moved right before that trailing page); advance to `logicalSince + 1s`
+        // from page 1 and let the atomic first page advance safely across any sparse gap.
+        if (crossedAnchorOnMultiPage) {
+          logicalSince = addSecondsIso(logicalSince, 1)
           pageIndex = 1
           previousPassIds = undefined
           currentPassIds = new Set()
@@ -1407,12 +1402,8 @@ export class GitHubSourceSyncer {
         }
 
         streamState.watermark =
-          maxIso(
-            streamState.watermark,
-            candidateWatermark,
-            logicalSince,
-            historyFloor,
-          ) ?? nowIso
+          maxIso(streamState.watermark, candidateWatermark, historyFloor) ??
+          nowIso
         delete streamState.resume
         this.store.saveAtomic(state, lock)
         break

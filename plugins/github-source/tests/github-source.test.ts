@@ -838,7 +838,7 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
       }
       return undefined
     })
-    for (; incStep < 25; incStep += 1) {
+    for (; incStep < 50; incStep += 1) {
       if (incStep === 2) {
         // Move previous-second #101 to 10:10:00Z and pause via 429!
         incDb[0] = makeIssue(101, { updated_at: "2026-12-14T10:10:00Z" })
@@ -913,7 +913,7 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
       return undefined
     })
 
-    for (let i = 0; i < 30; i += 1) {
+    for (let i = 0; i < 60; i += 1) {
       const r = await new GitHubSourceSyncer({
         postperchUrl: gatewayUrl,
         sourceId: "gh-r1-r1b",
@@ -943,6 +943,184 @@ describe("@postperch/github-source integration against real PostPerch HTTP gatew
     for (const num of [1, 2, 3, 4, 5]) {
       expect(r1bTitles.some((t) => t.includes(`#${String(num)} `))).toBe(true)
     }
+  })
+
+  it("never skips the first issue after a converged multi-page anchor when an anchor item moves before the verification trailing page (R1-c)", async () => {
+    const { dir, gatewayUrl } = await setupGateway([
+      "gh-r1c-strict",
+      "gh-r1c-inclusive",
+      "gh-r1c-429",
+    ])
+
+    const runR1cScenario = async (options: {
+      sourceId: string
+      sinceMode: "strict" | "inclusive"
+      inject429DuringVerify: boolean
+    }) => {
+      const stateFile = join(dir, `${options.sourceId}.json`)
+      // Exact R1-c repro data: #1,#2 @ 10:00, #3 @ 10:05, #4 @ 10:10; per_page=1, maxPagesPerStream=1.
+      const db = [
+        makeIssue(1, { updated_at: "2026-12-14T10:00:00Z" }),
+        makeIssue(2, { updated_at: "2026-12-14T10:00:00Z" }),
+        makeIssue(3, { updated_at: "2026-12-14T10:05:00Z" }),
+        makeIssue(4, { updated_at: "2026-12-14T10:10:00Z" }),
+      ]
+      let currentNow = new Date("2026-12-14T10:20:00Z")
+      let anchorPage3Calls = 0
+      let mutated = false
+      let injected429 = false
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = new URL(fetchInputToUrlString(input))
+        if (url.pathname === "/repos/acme/app") {
+          return jsonResponse({
+            id: 702,
+            full_name: "acme/app",
+            private: false,
+          })
+        }
+        if (url.pathname === "/repos/acme/app/pulls") {
+          return jsonResponse([])
+        }
+        if (url.pathname === "/repos/acme/app/issues") {
+          const since = url.searchParams.get("since") ?? "1970-01-01T00:00:00Z"
+          const perPage = Number(url.searchParams.get("per_page") ?? "1")
+          const page = Number(url.searchParams.get("page") ?? "1")
+
+          if (since === "2026-12-14T09:59:59Z" && page === 3) {
+            anchorPage3Calls += 1
+            // On the 2nd pass's trailing page 3 (after reading #1 and #2 in pass 2):
+            if (anchorPage3Calls === 2) {
+              if (options.inject429DuringVerify && !injected429) {
+                injected429 = true
+                return jsonResponse(
+                  { message: "secondary rate limit" },
+                  { status: 429, headers: { "retry-after": "30" } },
+                )
+              }
+              if (!mutated) {
+                // Move #1 from 10:00 -> 10:15 right before page 3 so page 3 returns #4 (10:10) instead of #3 (10:05)!
+                db[0] = makeIssue(1, { updated_at: "2026-12-14T10:15:00Z" })
+                mutated = true
+              }
+            } else if (
+              options.inject429DuringVerify &&
+              anchorPage3Calls === 3 &&
+              !mutated
+            ) {
+              db[0] = makeIssue(1, { updated_at: "2026-12-14T10:15:00Z" })
+              mutated = true
+            }
+          }
+
+          const sinceMs = Date.parse(since)
+          const filtered = db
+            .filter((i) => {
+              const ms = Date.parse(String(i.updated_at))
+              return options.sinceMode === "strict"
+                ? ms > sinceMs
+                : ms >= sinceMs
+            })
+            .sort((a, b) => {
+              const cmp =
+                Date.parse(String(a.updated_at)) -
+                Date.parse(String(b.updated_at))
+              return cmp !== 0 ? cmp : Number(a.number) - Number(b.number)
+            })
+          const start = (page - 1) * perPage
+          const slice = filtered.slice(start, start + perPage)
+          const hasNext = start + perPage < filtered.length
+          const nextUrl = new URL(url.href)
+          nextUrl.searchParams.set("page", String(page + 1))
+          return jsonResponse(
+            slice,
+            hasNext
+              ? { headers: { link: `<${nextUrl.href}>; rel="next"` } }
+              : {},
+          )
+        }
+        return jsonResponse({ message: "Not Found" }, { status: 404 })
+      }
+
+      const readIssuesState = () =>
+        (
+          JSON.parse(readFileSync(stateFile, "utf8")) as {
+            repos: Record<
+              string,
+              { issues: { watermark?: string; resume?: unknown } }
+            >
+          }
+        ).repos["acme/app"]?.issues
+
+      const createSyncer = () =>
+        new GitHubSourceSyncer({
+          postperchUrl: gatewayUrl,
+          sourceId: options.sourceId,
+          repos: ["acme/app"],
+          stateFilePath: stateFile,
+          initialLookbackMs: 60 * 60 * 1000,
+          overlapMs: 60_000,
+          perPage: 1,
+          maxPagesPerStream: 1,
+          fetchImpl: mockFetch,
+          logger: () => {},
+          now: () => currentNow,
+        })
+
+      // Run fresh restarted syncer instances (1 page per cycle) until resume clears.
+      for (let step = 0; step < 60; step += 1) {
+        const res = await createSyncer().syncOnce()
+        if (res.errors > 0) {
+          // Advance past 429 Retry-After backoff window.
+          currentNow = new Date(currentNow.getTime() + 35_000)
+          continue
+        }
+        if (readIssuesState()?.resume === undefined) {
+          break
+        }
+      }
+
+      expect(mutated).toBe(true)
+      expect(injected429).toBe(options.inject429DuringVerify)
+      expect(readIssuesState()?.resume).toBeUndefined()
+      expect(readIssuesState()?.watermark).toBe("2026-12-14T10:15:00.000Z")
+
+      // Run one extra follow-up cycle to confirm zero duplicates and clean steady-state convergence.
+      for (let step = 0; step < 20; step += 1) {
+        const follow = await createSyncer().syncOnce()
+        expect(follow.errors).toBe(0)
+        expect(follow.created).toBe(0)
+        if (readIssuesState()?.resume === undefined) {
+          break
+        }
+      }
+      expect(readIssuesState()?.resume).toBeUndefined()
+      expect(readIssuesState()?.watermark).toBe("2026-12-14T10:15:00.000Z")
+
+      const msgs = await listAllMessages(gatewayUrl, options.sourceId)
+      // Exactly 4 messages (#1, #2, #3, #4): complete ingestion with zero duplicates.
+      expect(msgs).toHaveLength(4)
+      const ingestedNumbers = msgs
+        .map((m) => Number(m.metadata?.number))
+        .sort((a, b) => a - b)
+      expect(ingestedNumbers).toEqual([1, 2, 3, 4])
+    }
+
+    await runR1cScenario({
+      sourceId: "gh-r1c-strict",
+      sinceMode: "strict",
+      inject429DuringVerify: false,
+    })
+    await runR1cScenario({
+      sourceId: "gh-r1c-inclusive",
+      sinceMode: "inclusive",
+      inject429DuringVerify: false,
+    })
+    await runR1cScenario({
+      sourceId: "gh-r1c-429",
+      sinceMode: "strict",
+      inject429DuringVerify: true,
+    })
   })
 
   it("replays persisted pending emission across unknown/malformed responses and supports true identical-fingerprint A->B->A->B on both issues and pulls (R2 & R6)", async () => {
