@@ -89,7 +89,7 @@
 
 - `role` 限定 `"source"` 或 `"target"`：Source 实例仅暴露 `host.commitBatch` 而无 Target 交付接口；Target 实例不暴露 `host.commitBatch`。
 - `limits` 中插件声明值仅可**收紧**宿主全局上限，严禁突破宿主安全天花板。
-- `auth_bindings` 支持静态主机/路径与经用户配置派生的受控模板（如 GitHub `owner/repo` 派生 `/repos/<owner>/<repo>/` 精确路径前缀），所有派生结果均在授权审查页明示。
+- `auth_bindings` 支持静态路径与经用户配置/宿主核验派生的受控路径规则（含精确路径 `exact_paths`、带边界保护的 `path_prefix` 以及经宿主核验后登记的受控派生路径，如 GitHub 核实白名单仓 `GET /repos/<owner>/<repo>` 返回的 `repo_id` 后仅绑定 `/repositories/<repo_id>/<stream>` 分页路径），并拒绝路径穿越/编码分隔符（`..`、`%2e`、`%2f`、`%5c`、`\`、双斜杠），所有派生与核验规则均在授权审查页明示。
 
 ### 2.2 JS/TS 生命周期 Hooks
 
@@ -168,16 +168,20 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
    - 例外仅限：插件 Manifest 声明 `allow_loopback_config: true` 且用户显式确认本地 Webhook 地址后，仅对该目标实例配置的**精确 `ip:port`** 放行回环，其余一切内网/metadata 地址与端口仍一律拦截。
 2. **静态 + 配置派生动态域名白名单**：
    - 每个请求出站前必须命中该实例「Manifest 静态声明域名 ∪ 用户配置派生且已授权域名」集合，未声明域名直接返 `ErrDomainDenied`。
-3. **精确哨兵错误与零到达保证**：
-   - 严格区分 `ErrSSRFBlocked`、`ErrDomainDenied`、`ErrRedirectBlocked`、`ErrResponseTooLarge`、`ErrUnsupportedEncoding` 五类哨兵错误，测试必须按精确哨兵断言并校验被拒目标实收请求数为 `0`。
+3. **精确哨兵错误与分阶段验证保证**：
+   - 严格区分五类哨兵错误，并按拦截发生阶段拆分两类不可混用的验证断言：
+     - **前置拒绝类（请求未发出或跳转未跟随）**：`ErrSSRFBlocked`、`ErrDomainDenied` 及被禁止的重定向下一跳（`ErrRedirectBlocked`）——必须按精确哨兵断言，并校验被拒目标（含重定向下一跳目标）**实收请求数为 `0`**；
+     - **响应后拒绝类（上游已收到请求并回包）**：`ErrResponseTooLarge` 与 `ErrUnsupportedEncoding`（未知或堆叠编码）——必须按精确哨兵断言，并校验**响应内容零字节暴露给 JS、不触发任何后续请求**，且在交付语义上按**请求可能已发送**处理（见第 4.5 节 `unknown` 归类）。
 
-### 4.2 分层重定向策略
+### 4.2 分层重定向策略（区分实际重定向与 `304 Not Modified`）
 
 | 请求类别 | 重定向策略 |
 |---|---|
-| **带凭据请求**（命中任意 `AuthInjection` 规则，或请求含 `Authorization` 头） | **强制禁止 `3xx`**，返回 `ErrRedirectBlocked`（防凭据外泄及 `POST → GET` 语义篡改） |
-| **无凭据且未开启公开重定向的请求**（默认，含所有 Target 插件） | **强制禁止 `3xx`**，返回 `ErrRedirectBlocked` |
+| **带凭据请求**（命中任意 `AuthInjection` 规则，或请求含 `Authorization` 头） | **强制禁止重定向**（`301`/`302`/`303`/`307`/`308` 等跳转，绝不跟随 `Location`），返回 `ErrRedirectBlocked`（防凭据外泄及 `POST → GET` 语义篡改） |
+| **无凭据且未开启公开重定向的请求**（默认，含所有 Target 插件） | **强制禁止重定向**（绝不跟随 `Location`），返回 `ErrRedirectBlocked` |
 | **无凭据且 Manifest 显式开启 `allow_public_redirects: true` 的公开源**（如 RSS） | 允许受控有限跳（默认最多 `3` 跳），**每一跳均重新执行域名白名单校验与 `DialContext` IP 级 SSRF 校验**（拦截允许域名跳转到未授权域名或内网/metadata IP） |
+
+- **条件请求 `304 Not Modified` 明确放行**：严格区分实际重定向与 HTTP 条件缓存命中——当请求携带条件请求头（如 `If-None-Match` / `If-Modified-Since`）且响应为 `304 Not Modified` 时，宿主**允许正常返回 `304` 给插件（绝不跟随任何 `Location` 头）**，覆盖带凭据的 GitHub 元数据条件请求与无凭据的 RSS 条件 GET；其余一切被禁用的重定向 `3xx` 状态码仍一律拒绝并返回 `ErrRedirectBlocked`。
 
 ### 4.3 R2-a 宿主统一受控解压与双阶段硬字节上限（`R2-a` / `F20`）
 
@@ -195,13 +199,15 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
    - 解压完成后删除 `Content-Encoding` 头并置 `resp.Uncompressed = true`，再更新精确 `Content-Length`。
 4. **先解压、再限额、再脱敏、后暴露 JS**：
    - 顺序不可颠倒：只有在完成受控解压并通过双阶段字节上限后，才执行响应正文脱敏；
-   - 同步覆盖 **`resp.Status`（对应 JS `Response.statusText`）**、全部响应头（Header key 与全部 value）及响应正文（文本与二进制 `asBytes` 均覆盖），确保脱敏后的内容才进入 `moejs` / `webapi` 可见边界。
+   - 同步覆盖 **`resp.Status`（对应 JS `Response.statusText`）**、全部响应头（Header key 与全部 value）及响应正文（文本与二进制 `asBytes` 均覆盖），确保脱敏后的内容才进入 `moejs` / `webapi` 可见边界；
+   - **响应后拦截验收口径**：`ErrUnsupportedEncoding` 与 `ErrResponseTooLarge` 发生于上游已收到请求并回包之后，测试不得虚构「上游实收 0 请求」，而须断言精确哨兵错误、响应内容零字节暴露给 JS、零后续请求，且对 Target 交付按「请求可能已发送」归类。
 
 ### 4.4 五元组凭据注入与全出口统一脱敏（`R2` / `R2-b`）
 
-1. **五元组精确凭据绑定**：
-   - 每条凭据注入规则强制绑定精确五元组 **`(scheme, host, port, method, pathPrefix)`**（其中默认端口按 `http→80` / `https→443` 规范化）；缺任一维度或任一维度不匹配，均绝不注入凭据头；
+1. **五元组精确凭据绑定（含精确路径、边界保护与已核验派生路径）**：
+   - 每条凭据注入规则强制绑定精确五元组 **`(scheme, host, port, method, pathMatcher)`**（默认端口按 `http→80` / `https→443` 规范化）；`pathMatcher` 支持**精确路径**（如 `/repos/<owner>/<repo>`，可限制无查询参数）、**带路径边界保护的前缀/流路径**（如 `/repos/<owner>/<repo>/issues`、`/repos/<owner>/<repo>/pulls`，绝不匹配相似前缀如 `/repos/<owner>/<repo>-evil`）以及**经宿主核验后动态绑定的受控派生路径**（如核实白名单仓 `GET /repos/<owner>/<repo>` 返回的 `repo_id` 后仅放行 `/repositories/<repo_id>/<stream>` 并继续执行分页查询参数白名单校验）；原始 URL 路径一律拒绝 `..`、`%2e`、`%2f`、`%5c`、`\` 与双斜杠，缺任一维度或任一校验不通过均绝不注入凭据头；
    - 插件无任何读取明文密钥的 API；UI 配置页凭据字段采用「只写不回显」。
+   - **凭据注入验收要求**：正例覆盖元数据精确路径、双流路径与已核验 `repo_id` 分页路径成功注入；反例覆盖跨仓路径（其他 `owner/repo`）、相似前缀路径（如 `/repos/<owner>/<repo>2` 或 `/repos/<owner>/<repo>-extra`）、路径穿越/编码分隔符、未核验或伪造 `repo_id`（`/repositories/<unverified_id>/<stream>`）以及非白名单分页参数均**拒绝注入凭据**。
 2. **全出口统一先脱敏再截断**：
    - 脱敏规则覆盖该实例全部关联密钥（原始密钥值与拼装后的认证头值），同时匹配：**原文、大小写不敏感逐字节混合 `%XX` 百分号编码、双重编码 `%25XX` 以及标准 `Base64` 变体**，统一替换为 `[REDACTED]`；
    - 必须严格执行 **先脱敏再截断**（防止截断将密钥切开后漏脱敏尾部残片）；
@@ -240,7 +246,7 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 - **Target Runner 宿主托管（`PR-3b`）**：
   - Go 宿主统一托管 `claim → 发送前配置复核与落盘 send_attempted = true → 调用插件 deliver(delivery, message) → report / abandon` 全循环，插件不接触租约与状态机内部细节；
   - 强制单次 `deliver` 超时 `< lease_ttl * 0.5`；
-  - 与 [desktop.md 第 4.5 节](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b) 的 `R5-a`/`R5-b` 规则无缝协同：发送前检测到目标已软删或 `config_revision` 变更则直接按 `!send_attempted` 结算 `failed` 且零出站请求；发送中或崩溃后发生配置变更/删除则因 `send_attempted == true` 一律结算 `unknown`；
+  - 与 [desktop.md 第 4.5 节](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b) 的 `R5-a`/`R5-b` 规则无缝协同：发送前检测到目标已软删或 `config_revision` 变更时**绝不发起出站请求**，并统一调用 `evaluateRetryEligibility` 依据数据库持久化的历史 `send_attempted` 结算（仅 `!send_attempted` 结算 `failed`；若前一次尝试已持久化 `send_attempted == true`——含 `delivery_id` 超时退回 `pending` 后再次领单前发生配置变更的跨重试场景——或发送中/崩溃后发生配置变更与删除，一律结算 `unknown`）；
   - 优雅退出时停止新领单，等待在途 `deliver` 在有界窗口内完成并提交回执后再关闭。
 
 ### 5.2 三大真实插件契约映射矩阵（防 M6 返工硬约束）
@@ -250,7 +256,7 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 | 真实插件（`origin/main` 源码依据） | 关键业务与安全需求 | 对应底座契约硬要求 | 性能与分层结论 |
 |---|---|---|---|
 | **`rss-source`** (`plugins/rss-source/src/{sync,parser}.ts`) | • 用户动态输入任意 Feed URL<br>• RSS 2.0 / Atom 1.0、命名空间、CDATA、实体解码、HTML 去标签<br>• 非 UTF-8 源（GBK / GB18030 / Shift_JIS 等）<br>• 公开 Feed `301/302` 跳转<br>• `sha256(feedUrl)` 命名空间去重 `external_id`<br>• 条件 GET（`ETag` / `Last-Modified` → `304`）与多源部分失败诊断 | • `derive_hosts_from_config` 动态域名授权<br>• 无凭据公开源支持受控有限 `3xx`（逐跳复验域名 + IP SSRF）<br>• 宿主提供 `host.text.decode` 与 `host.crypto.sha256`<br>• 宿主提供隔离 `host.kv` 存条件 GET 缓存，并接受单轮多条部分失败诊断 | M1 实测预打包纯 JS `fast-xml-parser` 在 `moejs` 下解析 948 KB / 1766 条目完整探针仅 `100.4 ms`；默认采用纯 JS 预打包方案（无需宿主内置 XML 业务解析），基准测试须单列纯 XML 解析耗时并对条目数、末尾条目及摘要哈希显式断言（`F5`） |
-| **`github-source`** (`plugins/github-source/src/{sync,state,github-api}.ts` & [github-source.md](github-source.md)) | • 固定 `https://api.github.com` 仅 `GET`，严禁 `3xx`<br>• 仅白名单仓库与分页路径/参数<br>• Fine-grained PAT 仅发往认证目标，全链路先脱敏再截断（含 `%XX`）<br>• 双流分页、水位重叠、快照变更与待确认重放、增量分段落盘<br>• `repo_id`/可见性变更触发基线重置<br>• 独占执行防重入 + `Retry-After` 动态退避 | • 单文件 `.ts` 经 `moejs.CompileTS` 运行<br>• 五元组凭据注入绑定 `(https, api.github.com, 443, GET, /repos/<owner>/<repo>/)`，带凭据强禁 `3xx`<br>• `host.commitBatch` 单事务原子落盘消息与检查点 CAS（`R4`）<br>• 单实例 `TryLock` 防重入 + `runGen` 写入复验 + 调度器采纳 `retry_after_ms`<br>• 全出口统一脱敏 | M1 实测完整 GitHub TS 探针直连真实 SQLite 回滚/重放/增量去重耗时约 `10 ms` |
+| **`github-source`** (`plugins/github-source/src/{sync,state,github-api}.ts` & [github-source.md](github-source.md)) | • 固定 `https://api.github.com` 仅 `GET`；除带 `If-None-Match` 的条件请求接受 `304 Not Modified`（不跟随 `Location`）外，严禁一切重定向<br>• 仅白名单仓库元数据精确路径 `/repos/<owner>/<repo>`、双流路径 `/repos/<owner>/<repo>/{issues,pulls}` 及核实 `repo_id` 后的分页路径 `/repositories/<repo_id>/{issues,pulls}`（含分页参数白名单与防穿越校验）<br>• Fine-grained PAT 仅发往认证目标，全链路先脱敏再截断（含 `%XX`）<br>• 双流分页、水位重叠、快照变更与待确认重放、增量分段落盘<br>• `repo_id`/可见性变更触发基线重置<br>• 独占执行防重入 + `Retry-After` 动态退避 | • 单文件 `.ts` 经 `moejs.CompileTS` 运行<br>• 五元组凭据注入支持精确路径 `/repos/<owner>/<repo>`（无查询参数）、当前仓双流路径 `/repos/<owner>/<repo>/{issues,pulls}` 及经宿主/已核验 `repo_id` 派生的 `/repositories/<repo_id>/{issues,pulls}`（附分页参数白名单、禁穿越/相似前缀绕过）；带凭据强禁重定向但允许合规条件请求返回 `304 Not Modified`（不跟随 `Location`）<br>• `host.commitBatch` 单事务原子落盘消息与检查点 CAS（`R4`）<br>• 单实例 `TryLock` 防重入 + `runGen` 写入复验 + 调度器采纳 `retry_after_ms`<br>• 全出口统一脱敏 | M1 实测完整 GitHub TS 探针直连真实 SQLite 回滚/重放/增量去重耗时约 `10 ms` |
 | **`webhook-target` + `target-worker`** (`plugins/target-worker/src/worker.ts` & `plugins/webhook-target/src/webhook.ts`) | • 串行领单、`< lease_ttl * 0.5` 超时保护、优雅退出等待在途<br>• 强制禁止 `3xx`（防 `POST → GET`）<br>• 区分 `idempotency = delivery_id` vs `unknown`<br>• 按底层网络错误区分 `failed` vs `unknown` vs `abandon`<br>• 自定义 Header 凭据与 HMAC 签名<br>• 目标配置变更不污染在途交付 | • 宿主完全托管 Target Runner（`claim/send_attempted/deliver/report/abandon`/重启恢复）<br>• `R5-a`/`R5-b` 绑定 `(instance_id, config_revision, send_attempted)`<br>• 宿主返回结构化 `error_phase`<br>• 支持自定义 Header 模板与 `host.crypto.hmacSha256`<br>• 本地 Webhook 须经用户显式授权精确 `ip:port` | M1 实测完整 4 态 + 配置变更/删除 + 租约过期 + 重启恢复探针零改投目标 B（`destBHits == 0`） |
 
 ### 5.3 Canary 插件隔离策略
@@ -270,12 +276,12 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 |---|---|---|---|---|
 | **`R1`（`R1-a`）** | SQLite 事务取消/失败时 `ROLLBACK` 严禁复用已取消 `ctx`，失败须经 `driver.ErrBadConn` 丢弃坏连接 | [desktop.md §4.2](desktop.md#42-连接事务清理回滚与-eventbus-纪律) | `PR-1a` | 中途取消写入事务注入测试：校验消息/事件/检查点零泄漏且下一正常写事务立即成功 |
 | **`R1`（`R1-b`）** | 同步 HTTP 继承 `runCtx` 且插件仅可缩短预算；`Call()` 用 `TryLock()` 防并发/重入；`kv.set`/`commitBatch` 写入点复验 `(runCtx, runGen)` 并分别独立验证过期拒写 | [§3.1](#31-纯-go-解释器与单实例互斥防重入)、[§3.2](#32-统一任务上下文rungen-代次与可证伪超时语义) | `PR-3a`、`PR-3b` | 覆盖 CPU 死循环、异步 `fetch`、阻塞同步 HTTP 超时/主动取消、并发重入拒返及非中断场景下 `kv.set`（含 `toString` 漂移）与 `commitBatch` 独立过期拒写测试 |
-| **`R2`（`R2-a`）** | 五元组精确凭据绑定；宿主统一受控解压（`DisableCompression: true`、压缩与解压双阶段硬上限含多成员 gzip 边界、检查全部 `Content-Encoding` 头拒未知/堆叠、`statusText` 脱敏） | [§4.3](#43-r2-a-宿主统一受控解压与双阶段硬字节上限r2-a--f20)、[§4.4](#44-五元组凭据注入与全出口统一脱敏r2--r2-b) | `PR-3a` | 单测覆盖五元组任意维失配不注入、`gzip`/`deflate` 解压后脱敏、`statusText` 脱敏、多成员 gzip 炸弹拒返 `ErrResponseTooLarge`、多头/堆叠/`br` 拒返 `ErrUnsupportedEncoding` |
+| **`R2`（`R2-a`）** | 五元组精确凭据绑定（含精确路径、双流路径与已核验 `repo_id` 派生路径）；宿主统一受控解压（`DisableCompression: true`、压缩与解压双阶段硬上限含多成员 gzip 边界、检查全部 `Content-Encoding` 头拒未知/堆叠、`statusText` 脱敏） | [§4.3](#43-r2-a-宿主统一受控解压与双阶段硬字节上限r2-a--f20)、[§4.4](#44-五元组凭据注入与全出口统一脱敏r2--r2-b) | `PR-3a` | 单测覆盖合法元数据/双流/已核验 `repo_id` 注入与跨仓/相似前缀/未核验 `repo_id`/任一维失配拒注；`gzip`/`deflate` 解压后脱敏与 `statusText` 脱敏；多成员 gzip 炸弹返 `ErrResponseTooLarge`、多头/堆叠/`br` 返 `ErrUnsupportedEncoding` 且断言响应零暴露 JS、无后续请求、按可能已发送处理 |
 | **`R2`（`R2-b`）** | JS 内部非可逆 SHA-256 探针验密（防外层返回值脱敏掩盖入站泄漏）、SQLite 重读非空回执脱敏、无网络独立出口脱敏（含原文/混合 `%XX`/`%25XX`/Base64） | [§4.4](#44-五元组凭据注入与全出口统一脱敏r2--r2-b) | `PR-3a`、`PR-3b` | 宿主随机假密钥 + JS SHA-256 入站探针 + 无网络独立出口脱敏测试（覆盖日志、KV、消息、检查点、非空 SQLite 回执、同步/异步错误） |
-| **`R3`** | IP 级 SSRF 与分层重定向精确哨兵断言（`ErrSSRFBlocked` / `ErrDomainDenied` / `ErrRedirectBlocked`）与被拒目标零到达计数 | [§4.1](#41-dialcontext-ip-级-ssrf-防护与域名授权r3)、[§4.2](#42-分层重定向策略) | `PR-3a` | 直连/DNS 重绑定（loopback/私网/metadata/CGNAT）、未声明域名、允许域名 302 跳至内网/未声明域名精确哨兵断言 + 命中计数器 `== 0` |
+| **`R3`** | IP 级 SSRF 与分层重定向精确哨兵断言（`ErrSSRFBlocked` / `ErrDomainDenied` / `ErrRedirectBlocked`）、前置被拒目标零到达计数，以及合规条件请求 `304 Not Modified` 放行 | [§4.1](#41-dialcontext-ip-级-ssrf-防护与域名授权r3)、[§4.2](#42-分层重定向策略区分实际重定向与-304-not-modified) | `PR-3a` | 直连/DNS 重绑定（loopback/私网/metadata/CGNAT）、未声明域名、允许域名 302 跳至内网/未声明域名与带凭据 `301`/`302`/`307`/`308` 精确哨兵断言 + 被拒目标命中计数 `== 0`；带 `If-None-Match` 条件请求返回 `304` 放行且不跟随 `Location` |
 | **`R4`** | GitHub 形态探针直连真实 SQLite `CommitSourceBatch`（快照变化、中途故障回滚、重放与旧 revision 冲突拒绝） | [§2.3](#23-宿主注入-api-签名方向)、[§5.2](#52-三大真实插件契约映射矩阵防-m6-返工硬约束) | `PR-3b` | 真实 SQLite 集成测试：首轮故障回滚（0 行 0 事件）→ 重放成功 → 快照增量去重 → 旧 `expectedRevision` 返冲突 |
 | **`R5`（`R5-a`）** | `target_configs` tombstone 软删 + 不可复用 `instance_id` + 事务内严格单调递增 `config_revision`（防删除同名重建改投新目的地） | [desktop.md §4.5](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b) | `PR-1b`、`PR-3b` | 单测覆盖复用/回退 `config_revision` 拒返冲突、向已软删目标建单返 `not_found`、删除并同名重建生成新 `instance_id` 且旧交付零命中新目的地 |
-| **`R5`（`R5-b`）** | 持久化单调「可能已发送」事实 `send_attempted`，统一 `DeliveryAbandon`/租约过期/发送前配置失配/重启恢复的重试资格（曾可能发出的交付在配置变更/缺失时一律结算 `unknown`） | [desktop.md §4.5](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b)、[§5.1](#51-source-调度与-target-runner-宿主托管) | `PR-1b`、`PR-3b` | 状态机全矩阵测试：`!send_attempted` 配置变更结算 `failed`；`send_attempted == true` 配置变更/删除/租约过期/重启后一律结算 `unknown` 且目标 B 零命中 |
+| **`R5`（`R5-b`）** | 持久化单调「可能已发送」事实 `send_attempted`，统一 `DeliveryAbandon`/租约过期/发送前配置失配/重启恢复的重试资格（曾可能发出的交付在配置变更/缺失时一律结算 `unknown`） | [desktop.md §4.5](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b)、[§5.1](#51-source-调度与-target-runner-宿主托管) | `PR-1b`、`PR-3b` | 状态机全矩阵测试：`!send_attempted` 发送前配置失配结算 `failed`；`send_attempted == true` 时无论跨重试发送前配置失配（首次发包超时退回 `pending` 后配置变更/软删，二次发送前零出站结算 `unknown`）、发送中失配、租约过期还是重启恢复均结算 `unknown` 且目标 B 零命中 |
 | **`R6`** | 写事务内先执行人工分拣保护再执行 `triage_revision` CAS；外部 MCP 强制 `actor="agent"` 且排除 `override_human`；严格区分 `preserve`/`clear`/`set` 三态补丁 | [desktop.md §4.4](desktop.md#44-原子分拣保护与三态字段补丁r6)、[desktop.md §5.3](desktop.md#53-外部-mcp-工具白名单与资源-uri-白名单) | `PR-1a`、`PR-2b`、`PR-4a` | 领域单测 + 真实 TS MCP Client 互操作测试 + UI 冲突覆盖二次 CAS 测试 |
 | **`R7`** | 干净最终 Head 构建产物溯源（`go version -m` 确认 `CGO_ENABLED=0`、`vcs.revision == Head`、`vcs.modified == false`）与原始可追溯验证日志留存 | [desktop.md §7.1](desktop.md#71-m1-多口径实测资源基线与阈值分级) | `PR-2a`、`PR-5` | 构建后核验 `go version -m` 字段并归档原始 `go test`、`mygo vet`、`pnpm check` 与 `footprint` 输出 |
 
@@ -291,11 +297,11 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 | **`F6`** | goroutine/资源回收断言须记录多轮运行后稳定趋势，不将宽容余量表述为严格零泄漏 | [§3.2](#32-统一任务上下文rungen-代次与可证伪超时语义)、[desktop.md §7.1](desktop.md#71-m1-多口径实测资源基线与阈值分级) | `PR-3a`、`PR-5` | 多轮（≥3 个采样段）超时/压测循环，记录各轮基线并断言无单调递增泄漏 |
 | **`F7`** | TS 与 Desktop 数据库不双向共写（用户拍板破坏性独立新 Schema，无旧 TS `v1` 导入） | [desktop.md §1.2](desktop.md#12-能力与行为对照表零假功能红线)、[desktop.md §4.1](desktop.md#41-破坏性独立-desktop-schema-与版本校验) | `PR-0`、`PR-1a`、`PR-2a` | 数据目录物理隔离校验，确认 Desktop 不读写旧 TS 数据库路径 |
 | **`F8`** | 租约过期状态机完整覆盖 `delivery_id` 按剩余尝试退回 `pending` vs `unknown`，以及 `delivery_report` 已接受终态的相同载荷重试与冲突载荷分支 | [desktop.md §4.3](desktop.md#43-规范化-json-深度等价比较归属纠偏)、[desktop.md §4.5](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b) | `PR-1b` | 单元测试全分支覆盖（含大整数精度 `9007199254740992` vs `9007199254740993` 冲突校验） |
-| **`F9`** | Outbox 提交后广播须在释放写互斥锁后执行并做监听器异常隔离，防止同步重入死锁 | [desktop.md §4.2](desktop.md#42-连接事务清理回滚与-eventbus-纪律) | `PR-1b` | 测试注册同步重入写事务与 panic 的 EventBus 监听器，确认无死锁且不影响已提交结果与其他监听器 |
+| **`F9`** | Outbox 提交后广播须同时满足：释放写互斥锁后执行 + 无论同步或异步均在实际执行各监听器的 goroutine 内做逐监听器独立 `recover()` 异常隔离 | [desktop.md §4.2](desktop.md#42-连接事务清理回滚与-eventbus-纪律) | `PR-1b` | 测试注册同步重入写事务与 panic 的监听器（含同步与异步派发路径），确认无死锁、不崩溃进程、不影响已提交结果且其余监听器正常收到事件 |
 | **`F10`** | 回滚及故障恢复测试断言严禁忽略数据库查询错误 | [desktop.md §4.2](desktop.md#42-连接事务清理回滚与-eventbus-纪律) | `PR-1a`、`PR-1b`、`PR-3b` | 全部存储与回滚测试显式检查每次查询/扫描 `err == nil` |
 | **`F11`** | `message_get` 须按 ID 直接查询，保持不退化 | [desktop.md §5.3](desktop.md#53-外部-mcp-工具白名单与资源-uri-白名单) | `PR-1a`、`PR-2b` | 存储与 MCP 测试验证 `message_get` 直接主键检索及不存在返 `not_found` |
 | **`F12`** | MCP Bearer Token 完整生命周期（默认关闭、显式开启、高熵独立令牌、撤销/轮换即断旧 SSE 会话与旧 `Mcp-Session-Id` 返 `401`、明确允许的浏览器 Origin 策略） | [desktop.md §5.2](desktop.md#52-默认关闭与传输层安全护栏) | `PR-2b`、`PR-4c` | 集成测试验证默认未监听端口、开启后旧 Token/旧会话在轮换或关闭后即刻断 SSE 并返 `401`、合法/非法 `Origin` 全矩阵 |
-| **`F13`** | 事件水位须使用真实单调序号（`COALESCE(MAX(seq), 0)`，非 `COUNT(*)`），资源通知统一消费提交后 EventBus（覆盖 UI/插件/MCP 全部写入） | [desktop.md §5.3](desktop.md#53-外部-mcp-工具白名单与资源-uri-白名单) | `PR-2b` | 删行/跳号场景下验证 `latest_seq` 单调正确；分别经 UI、插件、MCP 写入验证均触发 `resources/updated` 推送 |
+| **`F13`** | `events` 第一期保持只追加（append-only），并通过同事务原子更新的持久化高水位表（`resource_watermarks`）提供全局及分资源单调 `latest_seq`（严禁 `COUNT(*)` 及易受删行回退的裸 `MAX(seq)`）；资源通知统一消费提交后 EventBus | [desktop.md §4.1](desktop.md#41-破坏性独立-desktop-schema-与版本校验)、[desktop.md §5.3](desktop.md#53-外部-mcp-工具白名单与资源-uri-白名单) | `PR-1a`、`PR-2b` | 跳号及删除最大 `seq` 行场景下验证 `latest_seq` 仍严格单调不回退；分别经 UI、插件、MCP 写入验证均触发 `resources/updated` 推送 |
 | **`F14`** | 压测断言不得忽略 SQLite 读写错误，且需多轮采样观察趋势而非单轮前后两点 | [desktop.md §7.1](desktop.md#71-m1-多口径实测资源基线与阈值分级) | `PR-5` | M5 压测脚本零忽略错误，记录多轮堆内存、goroutine 与耗时采样序列 |
 | **`F15`** | 冷启动口径需区分窗口就绪（`OnReadyToShow`）与首次可交互 | [desktop.md §7.1](desktop.md#71-m1-多口径实测资源基线与阈值分级) | `PR-2a`、`PR-5` | 日志分别打点 `core_ready`、`window_ready` 与首屏列表渲染完成的 `first_interactive` |
 | **`F16`** | TS 基线验证需保留可追溯 `pnpm check` 输出，各 PR 核验保持零破坏 | [desktop.md §2.1](desktop.md#21-目录布局与工具链隔离规范) | `PR-0`–`PR-5` | 每个 PR 提交与汇报均附完整 `pnpm check` 实跑结果 |
