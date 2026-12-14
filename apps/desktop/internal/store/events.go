@@ -53,6 +53,10 @@ func (s *SQLiteStore) EventList(
 			return err
 		}
 
+		if s.beforeEventListQueryHook != nil {
+			s.beforeEventListQueryHook()
+		}
+
 		conditions := []string{"seq > ?"}
 		args := []any{validated.AfterSeq}
 

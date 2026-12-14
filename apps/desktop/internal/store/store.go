@@ -55,9 +55,10 @@ type SQLiteStore struct {
 	nextHookID uint64
 	hooks      []hookEntry
 
-	// Test-only hooks for verifying R1-a rollback-failure bad-connection discard behavior.
-	rollbackFunc      func(ctx context.Context, conn *sql.Conn) error
-	onRollbackFailure func(err error)
+	// Test-only hooks for verifying R1-a rollback behavior and EventList snapshot isolation.
+	rollbackFunc             func(ctx context.Context, conn *sql.Conn) error
+	onRollbackFailure        func(err error)
+	beforeEventListQueryHook func()
 }
 
 // Open opens (and initializes if new) the independent Desktop SQLite database.
@@ -67,6 +68,9 @@ func Open(ctx context.Context, opts Options) (*SQLiteStore, error) {
 	}
 
 	isMemory := opts.DBPath == ":memory:"
+	if isMemory && opts.MaxOpenConns > 1 {
+		return nil, domain.InvalidArgument("in-memory sqlite database does not support MaxOpenConns > 1")
+	}
 	if !isMemory {
 		dir := filepath.Dir(opts.DBPath)
 		if dir != "" && dir != "." {
@@ -114,6 +118,10 @@ func Open(ctx context.Context, opts Options) (*SQLiteStore, error) {
 	}
 	db.SetMaxOpenConns(maxConns)
 	db.SetMaxIdleConns(maxConns)
+	if isMemory {
+		db.SetConnMaxIdleTime(0)
+		db.SetConnMaxLifetime(0)
+	}
 
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()

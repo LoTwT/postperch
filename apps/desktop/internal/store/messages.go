@@ -103,6 +103,15 @@ func (s *SQLiteStore) MessageCreate(
 		return domain.MessageCreateOutput{}, err
 	}
 
+	var normalizedOccurredAt *string
+	if input.OccurredAt != nil {
+		norm, err := domain.NormalizeRFC3339UTC(*input.OccurredAt)
+		if err != nil {
+			return domain.MessageCreateOutput{}, err
+		}
+		normalizedOccurredAt = &norm
+	}
+
 	var output domain.MessageCreateOutput
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		existing, err := scanMessage(
@@ -128,8 +137,8 @@ func (s *SQLiteStore) MessageCreate(
 		receivedAt := domain.FormatUTC(s.clock.Now())
 
 		var occurredAt any
-		if input.OccurredAt != nil {
-			occurredAt = *input.OccurredAt
+		if normalizedOccurredAt != nil {
+			occurredAt = *normalizedOccurredAt
 		}
 		var originalURL any
 		if input.OriginalURL != nil {
@@ -181,8 +190,8 @@ func (s *SQLiteStore) MessageCreate(
 			Metadata:       metadataCopy,
 			TriageRevision: 0,
 		}
-		if input.OccurredAt != nil {
-			v := *input.OccurredAt
+		if normalizedOccurredAt != nil {
+			v := *normalizedOccurredAt
 			msg.OccurredAt = &v
 		}
 		if input.OriginalURL != nil {
@@ -210,24 +219,33 @@ func (s *SQLiteStore) MessageCreate(
 	return output, nil
 }
 
-// MessageGet fetches a single message directly by primary key ID.
+// MessageGet fetches a single message directly by primary key ID inside a serialized
+// BEGIN IMMEDIATE transaction (aligning with desktop.md §4.2 for PR-1b lazy settlement).
 func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.Message, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return domain.Message{}, domain.InvalidArgument("message_id must be a non-empty string")
 	}
 
-	msg, err := scanMessage(
-		s.db.QueryRowContext(
-			ctx,
-			"SELECT "+messageSelectColumns+" FROM messages WHERE id = ?",
-			messageID,
-		),
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Message{}, domain.NotFound(fmt.Sprintf("message %q not found", messageID))
-	}
+	var msg domain.Message
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		found, err := scanMessage(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+messageSelectColumns+" FROM messages WHERE id = ?",
+				messageID,
+			),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.NotFound(fmt.Sprintf("message %q not found", messageID))
+		}
+		if err != nil {
+			return fmt.Errorf("query message %q: %w", messageID, err)
+		}
+		msg = found
+		return nil
+	})
 	if err != nil {
-		return domain.Message{}, fmt.Errorf("query message %q: %w", messageID, err)
+		return domain.Message{}, err
 	}
 	return msg, nil
 }
@@ -448,7 +466,7 @@ func (s *SQLiteStore) MessageTriage(
 
 		// 2. Optimistic lock CAS on triage_revision.
 		if validated.ExpectedRevision != current.TriageRevision {
-			return domain.TriageStale(
+			return domain.TriageConflict(
 				fmt.Sprintf(
 					"message %q triage_revision mismatch: expected %d, actual %d",
 					current.ID,
@@ -534,7 +552,7 @@ func (s *SQLiteStore) MessageTriage(
 			return fmt.Errorf("check triage update rows affected: %w", err)
 		}
 		if affected != 1 {
-			return domain.TriageStale(
+			return domain.TriageConflict(
 				fmt.Sprintf("message %q triage_revision changed concurrently", current.ID),
 				current,
 			)

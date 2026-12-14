@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -150,13 +151,21 @@ func TestConnectionPragmasForeignKeysAndSchemaVersion(t *testing.T) {
 		t.Fatalf("expected foreign key violation inserting orphan delivery, got nil")
 	}
 
-	// Verify user_version == SupportedSchemaVersion and reopening works.
+	// Verify user_version == SupportedSchemaVersion, application_id == DesktopApplicationID, and reopening works.
 	var userVersion int
 	if err := conn1.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVersion); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
 	if userVersion != SupportedSchemaVersion {
 		t.Fatalf("user_version = %d, want %d", userVersion, SupportedSchemaVersion)
+	}
+
+	var appID int32
+	if err := conn1.QueryRowContext(ctx, "PRAGMA application_id").Scan(&appID); err != nil {
+		t.Fatalf("read application_id: %v", err)
+	}
+	if appID != DesktopApplicationID {
+		t.Fatalf("application_id = 0x%08x, want 0x%08x", uint32(appID), uint32(DesktopApplicationID))
 	}
 
 	// Release connections before raising user_version and reopening.
@@ -186,50 +195,188 @@ func TestConnectionPragmasForeignKeysAndSchemaVersion(t *testing.T) {
 		t.Fatalf("expected unsupported_schema_version, got %v", err)
 	}
 
-	// Verify an unversioned pre-existing legacy DB (user_version=0 with existing table) is rejected.
-	legacyPath := filepath.Join(t.TempDir(), "legacy.sqlite")
-	legacyDB, err := sql.Open("sqlite", legacyPath)
+	// R1: Real legacy TS v1 database (user_version=1, application_id=0, missing triage_revision/resource_watermarks) must be rejected.
+	tsV1Path := filepath.Join(t.TempDir(), "legacy-ts-v1.sqlite")
+	tsV1DB, err := sql.Open("sqlite", tsV1Path)
 	if err != nil {
-		t.Fatalf("open legacy sqlite: %v", err)
+		t.Fatalf("open legacy ts v1 sqlite: %v", err)
 	}
-	if _, err := legacyDB.ExecContext(ctx, "CREATE TABLE messages (id TEXT PRIMARY KEY)"); err != nil {
-		_ = legacyDB.Close()
-		t.Fatalf("create legacy table: %v", err)
+	tsV1DDL := `
+		CREATE TABLE messages (
+			id TEXT PRIMARY KEY,
+			source_id TEXT NOT NULL,
+			external_id TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			title TEXT NOT NULL,
+			content TEXT NOT NULL,
+			content_type TEXT NOT NULL,
+			received_at TEXT NOT NULL,
+			read_status TEXT NOT NULL DEFAULT 'unread',
+			triage_status TEXT NOT NULL DEFAULT 'untriaged',
+			labels_json TEXT NOT NULL DEFAULT '[]',
+			UNIQUE(source_id, external_id)
+		);
+		CREATE TABLE events (
+			seq INTEGER PRIMARY KEY AUTOINCREMENT,
+			type TEXT NOT NULL,
+			recorded_at TEXT NOT NULL,
+			entity_id TEXT NOT NULL,
+			source_id TEXT NOT NULL,
+			target_id TEXT,
+			payload_json TEXT NOT NULL
+		);
+		PRAGMA user_version = 1;
+	`
+	if _, err := tsV1DB.ExecContext(ctx, tsV1DDL); err != nil {
+		_ = tsV1DB.Close()
+		t.Fatalf("seed legacy ts v1 schema: %v", err)
 	}
-	if err := legacyDB.Close(); err != nil {
-		t.Fatalf("close legacy sqlite: %v", err)
+	if err := tsV1DB.Close(); err != nil {
+		t.Fatalf("close legacy ts v1 sqlite: %v", err)
 	}
-	if legacyStore, err := Open(ctx, Options{DBPath: legacyPath}); err == nil {
+	if legacyStore, err := Open(ctx, Options{DBPath: tsV1Path}); err == nil {
 		_ = legacyStore.Close()
-		t.Fatalf("expected unsupported_schema_version for unversioned legacy DB, got nil")
+		t.Fatalf("expected unsupported_schema_version for legacy TS v1 DB, got nil")
 	} else if !domain.IsErrorCode(err, domain.ErrCodeUnsupportedSchemaVersion) {
-		t.Fatalf("expected unsupported_schema_version for legacy DB, got %v", err)
+		t.Fatalf("expected unsupported_schema_version for legacy TS v1 DB, got %v", err)
+	}
+
+	// R1: Non-Desktop same-version DB (foreign application_id) must be rejected.
+	foreignPath := filepath.Join(t.TempDir(), "foreign-v1.sqlite")
+	foreignDB, err := sql.Open("sqlite", foreignPath)
+	if err != nil {
+		t.Fatalf("open foreign sqlite: %v", err)
+	}
+	if _, err := foreignDB.ExecContext(ctx, "CREATE TABLE other (id TEXT PRIMARY KEY); PRAGMA application_id = 305419896; PRAGMA user_version = 1;"); err != nil {
+		_ = foreignDB.Close()
+		t.Fatalf("seed foreign v1 db: %v", err)
+	}
+	if err := foreignDB.Close(); err != nil {
+		t.Fatalf("close foreign sqlite: %v", err)
+	}
+	if foreignStore, err := Open(ctx, Options{DBPath: foreignPath}); err == nil {
+		_ = foreignStore.Close()
+		t.Fatalf("expected unsupported_schema_version for foreign v1 DB, got nil")
+	} else if !domain.IsErrorCode(err, domain.ErrCodeUnsupportedSchemaVersion) {
+		t.Fatalf("expected unsupported_schema_version for foreign v1 DB, got %v", err)
+	}
+
+	// R1: Unversioned DB with a table named "sqliteX" (matching unescaped 'sqlite_%') must be rejected.
+	sqliteXPath := filepath.Join(t.TempDir(), "sqlitex.sqlite")
+	sqliteXDB, err := sql.Open("sqlite", sqliteXPath)
+	if err != nil {
+		t.Fatalf("open sqliteX db: %v", err)
+	}
+	if _, err := sqliteXDB.ExecContext(ctx, "CREATE TABLE sqliteX (id TEXT PRIMARY KEY)"); err != nil {
+		_ = sqliteXDB.Close()
+		t.Fatalf("create sqliteX table: %v", err)
+	}
+	if err := sqliteXDB.Close(); err != nil {
+		t.Fatalf("close sqliteX db: %v", err)
+	}
+	if sqliteXStore, err := Open(ctx, Options{DBPath: sqliteXPath}); err == nil {
+		_ = sqliteXStore.Close()
+		t.Fatalf("expected unsupported_schema_version for unversioned sqliteX DB, got nil")
+	} else if !domain.IsErrorCode(err, domain.ErrCodeUnsupportedSchemaVersion) {
+		t.Fatalf("expected unsupported_schema_version for unversioned sqliteX DB, got %v", err)
+	}
+
+	// R8: In-memory database rejects unsupported MaxOpenConns > 1 and works with single connection.
+	if memMulti, err := Open(ctx, Options{DBPath: ":memory:", MaxOpenConns: 2}); err == nil {
+		_ = memMulti.Close()
+		t.Fatalf("expected invalid_argument for :memory: with MaxOpenConns=2, got nil")
+	} else if !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("expected invalid_argument for :memory: with MaxOpenConns=2, got %v", err)
+	}
+
+	memStore, err := Open(ctx, Options{DBPath: ":memory:", MaxOpenConns: 1})
+	if err != nil {
+		t.Fatalf("Open :memory: with MaxOpenConns=1 failed: %v", err)
+	}
+	defer func() {
+		if err := memStore.Close(); err != nil {
+			t.Errorf("close :memory: store: %v", err)
+		}
+	}()
+	if _, err := memStore.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "mem-src",
+		ExternalID:  "mem-1",
+		Kind:        "note",
+		Title:       "Mem",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	}); err != nil {
+		t.Fatalf(":memory: MessageCreate failed: %v", err)
+	}
+	memList, err := memStore.MessageList(ctx, domain.MessageListInput{})
+	if err != nil {
+		t.Fatalf(":memory: MessageList failed: %v", err)
+	}
+	if len(memList.Messages) != 1 {
+		t.Fatalf(":memory: MessageList len = %d, want 1", len(memList.Messages))
 	}
 }
 
 func TestTransactionRollbackOnCancelAndBadConnDiscard(t *testing.T) {
-	t.Run("mid-transaction ctx cancellation rolls back via cleanup ctx under MaxOpenConns(1)", func(t *testing.T) {
+	t.Run("mid-transaction ctx cancellation rolls back via independent bounded cleanup ctx without discarding conn", func(t *testing.T) {
 		st := openTestStore(t, Options{
-			DBPath:       filepath.Join(t.TempDir(), "cancel.sqlite"),
-			MaxOpenConns: 1,
+			DBPath:          filepath.Join(t.TempDir(), "cancel.sqlite"),
+			MaxOpenConns:    1,
+			RollbackTimeout: 2 * time.Second,
 		})
+
+		ctx := context.Background()
+		// Seed 1 committed message so watermarks start at (1, 1) before the aborted tx.
+		if _, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID:    "src-1",
+			ExternalID:  "ext-seed",
+			Kind:        "note",
+			Title:       "Seed",
+			Content:     "Body",
+			ContentType: domain.ContentTypePlain,
+		}); err != nil {
+			t.Fatalf("seed MessageCreate: %v", err)
+		}
 
 		hookCalls := 0
-		st.RegisterCommitHook(func([]domain.DomainEvent) {
+		unsub := st.RegisterCommitHook(func([]domain.DomainEvent) {
 			hookCalls++
 		})
+		defer unsub()
 
-		txCtx, cancel := context.WithCancel(context.Background())
-		err := st.withImmediateTx(txCtx, func(ctx context.Context, wtx *writeTx) error {
+		var (
+			rollbackCalled     bool
+			cleanupCtxErr      error
+			cleanupHasDeadline bool
+			cleanupRemaining   time.Duration
+			rollbackExecErr    error
+			rollbackFailures   atomic.Int32
+		)
+		st.rollbackFunc = func(cleanupCtx context.Context, conn *sql.Conn) error {
+			rollbackCalled = true
+			cleanupCtxErr = cleanupCtx.Err()
+			if deadline, ok := cleanupCtx.Deadline(); ok {
+				cleanupHasDeadline = true
+				cleanupRemaining = time.Until(deadline)
+			}
+			_, rollbackExecErr = conn.ExecContext(cleanupCtx, "ROLLBACK")
+			return rollbackExecErr
+		}
+		st.onRollbackFailure = func(error) {
+			rollbackFailures.Add(1)
+		}
+
+		txCtx, cancel := context.WithCancel(ctx)
+		err := st.withImmediateTx(txCtx, func(txCallCtx context.Context, wtx *writeTx) error {
 			if _, err := wtx.conn.ExecContext(
-				ctx,
+				txCallCtx,
 				`INSERT INTO messages (
 					id, source_id, external_id, kind, title, content, content_type, received_at
 				) VALUES ('msg-aborted', 'src-1', 'ext-aborted', 'note', 'Title', 'Body', 'text/plain', '2026-01-01T00:00:00.000Z')`,
 			); err != nil {
 				return err
 			}
-			if _, err := wtx.appendEvent(ctx, domain.NewDomainEvent{
+			if _, err := wtx.appendEvent(txCallCtx, domain.NewDomainEvent{
 				Type:       domain.EventMessageReceived,
 				RecordedAt: "2026-01-01T00:00:00.000Z",
 				EntityID:   "msg-aborted",
@@ -239,24 +386,54 @@ func TestTransactionRollbackOnCancelAndBadConnDiscard(t *testing.T) {
 				return err
 			}
 			cancel()
-			return ctx.Err()
+			return txCallCtx.Err()
 		})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 
-		if got := mustCountRows(t, st.db, "messages"); got != 0 {
-			t.Fatalf("messages count after cancelled tx = %d, want 0", got)
+		// R10: verify the independent bounded cleanup context actually executed ROLLBACK and
+		// did not fall back to bad-connection discard.
+		if !rollbackCalled {
+			t.Fatalf("expected rollbackFunc to be called on cancelled tx")
 		}
-		if got := mustCountRows(t, st.db, "events"); got != 0 {
-			t.Fatalf("events count after cancelled tx = %d, want 0", got)
+		if cleanupCtxErr != nil {
+			t.Fatalf("cleanupCtx.Err() = %v, want nil (must not reuse cancelled caller ctx)", cleanupCtxErr)
+		}
+		if !cleanupHasDeadline || cleanupRemaining <= 0 || cleanupRemaining > 2*time.Second {
+			t.Fatalf("cleanupCtx deadline invalid: hasDeadline=%v remaining=%v", cleanupHasDeadline, cleanupRemaining)
+		}
+		if rollbackExecErr != nil {
+			t.Fatalf("ROLLBACK with cleanupCtx failed: %v", rollbackExecErr)
+		}
+		if rollbackFailures.Load() != 0 {
+			t.Fatalf("normal cancellation must not trigger bad-conn discard, got %d failures", rollbackFailures.Load())
+		}
+
+		if got := mustCountRows(t, st.db, "messages"); got != 1 {
+			t.Fatalf("messages count after cancelled tx = %d, want 1", got)
+		}
+		if got := mustCountRows(t, st.db, "events"); got != 1 {
+			t.Fatalf("events count after cancelled tx = %d, want 1", got)
+		}
+		eventsWM, err := st.GetResourceWatermark(ctx, domain.ResourceURIEvents)
+		if err != nil {
+			t.Fatalf("GetResourceWatermark(events): %v", err)
+		}
+		inboxWM, err := st.GetResourceWatermark(ctx, domain.ResourceURIInbox)
+		if err != nil {
+			t.Fatalf("GetResourceWatermark(inbox): %v", err)
+		}
+		if eventsWM != 1 || inboxWM != 1 {
+			t.Fatalf("watermarks leaked across rolled-back tx: (%d, %d), want (1, 1)", eventsWM, inboxWM)
 		}
 		if hookCalls != 0 {
 			t.Fatalf("commit hook calls after rollback = %d, want 0", hookCalls)
 		}
 
 		// Subsequent normal write transaction on the same single-connection pool must succeed cleanly.
-		out, err := st.MessageCreate(context.Background(), domain.MessageCreateInput{
+		st.rollbackFunc = nil
+		out, err := st.MessageCreate(ctx, domain.MessageCreateInput{
 			SourceID:    "src-1",
 			ExternalID:  "ext-ok",
 			Kind:        "note",
@@ -270,8 +447,8 @@ func TestTransactionRollbackOnCancelAndBadConnDiscard(t *testing.T) {
 		if out.Deduplicated {
 			t.Fatalf("expected Deduplicated=false")
 		}
-		if got := mustCountRows(t, st.db, "messages"); got != 1 {
-			t.Fatalf("messages count after recovery = %d, want 1", got)
+		if got := mustCountRows(t, st.db, "messages"); got != 2 {
+			t.Fatalf("messages count after recovery = %d, want 2", got)
 		}
 	})
 
@@ -345,6 +522,8 @@ func TestMessageCreateDeduplicationIgnoresContentDiff(t *testing.T) {
 	})
 
 	ctx := context.Background()
+	// R3: occurred_at with timezone offset and sub-ms digits must be normalized to fixed .000Z UTC
+	// both in SQLite storage and in returned Message structs.
 	first, err := st.MessageCreate(ctx, domain.MessageCreateInput{
 		SourceID:    "rss-1",
 		ExternalID:  "item-1",
@@ -352,6 +531,7 @@ func TestMessageCreateDeduplicationIgnoresContentDiff(t *testing.T) {
 		Title:       "Original Title",
 		Content:     "Original Content",
 		ContentType: domain.ContentTypeMarkdown,
+		OccurredAt:  domain.Ptr("2026-03-14T09:26:53.123999+08:00"),
 		Metadata:    []byte(`{"version":1}`),
 	})
 	if err != nil {
@@ -359,6 +539,27 @@ func TestMessageCreateDeduplicationIgnoresContentDiff(t *testing.T) {
 	}
 	if first.Deduplicated {
 		t.Fatalf("first insert should not be deduplicated")
+	}
+	if first.Message.OccurredAt == nil || *first.Message.OccurredAt != "2026-03-14T01:26:53.123Z" {
+		t.Fatalf("MessageCreate occurred_at = %v, want 2026-03-14T01:26:53.123Z", first.Message.OccurredAt)
+	}
+	var rawOccurredAt string
+	if err := st.db.QueryRowContext(ctx, "SELECT occurred_at FROM messages WHERE id = ?", first.Message.ID).Scan(&rawOccurredAt); err != nil {
+		t.Fatalf("query raw occurred_at: %v", err)
+	}
+	if rawOccurredAt != "2026-03-14T01:26:53.123Z" {
+		t.Fatalf("stored occurred_at = %q, want 2026-03-14T01:26:53.123Z", rawOccurredAt)
+	}
+	if _, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-1",
+		ExternalID:  "item-overflow",
+		Kind:        "article",
+		Title:       "Overflow",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+		OccurredAt:  domain.Ptr("9999-12-31T23:00:00-02:00"),
+	}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("expected invalid_argument for out-of-range occurred_at, got %v", err)
 	}
 
 	clock.Advance(5 * time.Minute)
@@ -453,12 +654,69 @@ func TestMessageGetAndSameMillisecondKeysetPagination(t *testing.T) {
 		t.Fatalf("create latest: %v", err)
 	}
 
+	// R5: Verify MessageGet serializes through writeMu / BEGIN IMMEDIATE rather than bypassing it.
+	txEntered := make(chan struct{})
+	releaseTx := make(chan struct{})
+	txDone := make(chan error, 1)
+	go func() {
+		txDone <- st.withImmediateTx(ctx, func(txCtx context.Context, wtx *writeTx) error {
+			close(txEntered)
+			<-releaseTx
+			_, err := wtx.conn.ExecContext(txCtx, "UPDATE messages SET title = 'Latest Updated' WHERE id = ?", latest.Message.ID)
+			return err
+		})
+	}()
+	select {
+	case <-txEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for immediate tx to start")
+	}
+
+	type getResult struct {
+		msg domain.Message
+		err error
+	}
+	getDone := make(chan getResult, 1)
+	go func() {
+		msg, err := st.MessageGet(ctx, latest.Message.ID)
+		getDone <- getResult{msg: msg, err: err}
+	}()
+
+	select {
+	case res := <-getDone:
+		close(releaseTx)
+		t.Fatalf("MessageGet returned while writeMu/BEGIN IMMEDIATE was still held: %+v, err=%v", res.msg, res.err)
+	case <-time.After(40 * time.Millisecond):
+		// Expected: MessageGet is waiting on writeMu.
+	}
+
+	close(releaseTx)
+	select {
+	case err := <-txDone:
+		if err != nil {
+			t.Fatalf("immediate tx update failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for immediate tx to finish")
+	}
+	select {
+	case res := <-getDone:
+		if res.err != nil {
+			t.Fatalf("MessageGet after tx release failed: %v", res.err)
+		}
+		if res.msg.Title != "Latest Updated" {
+			t.Fatalf("MessageGet saw %q, want 'Latest Updated'", res.msg.Title)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for MessageGet to finish")
+	}
+
 	// Exact MessageGet & not_found.
 	gotMsg, err := st.MessageGet(ctx, latest.Message.ID)
 	if err != nil {
 		t.Fatalf("MessageGet existing: %v", err)
 	}
-	if gotMsg.ID != latest.Message.ID || gotMsg.Title != "Latest" {
+	if gotMsg.ID != latest.Message.ID || gotMsg.Title != "Latest Updated" {
 		t.Fatalf("MessageGet returned %+v", gotMsg)
 	}
 	if _, err := st.MessageGet(ctx, "does-not-exist"); !domain.IsErrorCode(err, domain.ErrCodeNotFound) {
@@ -516,6 +774,12 @@ func TestMessageGetAndSameMillisecondKeysetPagination(t *testing.T) {
 	}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument when received_after > received_before, got %v", err)
 	}
+	// R7: sub-ms lower bound carrying into 5-digit year 10000 must be rejected rather than matching current rows.
+	if _, err := st.MessageList(ctx, domain.MessageListInput{
+		ReceivedAfter: domain.Ptr("9999-12-31T23:59:59.9991Z"),
+	}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("expected invalid_argument for year-10000 received_after carry, got %v", err)
+	}
 }
 
 func TestMessageSetReadIdempotency(t *testing.T) {
@@ -542,6 +806,14 @@ func TestMessageSetReadIdempotency(t *testing.T) {
 	}
 	if read1.ReadStatus != domain.ReadStatusRead || read1.ReadAt == nil || *read1.ReadAt != "2026-04-01T10:01:00.000Z" {
 		t.Fatalf("unexpected read1 state: %+v", read1)
+	}
+	// R6: MessageSetRead on empty labels must serialize "labels":[] (never null).
+	read1JSON, err := json.Marshal(read1)
+	if err != nil {
+		t.Fatalf("marshal read1: %v", err)
+	}
+	if !strings.Contains(string(read1JSON), `"labels":[]`) {
+		t.Fatalf("read1 JSON missing empty labels array []: %s", string(read1JSON))
 	}
 	if got := mustCountRows(t, st.db, "events"); got != 2 {
 		t.Fatalf("events count = %d, want 2", got)
@@ -626,8 +898,12 @@ func TestMessageTriageConcurrentCAS(t *testing.T) {
 				continue
 			}
 			var domErr *domain.Error
-			if !errors.As(res.err, &domErr) || domErr.Code != domain.ErrCodeTriageStale {
+			if !errors.As(res.err, &domErr) || domErr.Code != domain.ErrCodeTriageConflict {
 				t.Fatalf("worker %d returned unexpected error: %v", res.worker, res.err)
+			}
+			// R2: directly assert protocol code string "triage_conflict".
+			if string(domErr.Code) != "triage_conflict" {
+				t.Fatalf("worker %d error code = %q, want triage_conflict", res.worker, domErr.Code)
 			}
 			stales = append(stales, domErr)
 		case <-deadline:
@@ -648,10 +924,21 @@ func TestMessageTriageConcurrentCAS(t *testing.T) {
 	}
 	for _, domErr := range stales {
 		if domErr.Current == nil {
-			t.Fatalf("triage_stale error missing Current message snapshot")
+			t.Fatalf("triage_conflict error missing Current message snapshot")
 		}
 		if domErr.Current.TriageRevision != 1 || domErr.Current.Summary == nil || *domErr.Current.Summary != *winner.Summary {
-			t.Fatalf("stale snapshot = %+v, want winner %+v", domErr.Current, winner)
+			t.Fatalf("conflict snapshot = %+v, want winner %+v", domErr.Current, winner)
+		}
+		// R2 + R6: verify serialized error carries "triage_conflict" and non-null "labels":[].
+		errJSON, err := json.Marshal(domErr)
+		if err != nil {
+			t.Fatalf("marshal triage_conflict error: %v", err)
+		}
+		if !strings.Contains(string(errJSON), `"code":"triage_conflict"`) {
+			t.Fatalf("conflict error JSON missing triage_conflict code: %s", string(errJSON))
+		}
+		if !strings.Contains(string(errJSON), `"labels":[]`) {
+			t.Fatalf("conflict error snapshot JSON missing empty labels array []: %s", string(errJSON))
 		}
 	}
 }
@@ -811,7 +1098,30 @@ func TestMessageTriageFieldPatchLosslessLabelsAndNoOp(t *testing.T) {
 		t.Fatalf("events count after no-op triage = %d, want %d", got, eventsBeforeNoOp)
 	}
 
-	// Clear summary while preserving lossless labels.
+	// R4: Setting empty string "" for summary must return invalid_argument and MUST NOT
+	// clear existing summary, bump revision, or emit an event.
+	eventsBeforeEmptySummary := mustCountRows(t, st.db, "events")
+	if _, err := st.MessageTriage(ctx, domain.MessageTriageInput{
+		MessageID:        created.Message.ID,
+		TriageStatus:     domain.TriageStatusTriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: v1.TriageRevision,
+		Summary:          domain.Set(""),
+	}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("MessageTriage with Summary Set(\"\"): got %v, want invalid_argument", err)
+	}
+	afterRejectedSummary, err := st.MessageGet(ctx, created.Message.ID)
+	if err != nil {
+		t.Fatalf("MessageGet after rejected empty summary: %v", err)
+	}
+	if afterRejectedSummary.Summary == nil || *afterRejectedSummary.Summary != "initial summary" || afterRejectedSummary.TriageRevision != v1.TriageRevision {
+		t.Fatalf("rejected empty summary mutated message: %+v", afterRejectedSummary)
+	}
+	if got := mustCountRows(t, st.db, "events"); got != eventsBeforeEmptySummary {
+		t.Fatalf("events count after rejected empty summary = %d, want %d", got, eventsBeforeEmptySummary)
+	}
+
+	// Clear summary explicitly via Clear() while preserving lossless labels.
 	clock.Advance(time.Minute)
 	v2, err := st.MessageTriage(ctx, domain.MessageTriageInput{
 		MessageID:        created.Message.ID,
@@ -969,6 +1279,90 @@ func TestResourceWatermarksAndEventListSnapshot(t *testing.T) {
 	}
 	if len(page2.Events) != 1 || page2.Events[0].Seq != 2 || page2.HasMore || page2.NextAfterSeq != 51 || page2.LatestSeq != 51 {
 		t.Fatalf("unexpected EventList page2: %+v", page2)
+	}
+}
+
+func TestEventListReadSnapshotIsolation(t *testing.T) {
+	// R9: Prove EventList reads latest_seq and event rows from the same BEGIN snapshot.
+	// Without BEGIN/COMMIT, committing seq=2 after reading latest_seq=1 causes EventList to
+	// return seq=2 alongside latest_seq=1.
+	st := openTestStore(t, Options{
+		DBPath:       filepath.Join(t.TempDir(), "snapshot.sqlite"),
+		MaxOpenConns: 2,
+	})
+	ctx := context.Background()
+
+	if _, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-snap",
+		ExternalID:  "snap-1",
+		Kind:        "note",
+		Title:       "Snap 1",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	}); err != nil {
+		t.Fatalf("create initial message: %v", err)
+	}
+
+	writerErrCh := make(chan error, 1)
+	var hookRan atomic.Bool
+	st.beforeEventListQueryHook = func() {
+		hookRan.Store(true)
+		// Commit a second event on a separate connection AFTER EventList has read latest_seq=1
+		// and BEFORE EventList executes SELECT ... FROM events.
+		done := make(chan error, 1)
+		go func() {
+			_, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+				SourceID:    "src-snap",
+				ExternalID:  "snap-2",
+				Kind:        "note",
+				Title:       "Snap 2",
+				Content:     "Body",
+				ContentType: domain.ContentTypePlain,
+			})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			writerErrCh <- err
+		case <-time.After(5 * time.Second):
+			writerErrCh <- errors.New("timed out committing concurrent message inside EventList snapshot test")
+		}
+	}
+
+	snap1, err := st.EventList(ctx, domain.EventListInput{
+		AfterSeq: 0,
+		Limit:    domain.Ptr(10),
+	})
+	st.beforeEventListQueryHook = nil
+	if err != nil {
+		t.Fatalf("EventList during concurrent commit: %v", err)
+	}
+	if !hookRan.Load() {
+		t.Fatalf("expected beforeEventListQueryHook to run")
+	}
+	select {
+	case wErr := <-writerErrCh:
+		if wErr != nil {
+			t.Fatalf("concurrent MessageCreate failed: %v", wErr)
+		}
+	default:
+		t.Fatalf("missing concurrent writer result")
+	}
+
+	if snap1.LatestSeq != 1 || len(snap1.Events) != 1 || snap1.Events[0].Seq != 1 || snap1.NextAfterSeq != 1 {
+		t.Fatalf("EventList violated snapshot isolation: %+v (want only seq=1 with latest_seq=1)", snap1)
+	}
+
+	// The next EventList call must observe the committed seq=2 event.
+	snap2, err := st.EventList(ctx, domain.EventListInput{
+		AfterSeq: 0,
+		Limit:    domain.Ptr(10),
+	})
+	if err != nil {
+		t.Fatalf("subsequent EventList: %v", err)
+	}
+	if snap2.LatestSeq != 2 || len(snap2.Events) != 2 || snap2.Events[1].Seq != 2 || snap2.NextAfterSeq != 2 {
+		t.Fatalf("subsequent EventList = %+v, want 2 events with latest_seq=2", snap2)
 	}
 }
 

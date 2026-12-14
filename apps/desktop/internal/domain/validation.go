@@ -70,8 +70,10 @@ func ValidateMessageCreateInput(in MessageCreateInput) error {
 	if !in.ContentType.IsValid() {
 		return InvalidArgument(`content_type must be one of "text/plain", "text/markdown", or "text/html"`)
 	}
-	if in.OccurredAt != nil && !IsValidRFC3339(*in.OccurredAt) {
-		return InvalidArgument("occurred_at must be an RFC 3339 timestamp with timezone")
+	if in.OccurredAt != nil {
+		if _, err := NormalizeRFC3339UTC(*in.OccurredAt); err != nil {
+			return InvalidArgument("occurred_at must be a valid RFC 3339 timestamp with timezone within 0000..9999 UTC")
+		}
 	}
 	if in.OriginalURL != nil {
 		if err := validateURL(*in.OriginalURL); err != nil {
@@ -208,13 +210,10 @@ func ValidateMessageTriageInput(in MessageTriageInput) (ValidatedMessageTriageIn
 	case PatchClear:
 		summaryPatch = Clear[string]()
 	case PatchSet:
-		if in.Summary.Value == "" {
-			summaryPatch = Clear[string]()
-		} else if strings.TrimSpace(in.Summary.Value) == "" {
-			return ValidatedMessageTriageInput{}, InvalidArgument(`summary must be a non-empty string, "", or null (whitespace-only is invalid)`)
-		} else {
-			summaryPatch = Set(in.Summary.Value)
+		if strings.TrimSpace(in.Summary.Value) == "" {
+			return ValidatedMessageTriageInput{}, InvalidArgument("summary must be a non-empty string; use explicit Clear/null to clear")
 		}
+		summaryPatch = Set(in.Summary.Value)
 	default:
 		return ValidatedMessageTriageInput{}, InvalidArgument("invalid summary patch operation")
 	}

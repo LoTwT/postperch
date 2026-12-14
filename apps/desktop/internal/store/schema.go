@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -11,6 +12,11 @@ import (
 // SupportedSchemaVersion is the current independent Desktop SQLite schema version.
 // Desktop intentionally does not migrate or import legacy TypeScript v1 databases.
 const SupportedSchemaVersion = 1
+
+// DesktopApplicationID identifies SQLite files created by PostPerch Desktop ("PPD1" in ASCII).
+// Together with SupportedSchemaVersion and schema verification, this prevents opening legacy
+// TypeScript v1 databases (which also use user_version=1 with application_id=0).
+const DesktopApplicationID int32 = 0x50504431
 
 const desktopSchemaV1SQL = `
 CREATE TABLE messages (
@@ -145,25 +151,49 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 			return fmt.Errorf("read PRAGMA user_version: %w", err)
 		}
 
+		var appID int32
+		if err := wtx.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&appID); err != nil {
+			return fmt.Errorf("read PRAGMA application_id: %w", err)
+		}
+
 		if version > SupportedSchemaVersion || version < 0 {
 			return domain.UnsupportedSchemaVersion(version, SupportedSchemaVersion)
 		}
 
 		if version == SupportedSchemaVersion {
+			if appID != DesktopApplicationID {
+				return domain.UnsupportedSchema(
+					fmt.Sprintf(
+						"database user_version=%d has non-desktop application_id=0x%08x (expected 0x%08x)",
+						version,
+						uint32(appID),
+						uint32(DesktopApplicationID),
+					),
+				)
+			}
+			if err := verifyDesktopSchemaV1(ctx, wtx.conn); err != nil {
+				return err
+			}
 			return nil
 		}
 
-		// Reject unversioned pre-existing databases (e.g. legacy TS SQLite files) rather than
-		// silently migrating or partially creating tables.
+		// version == 0: reject non-desktop application_id or any pre-existing user table.
+		// Escape '_' literally so tables like "sqliteX" are not misclassified as SQLite internals.
+		if appID != 0 {
+			return domain.UnsupportedSchema(
+				fmt.Sprintf("unversioned database has unexpected application_id=0x%08x", uint32(appID)),
+			)
+		}
+
 		var existingTables int
 		if err := wtx.conn.QueryRowContext(
 			ctx,
-			"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'`,
 		).Scan(&existingTables); err != nil {
 			return fmt.Errorf("inspect existing tables: %w", err)
 		}
 		if existingTables > 0 {
-			return domain.UnsupportedSchemaVersion(version, SupportedSchemaVersion)
+			return domain.UnsupportedSchema("unversioned database already contains existing tables")
 		}
 
 		if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1SQL); err != nil {
@@ -184,6 +214,13 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 
 		if _, err := wtx.conn.ExecContext(
 			ctx,
+			fmt.Sprintf("PRAGMA application_id = %d", DesktopApplicationID),
+		); err != nil {
+			return fmt.Errorf("set PRAGMA application_id: %w", err)
+		}
+
+		if _, err := wtx.conn.ExecContext(
+			ctx,
 			fmt.Sprintf("PRAGMA user_version = %d", SupportedSchemaVersion),
 		); err != nil {
 			return fmt.Errorf("set PRAGMA user_version: %w", err)
@@ -191,6 +228,57 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 
 		return nil
 	})
+}
+
+func verifyDesktopSchemaV1(ctx context.Context, conn *sql.Conn) error {
+	requiredTables := []string{"messages", "target_configs", "deliveries", "events", "resource_watermarks"}
+	for _, table := range requiredTables {
+		var name string
+		err := conn.QueryRowContext(
+			ctx,
+			"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+			table,
+		).Scan(&name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.UnsupportedSchema(fmt.Sprintf("desktop schema missing required table %q", table))
+		}
+		if err != nil {
+			return fmt.Errorf("verify desktop table %q: %w", table, err)
+		}
+	}
+
+	rows, err := conn.QueryContext(ctx, "PRAGMA table_info(messages)")
+	if err != nil {
+		return fmt.Errorf("inspect messages columns: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	hasTriageRevision := false
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return fmt.Errorf("scan messages table_info: %w", err)
+		}
+		if name == "triage_revision" {
+			hasTriageRevision = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate messages table_info: %w", err)
+	}
+	if !hasTriageRevision {
+		return domain.UnsupportedSchema(`desktop schema missing required column "messages.triage_revision"`)
+	}
+	return nil
 }
 
 func scanNullableString(ns sql.NullString) *string {

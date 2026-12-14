@@ -146,10 +146,11 @@ func (m Message) Clone() Message {
 	if m.Metadata != nil {
 		out.Metadata = append(json.RawMessage(nil), m.Metadata...)
 	}
-	if m.Labels != nil {
-		out.Labels = append([]string(nil), m.Labels...)
-	} else {
+	if len(m.Labels) == 0 {
 		out.Labels = []string{}
+	} else {
+		out.Labels = make([]string, len(m.Labels))
+		copy(out.Labels, m.Labels)
 	}
 	return out
 }

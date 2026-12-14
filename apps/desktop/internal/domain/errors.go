@@ -13,7 +13,7 @@ const (
 	ErrCodeNotFound                 ErrorCode = "not_found"
 	ErrCodeConflict                 ErrorCode = "conflict"
 	ErrCodeClaimNotActive           ErrorCode = "claim_not_active"
-	ErrCodeTriageStale              ErrorCode = "triage_stale"
+	ErrCodeTriageConflict           ErrorCode = "triage_conflict"
 	ErrCodeHumanTriageProtected     ErrorCode = "human_triage_protected"
 	ErrCodeUnsupportedSchemaVersion ErrorCode = "unsupported_schema_version"
 )
@@ -63,10 +63,10 @@ func ClaimNotActive(message string) *Error {
 	return &Error{Code: ErrCodeClaimNotActive, Message: message}
 }
 
-func TriageStale(message string, current Message) *Error {
+func TriageConflict(message string, current Message) *Error {
 	snapshot := current.Clone()
 	return &Error{
-		Code:    ErrCodeTriageStale,
+		Code:    ErrCodeTriageConflict,
 		Message: message,
 		Current: &snapshot,
 	}
@@ -93,5 +93,12 @@ func UnsupportedSchemaVersion(found, maxSupported int) *Error {
 			found,
 			maxSupported,
 		),
+	}
+}
+
+func UnsupportedSchema(message string) *Error {
+	return &Error{
+		Code:    ErrCodeUnsupportedSchemaVersion,
+		Message: message,
 	}
 }

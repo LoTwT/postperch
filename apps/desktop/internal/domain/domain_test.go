@@ -60,15 +60,35 @@ func TestTimestampFormattingAndRFC3339Bounds(t *testing.T) {
 	}
 
 	invalidTimestamps := []string{
-		"2026-02-29T00:00:00Z", // non-leap year
-		"2026-04-31T00:00:00Z", // invalid day
-		"2026-03-14T01:26:53",  // missing timezone
-		"2026-03-14 01:26:53Z", // space separator
+		"2026-02-29T00:00:00Z",      // non-leap year
+		"2026-04-31T00:00:00Z",      // invalid day
+		"2026-03-14T01:26:53",       // missing timezone
+		"2026-03-14 01:26:53Z",      // space separator
+		"9999-12-31T23:00:00-02:00", // UTC conversion overflows to year 10000
+		"0000-01-01T00:00:00+02:00", // UTC conversion underflows to year -1
 	}
 	for _, raw := range invalidTimestamps {
 		if domain.IsValidRFC3339(raw) {
 			t.Fatalf("expected %q to be invalid RFC 3339", raw)
 		}
+	}
+
+	// R7: sub-millisecond lower-bound carry to year 10000 must be rejected, while exact
+	// representable bounds within 0000..9999 succeed.
+	if _, err := domain.FormatLowerBoundUTC("9999-12-31T23:59:59.9991Z"); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("expected invalid_argument for lower-bound year carry to 10000, got %v", err)
+	}
+	minBound, err := domain.FormatLowerBoundUTC("0000-01-01T00:00:00.000Z")
+	if err != nil || minBound != "0000-01-01T00:00:00.000Z" {
+		t.Fatalf("FormatLowerBoundUTC min bound = (%q, %v), want 0000-01-01T00:00:00.000Z", minBound, err)
+	}
+	maxBound, err := domain.FormatLowerBoundUTC("9999-12-31T23:59:59.999Z")
+	if err != nil || maxBound != "9999-12-31T23:59:59.999Z" {
+		t.Fatalf("FormatLowerBoundUTC max bound = (%q, %v), want 9999-12-31T23:59:59.999Z", maxBound, err)
+	}
+	normOccurred, err := domain.NormalizeRFC3339UTC("2026-03-14T09:26:53.123999+08:00")
+	if err != nil || normOccurred != "2026-03-14T01:26:53.123Z" {
+		t.Fatalf("NormalizeRFC3339UTC = (%q, %v), want 2026-03-14T01:26:53.123Z", normOccurred, err)
 	}
 }
 
@@ -200,14 +220,36 @@ func TestFieldPatchJSONAndValidation(t *testing.T) {
 		t.Fatalf("labels mutated: %#v", validated.Labels.Value)
 	}
 
-	whitespaceSummary := domain.MessageTriageInput{
-		MessageID:        "m1",
-		TriageStatus:     domain.TriageStatusTriaged,
-		Actor:            domain.TriageActorHuman,
-		ExpectedRevision: 0,
-		Summary:          domain.Set("   "),
+	// R4: both empty string "" and whitespace-only summary must be rejected; only Clear/null clears.
+	for _, badSummary := range []string{"", "   "} {
+		badInput := domain.MessageTriageInput{
+			MessageID:        "m1",
+			TriageStatus:     domain.TriageStatusTriaged,
+			Actor:            domain.TriageActorHuman,
+			ExpectedRevision: 0,
+			Summary:          domain.Set(badSummary),
+		}
+		if _, err := domain.ValidateMessageTriageInput(badInput); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+			t.Fatalf("expected invalid_argument for summary %q, got %v", badSummary, err)
+		}
 	}
-	if _, err := domain.ValidateMessageTriageInput(whitespaceSummary); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
-		t.Fatalf("expected invalid_argument for whitespace-only summary, got %v", err)
+
+	// R6: Clone must preserve non-nil empty labels slice so JSON encodes [] rather than null.
+	for _, initial := range [][]string{{}, nil} {
+		cloned := (domain.Message{ID: "m1", Labels: initial}).Clone()
+		if cloned.Labels == nil {
+			t.Fatalf("Clone() returned nil Labels for input %#v", initial)
+		}
+		raw, err := json.Marshal(cloned)
+		if err != nil {
+			t.Fatalf("marshal cloned message: %v", err)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("unmarshal cloned message JSON: %v", err)
+		}
+		if string(obj["labels"]) != "[]" {
+			t.Fatalf("cloned message labels JSON = %s, want []", string(obj["labels"]))
+		}
 	}
 }

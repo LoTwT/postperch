@@ -40,6 +40,11 @@ func floorToMillisecondUTC(t time.Time) time.Time {
 	return time.Date(u.Year(), u.Month(), u.Day(), u.Hour(), u.Minute(), u.Second(), ms*int(time.Millisecond), time.UTC)
 }
 
+func isRepresentableUTCYear(t time.Time) bool {
+	year := t.UTC().Year()
+	return year >= 0 && year <= 9999
+}
+
 // ParseUTC strictly parses a fixed 3-digit millisecond UTC timestamp (TimestampLayout).
 func ParseUTC(value string) (time.Time, error) {
 	if len(value) != len(TimestampLayout) {
@@ -125,6 +130,9 @@ func parseRFC3339Strict(value string) (parsedRFC3339, error) {
 	utcBase := localDate.UTC()
 	floorMs := utcBase.Add(time.Duration(ms) * time.Millisecond)
 	exact := utcBase.Add(time.Duration(ns) * time.Nanosecond)
+	if !isRepresentableUTCYear(floorMs) || !isRepresentableUTCYear(exact) {
+		return parsedRFC3339{}, InvalidArgument(fmt.Sprintf("timestamp %q UTC year is outside 0000..9999", value))
+	}
 	return parsedRFC3339{
 		floorMs: floorMs,
 		subMs:   subMs,
@@ -147,9 +155,19 @@ func ParseRFC3339(value string) (time.Time, error) {
 	return parsed.exact, nil
 }
 
+// NormalizeRFC3339UTC parses an RFC 3339 timestamp with timezone and formats it as a fixed
+// 3-digit millisecond UTC timestamp (2006-01-02T15:04:05.000Z), flooring sub-millisecond digits.
+func NormalizeRFC3339UTC(value string) (string, error) {
+	parsed, err := parseRFC3339Strict(value)
+	if err != nil {
+		return "", err
+	}
+	return FormatUTC(parsed.floorMs), nil
+}
+
 // FormatLowerBoundUTC converts an inclusive RFC 3339 lower bound (received_after) into
 // the smallest stored fixed-millisecond UTC timestamp >= value.
-// Any non-zero sub-millisecond fraction rounds up by 1ms.
+// Any non-zero sub-millisecond fraction rounds up by 1ms and must remain within 0000..9999 UTC.
 func FormatLowerBoundUTC(value string) (string, error) {
 	parsed, err := parseRFC3339Strict(value)
 	if err != nil {
@@ -158,6 +176,9 @@ func FormatLowerBoundUTC(value string) (string, error) {
 	bound := parsed.floorMs
 	if parsed.subMs != "" {
 		bound = bound.Add(time.Millisecond)
+		if !isRepresentableUTCYear(bound) {
+			return "", InvalidArgument(fmt.Sprintf("timestamp %q rounds above 9999-12-31T23:59:59.999Z", value))
+		}
 	}
 	return FormatUTC(bound), nil
 }
