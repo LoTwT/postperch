@@ -451,20 +451,21 @@ export function req(urlStr, method) {
 		o.SecretProvider = MapSecretProvider{"github_pat": secret}
 	})
 
-	// Register host-verified derived repo_id pagination paths (simulating verified GET /repos/octo/postperch -> id=424242).
-	err = sb.RegisterVerifiedDerivedBinding(AuthBinding{
-		SecretRef:          "github_pat",
-		Scheme:             "http",
-		Host:               u.Hostname(),
-		Port:               u.Port(),
-		Methods:            []string{"GET"},
-		PathPrefixes:       []string{"/repositories/424242/issues", "/repositories/424242/pulls"},
-		AllowedQueryParams: []string{"state", "per_page", "page", "since"},
-		HeaderName:         "Authorization",
-		HeaderTemplate:     "Bearer {{secret}}",
+	// Register host-verified derived repo_id pagination paths by verifying metadata response from
+	// the approved GET /repos/octo/postperch binding (host verifies id > 0 and full_name == "octo/postperch").
+	verifiedID, err := sb.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+		Scheme:       "http",
+		Host:         u.Hostname(),
+		Port:         u.Port(),
+		Owner:        "octo",
+		Repo:         "postperch",
+		MetadataJSON: []byte(`{"id":424242,"full_name":"octo/postperch","private":false}`),
 	})
 	if err != nil {
-		t.Fatalf("RegisterVerifiedDerivedBinding: %v", err)
+		t.Fatalf("RegisterVerifiedRepoDerivedPaths: %v", err)
+	}
+	if verifiedID != 424242 {
+		t.Fatalf("expected verified repo_id 424242, got %d", verifiedID)
 	}
 
 	cases := []struct {
@@ -488,7 +489,9 @@ export function req(urlStr, method) {
 		{"similar_prefix_issues2", "GET", "/repos/octo/postperch/issues2", false},
 		{"similar_prefix_extra", "GET", "/repos/octo/postperch/pulls-evil", false},
 		{"unverified_repo_id", "GET", "/repositories/999999/issues?page=2", false},
+		{"uncovered_stream_on_verified_id", "GET", "/repositories/424242/contents", false},
 		{"disallowed_query_param", "GET", "/repositories/424242/issues?page=2&evil=1", false},
+		{"wrong_method_post_on_verified_id", "POST", "/repositories/424242/issues", false},
 		{"wrong_method_post", "POST", "/repos/octo/postperch/issues", false},
 		{"path_traversal_dotdot", "GET", "/repos/octo/postperch/issues/../../evil/repo", false},
 		{"encoded_slash", "GET", "/repos/octo/postperch%2fissues", false},
@@ -789,7 +792,7 @@ export function parseProbe(xml) {
 }
 
 func TestR03DerivedBindingConstrainedToApprovedAuthorization(t *testing.T) {
-	// 1. Guard with NO declared secrets must ALWAYS reject derived bindings (never skip secret check).
+	// 1. Guard with NO declared secrets must ALWAYS reject derived registration.
 	emptyGuard, err := NewNetworkGuard(NetworkPolicy{
 		InstanceID:   "no-secrets",
 		AllowedHosts: []string{"api.github.com"},
@@ -797,21 +800,18 @@ func TestR03DerivedBindingConstrainedToApprovedAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewNetworkGuard empty: %v", err)
 	}
-	err = emptyGuard.RegisterVerifiedDerivedBinding(AuthBinding{
-		SecretRef:      "github_pat",
-		Scheme:         "https",
-		Host:           "api.github.com",
-		Port:           "443",
-		Methods:        []string{"GET"},
-		PathPrefixes:   []string{"/repositories/42/issues"},
-		HeaderName:     "Authorization",
-		HeaderTemplate: "Bearer {{secret}}",
-	})
-	if !errors.Is(err, ErrSecretNotAuthorized) {
+	if _, err := emptyGuard.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+		Scheme:       "https",
+		Host:         "api.github.com",
+		Port:         "443",
+		Owner:        "octo",
+		Repo:         "postperch",
+		MetadataJSON: []byte(`{"id":42,"full_name":"octo/postperch"}`),
+	}); !errors.Is(err, ErrSecretNotAuthorized) {
 		t.Fatalf("expected ErrSecretNotAuthorized when declaredSecrets is empty, got %v", err)
 	}
 
-	// 2. Guard with declared secrets but NO approved base binding must reject derived binding.
+	// 2. Guard with declared secrets but NO approved metadata binding must reject.
 	noBaseGuard, err := NewNetworkGuard(NetworkPolicy{
 		InstanceID:      "no-base",
 		AllowedHosts:    []string{"api.github.com"},
@@ -820,21 +820,18 @@ func TestR03DerivedBindingConstrainedToApprovedAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewNetworkGuard no-base: %v", err)
 	}
-	err = noBaseGuard.RegisterVerifiedDerivedBinding(AuthBinding{
-		SecretRef:      "github_pat",
-		Scheme:         "https",
-		Host:           "api.github.com",
-		Port:           "443",
-		Methods:        []string{"GET"},
-		PathPrefixes:   []string{"/repositories/42/issues"},
-		HeaderName:     "Authorization",
-		HeaderTemplate: "Bearer {{secret}}",
-	})
-	if !errors.Is(err, ErrPermissionExpanded) {
-		t.Fatalf("expected ErrPermissionExpanded when no approved base binding exists, got %v", err)
+	if _, err := noBaseGuard.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+		Scheme:       "https",
+		Host:         "api.github.com",
+		Port:         "443",
+		Owner:        "octo",
+		Repo:         "postperch",
+		MetadataJSON: []byte(`{"id":42,"full_name":"octo/postperch"}`),
+	}); !errors.Is(err, ErrPermissionExpanded) {
+		t.Fatalf("expected ErrPermissionExpanded when no approved metadata binding exists, got %v", err)
 	}
 
-	// 3. Guard with approved base binding: any dimension change must be rejected, exact inheritance allowed.
+	// 3. Guard with approved /repos/octo/postperch metadata + issues/pulls stream binding:
 	base := AuthBinding{
 		SecretRef:          "github_pat",
 		Scheme:             "https",
@@ -842,6 +839,8 @@ func TestR03DerivedBindingConstrainedToApprovedAuthorization(t *testing.T) {
 		Port:               "443",
 		Methods:            []string{"GET"},
 		ExactPaths:         []string{"/repos/octo/postperch"},
+		DisallowQueryExact: true,
+		PathPrefixes:       []string{"/repos/octo/postperch/issues", "/repos/octo/postperch/pulls"},
 		AllowedQueryParams: []string{"page", "per_page", "state"},
 		HeaderName:         "Authorization",
 		HeaderTemplate:     "Bearer {{secret}}",
@@ -856,97 +855,187 @@ func TestR03DerivedBindingConstrainedToApprovedAuthorization(t *testing.T) {
 		t.Fatalf("NewNetworkGuard approved-base: %v", err)
 	}
 
-	badDerivations := []struct {
+	negCases := []struct {
 		name    string
-		mutate  func(*AuthBinding)
+		req     RepoMetadataVerification
 		wantErr error
 	}{
 		{
-			name:    "changed_scheme",
-			mutate:  func(b *AuthBinding) { b.Scheme = "http"; b.Port = "80" },
+			name: "cross_repo_full_name_mismatch",
+			req: RepoMetadataVerification{
+				Scheme:       "https",
+				Host:         "api.github.com",
+				Owner:        "octo",
+				Repo:         "postperch",
+				MetadataJSON: []byte(`{"id":999,"full_name":"evil/other-repo"}`),
+			},
 			wantErr: ErrPermissionExpanded,
 		},
 		{
-			name:    "changed_host",
-			mutate:  func(b *AuthBinding) { b.Host = "other.github.com" },
+			name: "zero_repo_id",
+			req: RepoMetadataVerification{
+				Scheme:       "https",
+				Host:         "api.github.com",
+				Owner:        "octo",
+				Repo:         "postperch",
+				MetadataJSON: []byte(`{"id":0,"full_name":"octo/postperch"}`),
+			},
 			wantErr: ErrPermissionExpanded,
 		},
 		{
-			name:    "changed_port",
-			mutate:  func(b *AuthBinding) { b.Port = "8443" },
+			name: "negative_repo_id",
+			req: RepoMetadataVerification{
+				Scheme:       "https",
+				Host:         "api.github.com",
+				Owner:        "octo",
+				Repo:         "postperch",
+				MetadataJSON: []byte(`{"id":-7,"full_name":"octo/postperch"}`),
+			},
 			wantErr: ErrPermissionExpanded,
 		},
 		{
-			name:    "expanded_methods",
-			mutate:  func(b *AuthBinding) { b.Methods = []string{"GET", "POST"} },
+			name: "non_integer_repo_id",
+			req: RepoMetadataVerification{
+				Scheme:       "https",
+				Host:         "api.github.com",
+				Owner:        "octo",
+				Repo:         "postperch",
+				MetadataJSON: []byte(`{"id":"42","full_name":"octo/postperch"}`),
+			},
 			wantErr: ErrPermissionExpanded,
 		},
 		{
-			name:    "changed_secret_ref",
-			mutate:  func(b *AuthBinding) { b.SecretRef = "other_secret" },
+			name: "uncovered_stream_contents",
+			req: RepoMetadataVerification{
+				Scheme:       "https",
+				Host:         "api.github.com",
+				Owner:        "octo",
+				Repo:         "postperch",
+				MetadataJSON: []byte(`{"id":42,"full_name":"octo/postperch"}`),
+				Streams:      []string{"contents"},
+			},
 			wantErr: ErrPermissionExpanded,
 		},
 		{
-			name:    "undeclared_secret_ref",
-			mutate:  func(b *AuthBinding) { b.SecretRef = "ghost" },
-			wantErr: ErrSecretNotAuthorized,
-		},
-		{
-			name:    "changed_header_name",
-			mutate:  func(b *AuthBinding) { b.HeaderName = "X-Token" },
+			name: "traversal_in_stream",
+			req: RepoMetadataVerification{
+				Scheme:       "https",
+				Host:         "api.github.com",
+				Owner:        "octo",
+				Repo:         "postperch",
+				MetadataJSON: []byte(`{"id":42,"full_name":"octo/postperch"}`),
+				Streams:      []string{"../other"},
+			},
 			wantErr: ErrPermissionExpanded,
 		},
 		{
-			name:    "changed_header_template",
-			mutate:  func(b *AuthBinding) { b.HeaderTemplate = "token {{secret}}" },
+			name: "unapproved_repo_no_metadata_binding",
+			req: RepoMetadataVerification{
+				Scheme:       "https",
+				Host:         "api.github.com",
+				Owner:        "octo",
+				Repo:         "other-repo",
+				MetadataJSON: []byte(`{"id":42,"full_name":"octo/other-repo"}`),
+			},
 			wantErr: ErrPermissionExpanded,
 		},
 		{
-			name:    "widened_query_params",
-			mutate:  func(b *AuthBinding) { b.AllowedQueryParams = []string{"page", "evil"} },
+			name: "wrong_scheme",
+			req: RepoMetadataVerification{
+				Scheme:       "http",
+				Host:         "api.github.com",
+				Owner:        "octo",
+				Repo:         "postperch",
+				MetadataJSON: []byte(`{"id":42,"full_name":"octo/postperch"}`),
+			},
 			wantErr: ErrPermissionExpanded,
 		},
 		{
-			name:    "removed_query_param_restriction",
-			mutate:  func(b *AuthBinding) { b.AllowedQueryParams = nil },
+			name: "wrong_host",
+			req: RepoMetadataVerification{
+				Scheme:       "https",
+				Host:         "other.github.com",
+				Owner:        "octo",
+				Repo:         "postperch",
+				MetadataJSON: []byte(`{"id":42,"full_name":"octo/postperch"}`),
+			},
+			wantErr: ErrPermissionExpanded,
+		},
+		{
+			name: "wrong_port",
+			req: RepoMetadataVerification{
+				Scheme:       "https",
+				Host:         "api.github.com",
+				Port:         "8443",
+				Owner:        "octo",
+				Repo:         "postperch",
+				MetadataJSON: []byte(`{"id":42,"full_name":"octo/postperch"}`),
+			},
 			wantErr: ErrPermissionExpanded,
 		},
 	}
 
-	for _, tc := range badDerivations {
+	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
-			candidate := AuthBinding{
-				SecretRef:          "github_pat",
-				Scheme:             "https",
-				Host:               "api.github.com",
-				Port:               "443",
-				Methods:            []string{"GET"},
-				PathPrefixes:       []string{"/repositories/42/issues"},
-				AllowedQueryParams: []string{"page", "per_page"},
-				HeaderName:         "Authorization",
-				HeaderTemplate:     "Bearer {{secret}}",
-			}
-			tc.mutate(&candidate)
-			if err := guard.RegisterVerifiedDerivedBinding(candidate); !errors.Is(err, tc.wantErr) {
+			if _, err := guard.RegisterVerifiedRepoDerivedPaths(tc.req); !errors.Is(err, tc.wantErr) {
 				t.Fatalf("%s: expected %v, got %v", tc.name, tc.wantErr, err)
 			}
 		})
 	}
 
-	// Valid derived binding inheriting all base dimensions succeeds.
-	validDerived := AuthBinding{
-		SecretRef:          "github_pat",
-		Scheme:             "https",
-		Host:               "api.github.com",
-		Port:               "443",
-		Methods:            []string{"GET"},
-		PathPrefixes:       []string{"/repositories/42/issues"},
-		AllowedQueryParams: []string{"page", "per_page"},
-		HeaderName:         "Authorization",
-		HeaderTemplate:     "Bearer {{secret}}",
+	// 4. Valid host-verified metadata registration generates derived binding inheriting ALL base dimensions.
+	id, err := guard.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+		Scheme:       "https",
+		Host:         "api.github.com",
+		Owner:        "octo",
+		Repo:         "postperch",
+		MetadataJSON: []byte(`{"id":424242,"full_name":"octo/postperch"}`),
+	})
+	if err != nil || id != 424242 {
+		t.Fatalf("expected valid verified metadata derivation to return id=424242, got id=%d err=%v", id, err)
 	}
-	if err := guard.RegisterVerifiedDerivedBinding(validDerived); err != nil {
-		t.Fatalf("expected valid constrained derived binding to succeed, got %v", err)
+
+	guard.mu.RLock()
+	derivedCount := len(guard.derivedBindings)
+	var generated AuthBinding
+	if derivedCount > 0 {
+		generated = guard.derivedBindings[derivedCount-1]
+	}
+	guard.mu.RUnlock()
+	if derivedCount != 1 {
+		t.Fatalf("expected 1 derived binding, got %d", derivedCount)
+	}
+	if generated.SecretRef != base.SecretRef ||
+		generated.Scheme != base.Scheme ||
+		generated.Host != base.Host ||
+		generated.Port != base.Port ||
+		generated.HeaderName != base.HeaderName ||
+		generated.HeaderTemplate != base.HeaderTemplate ||
+		generated.DisallowQueryExact != base.DisallowQueryExact ||
+		len(generated.ExactPaths) != 0 {
+		t.Fatalf("derived binding did not faithfully inherit base dimensions: %+v", generated)
+	}
+	wantPrefixes := []string{"/repositories/424242/issues", "/repositories/424242/pulls"}
+	if fmt.Sprint(generated.PathPrefixes) != fmt.Sprint(wantPrefixes) {
+		t.Fatalf("unexpected derived prefixes: got %v want %v", generated.PathPrefixes, wantPrefixes)
+	}
+
+	// 5. Internal conformance guard rejects DisallowQueryExact relaxation and any dimension expansion.
+	approved := []AuthBinding{normalizeAuthBinding(base)}
+	relaxedDisallowQuery := generated
+	relaxedDisallowQuery.DisallowQueryExact = false
+	if derivedBindingConformsToApproved(relaxedDisallowQuery, approved) {
+		t.Fatalf("derivedBindingConformsToApproved must reject relaxing DisallowQueryExact from true to false")
+	}
+	expandedMethods := generated
+	expandedMethods.Methods = []string{"GET", "POST"}
+	if derivedBindingConformsToApproved(expandedMethods, approved) {
+		t.Fatalf("derivedBindingConformsToApproved must reject expanding Methods")
+	}
+	widenedQuery := generated
+	widenedQuery.AllowedQueryParams = []string{"page", "evil"}
+	if derivedBindingConformsToApproved(widenedQuery, approved) {
+		t.Fatalf("derivedBindingConformsToApproved must reject widening AllowedQueryParams")
 	}
 }
 

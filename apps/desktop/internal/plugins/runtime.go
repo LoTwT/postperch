@@ -222,9 +222,10 @@ func (s *Sandbox) Redactor() *Redactor {
 	return s.redactor
 }
 
-// RegisterVerifiedDerivedBinding delegates to NetworkGuard to bind a host-verified derived path.
-func (s *Sandbox) RegisterVerifiedDerivedBinding(b AuthBinding) error {
-	return s.netGuard.RegisterVerifiedDerivedBinding(b)
+// RegisterVerifiedRepoDerivedPaths verifies repository metadata against an approved
+// /repos/<owner>/<repo> binding and registers host-generated /repositories/<repo_id>/<stream> paths.
+func (s *Sandbox) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerification) (int64, error) {
+	return s.netGuard.RegisterVerifiedRepoDerivedPaths(v)
 }
 
 // Disable immediately disables this plugin instance, invalidating any active runGen and
@@ -425,17 +426,21 @@ func (s *Sandbox) finalizeCallError(rt *moejs.Runtime, rs *runState, runCtx cont
 	if errors.Is(err, moejs.ErrMemoryLimit) {
 		return s.redactor.RedactError(err)
 	}
-	// If the run was canceled due to Disable/Close or context timeout/cancel, surface clear sentinel.
-	if runCtx.Err() != nil {
-		var intr *moejs.InterruptedError
-		if errors.As(err, &intr) {
-			return s.finalizeContextError(runCtx.Err())
-		}
-	}
 	// If a host function threw an error carrying a Go sentinel (e.g., ErrRunExpired, *NetworkError), preserve it.
 	if thrown, ok := rt.ThrownValue(err); ok {
 		if hostErr, found := rs.lookupHostError(thrown); found {
 			return s.redactor.RedactError(hostErr)
+		}
+	}
+	// If the run was canceled due to Disable/Close or context timeout/cancel, preserve any
+	// ErrRunExpired write-boundary error (wrapping both ErrRunExpired and context error) when present.
+	if runCtx.Err() != nil {
+		var intr *moejs.InterruptedError
+		if errors.As(err, &intr) {
+			if expErr := rs.lastExpiredError(); expErr != nil {
+				return s.redactor.RedactError(expErr)
+			}
+			return s.finalizeContextError(runCtx.Err())
 		}
 	}
 	return s.redactor.RedactError(err)

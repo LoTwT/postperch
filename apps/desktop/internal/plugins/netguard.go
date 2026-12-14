@@ -3,6 +3,7 @@ package plugins
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -102,13 +103,16 @@ func checkRunValidator(ctx context.Context) error {
 	if ctx == nil {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if fn, ok := ctx.Value(runValidatorContextKey{}).(runValidatorFunc); ok && fn != nil {
-		return fn()
+		if err := fn(); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %w", ErrRunExpired, err)
+		}
+		return nil
 	}
-	return nil
+	return ctx.Err()
 }
 
 // NewNetworkGuard creates an isolated SSRF-guarded HTTP client and RoundTripper for a plugin instance.
@@ -244,30 +248,197 @@ func (g *NetworkGuard) CloseIdleConnections() {
 	}
 }
 
-// RegisterVerifiedDerivedBinding registers a host-verified derived credential path rule
-// (for example, /repositories/<verified_repo_id>/issues after verifying GET /repos/<owner>/<repo>).
-// Derived rules are strictly constrained to extend an already-approved AuthBinding: they MUST
-// inherit SecretRef, Scheme, Host, Port, HeaderName, HeaderTemplate, a subset of Methods, and
-// a subset of AllowedQueryParams (when the approved binding constrains query params).
-func (g *NetworkGuard) RegisterVerifiedDerivedBinding(b AuthBinding) error {
-	nb := normalizeAuthBinding(b)
-	if _, ok := g.declaredSecrets[nb.SecretRef]; !ok {
-		return fmt.Errorf("%w: secret_ref %q is not declared in approved permissions.secrets", ErrSecretNotAuthorized, nb.SecretRef)
+// RepoMetadataVerification carries the raw JSON metadata payload returned by an approved
+// repository metadata endpoint (GET /repos/<owner>/<repo>) so the host can independently verify
+// id > 0 and exact full_name == "<owner>/<repo>" before generating /repositories/<repo_id>/<stream>
+// derived credential bindings.
+type RepoMetadataVerification struct {
+	Scheme       string
+	Host         string
+	Port         string
+	Owner        string
+	Repo         string
+	MetadataJSON []byte
+	Streams      []string // optional subset of streams covered by the approved binding; empty derives all covered streams
+}
+
+// RegisterVerifiedRepoDerivedPaths verifies repository metadata fetched from an approved
+// /repos/<owner>/<repo> endpoint and generates host-controlled /repositories/<repo_id>/<stream>
+// credential bindings that strictly inherit every dimension (Scheme, Host, Port, Methods,
+// SecretRef, HeaderName, HeaderTemplate, AllowedQueryParams, DisallowQueryExact) from the
+// approved base binding.
+func (g *NetworkGuard) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerification) (int64, error) {
+	owner := strings.TrimSpace(v.Owner)
+	repo := strings.TrimSpace(v.Repo)
+	if !isSafePathSegment(owner) || !isSafePathSegment(repo) {
+		return 0, fmt.Errorf("%w: invalid owner/repo %q/%q", ErrManifestInvalid, v.Owner, v.Repo)
 	}
-	if err := validateAuthBinding(nb, g.declaredSecrets); err != nil {
-		return fmt.Errorf("%w: %v", ErrManifestInvalid, err)
+
+	scheme := strings.ToLower(strings.TrimSpace(v.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return 0, fmt.Errorf("%w: invalid scheme %q", ErrManifestInvalid, v.Scheme)
 	}
-	if !g.isHostAllowed(nb.Host) {
-		return fmt.Errorf("%w: derived auth binding host %q is not in allowlist", ErrDomainDenied, nb.Host)
+	host := strings.ToLower(strings.TrimSpace(v.Host))
+	if host == "" || !g.isHostAllowed(host) {
+		return 0, fmt.Errorf("%w: host %q is not in allowlist", ErrDomainDenied, host)
 	}
+	port := strings.TrimSpace(v.Port)
+	if port == "" {
+		port = defaultPortForScheme(scheme)
+	}
+
+	repoID, fullName, err := parseVerifiedRepoMetadata(v.MetadataJSON)
+	if err != nil {
+		return 0, err
+	}
+	expectedFullName := owner + "/" + repo
+	if fullName != expectedFullName {
+		return 0, fmt.Errorf("%w: metadata full_name %q does not match approved repository %q", ErrPermissionExpanded, fullName, expectedFullName)
+	}
+
+	metaPath := "/repos/" + owner + "/" + repo
+	streamPrefixBase := metaPath + "/"
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !derivedBindingConformsToApproved(nb, g.approvedBindings) {
-		return fmt.Errorf("%w: derived binding must inherit Scheme/Host/Port/Methods/SecretRef/Header from an approved auth_binding", ErrPermissionExpanded)
+
+	if len(g.declaredSecrets) == 0 {
+		return 0, fmt.Errorf("%w: no secrets declared in approved permissions.secrets", ErrSecretNotAuthorized)
 	}
-	g.derivedBindings = append(g.derivedBindings, nb)
-	return nil
+
+	var matchedBase *AuthBinding
+	for i := range g.approvedBindings {
+		base := &g.approvedBindings[i]
+		if base.Scheme != scheme || base.Host != host || base.Port != port {
+			continue
+		}
+		if _, ok := g.declaredSecrets[base.SecretRef]; !ok {
+			continue
+		}
+		if slices.Contains(base.ExactPaths, metaPath) {
+			matchedBase = base
+			break
+		}
+	}
+	if matchedBase == nil {
+		return 0, fmt.Errorf("%w: no approved metadata auth_binding for %s://%s:%s%s", ErrPermissionExpanded, scheme, host, port, metaPath)
+	}
+
+	// Discover the exact stream subpaths covered by the approved binding's PathPrefixes.
+	approvedStreams := make([]string, 0, len(matchedBase.PathPrefixes))
+	for _, p := range matchedBase.PathPrefixes {
+		if !strings.HasPrefix(p, streamPrefixBase) {
+			continue
+		}
+		stream := strings.TrimSuffix(strings.TrimPrefix(p, streamPrefixBase), "/")
+		if !isSafeStreamPath(stream) {
+			continue
+		}
+		if !slices.Contains(approvedStreams, stream) {
+			approvedStreams = append(approvedStreams, stream)
+		}
+	}
+	slices.Sort(approvedStreams)
+	if len(approvedStreams) == 0 {
+		return 0, fmt.Errorf("%w: approved binding for %s covers no stream path_prefixes", ErrPermissionExpanded, metaPath)
+	}
+
+	targetStreams := approvedStreams
+	if len(v.Streams) > 0 {
+		targetStreams = make([]string, 0, len(v.Streams))
+		for _, rawStream := range v.Streams {
+			s := strings.Trim(strings.TrimSpace(rawStream), "/")
+			if !isSafeStreamPath(s) || !slices.Contains(approvedStreams, s) {
+				return 0, fmt.Errorf("%w: stream %q is not covered by approved binding for %s", ErrPermissionExpanded, rawStream, metaPath)
+			}
+			if !slices.Contains(targetStreams, s) {
+				targetStreams = append(targetStreams, s)
+			}
+		}
+		slices.Sort(targetStreams)
+	}
+
+	derivedPrefixes := make([]string, 0, len(targetStreams))
+	for _, s := range targetStreams {
+		derivedPrefixes = append(derivedPrefixes, fmt.Sprintf("/repositories/%d/%s", repoID, s))
+	}
+
+	derived := normalizeAuthBinding(AuthBinding{
+		SecretRef:          matchedBase.SecretRef,
+		Scheme:             matchedBase.Scheme,
+		Host:               matchedBase.Host,
+		Port:               matchedBase.Port,
+		Methods:            slices.Clone(matchedBase.Methods),
+		DisallowQueryExact: matchedBase.DisallowQueryExact,
+		PathPrefixes:       derivedPrefixes,
+		AllowedQueryParams: slices.Clone(matchedBase.AllowedQueryParams),
+		HeaderName:         matchedBase.HeaderName,
+		HeaderTemplate:     matchedBase.HeaderTemplate,
+	})
+	if err := validateAuthBinding(derived, g.declaredSecrets); err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrManifestInvalid, err)
+	}
+	if !derivedBindingConformsToApproved(derived, g.approvedBindings) {
+		return 0, fmt.Errorf("%w: generated derived binding violates approved constraints", ErrPermissionExpanded)
+	}
+
+	g.derivedBindings = append(g.derivedBindings, derived)
+	return repoID, nil
+}
+
+func parseVerifiedRepoMetadata(raw []byte) (int64, string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return 0, "", fmt.Errorf("%w: empty repository metadata response", ErrPermissionExpanded)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		return 0, "", fmt.Errorf("%w: invalid repository metadata JSON: %v", ErrPermissionExpanded, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return 0, "", fmt.Errorf("%w: trailing content in repository metadata JSON", ErrPermissionExpanded)
+	}
+	rawID, ok := doc["id"]
+	if !ok {
+		return 0, "", fmt.Errorf("%w: repository metadata missing id", ErrPermissionExpanded)
+	}
+	num, ok := rawID.(json.Number)
+	if !ok {
+		return 0, "", fmt.Errorf("%w: repository metadata id must be an integer", ErrPermissionExpanded)
+	}
+	id, err := strconv.ParseInt(num.String(), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, "", fmt.Errorf("%w: repository metadata id must be > 0, got %q", ErrPermissionExpanded, num.String())
+	}
+	fullName, ok := doc["full_name"].(string)
+	if !ok || strings.TrimSpace(fullName) == "" {
+		return 0, "", fmt.Errorf("%w: repository metadata missing full_name", ErrPermissionExpanded)
+	}
+	return id, fullName, nil
+}
+
+func isSafePathSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	if strings.ContainsAny(seg, "/\\?#@% \t\r\n") {
+		return false
+	}
+	return true
+}
+
+func isSafeStreamPath(stream string) bool {
+	if stream == "" || hasUnsafeRawPath(stream) || strings.ContainsAny(stream, "?#@ \t\r\n") {
+		return false
+	}
+	parts := strings.Split(stream, "/")
+	for _, p := range parts {
+		if !isSafePathSegment(p) {
+			return false
+		}
+	}
+	return true
 }
 
 func derivedBindingConformsToApproved(derived AuthBinding, approved []AuthBinding) bool {
@@ -278,6 +449,9 @@ func derivedBindingConformsToApproved(derived AuthBinding, approved []AuthBindin
 			base.Port != derived.Port ||
 			!strings.EqualFold(base.HeaderName, derived.HeaderName) ||
 			base.HeaderTemplate != derived.HeaderTemplate {
+			continue
+		}
+		if base.DisallowQueryExact && !derived.DisallowQueryExact {
 			continue
 		}
 		if !isSubset(derived.Methods, base.Methods) {

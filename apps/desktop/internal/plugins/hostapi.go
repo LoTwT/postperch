@@ -112,11 +112,12 @@ type BatchCommitter interface {
 // runState tracks per-Call execution context, generation, and thrown host errors so Go callers
 // can still inspect sentinel errors via errors.Is when a host error propagates uncaught out of JS.
 type runState struct {
-	ctx        context.Context
-	gen        uint64
-	readOnly   bool
-	mu         sync.Mutex
-	hostErrors map[*engine.Object]error
+	ctx            context.Context
+	gen            uint64
+	readOnly       bool
+	mu             sync.Mutex
+	hostErrors     map[*engine.Object]error
+	lastExpiredErr error
 }
 
 func isReadOnlyHook(hookName string) bool {
@@ -138,7 +139,19 @@ func (rs *runState) recordHostError(obj *engine.Object, err error) {
 	}
 	rs.mu.Lock()
 	rs.hostErrors[obj] = err
+	if errors.Is(err, ErrRunExpired) {
+		rs.lastExpiredErr = err
+	}
 	rs.mu.Unlock()
+}
+
+func (rs *runState) lastExpiredError() error {
+	if rs == nil {
+		return nil
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.lastExpiredErr
 }
 
 func (rs *runState) lookupHostError(v engine.Value) (error, bool) {

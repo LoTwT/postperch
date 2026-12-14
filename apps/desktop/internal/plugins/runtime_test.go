@@ -873,8 +873,8 @@ export function deleteKV() {
 
 		select {
 		case err := <-errCh:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("expected context.Canceled when ctx canceled while waiting for KV delete lock, got %v", err)
+			if !errors.Is(err, ErrRunExpired) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected BOTH ErrRunExpired and context.Canceled when ctx canceled while waiting for KV delete lock, got %v", err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatalf("timed out waiting for deleteKV call")
@@ -883,6 +883,20 @@ export function deleteKV() {
 		val, found, err := memKV.Get(context.Background(), sb.instanceID, "keep_me")
 		if err != nil || !found || val != "original" {
 			t.Fatalf("expected pre-existing key preserved after canceled lock-wait delete, got found=%v val=%q err=%v", found, val, err)
+		}
+	})
+
+	t.Run("plain_unbound_canceled_ctx_keeps_plain_context_canceled", func(t *testing.T) {
+		memKV := NewMemoryKVStore()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err := memKV.Set(ctx, "inst-plain", "k", "v")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on plain canceled ctx, got %v", err)
+		}
+		if errors.Is(err, ErrRunExpired) {
+			t.Fatalf("plain unbound ctx must not wrap ErrRunExpired, got %v", err)
 		}
 	})
 }
