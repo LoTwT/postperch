@@ -19,8 +19,8 @@
 ## 单一权威版本来源与运行时派生
 
 - **单一权威来源**：仓库根 [`package.json`](../package.json) 的 `version` 字段为整个 PostPerch Monorepo 的唯一权威产品版本。
-- **工作区包清单**：根包 `postperch` 与 `pnpm-workspace.yaml` 声明的全部工作区包（当前包括 `@postperch/target-worker`、`@postperch/webhook-target`、`@postperch/rss-source`、`@postperch/web-inbox`）统一保持相同版本号，且当前保持 `"private": true`。
-- **运行时派生与边界**：核心 MCP 服务端（`postperch`）、各进程外插件客户端（`postperch-target-worker`、`postperch-webhook-target`、`postperch-rss-source` 及 RSS `User-Agent` `PostPerch-RSS-Source/<version>`）和本地 Web 收件箱 BFF 客户端（`postperch-web-inbox`）在运行时均从**各自包的 `package.json`** 派生产品版本，不硬编码产品版本号，也不跨包 `import` 核心 `src/`，保持各工作区包独立构建、独立运行与进程边界。`@postperch/target-worker` 仍保留调用方显式传入自定义 `clientVersion` 时的覆盖语义。
+- **工作区包清单**：根包 `postperch` 与 `pnpm-workspace.yaml` 声明的全部工作区包（当前包括 `@postperch/target-worker`、`@postperch/webhook-target`、`@postperch/rss-source`、`@postperch/github-source`、`@postperch/web-inbox`）统一保持相同版本号，且当前保持 `"private": true`。
+- **运行时派生与边界**：核心 MCP 服务端（`postperch`）、各进程外插件客户端（`postperch-target-worker`、`postperch-webhook-target`、`postperch-rss-source` 及 RSS `User-Agent` `PostPerch-RSS-Source/<version>`、`postperch-github-source` 及 GitHub `User-Agent` `PostPerch-GitHub-Source/<version>`）和本地 Web 收件箱 BFF 客户端（`postperch-web-inbox`）在运行时均从**各自包的 `package.json`** 派生产品版本，不硬编码产品版本号，也不跨包 `import` 核心 `src/`，保持各工作区包独立构建、独立运行与进程边界。`@postperch/target-worker` 仍保留调用方显式传入自定义 `clientVersion` 时的覆盖语义。
 
 ## 统一版本维护命令
 
