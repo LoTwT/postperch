@@ -2,9 +2,14 @@ module github.com/LoTwT/postperch/apps/desktop
 
 go 1.27.3
 
-require modernc.org/sqlite v1.64.0
+require (
+	github.com/MoeForge/moejs v0.2.0-alpha.3
+	golang.org/x/text v0.45.0
+	modernc.org/sqlite v1.64.0
+)
 
 require (
+	github.com/MoeForge/moego v0.1.0-alpha.3 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect

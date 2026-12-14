@@ -1,0 +1,774 @@
+package plugins
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// SecretProvider retrieves secret values on demand inside the Go host.
+// Plugin JS never receives direct access to this interface.
+type SecretProvider interface {
+	GetSecret(ctx context.Context, instanceID, secretRef string) (string, error)
+}
+
+// MapSecretProvider is an in-memory SecretProvider helper for tests and simple wiring.
+type MapSecretProvider map[string]string
+
+func (m MapSecretProvider) GetSecret(_ context.Context, _, secretRef string) (string, error) {
+	v, ok := m[secretRef]
+	if !ok {
+		return "", fmt.Errorf("%w: secret %q not found", ErrSecretNotAuthorized, secretRef)
+	}
+	return v, nil
+}
+
+// IPResolver resolves hostnames to IP addresses. Nil defaults to net.DefaultResolver.
+type IPResolver interface {
+	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
+}
+
+// NetworkPolicy configures SSRF protection, domain allowlist, redirects, decompression limits,
+// and 5-tuple credential bindings for one plugin instance.
+type NetworkPolicy struct {
+	InstanceID           string
+	AllowedHosts         []string
+	AllowPublicRedirects bool
+	MaxRedirects         int
+	AllowLoopbackConfig  bool
+	AllowedLoopbackAddrs []string
+	DeclaredSecrets      []string
+	AuthBindings         []AuthBinding
+	MaxCompressedBytes   int64
+	MaxResponseBytes     int64
+	DialTimeout          time.Duration
+	Resolver             IPResolver
+	SecretProvider       SecretProvider
+	Redactor             *Redactor
+	Diagnostics          *RingBuffer[NetworkDiagnostic]
+	DiagnosticHook       func(NetworkDiagnostic)
+}
+
+// NetworkGuard enforces SSRF, domain allowlist, layered redirect policy, R2-a decompression,
+// 5-tuple credential injection, and response/error redaction for both fetch() and host.http.request.
+type NetworkGuard struct {
+	instanceID           string
+	exactHosts           map[string]struct{}
+	wildcardSuffixes     []string
+	allowPublicRedirects bool
+	maxRedirects         int
+	allowLoopbackConfig  bool
+	allowedLoopbackAddrs map[string]struct{} // normalized ip:port or localhost:port
+	declaredSecrets      map[string]struct{}
+	maxCompressedBytes   int64
+	maxResponseBytes     int64
+	resolver             IPResolver
+	secrets              SecretProvider
+	redactor             *Redactor
+	diagnostics          *RingBuffer[NetworkDiagnostic]
+	diagnosticHook       func(NetworkDiagnostic)
+
+	mu            sync.RWMutex
+	authBindings  []AuthBinding
+	baseTransport *http.Transport
+	client        *http.Client
+}
+
+// NewNetworkGuard creates an isolated SSRF-guarded HTTP client and RoundTripper for a plugin instance.
+func NewNetworkGuard(policy NetworkPolicy) (*NetworkGuard, error) {
+	g := &NetworkGuard{
+		instanceID:           policy.InstanceID,
+		exactHosts:           make(map[string]struct{}),
+		allowPublicRedirects: policy.AllowPublicRedirects,
+		maxRedirects:         policy.MaxRedirects,
+		allowLoopbackConfig:  policy.AllowLoopbackConfig,
+		allowedLoopbackAddrs: make(map[string]struct{}),
+		declaredSecrets:      make(map[string]struct{}),
+		maxCompressedBytes:   policy.MaxCompressedBytes,
+		maxResponseBytes:     policy.MaxResponseBytes,
+		resolver:             policy.Resolver,
+		secrets:              policy.SecretProvider,
+		redactor:             policy.Redactor,
+		diagnostics:          policy.Diagnostics,
+		diagnosticHook:       policy.DiagnosticHook,
+	}
+
+	if g.resolver == nil {
+		g.resolver = net.DefaultResolver
+	}
+	if g.redactor == nil {
+		g.redactor = NewRedactor()
+	}
+	if g.diagnostics == nil {
+		g.diagnostics = NewRingBuffer[NetworkDiagnostic](DefaultDiagnosticCap)
+	}
+	if g.maxResponseBytes <= 0 {
+		g.maxResponseBytes = DefaultMaxResponseBytes
+	}
+	if g.maxResponseBytes > MaxResponseBytesCeiling {
+		g.maxResponseBytes = MaxResponseBytesCeiling
+	}
+	if g.maxCompressedBytes <= 0 {
+		g.maxCompressedBytes = g.maxResponseBytes
+	}
+	if g.allowPublicRedirects {
+		if g.maxRedirects <= 0 {
+			g.maxRedirects = DefaultMaxRedirects
+		}
+		if g.maxRedirects > MaxPublicRedirectsCeil {
+			g.maxRedirects = MaxPublicRedirectsCeil
+		}
+	} else {
+		g.maxRedirects = 0
+	}
+
+	for _, h := range policy.AllowedHosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" {
+			continue
+		}
+		if strings.HasPrefix(h, "*.") {
+			g.wildcardSuffixes = append(g.wildcardSuffixes, h[1:])
+		} else {
+			g.exactHosts[h] = struct{}{}
+		}
+	}
+
+	if g.allowLoopbackConfig {
+		for _, addr := range policy.AllowedLoopbackAddrs {
+			norm, err := normalizeAllowedLoopbackEntry(addr)
+			if err != nil {
+				return nil, err
+			}
+			g.allowedLoopbackAddrs[norm] = struct{}{}
+		}
+	}
+
+	for _, s := range policy.DeclaredSecrets {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			g.declaredSecrets[s] = struct{}{}
+		}
+	}
+
+	for _, b := range policy.AuthBindings {
+		nb := normalizeAuthBinding(b)
+		if err := validateAuthBinding(nb, nil); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrManifestInvalid, err)
+		}
+		g.authBindings = append(g.authBindings, nb)
+	}
+
+	dialTimeout := policy.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = 10 * time.Second
+	}
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+
+	g.baseTransport = &http.Transport{
+		Proxy:                 nil, // Never allow environment/system proxies to bypass SSRF checks.
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return g.guardedDialContext(ctx, dialer, network, addr)
+		},
+	}
+
+	g.client = &http.Client{
+		Transport:     g,
+		CheckRedirect: g.CheckRedirect,
+	}
+
+	return g, nil
+}
+
+// Client returns the shared SSRF-guarded *http.Client used by both webapi.fetch and host.http.request.
+func (g *NetworkGuard) Client() *http.Client {
+	return g.client
+}
+
+// Diagnostics returns the bounded ring buffer of network error diagnostics (F17).
+func (g *NetworkGuard) Diagnostics() *RingBuffer[NetworkDiagnostic] {
+	return g.diagnostics
+}
+
+// CloseIdleConnections releases idle pooled TCP connections on the underlying transport.
+func (g *NetworkGuard) CloseIdleConnections() {
+	if g != nil && g.baseTransport != nil {
+		g.baseTransport.CloseIdleConnections()
+	}
+}
+
+// RegisterVerifiedDerivedBinding registers a host-verified derived credential path rule
+// (for example, /repositories/<verified_repo_id>/issues after verifying GET /repos/<owner>/<repo>).
+func (g *NetworkGuard) RegisterVerifiedDerivedBinding(b AuthBinding) error {
+	nb := normalizeAuthBinding(b)
+	var secretSet map[string]struct{}
+	if len(g.declaredSecrets) > 0 {
+		secretSet = g.declaredSecrets
+	}
+	if err := validateAuthBinding(nb, secretSet); err != nil {
+		return fmt.Errorf("%w: %v", ErrManifestInvalid, err)
+	}
+	if !g.isHostAllowed(nb.Host) {
+		return fmt.Errorf("%w: derived auth binding host %q is not in allowlist", ErrDomainDenied, nb.Host)
+	}
+	g.mu.Lock()
+	g.authBindings = append(g.authBindings, nb)
+	g.mu.Unlock()
+	return nil
+}
+
+// AllowRequest validates a request's scheme and domain allowlist before sending or redirecting.
+// It is used as webapi.Options.Allow as well as inside RoundTrip and CheckRedirect.
+func (g *NetworkGuard) AllowRequest(req *http.Request) error {
+	if req == nil || req.URL == nil {
+		return g.recordAndWrapError(req, fmt.Errorf("%w: missing request URL", ErrDomainDenied))
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return g.recordAndWrapError(req, fmt.Errorf("%w: unsupported scheme %q", ErrDomainDenied, req.URL.Scheme))
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if host == "" || !g.isHostAllowed(host) {
+		return g.recordAndWrapError(req, fmt.Errorf("%w: host %q is not allowed", ErrDomainDenied, host))
+	}
+	if req.Host != "" && !strings.EqualFold(req.Host, req.URL.Host) {
+		hdrHost := strings.ToLower(stripHostPort(req.Host))
+		if hdrHost == "" || !g.isHostAllowed(hdrHost) {
+			return g.recordAndWrapError(req, fmt.Errorf("%w: Host header %q is not allowed", ErrDomainDenied, hdrHost))
+		}
+	}
+	return nil
+}
+
+// CheckRedirect enforces the layered redirect policy for http.Client and webapi.fetch.
+func (g *NetworkGuard) CheckRedirect(req *http.Request, via []*http.Request) error {
+	if !g.allowPublicRedirects {
+		return g.recordAndWrapError(req, fmt.Errorf("%w: redirects are disabled for this plugin", ErrRedirectBlocked))
+	}
+	if len(via) > g.maxRedirects {
+		return g.recordAndWrapError(req, fmt.Errorf("%w: exceeded max redirects (%d)", ErrRedirectBlocked, g.maxRedirects))
+	}
+	for _, prev := range via {
+		if g.requestHasCredentials(prev) {
+			return g.recordAndWrapError(req, fmt.Errorf("%w: redirects forbidden on credentialed request", ErrRedirectBlocked))
+		}
+	}
+	if g.requestHasCredentials(req) {
+		return g.recordAndWrapError(req, fmt.Errorf("%w: redirects forbidden on credentialed request", ErrRedirectBlocked))
+	}
+	if err := g.AllowRequest(req); err != nil {
+		return err
+	}
+	return nil
+}
+
+// RoundTrip executes one guarded HTTP hop:
+//  1. Validates scheme & domain allowlist before dialing.
+//  2. Evaluates 5-tuple AuthBindings and injects credentials into a cloned request (never on redirect hops).
+//  3. Executes via SSRF-guarded http.Transport (Proxy: nil, DisableCompression: true).
+//  4. Enforces layered redirect policy (allows conditional 304 Not Modified; blocks forbidden 3xx before Location is followed).
+//  5. Decompresses under R2-a / F20 dual byte caps (compressed + decompressed).
+//  6. Redacts resp.Status, all headers, and decompressed body BEFORE returning to webapi/JS.
+func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := g.AllowRequest(req); err != nil {
+		return nil, err
+	}
+
+	outReq := req.Clone(req.Context())
+	// Ensure identity/gzip/deflate are requested cleanly without advertising unsupported encodings like br.
+	if outReq.Header.Get("Accept-Encoding") == "" {
+		outReq.Header.Set("Accept-Encoding", "gzip, deflate")
+	}
+
+	hasCredentials := hasExplicitAuthHeader(outReq.Header)
+	isConditional := isConditionalRequest(outReq.Header)
+
+	// Never inject credentials on redirect hops (req.Response != nil).
+	if req.Response == nil {
+		injected, err := g.injectCredentials(outReq)
+		if err != nil {
+			return nil, g.recordAndWrapError(req, err)
+		}
+		if injected {
+			hasCredentials = true
+		}
+	}
+
+	resp, err := g.baseTransport.RoundTrip(outReq)
+	if err != nil {
+		return nil, g.recordAndWrapError(req, err)
+	}
+
+	// Enforce layered 3xx policy before decompression or handing back to http.Client / webapi.
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		switch {
+		case resp.StatusCode == http.StatusNotModified && isConditional:
+			// Compliant conditional 304 Not Modified: allowed, never follow Location.
+			resp.Header.Del("Location")
+		case hasCredentials:
+			_ = resp.Body.Close()
+			return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d blocked on credentialed request", ErrRedirectBlocked, resp.StatusCode))
+		case !g.allowPublicRedirects:
+			_ = resp.Body.Close()
+			return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d blocked (allow_public_redirects is false)", ErrRedirectBlocked, resp.StatusCode))
+		default:
+			// Public source with allow_public_redirects == true and no credentials:
+			// Only standard redirect statuses with Location may proceed to http.Client.CheckRedirect.
+			if !isFollowableRedirectStatus(resp.StatusCode) || resp.Header.Get("Location") == "" {
+				_ = resp.Body.Close()
+				return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d is not an allowed redirect", ErrRedirectBlocked, resp.StatusCode))
+			}
+		}
+	}
+
+	// R2-a / F20 controlled decompression with dual compressed/decompressed hard byte ceilings.
+	var decoded []byte
+	if req.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+		_ = resp.Body.Close()
+		resp.Header.Del("Content-Encoding")
+		resp.Uncompressed = true
+	} else {
+		decoded, err = decompressAndLimitResponse(resp, g.maxCompressedBytes, g.maxResponseBytes)
+		if err != nil {
+			return nil, g.recordAndWrapError(req, err)
+		}
+	}
+
+	// Redact statusText, all response headers, and decompressed body BEFORE exposure to JS/webapi.
+	resp.Status = g.redactor.RedactStatus(resp.Status, resp.StatusCode)
+	resp.Header = g.redactor.RedactHeaders(resp.Header)
+	redactedBody := g.redactor.RedactBytes(decoded)
+
+	resp.Body = io.NopCloser(bytes.NewReader(redactedBody))
+	resp.ContentLength = int64(len(redactedBody))
+	if resp.Header.Get("Content-Length") != "" {
+		resp.Header.Set("Content-Length", strconv.Itoa(len(redactedBody)))
+	}
+	return resp, nil
+}
+
+func (g *NetworkGuard) guardedDialContext(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid dial address %q", ErrSSRFBlocked, addr)
+	}
+
+	var resolvedIPs []netip.Addr
+	if literal, parseErr := netip.ParseAddr(host); parseErr == nil {
+		resolvedIPs = []netip.Addr{literal.Unmap()}
+	} else {
+		ipAddrs, lookupErr := g.resolver.LookupIPAddr(ctx, host)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if len(ipAddrs) == 0 {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		resolvedIPs = make([]netip.Addr, 0, len(ipAddrs))
+		for _, ipAddr := range ipAddrs {
+			a, ok := netip.AddrFromSlice(ipAddr.IP)
+			if !ok {
+				return nil, fmt.Errorf("%w: invalid resolved IP for %q", ErrSSRFBlocked, host)
+			}
+			resolvedIPs = append(resolvedIPs, a.Unmap())
+		}
+	}
+
+	// Validate EVERY resolved IP before dialing to prevent DNS rebinding / mixed-record bypasses.
+	for _, ip := range resolvedIPs {
+		if !g.isIPAllowed(host, ip, port) {
+			return nil, fmt.Errorf("%w: target %s resolved to restricted IP %s", ErrSSRFBlocked, host, ip.String())
+		}
+	}
+
+	// Dial the already-validated IP directly to eliminate TOCTOU DNS rebinding.
+	var lastErr error
+	for _, ip := range resolvedIPs {
+		target := net.JoinHostPort(ip.String(), port)
+		conn, dialErr := dialer.DialContext(ctx, network, target)
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
+func (g *NetworkGuard) isIPAllowed(origHost string, ip netip.Addr, port string) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return false
+	}
+	if !isRestrictedIP(ip) {
+		return true
+	}
+	// Restricted IP: ONLY explicitly authorized exact loopback ip:port is permitted.
+	if !g.allowLoopbackConfig || !ip.IsLoopback() {
+		return false
+	}
+	if _, ok := g.allowedLoopbackAddrs[net.JoinHostPort(ip.String(), port)]; ok {
+		return true
+	}
+	// Also allow localhost:<port> when origHost was "localhost" and user explicitly approved localhost:<port>.
+	if strings.EqualFold(origHost, "localhost") {
+		if _, ok := g.allowedLoopbackAddrs[net.JoinHostPort("localhost", port)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+var restrictedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("10.0.0.0/8"),      // RFC 1918
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
+	netip.MustParsePrefix("127.0.0.0/8"),     // Loopback
+	netip.MustParsePrefix("169.254.0.0/16"),  // Link-local & cloud metadata (169.254.169.254)
+	netip.MustParsePrefix("172.16.0.0/12"),   // RFC 1918
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("192.168.0.0/16"),  // RFC 1918
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("224.0.0.0/4"),     // Multicast
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved & broadcast
+	netip.MustParsePrefix("::/128"),          // Unspecified
+	netip.MustParsePrefix("::1/128"),         // Loopback
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
+	netip.MustParsePrefix("100::/64"),        // Discard-only
+	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
+	netip.MustParsePrefix("fc00::/7"),        // IPv6 ULA
+	netip.MustParsePrefix("fe80::/10"),       // IPv6 link-local
+	netip.MustParsePrefix("ff00::/8"),        // IPv6 multicast
+}
+
+// isRestrictedIP reports whether ip must be blocked by default SSRF policy.
+func isRestrictedIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() || !ip.IsGlobalUnicast() {
+		return true
+	}
+	for _, p := range restrictedIPPrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *NetworkGuard) isHostAllowed(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	if _, ok := g.exactHosts[host]; ok {
+		return true
+	}
+	for _, suffix := range g.wildcardSuffixes {
+		if strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *NetworkGuard) requestHasCredentials(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if hasExplicitAuthHeader(req.Header) {
+		return true
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	for _, b := range g.authBindings {
+		if authBindingMatchesRequest(b, req) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *NetworkGuard) injectCredentials(req *http.Request) (bool, error) {
+	g.mu.RLock()
+	bindings := slices.Clone(g.authBindings)
+	g.mu.RUnlock()
+
+	injected := false
+	for _, b := range bindings {
+		if !authBindingMatchesRequest(b, req) {
+			continue
+		}
+		if g.secrets == nil {
+			return false, fmt.Errorf("%w: no secret provider configured for %q", ErrSecretNotAuthorized, b.SecretRef)
+		}
+		secretVal, err := g.secrets.GetSecret(req.Context(), g.instanceID, b.SecretRef)
+		if err != nil {
+			return false, fmt.Errorf("%w: %v", ErrSecretNotAuthorized, err)
+		}
+		if secretVal == "" {
+			return false, fmt.Errorf("%w: secret %q is empty", ErrSecretNotAuthorized, b.SecretRef)
+		}
+		headerVal := strings.ReplaceAll(b.HeaderTemplate, "{{secret}}", secretVal)
+		// Register both the raw secret and composed header value in the redactor before transmitting.
+		g.redactor.AddSecret(secretVal)
+		g.redactor.AddSecret(headerVal)
+		req.Header.Set(b.HeaderName, headerVal)
+		injected = true
+	}
+	return injected, nil
+}
+
+// authBindingMatchesRequest enforces exact 5-tuple matching:
+// (Scheme, Host, Port, Methods, PathRules) with raw path safety and query allowlist checks.
+func authBindingMatchesRequest(b AuthBinding, req *http.Request) bool {
+	if req == nil || req.URL == nil {
+		return false
+	}
+	if !strings.EqualFold(req.URL.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(req.URL.Hostname(), b.Host) {
+		return false
+	}
+	if effectiveURLPort(req.URL) != b.Port {
+		return false
+	}
+	if req.Host != "" && !strings.EqualFold(req.Host, req.URL.Host) {
+		if !strings.EqualFold(stripHostPort(req.Host), b.Host) {
+			return false
+		}
+		if _, p, err := net.SplitHostPort(req.Host); err == nil && p != "" && p != b.Port {
+			return false
+		}
+	}
+	if !slices.Contains(b.Methods, strings.ToUpper(req.Method)) {
+		return false
+	}
+	if requestHasUnsafePath(req) {
+		return false
+	}
+
+	reqPath := req.URL.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
+
+	// 1. Check ExactPaths
+	for _, exact := range b.ExactPaths {
+		if reqPath == exact {
+			if b.DisallowQueryExact && req.URL.RawQuery != "" {
+				return false
+			}
+			if !queryParamsAllowed(req.URL.RawQuery, b.AllowedQueryParams) {
+				return false
+			}
+			return true
+		}
+	}
+
+	// 2. Check PathPrefixes with strict path-segment boundary protection.
+	for _, prefix := range b.PathPrefixes {
+		if pathMatchesPrefixBoundary(reqPath, prefix) {
+			if !queryParamsAllowed(req.URL.RawQuery, b.AllowedQueryParams) {
+				return false
+			}
+			return true
+		}
+	}
+
+	return false
+}
+
+func pathMatchesPrefixBoundary(reqPath, prefix string) bool {
+	if prefix == "/" {
+		return strings.HasPrefix(reqPath, "/")
+	}
+	if strings.HasSuffix(prefix, "/") {
+		return strings.HasPrefix(reqPath, prefix)
+	}
+	return reqPath == prefix || strings.HasPrefix(reqPath, prefix+"/")
+}
+
+func queryParamsAllowed(rawQuery string, allowed []string) bool {
+	if len(allowed) == 0 || rawQuery == "" {
+		return true
+	}
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return false
+	}
+	for k := range values {
+		if !slices.Contains(allowed, k) {
+			return false
+		}
+	}
+	return true
+}
+
+func requestHasUnsafePath(req *http.Request) bool {
+	if req == nil || req.URL == nil {
+		return true
+	}
+	if req.URL.Opaque != "" {
+		return true
+	}
+	if hasUnsafeRawPath(req.URL.Path) {
+		return true
+	}
+	if req.URL.RawPath != "" && hasUnsafeRawPath(req.URL.RawPath) {
+		return true
+	}
+	if hasUnsafeRawPath(req.URL.EscapedPath()) {
+		return true
+	}
+	return false
+}
+
+func hasUnsafeRawPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	lower := strings.ToLower(p)
+	if strings.Contains(lower, "..") ||
+		strings.Contains(lower, "\\") ||
+		strings.Contains(lower, "//") ||
+		strings.Contains(lower, "%2e") ||
+		strings.Contains(lower, "%2f") ||
+		strings.Contains(lower, "%5c") ||
+		strings.Contains(lower, "%00") ||
+		strings.Contains(lower, "%252e") ||
+		strings.Contains(lower, "%252f") ||
+		strings.Contains(lower, "%255c") {
+		return true
+	}
+	return false
+}
+
+func (g *NetworkGuard) recordAndWrapError(req *http.Request, err error) error {
+	if err == nil {
+		return nil
+	}
+	phase, mayHaveSent := ClassifyNetworkError(err)
+	redactedMsg := g.redactor.RedactString(err.Error())
+
+	var method, rawURL string
+	if req != nil {
+		method = req.Method
+		if req.URL != nil {
+			rawURL = g.redactor.RedactString(req.URL.String())
+		}
+	}
+
+	netErr := &NetworkError{
+		Phase:       phase,
+		Message:     redactedMsg,
+		MayHaveSent: mayHaveSent,
+		Err:         WrapRedactedError(err, g.redactor),
+	}
+
+	diag := NetworkDiagnostic{
+		Timestamp:   time.Now().UTC(),
+		Method:      method,
+		URL:         rawURL,
+		Phase:       phase,
+		MayHaveSent: mayHaveSent,
+		Message:     redactedMsg,
+		Err:         netErr,
+	}
+	if g.diagnostics != nil {
+		g.diagnostics.Push(diag)
+	}
+	if g.diagnosticHook != nil {
+		g.diagnosticHook(diag)
+	}
+	return netErr
+}
+
+func hasExplicitAuthHeader(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	return h.Get("Authorization") != "" || h.Get("Proxy-Authorization") != ""
+}
+
+func isConditionalRequest(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	return h.Get("If-None-Match") != "" || h.Get("If-Modified-Since") != ""
+}
+
+func isFollowableRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	return defaultPortForScheme(u.Scheme)
+}
+
+func stripHostPort(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]")
+}
+
+func normalizeAllowedLoopbackEntry(entry string) (string, error) {
+	entry = strings.TrimSpace(entry)
+	host, port, err := net.SplitHostPort(entry)
+	if err != nil {
+		return "", fmt.Errorf("%w: allowed loopback entry %q must be host:port", ErrManifestInvalid, entry)
+	}
+	if port == "" {
+		return "", fmt.Errorf("%w: allowed loopback entry %q missing port", ErrManifestInvalid, entry)
+	}
+	h := strings.ToLower(host)
+	if h == "localhost" {
+		return net.JoinHostPort("localhost", port), nil
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil || !addr.Unmap().IsLoopback() {
+		return "", fmt.Errorf("%w: allowed loopback entry %q is not a loopback address", ErrManifestInvalid, entry)
+	}
+	return net.JoinHostPort(addr.Unmap().String(), port), nil
+}
