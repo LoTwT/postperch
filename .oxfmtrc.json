@@ -6,5 +6,5 @@
   "sortImports": {
     "newlinesBetween": false
   },
-  "ignorePatterns": ["**/*.md"]
+  "ignorePatterns": ["**/*.md", "apps/desktop/**"]
 }
