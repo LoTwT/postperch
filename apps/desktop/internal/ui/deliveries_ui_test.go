@@ -577,7 +577,7 @@ func TestUnknownSecondaryCheckboxConfirmAndFailedDirectResend(t *testing.T) {
 	if _, ok := tt.Find("unknown-resend-dialog"); !ok {
 		t.Fatalf("expected unknown-resend-dialog modal to open")
 	}
-	if !tt.HasText("下游可能已收到该消息，本次确认将创建全新交付记录（新 delivery_id）") {
+	if !tt.HasText("下游可能已收到该消息，本次确认将创建全新交付记录（生成新的交付编号）。") {
 		t.Fatalf("expected explicit downstream warning copy in unknown modal, got texts: %v", tt.Texts())
 	}
 
@@ -965,4 +965,725 @@ func TestRenderDeliveriesScreenshots(t *testing.T) {
 		t.Fatalf("stat screenshot dir %s: %v", outDir, err)
 	}
 	_ = fmt.Sprintf("screenshots written to %s", outDir)
+}
+
+func TestR1InboxDispatchOpensUnknownConfirmModalAndNeverBypasses(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	seedTargetConfig(t, svc, "webhook-r1", "核心通知 Webhook", domain.TargetIdempotencyUnknown, 1)
+
+	mUnkOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-r1",
+		ExternalID:  "r1-unk",
+		Kind:        "alert",
+		Title:       "R1 存在未知终态交付的消息",
+		Content:     "验证收件箱发起外发不得绕过 unknown 二次勾选确认弹窗。",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mUnk: %v", err)
+	}
+	mFailOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-r1",
+		ExternalID:  "r1-fail",
+		Kind:        "alert",
+		Title:       "R1 仅有失败交付的消息",
+		Content:     "验证仅有 failed 交付时收件箱可直接发起外发。",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mFail: %v", err)
+	}
+
+	origUnknown := seedDeliveryWithOutcome(
+		t, svc, mUnkOut.Message.ID, "webhook-r1", "req-r1-unk-orig",
+		domain.DeliveryStatusUnknown, nil, json.RawMessage(`{"code":"lease_expired","message":"上游超时"}`),
+	)
+	_ = seedDeliveryWithOutcome(
+		t, svc, mFailOut.Message.ID, "webhook-r1", "req-r1-fail-orig",
+		domain.DeliveryStatusFailed, nil, json.RawMessage(`{"code":"http_502","message":"网关错误"}`),
+	)
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+
+	// 1. Select message with unknown delivery -> click "发起外发" in Inbox detail -> MUST open unknown modal!
+	if err := tt.Click("msg-row-" + mUnkOut.Message.ID); err != nil {
+		t.Fatalf("select mUnk: %v", err)
+	}
+	if err := tt.Click("发起外发"); err != nil {
+		t.Fatalf("click 发起外发 on message with unknown delivery: %v", err)
+	}
+	tt.Frame()
+
+	if _, ok := tt.Find("unknown-resend-dialog"); !ok {
+		t.Fatalf("R1 failed: Inbox 发起外发 bypassed unknown secondary confirmation dialog")
+	}
+	delsAfterClick, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{MessageID: domain.Ptr(mUnkOut.Message.ID)})
+	if len(delsAfterClick.Deliveries) != 1 {
+		t.Fatalf("R1 failed: Inbox 发起外发 created delivery before modal confirmation: got %d", len(delsAfterClick.Deliveries))
+	}
+
+	// Unchecked click must keep modal open and create zero deliveries.
+	_ = tt.Click("确认再次外发")
+	tt.Frame()
+	if _, ok := tt.Find("unknown-resend-dialog"); !ok {
+		t.Fatalf("R1 failed: modal closed when clicking disabled confirm button")
+	}
+
+	// Check checkbox and confirm -> creates brand-new delivery_id!
+	if err := tt.Click("确认再次外发勾选框"); err != nil {
+		t.Fatalf("check confirmation checkbox: %v", err)
+	}
+	if err := tt.Click("确认再次外发"); err != nil {
+		t.Fatalf("click confirmed 确认再次外发: %v", err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("unknown-resend-dialog"); ok {
+		t.Fatalf("R1 failed: modal did not close after confirmed resend")
+	}
+	delsAfterConfirm, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{MessageID: domain.Ptr(mUnkOut.Message.ID)})
+	if len(delsAfterConfirm.Deliveries) != 2 {
+		t.Fatalf("R1 failed: expected 2 deliveries after modal confirm, got %d", len(delsAfterConfirm.Deliveries))
+	}
+	if delsAfterConfirm.Deliveries[0].ID == origUnknown.ID && delsAfterConfirm.Deliveries[1].ID == origUnknown.ID {
+		t.Fatalf("R1 failed: confirmed resend did not create a new delivery_id")
+	}
+
+	// 2. Select message with ONLY a failed delivery -> Inbox "发起外发" dispatches directly without modal!
+	if err := tt.Click("msg-row-" + mFailOut.Message.ID); err != nil {
+		t.Fatalf("select mFail: %v", err)
+	}
+	if err := tt.Click("发起外发"); err != nil {
+		t.Fatalf("click 发起外发 on message with failed delivery: %v", err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("unknown-resend-dialog"); ok {
+		t.Fatalf("R1 failed: failed-only message should NOT trigger unknown confirmation modal")
+	}
+	delsFailMsg, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{MessageID: domain.Ptr(mFailOut.Message.ID)})
+	if len(delsFailMsg.Deliveries) != 2 {
+		t.Fatalf("R1 failed: failed-only message direct dispatch expected 2 deliveries, got %d", len(delsFailMsg.Deliveries))
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR2TargetDeleteRecreateBlocksRerouteAndModalRevisionDriftRequiresReconfirm(t *testing.T) {
+	ctx := context.Background()
+
+	// Helper to delete target A and recreate same target_id as brand-new instance B.
+	recreateTarget := func(t *testing.T, svc *application.AppService, targetID string) domain.TargetConfig {
+		t.Helper()
+		if _, err := svc.Store().TargetConfigDelete(ctx, targetID); err != nil {
+			t.Fatalf("TargetConfigDelete(%s): %v", targetID, err)
+		}
+		return seedTargetConfig(t, svc, targetID, "新建同名目标实例 B", domain.TargetIdempotencyDeliveryID, 3)
+	}
+
+	// Case 1: Old instance A has unmaterialized pending_dispatch -> delete A & recreate B ->
+	// recovery resend MUST be blocked and ZERO deliveries created for instance B!
+	t.Run("pending-intent-blocks-reroute-to-recreated-B", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		cfgA := seedTargetConfig(t, svc, "webhook-shared", "旧目标实例 A", domain.TargetIdempotencyDeliveryID, 3)
+		msg, _ := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID: "rss-r2", ExternalID: "r2-1", Kind: "article",
+			Title: "R2 未决意图防误投", Content: "Body", ContentType: domain.ContentTypePlain,
+		})
+		_, err := svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+			RequestID: "req-r2-pend-a", MessageID: msg.Message.ID,
+			TargetID: cfgA.TargetID, TargetInstanceID: cfgA.InstanceID,
+		})
+		if err != nil {
+			t.Fatalf("CreatePendingDispatch: %v", err)
+		}
+
+		tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+		if err := tt.Click("nav-交付记录"); err != nil {
+			t.Fatalf("click nav-交付记录: %v", err)
+		}
+		tt.Frame()
+
+		// While the resend button is already rendered for A, delete A and recreate same target_id as B!
+		cfgB := recreateTarget(t, svc, "webhook-shared")
+		if cfgB.InstanceID == cfgA.InstanceID {
+			t.Fatalf("expected distinct instance_id for recreated target B")
+		}
+
+		// Click the already-rendered resend button -> MUST reject and create ZERO deliveries for B!
+		if err := tt.Click("重发未决意图-req-r2-pend-a"); err != nil {
+			t.Fatalf("click stale resend button: %v", err)
+		}
+		tt.Frame()
+
+		dels, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+		if len(dels.Deliveries) != 0 {
+			t.Fatalf("R2 case 1 failed: pending resend rerouted to recreated instance B: %+v", dels.Deliveries)
+		}
+		// After rejection refresh, the resend button must disappear cleanly.
+		if _, stillHasResend := tt.Find("重发未决意图-req-r2-pend-a"); stillHasResend {
+			t.Fatalf("R2 case 1 failed: resend button should be removed for replaced target instance")
+		}
+		assertReactiveHygiene(t, tt)
+	})
+
+	// Case 2: Open unknown confirmation modal for A -> while open, delete A & recreate B ->
+	// check & confirm MUST reject and create ZERO deliveries for B!
+	t.Run("unknown-modal-blocks-reroute-to-recreated-B", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		cfgA := seedTargetConfig(t, svc, "webhook-unk", "旧目标实例 A", domain.TargetIdempotencyUnknown, 1)
+		msg, _ := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID: "rss-r2", ExternalID: "r2-2", Kind: "article",
+			Title: "R2 Unknown 弹窗防误投", Content: "Body", ContentType: domain.ContentTypePlain,
+		})
+		unkA := seedDeliveryWithOutcome(t, svc, msg.Message.ID, cfgA.TargetID, "req-r2-unk-a", domain.DeliveryStatusUnknown, nil, json.RawMessage(`{"code":"lease_expired","message":"超时"}`))
+
+		tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+		if err := tt.Click("nav-交付记录"); err != nil {
+			t.Fatalf("click nav-交付记录: %v", err)
+		}
+		if err := tt.Click("delivery-row-" + unkA.ID); err != nil {
+			t.Fatalf("select unkA: %v", err)
+		}
+		if err := tt.Click("再次外发"); err != nil {
+			t.Fatalf("open unknown modal: %v", err)
+		}
+		tt.Frame()
+
+		// Delete A & recreate same target_id as B while modal is open!
+		cfgB := recreateTarget(t, svc, "webhook-unk")
+
+		if err := tt.Click("确认再次外发勾选框"); err != nil {
+			t.Fatalf("check checkbox: %v", err)
+		}
+		if err := tt.Click("确认再次外发"); err != nil {
+			t.Fatalf("click confirm: %v", err)
+		}
+		tt.Frame()
+
+		dels, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+		if len(dels.Deliveries) != 1 {
+			t.Fatalf("R2 case 2 failed: unknown modal rerouted to B (expected 1 delivery, got %d)", len(dels.Deliveries))
+		}
+		if dels.Deliveries[0].TargetInstanceID == cfgB.InstanceID {
+			t.Fatalf("R2 case 2 failed: delivery was created for instance B")
+		}
+		if !tt.HasText("重建为新实例") {
+			t.Fatalf("R2 case 2: expected explicit instance-recreated error message, got texts: %v", tt.Texts())
+		}
+		assertReactiveHygiene(t, tt)
+	})
+
+	// Case 3: A's failed delivery -> delete A & recreate B -> direct resend MUST reject and create ZERO deliveries for B!
+	t.Run("failed-resend-blocks-reroute-to-recreated-B", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		cfgA := seedTargetConfig(t, svc, "webhook-fail", "旧目标实例 A", domain.TargetIdempotencyDeliveryID, 3)
+		msg, _ := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID: "rss-r2", ExternalID: "r2-3", Kind: "article",
+			Title: "R2 Failed 重发防误投", Content: "Body", ContentType: domain.ContentTypePlain,
+		})
+		failA := seedDeliveryWithOutcome(t, svc, msg.Message.ID, cfgA.TargetID, "req-r2-fail-a", domain.DeliveryStatusFailed, nil, json.RawMessage(`{"code":"http_500","message":"失败"}`))
+
+		tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+		if err := tt.Click("nav-交付记录"); err != nil {
+			t.Fatalf("click nav-交付记录: %v", err)
+		}
+		if err := tt.Click("状态筛选-failed"); err != nil {
+			t.Fatalf("switch to failed: %v", err)
+		}
+		if err := tt.Click("delivery-row-" + failA.ID); err != nil {
+			t.Fatalf("select failA: %v", err)
+		}
+		tt.Frame()
+
+		// Delete A & recreate B while viewing A's failed delivery!
+		cfgB := recreateTarget(t, svc, "webhook-fail")
+
+		if err := tt.Click("重新发送"); err != nil {
+			t.Fatalf("click 重新发送: %v", err)
+		}
+		tt.Frame()
+
+		dels, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+		if len(dels.Deliveries) != 1 || dels.Deliveries[0].TargetInstanceID == cfgB.InstanceID {
+			t.Fatalf("R2 case 3 failed: failed resend rerouted to instance B: %+v", dels.Deliveries)
+		}
+		if !tt.HasText("重建为新实例") {
+			t.Fatalf("R2 case 3: expected explicit instance-recreated error message, got texts: %v", tt.Texts())
+		}
+		assertReactiveHygiene(t, tt)
+	})
+
+	// Case 4: Same instance A bumps config_revision v1 -> v2 while unknown modal is open ->
+	// first confirm MUST be intercepted, reset checkbox, display v2 drift notice, and require re-check!
+	t.Run("unknown-modal-same-instance-revision-drift-requires-reconfirm", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		cfgA := seedTargetConfig(t, svc, "webhook-rev", "版本演进目标 A", domain.TargetIdempotencyUnknown, 1)
+		msg, _ := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID: "rss-r2", ExternalID: "r2-4", Kind: "article",
+			Title: "R2 弹窗期间同实例版本变更复验", Content: "Body", ContentType: domain.ContentTypePlain,
+		})
+		unkA := seedDeliveryWithOutcome(t, svc, msg.Message.ID, cfgA.TargetID, "req-r2-rev-a", domain.DeliveryStatusUnknown, nil, json.RawMessage(`{"code":"lease_expired","message":"超时"}`))
+
+		tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+		if err := tt.Click("nav-交付记录"); err != nil {
+			t.Fatalf("click nav-交付记录: %v", err)
+		}
+		if err := tt.Click("delivery-row-" + unkA.ID); err != nil {
+			t.Fatalf("select unkA: %v", err)
+		}
+		if err := tt.Click("再次外发"); err != nil {
+			t.Fatalf("open unknown modal: %v", err)
+		}
+		tt.Frame()
+
+		// Bump same instance A's config_revision from v1 -> v2 while modal is open!
+		if _, err := svc.Store().TargetConfigUpdate(ctx, domain.TargetConfigUpdateInput{
+			TargetID:         cfgA.TargetID,
+			ExpectedRevision: cfgA.ConfigRevision,
+		}); err != nil {
+			t.Fatalf("TargetConfigUpdate v1 -> v2: %v", err)
+		}
+
+		// User checks box & clicks confirm -> MUST be intercepted and refresh modal to v2!
+		if err := tt.Click("确认再次外发勾选框"); err != nil {
+			t.Fatalf("first check: %v", err)
+		}
+		if err := tt.Click("确认再次外发"); err != nil {
+			t.Fatalf("first confirm: %v", err)
+		}
+		tt.Frame()
+
+		if _, ok := tt.Find("unknown-resend-dialog"); !ok {
+			t.Fatalf("R2 case 4 failed: modal must stay open after revision drift")
+		}
+		if _, ok := tt.Find("unknown-revision-drift-banner"); !ok {
+			t.Fatalf("R2 case 4 failed: expected unknown-revision-drift-banner after v1 -> v2 drift")
+		}
+		delsMid, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+		if len(delsMid.Deliveries) != 1 {
+			t.Fatalf("R2 case 4 failed: revision drift must not create a delivery before re-confirmation, got %d", len(delsMid.Deliveries))
+		}
+
+		// Checkbox MUST have been reset, so clicking confirm again without re-checking does nothing!
+		_ = tt.Click("确认再次外发")
+		tt.Frame()
+		delsStillMid, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+		if len(delsStillMid.Deliveries) != 1 {
+			t.Fatalf("R2 case 4 failed: confirm succeeded without re-checking after revision drift")
+		}
+
+		// Now re-check checkbox against v2 and confirm -> creates new delivery bound to v2!
+		if err := tt.Click("确认再次外发勾选框"); err != nil {
+			t.Fatalf("second check after drift: %v", err)
+		}
+		if err := tt.Click("确认再次外发"); err != nil {
+			t.Fatalf("second confirm after drift: %v", err)
+		}
+		tt.Frame()
+
+		if _, ok := tt.Find("unknown-resend-dialog"); ok {
+			t.Fatalf("R2 case 4: modal should close after re-confirmed dispatch")
+		}
+		delsFinal, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+		if len(delsFinal.Deliveries) != 2 {
+			t.Fatalf("R2 case 4: expected 2 deliveries after re-confirmation, got %d", len(delsFinal.Deliveries))
+		}
+		foundV2 := false
+		for _, d := range delsFinal.Deliveries {
+			if d.ID != unkA.ID && d.ConfigRevision == 2 && d.TargetInstanceID == cfgA.InstanceID {
+				foundV2 = true
+			}
+		}
+		if !foundV2 {
+			t.Fatalf("R2 case 4: expected new delivery bound to same instance A @ v2, got %+v", delsFinal.Deliveries)
+		}
+		assertReactiveHygiene(t, tt)
+	})
+}
+
+func TestR3CleanupFailurePreventsDuplicateDispatchAndSurfacesErrorHonestly(t *testing.T) {
+	ctx := context.Background()
+
+	// Case A: Materialized unknown delivery exists for req-mat-unk, but DeletePendingDispatch fails ->
+	// MUST enter reconciled_cleanup_failed (NO resend button, only retry-cleanup & jump-to-delivery), ZERO duplicate dispatch!
+	t.Run("materialized-unknown-cleanup-failure-forbids-resend", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		cfg := seedTargetConfig(t, svc, "webhook-r3a", "清理故障测试目标", domain.TargetIdempotencyUnknown, 1)
+		msg, _ := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID: "rss-r3", ExternalID: "r3-a", Kind: "alert",
+			Title: "R3 已落地未知交付但清理失败", Content: "Body", ContentType: domain.ContentTypePlain,
+		})
+		if _, err := svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+			RequestID: "req-mat-unk", MessageID: msg.Message.ID,
+			TargetID: cfg.TargetID, TargetInstanceID: cfg.InstanceID,
+		}); err != nil {
+			t.Fatalf("CreatePendingDispatch: %v", err)
+		}
+		unkDel := seedDeliveryWithOutcome(t, svc, msg.Message.ID, cfg.TargetID, "req-mat-unk", domain.DeliveryStatusUnknown, nil, json.RawMessage(`{"code":"lease_expired","message":"超时"}`))
+
+		failDelete := true
+		tt := mygoui.NewTester(NewMainViewWithOptions(svc, MainViewOptions{
+			deletePendingDispatch: func(ctx context.Context, reqID string) error {
+				if failDelete {
+					return errors.New("simulated sqlite cleanup lock error")
+				}
+				return svc.DeletePendingDispatch(ctx, reqID)
+			},
+		}), 1280, 800)
+
+		if err := tt.Click("nav-交付记录"); err != nil {
+			t.Fatalf("click nav-交付记录: %v", err)
+		}
+		tt.Frame()
+
+		// Must NOT expose a resend button for materialized req-mat-unk!
+		if _, hasResend := tt.Find("重发未决意图-req-mat-unk"); hasResend {
+			t.Fatalf("R3 case A failed: materialized intent with cleanup failure MUST NOT show resend button")
+		}
+		if _, hasRetryCleanup := tt.Find("重试清理未决意图-req-mat-unk"); !hasRetryCleanup {
+			t.Fatalf("R3 case A failed: expected retry-cleanup button for reconciled_cleanup_failed intent")
+		}
+		if _, hasJump := tt.Find("查看已匹配交付-req-mat-unk"); !hasJump {
+			t.Fatalf("R3 case A failed: expected jump-to-delivery button for reconciled_cleanup_failed intent")
+		}
+		// Clicking retry cleanup while still failing must keep it blocked and create ZERO deliveries.
+		if err := tt.Click("重试清理未决意图-req-mat-unk"); err != nil {
+			t.Fatalf("click retry cleanup while failing: %v", err)
+		}
+		tt.Frame()
+		dels, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+		if len(dels.Deliveries) != 1 || dels.Deliveries[0].ID != unkDel.ID {
+			t.Fatalf("R3 case A failed: expected exactly 1 original delivery, got %d", len(dels.Deliveries))
+		}
+
+		// Recover delete hook -> retry cleanup succeeds and removes the pending row cleanly!
+		failDelete = false
+		if err := tt.Click("重试清理未决意图-req-mat-unk"); err != nil {
+			t.Fatalf("click retry cleanup after recovery: %v", err)
+		}
+		tt.Frame()
+		rem, _ := svc.ListPendingDispatches(ctx, domain.PendingDispatchListInput{})
+		if len(rem) != 0 {
+			t.Fatalf("R3 case A: expected 0 pending dispatches after successful retry cleanup, got %+v", rem)
+		}
+		assertReactiveHygiene(t, tt)
+	})
+
+	// Case B: Unmaterialized intent -> manual resend creates new delivery, then DeletePendingDispatch(oldRequestID) fails ->
+	// MUST surface error honestly (NEVER say "原未决意图已结清") AND lock out further resend of oldRequestID!
+	t.Run("manual-resend-old-cleanup-failure-honest-error-and-locks-resend", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		cfg := seedTargetConfig(t, svc, "webhook-r3b", "重发后清理故障目标", domain.TargetIdempotencyDeliveryID, 3)
+		msg, _ := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID: "rss-r3", ExternalID: "r3-b", Kind: "alert",
+			Title: "R3 手动重发后旧意图清理失败", Content: "Body", ContentType: domain.ContentTypePlain,
+		})
+		if _, err := svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+			RequestID: "req-old-fail-clean", MessageID: msg.Message.ID,
+			TargetID: cfg.TargetID, TargetInstanceID: cfg.InstanceID,
+		}); err != nil {
+			t.Fatalf("CreatePendingDispatch: %v", err)
+		}
+
+		failOldDelete := true
+		tt := mygoui.NewTester(NewMainViewWithOptions(svc, MainViewOptions{
+			deletePendingDispatch: func(ctx context.Context, reqID string) error {
+				if failOldDelete && reqID == "req-old-fail-clean" {
+					return errors.New("simulated old-intent delete error")
+				}
+				return svc.DeletePendingDispatch(ctx, reqID)
+			},
+		}), 1280, 800)
+
+		if err := tt.Click("nav-交付记录"); err != nil {
+			t.Fatalf("click nav-交付记录: %v", err)
+		}
+		tt.Frame()
+
+		if err := tt.Click("重发未决意图-req-old-fail-clean"); err != nil {
+			t.Fatalf("click manual resend: %v", err)
+		}
+		tt.Frame()
+
+		// New delivery was created, but old intent deletion failed -> MUST report error honestly!
+		dels, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+		if len(dels.Deliveries) != 1 {
+			t.Fatalf("R3 case B: expected 1 new delivery created, got %d", len(dels.Deliveries))
+		}
+		if tt.HasText("原未决意图已结清") {
+			t.Fatalf("R3 case B failed: UI falsely claimed old intent was settled despite delete error")
+		}
+		if !tt.HasText("清理旧未决记录失败") && !tt.HasText("旧未决记录清理失败") {
+			t.Fatalf("R3 case B failed: expected honest cleanup failure notice, got texts: %v", tt.Texts())
+		}
+		// Must NOT allow resending req-old-fail-clean a second time!
+		if _, hasResend := tt.Find("重发未决意图-req-old-fail-clean"); hasResend {
+			t.Fatalf("R3 case B failed: resend button remained active after replacement delivery was already created")
+		}
+		if _, hasRetryCleanup := tt.Find("重试清理未决意图-req-old-fail-clean"); !hasRetryCleanup {
+			t.Fatalf("R3 case B failed: expected retry-cleanup button after old-intent cleanup error")
+		}
+
+		// Allow cleanup to succeed now -> retry cleanup removes old row cleanly without creating another delivery!
+		failOldDelete = false
+		if err := tt.Click("重试清理未决意图-req-old-fail-clean"); err != nil {
+			t.Fatalf("click retry cleanup: %v", err)
+		}
+		tt.Frame()
+		rem, _ := svc.ListPendingDispatches(ctx, domain.PendingDispatchListInput{})
+		if len(rem) != 0 {
+			t.Fatalf("R3 case B: expected 0 pending dispatches after retry cleanup, got %+v", rem)
+		}
+		delsFinal, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+		if len(delsFinal.Deliveries) != 1 {
+			t.Fatalf("R3 case B: retry cleanup must not create additional deliveries, got %d", len(delsFinal.Deliveries))
+		}
+		assertReactiveHygiene(t, tt)
+	})
+}
+
+func TestR4Long700CharTitleUnknownDialogKeepsCheckboxAndConfirmClickableAt900x600(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	seedTargetConfig(t, svc, "webhook-r4", "窄窗长标题目标", domain.TargetIdempotencyUnknown, 1)
+
+	longTitle := strings.Repeat("超长中文标题弹窗测试", 70) // 10*70 = 700 Chinese characters
+	if len([]rune(longTitle)) != 700 {
+		t.Fatalf("test setup error: expected 700 runes, got %d", len([]rune(longTitle)))
+	}
+	msgOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-r4",
+		ExternalID:  "r4-700",
+		Kind:        "alert",
+		Title:       longTitle,
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	unkDel := seedDeliveryWithOutcome(t, svc, msgOut.Message.ID, "webhook-r4", "req-r4-700", domain.DeliveryStatusUnknown, nil, json.RawMessage(`{"code":"lease_expired","message":"超时"}`))
+
+	tt := mygoui.NewTester(NewMainView(svc), 900, 600)
+	tt.SetTitleBar(mygoui.TitleBar{Height: 38, Left: 76, Bottom: 32})
+	if err := tt.Click("nav-交付记录"); err != nil {
+		t.Fatalf("click nav-交付记录: %v", err)
+	}
+	if err := tt.Click("delivery-row-" + unkDel.ID); err != nil {
+		t.Fatalf("select unkDel: %v", err)
+	}
+	if err := tt.Click("再次外发"); err != nil {
+		t.Fatalf("open unknown modal at 900x600: %v", err)
+	}
+	tt.Frame()
+
+	dialogRect, okDlg := tt.Find("unknown-resend-dialog")
+	chkRect, okChk := tt.Find("确认再次外发勾选框")
+	confirmRect, okBtn := tt.Find("确认再次外发")
+	if !okDlg || !okChk || !okBtn {
+		t.Fatalf("R4: missing modal elements dlg=%v chk=%v btn=%v", okDlg, okChk, okBtn)
+	}
+	if dialogRect.Y < -0.5 || dialogRect.Y+dialogRect.H > 600.5 {
+		t.Fatalf("R4: unknown modal overflows 600px height: dialog=%+v", dialogRect)
+	}
+	if chkRect.Y < 0 || chkRect.Y+chkRect.H > 600.5 {
+		t.Fatalf("R4: checkbox pushed outside 600px viewport: chk=%+v dialog=%+v", chkRect, dialogRect)
+	}
+	if confirmRect.Y < 0 || confirmRect.Y+confirmRect.H > 600.5 {
+		t.Fatalf("R4: confirm button pushed outside 600px viewport: btn=%+v dialog=%+v", confirmRect, dialogRect)
+	}
+
+	// Verify real clickability in 900x600 to complete confirmed resend!
+	if err := tt.Click("确认再次外发勾选框"); err != nil {
+		t.Fatalf("R4: failed to click checkbox in 900x600: %v", err)
+	}
+	if err := tt.Click("确认再次外发"); err != nil {
+		t.Fatalf("R4: failed to click confirm button in 900x600: %v", err)
+	}
+	tt.Frame()
+	dels, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+	if len(dels.Deliveries) != 2 {
+		t.Fatalf("R4: expected 2 deliveries after 900x600 modal confirmation, got %d", len(dels.Deliveries))
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR5Long50CharTargetNameZeroHorizontalOverflowAt900x600(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	longTargetName := strings.Repeat("超长目标显示名称测试", 5) // 50 Chinese characters
+	if len([]rune(longTargetName)) != 50 {
+		t.Fatalf("test setup error: expected 50 runes, got %d", len([]rune(longTargetName)))
+	}
+	cfg := seedTargetConfig(t, svc, "webhook-long50", longTargetName, domain.TargetIdempotencyUnknown, 1)
+
+	msgOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-r5",
+		ExternalID:  "r5-1",
+		Kind:        "article",
+		Title:       "R5 50 汉字长目标名零横向溢出验证",
+		Content:     "验证收件箱详情外发区与交付记录恢复区在 900×600 下不发生横向溢出。",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	msgID := msgOut.Message.ID
+	_ = seedDeliveryWithOutcome(t, svc, msgID, cfg.TargetID, "req-r5-unk", domain.DeliveryStatusUnknown, nil, json.RawMessage(`{"code":"lease_expired","message":"超时"}`))
+	if _, err := svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+		RequestID:        "req-r5-pending",
+		MessageID:        msgID,
+		TargetID:         cfg.TargetID,
+		TargetInstanceID: cfg.InstanceID,
+	}); err != nil {
+		t.Fatalf("CreatePendingDispatch: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 900, 600)
+	tt.SetTitleBar(mygoui.TitleBar{Height: 38, Left: 76, Bottom: 32})
+
+	// 1. Check Inbox detail outbound section at 900x600!
+	if err := tt.Click("msg-row-" + msgID); err != nil {
+		t.Fatalf("select msg: %v", err)
+	}
+	tt.Frame()
+
+	detailPane, okDetail := tt.Find("detail-pane")
+	pillRect, okPill := tt.Find("target-pick-webhook-long50")
+	sendBtnRect, okSend := tt.Find("发起外发")
+	fullNameRect, okFull := tt.Find("selected-target-full-name")
+	if !okDetail || !okPill || !okSend || !okFull {
+		t.Fatalf("R5 inbox missing elements: detail=%v pill=%v send=%v full=%v", okDetail, okPill, okSend, okFull)
+	}
+	detailRight := detailPane.X + detailPane.W
+	if detailRight > 900.5 {
+		t.Fatalf("R5 inbox detail pane overflows 900px: %+v", detailPane)
+	}
+	if pillRect.X+pillRect.W > detailRight+0.5 || pillRect.X+pillRect.W > 900.5 {
+		t.Fatalf("R5 inbox 50-char target pill overflows detail pane: pill=%+v detail=%+v", pillRect, detailPane)
+	}
+	if sendBtnRect.X+sendBtnRect.W > detailRight+0.5 || sendBtnRect.X+sendBtnRect.W > 900.5 {
+		t.Fatalf("R5 inbox send button pushed outside detail pane: send=%+v detail=%+v", sendBtnRect, detailPane)
+	}
+	if fullNameRect.X+fullNameRect.W > detailRight+0.5 {
+		t.Fatalf("R5 inbox full selected target name overflows detail pane: full=%+v detail=%+v", fullNameRect, detailPane)
+	}
+	if !tt.HasText(longTargetName) {
+		t.Fatalf("R5 inbox expected full 50-char target display name to remain readable")
+	}
+
+	// 2. Check Deliveries view recovery panel & detail inspector at 900x600!
+	if err := tt.Click("nav-交付记录"); err != nil {
+		t.Fatalf("click nav-交付记录: %v", err)
+	}
+	tt.Frame()
+
+	listPane, okList := tt.Find("deliveries-list-pane")
+	delDetailPane, okDelDet := tt.Find("deliveries-detail-pane")
+	recTargetRect, okRecTarget := tt.Find("pending-recovery-target-req-r5-pending")
+	delTargetRect, okDelTarget := tt.Find("delivery-detail-target")
+	if !okList || !okDelDet || !okRecTarget || !okDelTarget {
+		t.Fatalf("R5 deliveries missing elements: list=%v det=%v recTarget=%v delTarget=%v", okList, okDelDet, okRecTarget, okDelTarget)
+	}
+	if recTargetRect.X+recTargetRect.W > listPane.X+listPane.W+0.5 {
+		t.Fatalf("R5 deliveries recovery target overflows list pane: target=%+v list=%+v", recTargetRect, listPane)
+	}
+	if delTargetRect.X+delTargetRect.W > delDetailPane.X+delDetailPane.W+0.5 || delTargetRect.X+delTargetRect.W > 900.5 {
+		t.Fatalf("R5 deliveries detail target overflows detail pane: target=%+v detail=%+v", delTargetRect, delDetailPane)
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR6CompleteRedactionAndNoRawInternalFieldNamesInUI(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	cfg := seedTargetConfig(t, svc, "webhook-r6", "脱敏与文案规范目标", domain.TargetIdempotencyUnknown, 1)
+
+	msgOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-r6",
+		ExternalID:  "r6-1",
+		Kind:        "security",
+		Title:       "R6 脱敏全覆盖与零内部字段名验收",
+		Content:     "正文内容",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	msgID := msgOut.Message.ID
+
+	// Synthetic sensitive payloads covering hyphenated api-key, x-api-key, Cookie, Set-Cookie,
+	// Authorization, Bearer, AND JSON object keys containing postperch://... internal URIs!
+	errPayload := json.RawMessage(`{
+		"code": "upstream_rejected",
+		"message": "rejected with api-key: synthetic-apikey-val-1, Cookie: sid=synthetic-cookie-val-2; theme=light, Authorization: Custom synthetic-auth-val-3",
+		"api-key": "synthetic-json-apikey-4",
+		"x-api-key": "synthetic-json-xapikey-5",
+		"Set-Cookie": "session=synthetic-setcookie-6; HttpOnly",
+		"postperch://targets/webhook-r6/pending": "internal-key-leak-check"
+	}`)
+	unkDel := seedDeliveryWithOutcome(t, svc, msgID, cfg.TargetID, "req-r6-unk", domain.DeliveryStatusUnknown, nil, errPayload)
+
+	// Pre-seed 1 matched & 1 unmatched pending_dispatch so both auto-reconciled notice & recovery panel render.
+	_, _ = svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+		RequestID: "req-r6-unk", MessageID: msgID, TargetID: cfg.TargetID, TargetInstanceID: cfg.InstanceID,
+	})
+	_, _ = svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+		RequestID: "req-r6-orphan", MessageID: msgID, TargetID: cfg.TargetID, TargetInstanceID: cfg.InstanceID,
+	})
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+
+	assertNoRawFieldNames := func(stage string) {
+		t.Helper()
+		joined := strings.Join(tt.Texts(), "\n")
+		for _, rawField := range []string{"request_id", "delivery_id"} {
+			if strings.Contains(joined, rawField) {
+				t.Fatalf("R6 (%s): UI exposed raw internal field name %q in texts:\n%s", stage, rawField, joined)
+			}
+		}
+	}
+
+	// 1. Check Inbox detail view.
+	if err := tt.Click("msg-row-" + msgID); err != nil {
+		t.Fatalf("select msg: %v", err)
+	}
+	tt.Frame()
+	assertNoRawFieldNames("inbox-detail")
+
+	// 2. Check Deliveries view (auto-reconciled notice + recovery panel + detail error payload).
+	if err := tt.Click("nav-交付记录"); err != nil {
+		t.Fatalf("click nav-交付记录: %v", err)
+	}
+	if err := tt.Click("delivery-row-" + unkDel.ID); err != nil {
+		t.Fatalf("select unkDel: %v", err)
+	}
+	tt.Frame()
+	assertNoRawFieldNames("deliveries-view")
+
+	delTexts := strings.Join(tt.Texts(), "\n")
+	for _, secret := range []string{
+		"synthetic-apikey-val-1",
+		"synthetic-cookie-val-2",
+		"synthetic-auth-val-3",
+		"synthetic-json-apikey-4",
+		"synthetic-json-xapikey-5",
+		"synthetic-setcookie-6",
+		"postperch://targets/webhook-r6/pending",
+	} {
+		if strings.Contains(delTexts, secret) {
+			t.Fatalf("R6 redaction leak: found %q in rendered Deliveries texts:\n%s", secret, delTexts)
+		}
+	}
+	if !strings.Contains(delTexts, "[已脱敏]") || !strings.Contains(delTexts, "[内部资源路径已隐藏]") {
+		t.Fatalf("R6: expected redaction markers in rendered output, got:\n%s", delTexts)
+	}
+
+	// 3. Open unknown confirmation modal -> verify zero raw delivery_id / request_id in modal copy!
+	if err := tt.Click("再次外发"); err != nil {
+		t.Fatalf("open unknown modal: %v", err)
+	}
+	tt.Frame()
+	assertNoRawFieldNames("unknown-modal")
+	assertReactiveHygiene(t, tt)
 }

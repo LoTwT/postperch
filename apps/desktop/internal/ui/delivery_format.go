@@ -18,7 +18,8 @@ var (
 	reInternalProtocolURI = regexp.MustCompile(`(?i)postperch://[^\s"'<>\]\)]+`)
 	reAuthSchemeSecret    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}`)
 	reURLUserInfo         = regexp.MustCompile(`(?i)(https?://)([^/\s@:]+):([^/\s@]+)@`)
-	reInlineKeySecret     = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)\s*([=:])\s*([^\s,"';\)\}]+)`)
+	reHeaderLineSecret    = regexp.MustCompile(`(?i)\b(set-cookie|cookie|authorization|proxy-authorization)\s*:\s*([^\r\n"'\}\]]+)`)
+	reInlineKeySecret     = regexp.MustCompile(`(?i)\b(x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|webhook[-_]?secret|signing[-_]?secret|private[-_]?key|set[-_]?cookie|cookie|authorization|secret|password|passwd|token)\s*([=:])\s*([^\s,"';\)\}\]]+)`)
 )
 
 type deliveryBadgePalette struct {
@@ -218,16 +219,17 @@ func isSensitiveJSONKey(key string) bool {
 	if lower == "" {
 		return false
 	}
+	normalized := strings.ReplaceAll(lower, "-", "_")
 	exact := map[string]struct{}{
 		"authorization":       {},
-		"proxy-authorization": {},
+		"proxy_authorization": {},
 		"token":               {},
 		"access_token":        {},
 		"refresh_token":       {},
 		"id_token":            {},
 		"api_key":             {},
 		"apikey":              {},
-		"x-api-key":           {},
+		"x_api_key":           {},
 		"secret":              {},
 		"client_secret":       {},
 		"webhook_secret":      {},
@@ -235,17 +237,29 @@ func isSensitiveJSONKey(key string) bool {
 		"password":            {},
 		"passwd":              {},
 		"cookie":              {},
-		"set-cookie":          {},
+		"set_cookie":          {},
 		"credential":          {},
 		"credentials":         {},
 		"private_key":         {},
 		"bearer":              {},
 	}
-	if _, ok := exact[lower]; ok {
+	if _, ok := exact[normalized]; ok {
 		return true
 	}
-	for _, substr := range []string{"secret", "token", "password", "passwd", "api_key", "apikey", "private_key", "authorization", "credential"} {
-		if strings.Contains(lower, substr) {
+	for _, substr := range []string{
+		"secret",
+		"token",
+		"password",
+		"passwd",
+		"api_key",
+		"apikey",
+		"private_key",
+		"authorization",
+		"credential",
+		"cookie",
+		"bearer",
+	} {
+		if strings.Contains(normalized, substr) {
 			return true
 		}
 	}
@@ -272,6 +286,7 @@ func sanitizeUntrustedText(raw string) string {
 	clean = reInternalProtocolURI.ReplaceAllString(clean, "[内部资源路径已隐藏]")
 	clean = reURLUserInfo.ReplaceAllString(clean, "${1}[已脱敏]@")
 	clean = reAuthSchemeSecret.ReplaceAllString(clean, "$1 [已脱敏]")
+	clean = reHeaderLineSecret.ReplaceAllString(clean, "$1: [已脱敏]")
 	clean = reInlineKeySecret.ReplaceAllString(clean, "$1$2[已脱敏]")
 
 	runes := []rune(clean)
@@ -286,11 +301,25 @@ func redactJSONValue(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(val))
 		for k, item := range val {
-			if isSensitiveJSONKey(k) {
-				out[k] = "[已脱敏]"
+			sensitive := isSensitiveJSONKey(k)
+			safeKey := sanitizeUntrustedText(k)
+			if safeKey == "" {
+				safeKey = k
+			}
+			if _, exists := out[safeKey]; exists {
+				for idx := 2; ; idx++ {
+					cand := fmt.Sprintf("%s#%d", safeKey, idx)
+					if _, dup := out[cand]; !dup {
+						safeKey = cand
+						break
+					}
+				}
+			}
+			if sensitive {
+				out[safeKey] = "[已脱敏]"
 				continue
 			}
-			out[k] = redactJSONValue(item)
+			out[safeKey] = redactJSONValue(item)
 		}
 		return out
 	case []any:

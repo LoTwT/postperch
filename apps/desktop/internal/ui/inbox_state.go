@@ -107,10 +107,11 @@ type MainViewOptions struct {
 	GeneralSettingsView func(ctx *ShellContext)
 	DiagnosticsView     func(ctx *ShellContext)
 
-	// Internal hooks used by startup timing and dispatch persistence ordering tests.
-	afterSubscribe       func()
-	afterInitialLoad     func()
-	beforeDeliveryCreate func(pd domain.PendingDispatch) error
+	// Internal hooks used by startup timing, dispatch persistence ordering, and fault-injection tests.
+	afterSubscribe        func()
+	afterInitialLoad      func()
+	beforeDeliveryCreate  func(pd domain.PendingDispatch) error
+	deletePendingDispatch func(ctx context.Context, requestID string) error
 }
 
 type sourceOption struct {

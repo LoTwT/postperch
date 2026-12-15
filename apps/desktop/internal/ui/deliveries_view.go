@@ -328,7 +328,7 @@ func renderPendingDispatchRecoveryPanel(ctrl *inboxController, dc *deliveriesCon
 					OnClick(dc.ReconcilePendingDispatches)
 			})
 
-			mygoui.Text("已按 request_id 核对现有交付记录，以下外发尚未查到对应交付，不会自动静默重放。请手动清理或以新请求重新发送。").Style(
+			mygoui.Text("已按请求编号核对现有交付记录，以下外发尚未结清，绝不会自动静默重放。请根据状态提示人工处理。").Style(
 				s.Width(s.Fill),
 				s.FontSize(12),
 				s.TextColor(paperSky.TextSecondary),
@@ -344,7 +344,9 @@ func renderPendingDispatchRecoveryPanel(ctrl *inboxController, dc *deliveriesCon
 					mygoui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 						mygoui.For(
 							func() []unresolvedPendingItem { return dc.unresolvedPending.Get() },
-							func(item unresolvedPendingItem) string { return item.Dispatch.RequestID },
+							func(item unresolvedPendingItem) string {
+								return fmt.Sprintf("%s:%s:%t:%s:%s", item.Dispatch.RequestID, item.State, item.CanResend, item.MatchedDeliveryID, item.StatusHint)
+							},
 							func(item unresolvedPendingItem) {
 								reqID := item.Dispatch.RequestID
 								mygoui.Column().
@@ -357,23 +359,22 @@ func renderPendingDispatchRecoveryPanel(ctrl *inboxController, dc *deliveriesCon
 										s.Background(paperSky.SurfaceElevated),
 										s.BorderWidth(1),
 										s.BorderColor(paperSky.BorderSubtle),
+										s.Overflow(s.Clip),
 									).
 									Children(func() {
+										// R5: TargetName uses Grow(1)+Width(0)+MaxLines(1)+Ellipsis so 50-char names never overflow 900x600.
 										mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-											mygoui.Text(item.TargetName).Style(
-												s.FontSize(12),
-												s.FontWeight(s.Semibold),
-												s.TextColor(paperSky.TextPrimary),
-												s.NoShrink(true),
-											)
-											mygoui.Text(item.MessageTitle).Style(
-												s.Grow(1),
-												s.Width(0),
-												s.FontSize(12),
-												s.TextColor(paperSky.TextSecondary),
-												s.MaxLines(1),
-												s.Ellipsis("…"),
-											)
+											mygoui.Text(item.TargetName).
+												Label("pending-recovery-target-"+reqID).
+												Style(
+													s.Grow(1),
+													s.Width(0),
+													s.FontSize(12),
+													s.FontWeight(s.Semibold),
+													s.TextColor(paperSky.TextPrimary),
+													s.MaxLines(1),
+													s.Ellipsis("…"),
+												)
 											mygoui.Text(formatCompactTimestamp(item.Dispatch.CreatedAt)).Style(
 												s.FontSize(12),
 												s.FontFeatures("tnum"),
@@ -382,7 +383,15 @@ func renderPendingDispatchRecoveryPanel(ctrl *inboxController, dc *deliveriesCon
 											)
 										})
 
-										mygoui.Text("request_id: "+reqID).Style(
+										mygoui.Text(item.MessageTitle).Style(
+											s.Width(s.Fill),
+											s.FontSize(12),
+											s.TextColor(paperSky.TextSecondary),
+											s.MaxLines(1),
+											s.Ellipsis("…"),
+										)
+
+										mygoui.Text("请求编号："+reqID).Style(
 											s.Width(s.Fill),
 											s.FontSize(12),
 											s.FontFeatures("tnum"),
@@ -391,8 +400,8 @@ func renderPendingDispatchRecoveryPanel(ctrl *inboxController, dc *deliveriesCon
 											s.Ellipsis("…"),
 										)
 
-										if item.ConflictHint != "" {
-											mygoui.Text(item.ConflictHint).Style(
+										if item.StatusHint != "" {
+											mygoui.Text(item.StatusHint).Style(
 												s.Width(s.Fill),
 												s.FontSize(12),
 												s.TextColor(paperSky.DangerFg),
@@ -400,19 +409,43 @@ func renderPendingDispatchRecoveryPanel(ctrl *inboxController, dc *deliveriesCon
 										}
 
 										mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Justify(s.End), s.Gap(6)).Children(func() {
-											mygoui.Button("清理意图").
-												Label("清理未决意图-" + reqID).
-												Style(secondaryCompactButtonStyle()).
-												OnClick(func() {
-													dc.DismissPendingDispatch(reqID)
-												})
-											if item.TargetActive {
-												mygoui.Button("以新请求重发").
-													Label("重发未决意图-" + reqID).
-													Style(primaryCompactButtonStyle()).
+											switch item.State {
+											case PendingIntentReconciledCleanupFailed:
+												if item.MatchedDeliveryID != "" {
+													matchedID := item.MatchedDeliveryID
+													mygoui.Button("查看对应交付").
+														Label("查看已匹配交付-" + reqID).
+														Style(subtleTinyButtonStyle()).
+														OnClick(func() {
+															dc.JumpToDelivery(matchedID)
+														})
+												}
+												mygoui.Button("重试清理").
+													Label("重试清理未决意图-" + reqID).
+													Style(secondaryCompactButtonStyle()).
 													OnClick(func() {
-														dc.ResendPendingDispatch(reqID)
+														dc.DismissPendingDispatch(reqID)
 													})
+											case PendingIntentReconcileFailed:
+												mygoui.Button("重新核对").
+													Label("重新核对单条意图-" + reqID).
+													Style(secondaryCompactButtonStyle()).
+													OnClick(dc.ReconcilePendingDispatches)
+											default:
+												mygoui.Button("清理意图").
+													Label("清理未决意图-" + reqID).
+													Style(secondaryCompactButtonStyle()).
+													OnClick(func() {
+														dc.DismissPendingDispatch(reqID)
+													})
+												if item.CanResend {
+													mygoui.Button("以新请求重发").
+														Label("重发未决意图-" + reqID).
+														Style(primaryCompactButtonStyle()).
+														OnClick(func() {
+															dc.ResendPendingDispatch(reqID)
+														})
+												}
 											}
 										})
 									})
@@ -635,12 +668,13 @@ func renderSelectedDeliveryInspector(ctrl *inboxController, dc *deliveriesContro
 						return ""
 					}
 					return fmt.Sprintf(
-						"%s:%s:%d:%s:%t:%s:%d:%d",
+						"%s:%s:%d:%s:%t:%t:%s:%d:%d",
 						st.delivery.ID,
 						st.delivery.Status,
 						st.delivery.AttemptCount,
 						st.delivery.UpdatedAt,
 						st.targetActive,
+						st.canResendSameInstance,
 						st.configVersionText,
 						len(st.delivery.ReceiptJSON),
 						len(st.delivery.ErrorJSON),
@@ -657,33 +691,36 @@ func renderSelectedDeliveryInspector(ctrl *inboxController, dc *deliveriesContro
 					mygoui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {
 						// 1. Target heading + status badge + idempotency badge
 						mygoui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-							mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
+							mygoui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 								mygoui.Text(st.targetName).
 									Label("delivery-detail-target").
 									Style(
+										s.Width(s.Fill),
 										s.FontSize(18),
 										s.FontWeight(s.Semibold),
 										s.TextColor(paperSky.TextPrimary),
 									)
-								mygoui.Text(pal.Label).
-									Label("delivery-detail-status").
-									Style(
+								mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
+									mygoui.Text(pal.Label).
+										Label("delivery-detail-status").
+										Style(
+											s.FontSize(12),
+											s.FontWeight(s.Semibold),
+											s.TextColor(pal.Fg),
+											s.Background(pal.Bg),
+											s.Padding(2, 8),
+											s.Radius(paperSky.RadiusControl),
+											s.NoShrink(true),
+										)
+									mygoui.Text(formatIdempotencyLabel(del.TargetIdempotency)).Style(
 										s.FontSize(12),
-										s.FontWeight(s.Semibold),
-										s.TextColor(pal.Fg),
-										s.Background(pal.Bg),
+										s.TextColor(paperSky.TextSecondary),
+										s.Background(paperSky.SurfaceSubtle),
 										s.Padding(2, 8),
 										s.Radius(paperSky.RadiusControl),
 										s.NoShrink(true),
 									)
-								mygoui.Text(formatIdempotencyLabel(del.TargetIdempotency)).Style(
-									s.FontSize(12),
-									s.TextColor(paperSky.TextSecondary),
-									s.Background(paperSky.SurfaceSubtle),
-									s.Padding(2, 8),
-									s.Radius(paperSky.RadiusControl),
-									s.NoShrink(true),
-								)
+								})
 							})
 
 							// Associated message row + "查看原消息" action
@@ -765,18 +802,20 @@ func renderSelectedDeliveryInspector(ctrl *inboxController, dc *deliveriesContro
 										s.FontSize(12),
 										s.TextColor(paperSky.WarningFg),
 									)
-									mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-										if !st.targetActive {
-											mygoui.Text("原目标已删除，无法再次外发").Style(
+									mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
+										if !st.canResendSameInstance {
+											mygoui.Text(st.resendBlockedReason).Style(
+												s.Grow(1),
+												s.Width(0),
 												s.FontSize(12),
-												s.TextColor(paperSky.TextMuted),
+												s.TextColor(paperSky.DangerFg),
 											)
 										}
 										mygoui.Spacer()
 										delCopy := del.Clone()
 										mygoui.Button("再次外发").
 											Label("再次外发").
-											Disabled(!st.targetActive).
+											Disabled(!st.canResendSameInstance).
 											Style(
 												s.NoShrink(true),
 												s.FontSize(12),
@@ -787,6 +826,12 @@ func renderSelectedDeliveryInspector(ctrl *inboxController, dc *deliveriesContro
 												s.TextColor(paperSky.AccentContrast),
 												s.Hover(s.Background(paperSky.AccentHover)),
 												s.Pressed(s.Background(paperSky.AccentPressed)),
+												s.When(!st.canResendSameInstance,
+													s.Background(paperSky.SurfaceSubtle),
+													s.TextColor(paperSky.TextMuted),
+													s.BorderWidth(1),
+													s.BorderColor(paperSky.BorderSubtle),
+												),
 											).
 											OnClick(func() {
 												dc.RequestUnknownResend(delCopy)
@@ -794,31 +839,52 @@ func renderSelectedDeliveryInspector(ctrl *inboxController, dc *deliveriesContro
 									})
 								})
 						} else if del.Status == domain.DeliveryStatusFailed {
-							mygoui.Row().
+							mygoui.Column().
 								Label("failed-action-row").
 								Style(
 									s.Width(s.Fill),
-									s.Align(s.Center),
 									s.Gap(8),
 									s.Padding(10, 12),
 									s.Radius(paperSky.RadiusSurface),
 									s.Background(paperSky.DangerBg),
 								).
 								Children(func() {
-									mygoui.Text("该交付已失败，可直接以新请求重新发送。").Style(
-										s.Grow(1),
-										s.Width(0),
-										s.FontSize(12),
-										s.TextColor(paperSky.DangerFg),
-									)
-									delCopy := del.Clone()
-									mygoui.Button("重新发送").
-										Label("重新发送").
-										Disabled(!st.targetActive).
-										Style(primaryCompactButtonStyle()).
-										OnClick(func() {
-											dc.ResendFailedDelivery(delCopy)
-										})
+									hintText := "该交付已失败，可直接以新请求重新发送。"
+									if !st.canResendSameInstance {
+										hintText = st.resendBlockedReason
+									}
+									mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
+										mygoui.Text(hintText).Style(
+											s.Grow(1),
+											s.Width(0),
+											s.FontSize(12),
+											s.TextColor(paperSky.DangerFg),
+										)
+										delCopy := del.Clone()
+										mygoui.Button("重新发送").
+											Label("重新发送").
+											Disabled(!st.canResendSameInstance).
+											Style(
+												s.NoShrink(true),
+												s.FontSize(12),
+												s.FontWeight(s.Medium),
+												s.Padding(6, 12),
+												s.Radius(paperSky.RadiusControl),
+												s.Background(paperSky.AccentPrimary),
+												s.TextColor(paperSky.AccentContrast),
+												s.Hover(s.Background(paperSky.AccentHover)),
+												s.Pressed(s.Background(paperSky.AccentPressed)),
+												s.When(!st.canResendSameInstance,
+													s.Background(paperSky.SurfaceSubtle),
+													s.TextColor(paperSky.TextMuted),
+													s.BorderWidth(1),
+													s.BorderColor(paperSky.BorderSubtle),
+												),
+											).
+											OnClick(func() {
+												dc.ResendFailedDelivery(delCopy)
+											})
+									})
 								})
 						}
 

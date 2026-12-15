@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
@@ -22,15 +23,28 @@ func computeDispatchStripReserve(winW, winH float32, hasTargets, hasDeliveries, 
 		return 116
 	}
 	if compact {
-		return 40
+		return 44
 	}
-	return 48
+	return 52
+}
+
+func computeMaxTargetPillWidth(winW float32) float32 {
+	detailW := computeThreePaneWidths(winW).Detail
+	// Leave horizontal padding (32px) and room for labels/buttons on narrow 900px windows.
+	capW := detailW - 132
+	if capW < 148 {
+		capW = 148
+	}
+	if capW > 240 {
+		capW = 240
+	}
+	return capW
 }
 
 // renderDetailDispatchStrip renders the compact, restrained Paper · Sky outbound dispatch
 // & pending-intent section inside the Inbox detail pane's docked bottom area.
 // Its vertical budget is strictly bounded so the message body always keeps >= 120px height
-// across 900x600..1280x800 viewports.
+// across 900x600..1280x800 viewports, and target pills are width-clamped against overflow (R5).
 func renderDetailDispatchStrip(ctrl *inboxController) {
 	dc := ctrl.deliveries
 	if dc == nil {
@@ -40,6 +54,10 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 	isCompact := func() bool {
 		sz := ctrl.uiCtx.Size().Get()
 		return isCompactDetailLayout(sz.Width, sz.Height)
+	}
+
+	maxPillW := func() s.Length {
+		return s.Px(computeMaxTargetPillWidth(ctrl.uiCtx.Size().Get().Width))
 	}
 
 	stripMaxHeight := func() s.Length {
@@ -52,6 +70,19 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 		return s.Px(computeDispatchStripReserve(sz.Width, sz.Height, len(targets) > 0, len(dels) > 0, len(pending) > 0, exp) + 12)
 	}
 
+	selectedLongTargetName := func() string {
+		selID := dc.selectedDispatchTarget.Get()
+		if selID == "" {
+			return ""
+		}
+		for _, opt := range dc.activeTargets.Get() {
+			if opt.TargetID == selID && utf8.RuneCountInString(opt.DisplayName) > 16 {
+				return opt.DisplayName
+			}
+		}
+		return ""
+	}
+
 	mygoui.ScrollView().
 		Label("detail-dispatch-section").
 		Style(
@@ -60,11 +91,12 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 			s.NoShrink(true),
 			s.Background(paperSky.SurfaceCanvas),
 			s.Padding(6, 20),
+			s.Overflow(s.Clip),
 			s.When(isCompact, s.Padding(4, 16)),
 		).
 		Children(func() {
 			mygoui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				// Top compact row: label + active targets + "发起外发" + delivery status summary + jump link
+				// Top compact row: label + width-bounded active target pills + "发起外发" + status pills
 				mygoui.Row().
 					Style(
 						s.Width(s.Fill),
@@ -92,31 +124,44 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 							func() {
 								mygoui.For(
 									func() []targetOption { return dc.activeTargets.Get() },
-									func(opt targetOption) string { return opt.TargetID },
+									func(opt targetOption) string { return opt.TargetID + ":" + opt.DisplayName },
 									func(opt targetOption) {
 										tid := opt.TargetID
 										isSelected := func() bool { return dc.selectedDispatchTarget.Get() == tid }
-										mygoui.Button(opt.DisplayName).
+										// R5: Width-clamped pill with single-line ellipsis so 50-char names never overflow 900x600.
+										mygoui.Row().
 											Label("target-pick-"+tid).
 											Style(
-												s.NoShrink(true),
-												s.FontSize(12),
+												s.MaxWidth(maxPillW),
+												s.Align(s.Center),
 												s.Padding(2, 8),
 												s.Radius(paperSky.RadiusControl),
 												s.Background(paperSky.SurfaceElevated),
-												s.TextColor(paperSky.TextSecondary),
 												s.BorderWidth(1),
 												s.BorderColor(paperSky.BorderDefault),
-												s.Hover(s.Background(paperSky.SurfaceSubtle), s.TextColor(paperSky.TextPrimary)),
+												s.Cursor(s.CursorPointer),
+												s.Overflow(s.Clip),
+												s.Hover(s.Background(paperSky.SurfaceSubtle)),
 												s.When(isSelected,
 													s.Background(paperSky.AccentSoft),
-													s.TextColor(paperSky.TextAccent),
 													s.BorderColor(paperSky.AccentPrimary),
-													s.FontWeight(s.Medium),
 												),
 											).
 											OnClick(func() {
 												dc.SelectDispatchTarget(tid)
+											}).
+											Children(func() {
+												mygoui.Text(opt.DisplayName).Style(
+													s.MaxWidth(s.Fill),
+													s.FontSize(12),
+													s.TextColor(paperSky.TextSecondary),
+													s.MaxLines(1),
+													s.Ellipsis("…"),
+													s.When(isSelected,
+														s.TextColor(paperSky.TextAccent),
+														s.FontWeight(s.Medium),
+													),
+												)
 											})
 									},
 								)
@@ -209,6 +254,17 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 							})
 					})
 
+				// R5: When a long target display name is truncated in the pill, show its full wrapped name cleanly.
+				mygoui.Show(func() bool { return selectedLongTargetName() != "" }, func() {
+					mygoui.Text(func() string { return "当前所选目标：" + selectedLongTargetName() }).
+						Label("selected-target-full-name").
+						Style(
+							s.Width(s.Fill),
+							s.FontSize(12),
+							s.TextColor(paperSky.TextMuted),
+						)
+				})
+
 				// Dispatch feedback or error strip
 				mygoui.Show(func() bool { return dc.dispatchError.Get() != "" }, func() {
 					mygoui.Text(func() string { return dc.dispatchError.Get() }).Style(
@@ -232,7 +288,7 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 					)
 				})
 
-				// Unresolved pending dispatch intents belonging to this message (never auto-replayed!)
+				// Unresolved pending dispatch intents belonging to this message (R2 / R3 / R5)
 				mygoui.Show(
 					func() bool { return len(dc.PendingForMessage(ctrl.selectedID.Get())) > 0 },
 					func() {
@@ -248,7 +304,7 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 								s.BorderColor(paperSky.BorderSubtle),
 							).
 							Children(func() {
-								mygoui.Text("以下外发意图尚未查到对应交付记录（未自动重放），请人工确认：").Style(
+								mygoui.Text("以下未决外发记录待人工确认（绝不自动静默重放）：").Style(
 									s.Width(s.Fill),
 									s.FontSize(12),
 									s.FontWeight(s.Medium),
@@ -256,43 +312,85 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 								)
 								mygoui.For(
 									func() []unresolvedPendingItem { return dc.PendingForMessage(ctrl.selectedID.Get()) },
-									func(item unresolvedPendingItem) string { return item.Dispatch.RequestID },
+									func(item unresolvedPendingItem) string {
+										return fmt.Sprintf("%s:%s:%t:%s", item.Dispatch.RequestID, item.State, item.CanResend, item.MatchedDeliveryID)
+									},
 									func(item unresolvedPendingItem) {
 										reqID := item.Dispatch.RequestID
-										mygoui.Row().
+										mygoui.Column().
 											Label("detail-pending-row-"+reqID).
-											Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).
+											Style(s.Width(s.Fill), s.Gap(4)).
 											Children(func() {
-												mygoui.Text(item.TargetName).Style(
-													s.FontSize(12),
-													s.FontWeight(s.Medium),
-													s.TextColor(paperSky.TextPrimary),
-												)
-												mygoui.Text("请求 "+formatShortID(reqID)).Style(
-													s.FontSize(12),
-													s.FontFeatures("tnum"),
-													s.TextColor(paperSky.TextMuted),
-												)
-												mygoui.Text(formatCompactTimestamp(item.Dispatch.CreatedAt)).Style(
-													s.FontSize(12),
-													s.FontFeatures("tnum"),
-													s.TextColor(paperSky.TextMuted),
-												)
-												mygoui.Spacer()
-												mygoui.Button("清理").
-													Label("详情清理未决意图-" + reqID).
-													Style(subtleTinyButtonStyle()).
-													OnClick(func() {
-														dc.DismissPendingDispatch(reqID)
-													})
-												if item.TargetActive {
-													mygoui.Button("新请求重发").
-														Label("详情重发未决意图-" + reqID).
-														Style(primaryCompactButtonStyle()).
-														OnClick(func() {
-															dc.ResendPendingDispatch(reqID)
-														})
+												mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+													mygoui.Text(item.TargetName).Style(
+														s.Grow(1),
+														s.Width(0),
+														s.FontSize(12),
+														s.FontWeight(s.Medium),
+														s.TextColor(paperSky.TextPrimary),
+														s.MaxLines(1),
+														s.Ellipsis("…"),
+													)
+													mygoui.Text(formatCompactTimestamp(item.Dispatch.CreatedAt)).Style(
+														s.FontSize(12),
+														s.FontFeatures("tnum"),
+														s.TextColor(paperSky.TextMuted),
+														s.NoShrink(true),
+													)
+												})
+												if item.StatusHint != "" {
+													mygoui.Text(item.StatusHint).Style(
+														s.Width(s.Fill),
+														s.FontSize(12),
+														s.TextColor(paperSky.DangerFg),
+													)
 												}
+												mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
+													mygoui.Text("请求编号 "+formatShortID(reqID)).Style(
+														s.FontSize(12),
+														s.FontFeatures("tnum"),
+														s.TextColor(paperSky.TextMuted),
+													)
+													mygoui.Spacer()
+													switch item.State {
+													case PendingIntentReconciledCleanupFailed:
+														if item.MatchedDeliveryID != "" {
+															matchedID := item.MatchedDeliveryID
+															mygoui.Button("查看对应交付").
+																Label("详情查看已匹配交付-" + reqID).
+																Style(subtleTinyButtonStyle()).
+																OnClick(func() {
+																	dc.JumpToDelivery(matchedID)
+																})
+														}
+														mygoui.Button("重试清理").
+															Label("详情重试清理-" + reqID).
+															Style(secondaryCompactButtonStyle()).
+															OnClick(func() {
+																dc.DismissPendingDispatch(reqID)
+															})
+													case PendingIntentReconcileFailed:
+														mygoui.Button("重新核对").
+															Label("详情重新核对-" + reqID).
+															Style(secondaryCompactButtonStyle()).
+															OnClick(dc.ReconcilePendingDispatches)
+													default:
+														mygoui.Button("清理").
+															Label("详情清理未决意图-" + reqID).
+															Style(subtleTinyButtonStyle()).
+															OnClick(func() {
+																dc.DismissPendingDispatch(reqID)
+															})
+														if item.CanResend {
+															mygoui.Button("新请求重发").
+																Label("详情重发未决意图-" + reqID).
+																Style(primaryCompactButtonStyle()).
+																OnClick(func() {
+																	dc.ResendPendingDispatch(reqID)
+																})
+														}
+													}
+												})
 											})
 									},
 								)
@@ -337,9 +435,13 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 											).
 											Children(func() {
 												mygoui.Text(item.TargetName).Style(
+													s.Grow(1),
+													s.Width(0),
 													s.FontSize(12),
 													s.FontWeight(s.Medium),
 													s.TextColor(paperSky.TextPrimary),
+													s.MaxLines(1),
+													s.Ellipsis("…"),
 												)
 												mygoui.Text(pal.Label).Style(
 													s.FontSize(12),
@@ -354,20 +456,19 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 													s.FontSize(12),
 													s.FontFeatures("tnum"),
 													s.TextColor(paperSky.TextMuted),
+													s.NoShrink(true),
 												)
-												mygoui.Spacer()
 												mygoui.Text(formatCompactTimestamp(del.CreatedAt)).Style(
 													s.FontSize(12),
 													s.FontFeatures("tnum"),
 													s.TextColor(paperSky.TextMuted),
+													s.NoShrink(true),
 												)
 												mygoui.Button("查看").
 													Label("查看交付-" + del.ID).
 													Style(subtleTinyButtonStyle()).
 													OnClick(func() {
-														dc.SetStatusFilter(DeliveryFilterAll)
-														dc.SelectDelivery(del.ID)
-														ctrl.activeSection.Set(SectionDeliveries)
+														dc.JumpToDelivery(del.ID)
 													})
 											})
 									},
