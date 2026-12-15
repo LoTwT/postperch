@@ -726,6 +726,16 @@ func (s *SQLiteStore) PluginInstanceUpdateConfigAndTargets(
 			nextConfig = append(json.RawMessage(nil), in.ConfigJSON...)
 		}
 		nextStatus := derivePluginStatus(cur.Enabled, cur.Paused, domain.PluginStatusIdle)
+		var nextErrorSummary *string
+		// Preserve reapproval_required and its redacted error summary across ordinary config
+		// updates; only explicit re-authorization (PluginInstanceUpdateApproval) may clear it.
+		if cur.Status == domain.PluginStatusReapprovalRequired {
+			nextStatus = domain.PluginStatusReapprovalRequired
+			if cur.LastErrorSummary != nil {
+				s := *cur.LastErrorSummary
+				nextErrorSummary = &s
+			}
+		}
 
 		_, err = wtx.conn.ExecContext(
 			ctx,
@@ -735,7 +745,7 @@ func (s *SQLiteStore) PluginInstanceUpdateConfigAndTargets(
 			     approval_record_json = ?,
 			     config_json = ?,
 			     status = ?,
-			     last_error_summary = NULL,
+			     last_error_summary = ?,
 			     updated_at = ?
 			 WHERE instance_id = ?`,
 			in.ApprovedSHA256,
@@ -743,6 +753,7 @@ func (s *SQLiteStore) PluginInstanceUpdateConfigAndTargets(
 			string(in.ApprovalRecordJSON),
 			string(nextConfig),
 			string(nextStatus),
+			nullableStringArg(nextErrorSummary),
 			nowISO,
 			in.InstanceID,
 		)
@@ -756,7 +767,7 @@ func (s *SQLiteStore) PluginInstanceUpdateConfigAndTargets(
 		updated.ApprovalRecordJSON = append(json.RawMessage(nil), in.ApprovalRecordJSON...)
 		updated.ConfigJSON = nextConfig
 		updated.Status = nextStatus
-		updated.LastErrorSummary = nil
+		updated.LastErrorSummary = nextErrorSummary
 		updated.UpdatedAt = nowISO
 		return nil
 	})

@@ -2467,5 +2467,169 @@ export async function sync() {
 	}
 }
 
+// TestN3UpdateConfigPreservesReapprovalRequiredUntilExplicitReauthorize reproduces Astra's exact
+// sequence: install enabled Source -> tamper artifact until SQLite persists reapproval_required ->
+// restore original bytes WITHOUT ReauthorizePlugin -> call UpdatePluginConfig changing path on the
+// same host -> verify returned & persisted status remain reapproval_required, error summary is
+// preserved, and 0 automatic HTTP requests fire over 200ms -> then call ReauthorizePlugin and
+// verify automatic polling resumes.
+func TestN3UpdateConfigPreservesReapprovalRequiredUntilExplicitReauthorize(t *testing.T) {
+	ctx := context.Background()
+	var afterUpdateHits atomic.Int32
+	var trackHits atomic.Bool
+	hitAfterReauth := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if trackHits.Load() {
+			if afterUpdateHits.Add(1) >= 1 {
+				select {
+				case hitAfterReauth <- struct{}{}:
+				default:
+				}
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "n3-reapproval.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	defer detach()
+
+	mgr := NewManager(ManagerOptions{
+		Store:               st,
+		EventBus:            bus,
+		Secrets:             newMemSecretsStore(),
+		DefaultPollInterval: 30 * time.Millisecond,
+		MinPollDelay:        10 * time.Millisecond,
+		MaxPollDelay:        1 * time.Second,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	defer mgr.Close(ctx)
+
+	origSrc := []byte(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.n3-reapproval",
+  "name": "N3 Reapproval",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export async function sync() {
+  const url = host.config.get("feed_url") as string;
+  host.http.request({ url });
+  return { committed: 0, next_delay_ms: 30 };
+}
+`)
+	pluginFile := filepath.Join(t.TempDir(), "n3-reapproval.ts")
+	if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+		t.Fatalf("write orig plugin: %v", err)
+	}
+
+	inst := mustPreviewAndInstall(t, mgr, InstallPluginInput{
+		InstanceID:   "n3-reapproval-src",
+		ArtifactPath: pluginFile,
+		Config:       map[string]any{"feed_url": srv.URL + "/a"},
+	})
+
+	// Tamper artifact on disk and wait for SQLite to persist reapproval_required + error summary.
+	if err := os.WriteFile(pluginFile, append(append([]byte(nil), origSrc...), []byte("\n// tampered\n")...), 0o600); err != nil {
+		t.Fatalf("tamper plugin: %v", err)
+	}
+	var origErrSummary string
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		cur, err := mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("GetPlugin: %v", err)
+		}
+		if cur.Status == domain.PluginStatusReapprovalRequired && cur.LastErrorSummary != nil && *cur.LastErrorSummary != "" {
+			origErrSummary = *cur.LastErrorSummary
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for reapproval_required; got status=%q summary=%v", cur.Status, cur.LastErrorSummary)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Restore original bytes WITHOUT calling ReauthorizePlugin, then update path on same host.
+	if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+		t.Fatalf("restore orig plugin: %v", err)
+	}
+	trackHits.Store(true)
+	afterUpdateHits.Store(0)
+
+	updated, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID: inst.InstanceID,
+		Config:     map[string]any{"feed_url": srv.URL + "/b"},
+	})
+	if err != nil {
+		t.Fatalf("UpdatePluginConfig after restoring bytes: %v", err)
+	}
+	if updated.Status != domain.PluginStatusReapprovalRequired {
+		t.Fatalf("N3 violation: UpdatePluginConfig reset status to %q, want %q", updated.Status, domain.PluginStatusReapprovalRequired)
+	}
+	if updated.LastErrorSummary == nil || *updated.LastErrorSummary != origErrSummary {
+		t.Fatalf("N3 violation: UpdatePluginConfig cleared or altered last_error_summary: got %v, want %q", updated.LastErrorSummary, origErrSummary)
+	}
+
+	reloaded, err := mgr.GetPlugin(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("GetPlugin after UpdatePluginConfig: %v", err)
+	}
+	if reloaded.Status != domain.PluginStatusReapprovalRequired {
+		t.Fatalf("N3 violation: persisted status reset to %q, want %q", reloaded.Status, domain.PluginStatusReapprovalRequired)
+	}
+	if reloaded.LastErrorSummary == nil || *reloaded.LastErrorSummary != origErrSummary {
+		t.Fatalf("N3 violation: persisted last_error_summary altered: got %v, want %q", reloaded.LastErrorSummary, origErrSummary)
+	}
+
+	// Wait 200ms (>6 poll intervals): automatic HTTP requests MUST remain 0!
+	time.Sleep(200 * time.Millisecond)
+	if got := afterUpdateHits.Load(); got != 0 {
+		t.Fatalf("N3 violation: Source resumed automatic polling (%d hits) without ReauthorizePlugin", got)
+	}
+
+	// Now explicitly re-authorize via PreviewArtifact + ReauthorizePlugin -> polling MUST resume!
+	preview, err := mgr.PreviewArtifact(pluginFile, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	reauth, err := mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             inst.InstanceID,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+	})
+	if err != nil {
+		t.Fatalf("ReauthorizePlugin: %v", err)
+	}
+	if reauth.Status != domain.PluginStatusIdle {
+		t.Fatalf("expected status=idle after ReauthorizePlugin, got %q", reauth.Status)
+	}
+
+	select {
+	case <-hitAfterReauth:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected automatic polling to resume after explicit ReauthorizePlugin (hits=%d)", afterUpdateHits.Load())
+	}
+}
+
 // Keep secrets import used cleanly across all test fixtures.
 var _ secrets.SecretsStore = (*failingSecretsStore)(nil)

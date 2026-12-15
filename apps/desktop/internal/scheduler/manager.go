@@ -741,12 +741,14 @@ func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigI
 	}
 
 	// Wake updated target workers and ensure enabled Source instances stay scheduled outside
-	// the SQLite write lock and lifecycle lock (N3).
-	if updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused && updated.Status != domain.PluginStatusReapprovalRequired {
-		m.sourceScheduler.EnsureScheduled(updated.InstanceID)
-	}
-	for _, targetID := range updatedTargetIDs {
-		m.targetRunner.WakeTarget(targetID)
+	// the SQLite write lock and lifecycle lock (N3), never resuming reapproval_required plugins.
+	if updated.Status != domain.PluginStatusReapprovalRequired {
+		if updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused {
+			m.sourceScheduler.EnsureScheduled(updated.InstanceID)
+		}
+		for _, targetID := range updatedTargetIDs {
+			m.targetRunner.WakeTarget(targetID)
+		}
 	}
 
 	return updated, nil
