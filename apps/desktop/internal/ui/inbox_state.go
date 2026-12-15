@@ -138,6 +138,12 @@ type TriageDraft struct {
 	SummaryDirty bool
 	Labels       []string
 	LabelsDirty  bool
+
+	// In-flight label editor inputs (R2: isolated per message & immune to background refreshes)
+	NewLabelInput     string
+	EditingLabelIndex int
+	EditingLabelOrig  string
+	EditingLabelText  string
 }
 
 func (d *TriageDraft) IsDirty() bool {
@@ -145,6 +151,64 @@ func (d *TriageDraft) IsDirty() bool {
 		return false
 	}
 	return d.StatusDirty || d.SummaryDirty || d.LabelsDirty
+}
+
+func (d *TriageDraft) HasInFlightLabelInput() bool {
+	if d == nil {
+		return false
+	}
+	return d.NewLabelInput != "" || d.EditingLabelIndex >= 0
+}
+
+func (d *TriageDraft) HasPendingEdits() bool {
+	if d == nil {
+		return false
+	}
+	return d.IsDirty() || d.HasInFlightLabelInput()
+}
+
+// RebaseFromServer updates this draft's server baseline from fresh while preserving
+// any fields the user actually dirtied and any in-flight label editor inputs (R1 / R2).
+// Non-dirty fields synchronize to fresh so subsequent edits never resurrect stale values.
+func (d *TriageDraft) RebaseFromServer(fresh domain.Message, adoptStatus bool) {
+	if d == nil {
+		return
+	}
+	d.BaseRevision = fresh.TriageRevision
+	d.BaseStatus = fresh.TriageStatus
+	d.BaseSummary = cloneStringPtr(fresh.Summary)
+	d.BaseLabels = cloneStringSlice(fresh.Labels)
+
+	if adoptStatus || !d.StatusDirty {
+		d.Status = fresh.TriageStatus
+	}
+	d.StatusDirty = (d.Status != d.BaseStatus)
+
+	if !d.SummaryDirty {
+		d.SummaryText = stringPtrValue(fresh.Summary)
+	}
+	d.SummaryDirty = (d.SummaryText != stringPtrValue(d.BaseSummary))
+
+	if !d.LabelsDirty {
+		d.Labels = cloneStringSlice(fresh.Labels)
+		if d.EditingLabelIndex >= 0 {
+			if d.EditingLabelIndex < len(d.Labels) && d.Labels[d.EditingLabelIndex] == d.EditingLabelOrig {
+				// Target label stayed at the same index; keep inline editor open.
+			} else if newIdx := slices.Index(d.Labels, d.EditingLabelOrig); newIdx >= 0 {
+				// Target label moved to a new index; follow its identity safely.
+				d.EditingLabelIndex = newIdx
+			} else {
+				// Server removed the exact label being edited; close stale row index without losing typed text.
+				if d.EditingLabelText != "" && d.EditingLabelText != d.EditingLabelOrig && d.NewLabelInput == "" {
+					d.NewLabelInput = d.EditingLabelText
+				}
+				d.EditingLabelIndex = -1
+				d.EditingLabelOrig = ""
+				d.EditingLabelText = ""
+			}
+		}
+	}
+	d.LabelsDirty = !slices.Equal(d.Labels, d.BaseLabels)
 }
 
 func (d *TriageDraft) Clone() *TriageDraft {
@@ -247,9 +311,11 @@ type inboxController struct {
 	conflictOpen  *mygoui.Signal[bool]
 	conflictState *mygoui.Signal[*TriageConflictState]
 
-	// Element references & scroll tracking (F1 / F4)
-	summaryFieldRef mygoui.Element
-	bodyScroll      *mygoui.ScrollState
+	// Element references & scroll tracking (F1 / F4 / R5)
+	summaryFieldRef     mygoui.Element
+	pendingSummaryFocus bool
+	bodyScroll          *mygoui.ScrollState
+	triageScroll        *mygoui.ScrollState
 }
 
 func newInboxController(svc *application.AppService, uiCtx *mygoui.Context, opts MainViewOptions) *inboxController {
@@ -352,6 +418,7 @@ func (c *inboxController) init() {
 	c.conflictOpen = mygoui.NewSignal(false)
 	c.conflictState = mygoui.NewSignalFunc[*TriageConflictState](nil, conflictStateEqual)
 	c.bodyScroll = mygoui.NewScrollState()
+	c.triageScroll = mygoui.NewScrollState()
 
 	c.ready.Store(true)
 	if c.pendingReload.Swap(false) {
@@ -537,7 +604,8 @@ func (c *inboxController) refreshFromEventBus() {
 
 	draft := c.drafts[selID]
 	if draft != nil && draft.IsDirty() {
-		// Never overwrite unsaved draft! Only refresh non-draft display metadata (read status, deliveries).
+		// Never overwrite unsaved draft or in-flight label inputs!
+		// Only refresh non-draft display metadata (read status, deliveries).
 		prevDetail := c.detail.Peek()
 		merged := prevDetail.message.Clone()
 		if !prevDetail.loaded {
@@ -574,13 +642,34 @@ func (c *inboxController) refreshFromEventBus() {
 		return
 	}
 
-	// Clean state (no unsaved draft): safely sync detail and editor to fresh snapshot.
+	if draft != nil && draft.HasInFlightLabelInput() {
+		// User has an in-flight inline label edit or new-label draft (R2):
+		// update server metadata without closing/clearing the active label input.
+		prevDetail := c.detail.Peek()
+		c.detail.Set(detailState{
+			loaded:     true,
+			message:    fresh,
+			deliveries: out.Deliveries,
+		})
+		if !prevDetail.loaded || !messageEqual(prevDetail.message, fresh) {
+			draft.RebaseFromServer(fresh, true)
+			c.applyDraftToEditor(draft)
+			c.commitDraftDirtyState(draft)
+		}
+		c.serverUpdateNotice.Set("")
+		return
+	}
+
+	// Clean state (no unsaved draft or in-flight label edits): safely sync detail and editor.
+	prevDetail := c.detail.Peek()
 	c.detail.Set(detailState{
 		loaded:     true,
 		message:    fresh,
 		deliveries: out.Deliveries,
 	})
-	c.syncEditorFromMessage(fresh)
+	if !prevDetail.loaded || !messageEqual(prevDetail.message, fresh) {
+		c.syncEditorFromMessage(fresh)
+	}
 	c.serverUpdateNotice.Set("")
 }
 
@@ -710,9 +799,6 @@ func (c *inboxController) SelectMessage(messageID string) {
 	c.actionFeedback.Set("")
 	c.actionError.Set("")
 	c.labelError.Set("")
-	c.newLabelInput.Set("")
-	c.editingLabelIndex.Set(-1)
-	c.editingLabelText.Set("")
 	c.serverUpdateNotice.Set("")
 
 	c.serverLatest.Set(&msg)
@@ -724,9 +810,12 @@ func (c *inboxController) SelectMessage(messageID string) {
 	})
 	c.selectedID.Set(messageID)
 
-	if draft, exists := c.drafts[messageID]; exists && draft.IsDirty() {
+	if draft, exists := c.drafts[messageID]; exists && draft.HasPendingEdits() {
+		if !draft.IsDirty() && msg.TriageRevision != draft.BaseRevision {
+			draft.RebaseFromServer(msg, true)
+		}
 		c.applyDraftToEditor(draft)
-		if msg.TriageRevision != draft.BaseRevision {
+		if draft.IsDirty() && msg.TriageRevision != draft.BaseRevision {
 			c.serverUpdateNotice.Set(fmt.Sprintf(
 				"此消息在服务端已更新至版本 #%d（%s · %s），已恢复你未保存的本地草稿。",
 				msg.TriageRevision,
@@ -813,15 +902,39 @@ func (c *inboxController) ToggleSelectedRead() {
 	c.refreshFromEventBus()
 }
 
-// FocusTriageEditor expands the triage editor panel and moves focus to the summary input (F4).
+// FocusTriageEditor expands the triage editor panel, scrolls it to the summary input,
+// and immediately focuses the summary TextArea even when transitioning from collapsed (F4 / R5).
 func (c *inboxController) FocusTriageEditor() {
 	if !c.detail.Peek().loaded {
 		return
 	}
-	c.editorExpanded.Set(true)
-	if c.summaryFieldRef.Valid() {
-		c.summaryFieldRef.Focus()
+	c.pendingSummaryFocus = true
+	if !c.editorExpanded.Peek() {
+		c.editorExpanded.Set(true)
+		// Flush immediately mounts the Show branch so summaryFieldRef becomes valid in this handler.
+		mygoui.Flush()
 	}
+	if c.consumePendingSummaryFocus() {
+		return
+	}
+	c.uiCtx.Post(func() {
+		c.consumePendingSummaryFocus()
+	})
+}
+
+func (c *inboxController) consumePendingSummaryFocus() bool {
+	if !c.pendingSummaryFocus {
+		return true
+	}
+	if !c.summaryFieldRef.Valid() {
+		return false
+	}
+	c.pendingSummaryFocus = false
+	if c.triageScroll != nil {
+		c.triageScroll.ScrollTo(0, 0)
+	}
+	c.summaryFieldRef.Focus()
+	return true
 }
 
 func (c *inboxController) ensureDraftForSelected() *TriageDraft {
@@ -835,14 +948,15 @@ func (c *inboxController) ensureDraftForSelected() *TriageDraft {
 	}
 	base := det.message
 	d := &TriageDraft{
-		MessageID:    id,
-		BaseRevision: base.TriageRevision,
-		BaseStatus:   base.TriageStatus,
-		BaseSummary:  cloneStringPtr(base.Summary),
-		BaseLabels:   cloneStringSlice(base.Labels),
-		Status:       base.TriageStatus,
-		SummaryText:  stringPtrValue(base.Summary),
-		Labels:       cloneStringSlice(base.Labels),
+		MessageID:         id,
+		BaseRevision:      base.TriageRevision,
+		BaseStatus:        base.TriageStatus,
+		BaseSummary:       cloneStringPtr(base.Summary),
+		BaseLabels:        cloneStringSlice(base.Labels),
+		Status:            base.TriageStatus,
+		SummaryText:       stringPtrValue(base.Summary),
+		Labels:            cloneStringSlice(base.Labels),
+		EditingLabelIndex: -1,
 	}
 	c.drafts[id] = d
 	return d
@@ -855,6 +969,7 @@ func (c *inboxController) syncEditorFromMessage(msg domain.Message) {
 	c.editorDirty.Set(false)
 	c.editorSummaryDirty.Set(false)
 	c.editorLabelsDirty.Set(false)
+	c.newLabelInput.Set("")
 	c.editingLabelIndex.Set(-1)
 	c.editingLabelText.Set("")
 	c.labelError.Set("")
@@ -867,6 +982,9 @@ func (c *inboxController) applyDraftToEditor(d *TriageDraft) {
 	c.editorDirty.Set(d.IsDirty())
 	c.editorSummaryDirty.Set(d.SummaryDirty)
 	c.editorLabelsDirty.Set(d.LabelsDirty)
+	c.newLabelInput.Set(d.NewLabelInput)
+	c.editingLabelIndex.Set(d.EditingLabelIndex)
+	c.editingLabelText.Set(d.EditingLabelText)
 }
 
 func (c *inboxController) commitDraftDirtyState(d *TriageDraft) {
@@ -874,7 +992,7 @@ func (c *inboxController) commitDraftDirtyState(d *TriageDraft) {
 	c.editorDirty.Set(dirty)
 	c.editorSummaryDirty.Set(d.SummaryDirty)
 	c.editorLabelsDirty.Set(d.LabelsDirty)
-	if !dirty {
+	if !d.HasPendingEdits() {
 		if latest := c.serverLatest.Peek(); latest == nil || latest.TriageRevision == d.BaseRevision {
 			delete(c.drafts, d.MessageID)
 		}
@@ -905,6 +1023,26 @@ func (c *inboxController) OnSummaryInputChanged() {
 	c.commitDraftDirtyState(d)
 }
 
+// OnNewLabelInputChanged persists in-flight new-label input per message (R2).
+func (c *inboxController) OnNewLabelInputChanged() {
+	d := c.ensureDraftForSelected()
+	if d == nil {
+		return
+	}
+	d.NewLabelInput = c.newLabelInput.Peek()
+	c.commitDraftDirtyState(d)
+}
+
+// OnEditingLabelTextChanged persists in-flight inline label edit text per message (R2).
+func (c *inboxController) OnEditingLabelTextChanged() {
+	d := c.ensureDraftForSelected()
+	if d == nil {
+		return
+	}
+	d.EditingLabelText = c.editingLabelText.Peek()
+	c.commitDraftDirtyState(d)
+}
+
 // AddDraftLabel appends an exact lossless label (preserving commas, newlines, leading/trailing spaces).
 func (c *inboxController) AddDraftLabel(raw string) bool {
 	d := c.ensureDraftForSelected()
@@ -922,25 +1060,38 @@ func (c *inboxController) AddDraftLabel(raw string) bool {
 	c.labelError.Set("")
 	d.Labels = append(cloneStringSlice(d.Labels), raw)
 	d.LabelsDirty = !slices.Equal(d.Labels, d.BaseLabels)
+	d.NewLabelInput = ""
 	c.editorLabels.Set(cloneStringSlice(d.Labels))
 	c.newLabelInput.Set("")
 	c.commitDraftDirtyState(d)
 	return true
 }
 
-// StartEditLabel opens inline raw-value editing for label at idx.
+// StartEditLabel opens inline raw-value editing for label at idx and persists the state in draft (R2).
 func (c *inboxController) StartEditLabel(idx int) {
-	labels := c.editorLabels.Peek()
-	if idx < 0 || idx >= len(labels) {
+	d := c.ensureDraftForSelected()
+	if d == nil || idx < 0 || idx >= len(d.Labels) {
 		return
 	}
 	c.labelError.Set("")
+	d.EditingLabelIndex = idx
+	d.EditingLabelOrig = d.Labels[idx]
+	d.EditingLabelText = d.Labels[idx]
 	c.editingLabelIndex.Set(idx)
-	c.editingLabelText.Set(labels[idx])
+	c.editingLabelText.Set(d.Labels[idx])
+	c.commitDraftDirtyState(d)
 }
 
 // CancelEditLabel closes inline raw-value label editing without changing the label.
 func (c *inboxController) CancelEditLabel() {
+	if selID := c.selectedID.Peek(); selID != "" {
+		if d := c.drafts[selID]; d != nil {
+			d.EditingLabelIndex = -1
+			d.EditingLabelOrig = ""
+			d.EditingLabelText = ""
+			c.commitDraftDirtyState(d)
+		}
+	}
 	c.editingLabelIndex.Set(-1)
 	c.editingLabelText.Set("")
 	c.labelError.Set("")
@@ -967,6 +1118,9 @@ func (c *inboxController) SaveEditLabel(idx int, raw string) bool {
 	next[idx] = raw
 	d.Labels = next
 	d.LabelsDirty = !slices.Equal(d.Labels, d.BaseLabels)
+	d.EditingLabelIndex = -1
+	d.EditingLabelOrig = ""
+	d.EditingLabelText = ""
 	c.editorLabels.Set(cloneStringSlice(d.Labels))
 	c.editingLabelIndex.Set(-1)
 	c.editingLabelText.Set("")
@@ -986,12 +1140,15 @@ func (c *inboxController) RemoveDraftLabel(idx int) {
 	d.Labels = next
 	d.LabelsDirty = !slices.Equal(d.Labels, d.BaseLabels)
 	c.editorLabels.Set(cloneStringSlice(d.Labels))
-	if c.editingLabelIndex.Peek() == idx {
-		c.editingLabelIndex.Set(-1)
-		c.editingLabelText.Set("")
-	} else if c.editingLabelIndex.Peek() > idx {
-		c.editingLabelIndex.Set(c.editingLabelIndex.Peek() - 1)
+	if d.EditingLabelIndex == idx {
+		d.EditingLabelIndex = -1
+		d.EditingLabelOrig = ""
+		d.EditingLabelText = ""
+	} else if d.EditingLabelIndex > idx {
+		d.EditingLabelIndex--
 	}
+	c.editingLabelIndex.Set(d.EditingLabelIndex)
+	c.editingLabelText.Set(d.EditingLabelText)
 	c.labelError.Set("")
 	c.commitDraftDirtyState(d)
 }
@@ -1127,13 +1284,13 @@ func (c *inboxController) applySuccessfulTriage(updated domain.Message, quickSta
 	})
 
 	if quickStatusOnly {
-		if d := c.drafts[id]; d != nil && (d.SummaryDirty || d.LabelsDirty) {
-			// Keep unsaved summary/label draft intact while advancing baseline revision & status.
-			d.BaseRevision = fresh.TriageRevision
-			d.BaseStatus = fresh.TriageStatus
-			d.Status = fresh.TriageStatus
-			d.StatusDirty = false
-			c.editorStatus.Set(fresh.TriageStatus)
+		if d := c.drafts[id]; d != nil && d.HasPendingEdits() {
+			// R1 & R2: rebuild draft baseline from the returned server snapshot,
+			// preserving truly modified fields and in-flight label inputs while
+			// syncing non-dirty fields (e.g. server-updated labels) so subsequent
+			// saves never resurrect stale values.
+			d.RebaseFromServer(fresh, true)
+			c.applyDraftToEditor(d)
 			c.commitDraftDirtyState(d)
 		} else {
 			delete(c.drafts, id)
@@ -1145,8 +1302,18 @@ func (c *inboxController) applySuccessfulTriage(updated domain.Message, quickSta
 			c.actionFeedback.Set("已更新状态：" + formatTriageStatusLabel(fresh.TriageStatus))
 		}
 	} else {
-		delete(c.drafts, id)
-		c.syncEditorFromMessage(fresh)
+		if d := c.drafts[id]; d != nil && d.HasInFlightLabelInput() {
+			// Preserve any in-flight label typing across full draft save while rebasing committed fields.
+			d.StatusDirty = false
+			d.SummaryDirty = false
+			d.LabelsDirty = false
+			d.RebaseFromServer(fresh, true)
+			c.applyDraftToEditor(d)
+			c.commitDraftDirtyState(d)
+		} else {
+			delete(c.drafts, id)
+			c.syncEditorFromMessage(fresh)
+		}
 		c.actionFeedback.Set("已保存分拣")
 	}
 

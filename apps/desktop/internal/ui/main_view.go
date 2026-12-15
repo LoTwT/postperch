@@ -611,54 +611,67 @@ func renderMessageListPane(ctrl *inboxController) {
 						})
 					})
 
-					// Expandable exact label filter input + quick known label chips
+					// Expandable exact label filter input + bounded scrollable quick known-label chips (R3)
 					mygoui.Show(func() bool { return ctrl.showLabelFilterUI.Get() }, func() {
-						mygoui.Column().Style(
-							s.Width(s.Fill),
-							s.Padding(8, 10),
-							s.Gap(8),
-							s.Radius(paperSky.RadiusSurface),
-							s.Background(paperSky.SurfaceElevated),
-							s.BorderWidth(1),
-							s.BorderColor(paperSky.BorderSubtle),
-						).Children(func() {
-							mygoui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-								ti := mygoui.TextInput(ctrl.labelFilterInput).
-									Placeholder("精确匹配标签原值").
-									OnSubmit(func() {
-										ctrl.ApplyLabelFilter(ctrl.labelFilterInput.Peek())
-									})
-								ti.Label("标签筛选输入").Style(
-									s.Grow(1),
-									s.Width(0),
-									s.FontSize(12),
-									s.Padding(6, 8),
-									s.Radius(paperSky.RadiusControl),
-									s.Background(paperSky.SurfaceElevated),
-									s.BorderWidth(1),
-									s.BorderColor(paperSky.BorderDefault),
-								)
-								mygoui.Button("应用").
-									Style(primaryCompactButtonStyle()).
-									OnClick(func() {
-										ctrl.ApplyLabelFilter(ctrl.labelFilterInput.Peek())
-									})
-							})
-							mygoui.Show(func() bool { return len(ctrl.knownLabels.Get()) > 0 }, func() {
-								mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(4)).Children(func() {
-									mygoui.For(
-										func() []string { return ctrl.knownLabels.Get() },
-										func(l string) string { return l },
-										func(l string) {
-											lbl := l
-											renderLosslessLabelChip(lbl, true, func() {
-												ctrl.ApplyLabelFilter(lbl)
-											})
-										},
+						mygoui.Column().
+							Label("label-filter-panel").
+							Style(
+								s.Width(s.Fill),
+								s.MaxHeight(140),
+								s.Padding(8, 10),
+								s.Gap(8),
+								s.Radius(paperSky.RadiusSurface),
+								s.Background(paperSky.SurfaceElevated),
+								s.BorderWidth(1),
+								s.BorderColor(paperSky.BorderSubtle),
+								s.Overflow(s.Clip),
+							).
+							Children(func() {
+								mygoui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+									ti := mygoui.TextInput(ctrl.labelFilterInput).
+										Placeholder("精确匹配标签原值").
+										OnSubmit(func() {
+											ctrl.ApplyLabelFilter(ctrl.labelFilterInput.Peek())
+										})
+									ti.Label("标签筛选输入").Style(
+										s.Grow(1),
+										s.Width(0),
+										s.FontSize(12),
+										s.Padding(6, 8),
+										s.Radius(paperSky.RadiusControl),
+										s.Background(paperSky.SurfaceElevated),
+										s.BorderWidth(1),
+										s.BorderColor(paperSky.BorderDefault),
 									)
+									mygoui.Button("应用").
+										Style(primaryCompactButtonStyle()).
+										OnClick(func() {
+											ctrl.ApplyLabelFilter(ctrl.labelFilterInput.Peek())
+										})
+								})
+								mygoui.Show(func() bool { return len(ctrl.knownLabels.Get()) > 0 }, func() {
+									mygoui.ScrollView().
+										Label("label-filter-chips-scroll").
+										Style(
+											s.Width(s.Fill),
+											s.MaxHeight(84),
+										).
+										Children(func() {
+											mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(4)).Children(func() {
+												mygoui.For(
+													func() []string { return ctrl.knownLabels.Get() },
+													func(l string) string { return l },
+													func(l string) {
+														lbl := l
+														renderLosslessLabelChip(lbl, true, func() {
+															ctrl.ApplyLabelFilter(lbl)
+														})
+													},
+												)
+											})
+										})
 								})
 							})
-						})
 					})
 				})
 

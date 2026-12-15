@@ -129,14 +129,19 @@ func renderDetailErrorState(ctrl *inboxController) {
 }
 
 func renderSelectedMessageDetail(ctrl *inboxController) {
-	// 1. Pinned Top Header + Quick Triage Bar (F4): stays fixed above the body ScrollView
-	// so long messages (>=50 KB) can be triaged or returned to untriaged without scrolling.
+	isCompactHeight := func() bool { return ctrl.uiCtx.Size().Get().Height < 700 }
+
+	// 1. Pinned Top Header + Quick Triage Bar (F4 / R4): stays fixed above the body ScrollView
+	// so long messages (>=50 KB) can be triaged or returned to untriaged without scrolling,
+	// while staying compact on 900x600 narrow windows so the body always keeps >= 120px height.
 	mygoui.Column().
+		Label("detail-header").
 		Style(
 			s.Width(s.Fill),
 			s.Padding(4, 20, 12, 20),
 			s.Gap(8),
 			s.NoShrink(true),
+			s.When(isCompactHeight, s.Padding(0, 16, 8, 16), s.Gap(4)),
 		).
 		Children(func() {
 			// Title
@@ -149,11 +154,18 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 					s.TextColor(paperSky.TextPrimary),
 					s.MaxLines(2),
 					s.Ellipsis("…"),
+					s.When(isCompactHeight, s.FontSize(16)),
 				)
 
 			// Metadata & Explicit Read Toggle Row
 			mygoui.Row().
-				Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).
+				Style(
+					s.Width(s.Fill),
+					s.Wrap(true),
+					s.Align(s.Center),
+					s.Gap(6),
+					s.When(isCompactHeight, s.Gap(4)),
+				).
 				Children(func() {
 					mygoui.Text(func() string { return ctrl.detail.Get().message.SourceID }).Style(
 						s.FontSize(12),
@@ -167,14 +179,33 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 						s.FontSize(12),
 						s.TextColor(paperSky.TextMuted),
 					)
-					mygoui.Text(func() string { return formatContentTypeBadge(ctrl.detail.Get().message.ContentType) }).Style(
+					mygoui.Text(func() string {
+						ct := ctrl.detail.Get().message.ContentType
+						if isCompactHeight() {
+							switch ct {
+							case domain.ContentTypeMarkdown:
+								return "Markdown"
+							case domain.ContentTypeHTML:
+								return "HTML 原文"
+							default:
+								return "纯文本"
+							}
+						}
+						return formatContentTypeBadge(ct)
+					}).Style(
 						s.FontSize(12),
 						s.TextColor(paperSky.TextMuted),
 						s.Background(paperSky.SurfaceSubtle),
 						s.Padding(2, 8),
 						s.Radius(paperSky.RadiusControl),
 					)
-					mygoui.Text(func() string { return ctrl.detail.Get().message.ReceivedAt }).Style(
+					mygoui.Text(func() string {
+						ts := ctrl.detail.Get().message.ReceivedAt
+						if isCompactHeight() {
+							return formatCompactTimestamp(ts)
+						}
+						return ts
+					}).Style(
 						s.FontSize(12),
 						s.FontFeatures("tnum"),
 						s.TextColor(paperSky.TextMuted),
@@ -208,6 +239,7 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 							s.BorderWidth(1),
 							s.BorderColor(paperSky.BorderDefault),
 							s.Hover(s.Background(paperSky.SurfaceSubtle)),
+							s.When(isCompactHeight, s.Padding(2, 8)),
 						).
 						OnClick(ctrl.ToggleSelectedRead)
 				})
@@ -279,7 +311,14 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 
 			// Quick Triage Action Bar (F4)
 			mygoui.Row().
-				Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8), s.PaddingTop(4)).
+				Style(
+					s.Width(s.Fill),
+					s.Wrap(true),
+					s.Align(s.Center),
+					s.Gap(6),
+					s.PaddingTop(2),
+					s.When(isCompactHeight, s.Gap(4), s.PaddingTop(0)),
+				).
 				Children(func() {
 					// Current triage status + actor badge
 					mygoui.Text(func() string {
@@ -289,7 +328,7 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 						s.FontWeight(s.Semibold),
 						s.TextColor(paperSky.TextPrimary),
 						s.Background(paperSky.SurfaceSubtle),
-						s.Padding(4, 8),
+						s.Padding(2, 8),
 						s.Radius(paperSky.RadiusControl),
 					)
 					mygoui.DynamicOn(
@@ -335,6 +374,7 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 							s.Background(paperSky.AccentSoft),
 							s.TextColor(paperSky.TextAccent),
 							s.Hover(s.Background(paperSky.AccentPrimary), s.TextColor(paperSky.AccentContrast)),
+							s.When(isCompactHeight, s.Padding(2, 8)),
 						).
 						OnClick(ctrl.FocusTriageEditor)
 
@@ -350,26 +390,31 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 						})
 				})
 
-			// Non-destructive background server update banner
+			// Non-destructive background server update banner (compact on 900x600 per R4)
 			mygoui.Show(func() bool { return ctrl.serverUpdateNotice.Get() != "" }, func() {
-				mygoui.Row().Style(
-					s.Width(s.Fill),
-					s.Align(s.Center),
-					s.Gap(8),
-					s.Padding(8, 12),
-					s.Radius(paperSky.RadiusSurface),
-					s.Background(paperSky.WarningBg),
-				).Children(func() {
-					mygoui.Text(func() string { return ctrl.serverUpdateNotice.Get() }).Style(
-						s.Grow(1),
-						s.Width(0),
-						s.FontSize(12),
-						s.TextColor(paperSky.WarningFg),
-					)
-					mygoui.Button("加载最新").
-						Style(subtleTinyButtonStyle()).
-						OnClick(ctrl.DiscardDraftAndReloadLatest)
-				})
+				mygoui.Row().
+					Label("server-update-banner").
+					Style(
+						s.Width(s.Fill),
+						s.Align(s.Center),
+						s.Gap(8),
+						s.Padding(6, 10),
+						s.Radius(paperSky.RadiusSurface),
+						s.Background(paperSky.WarningBg),
+						s.When(isCompactHeight, s.Padding(4, 8)),
+					).
+					Children(func() {
+						mygoui.Text(func() string { return ctrl.serverUpdateNotice.Get() }).Style(
+							s.Grow(1),
+							s.Width(0),
+							s.FontSize(12),
+							s.TextColor(paperSky.WarningFg),
+							s.When(isCompactHeight, s.MaxLines(2), s.Ellipsis("…")),
+						)
+						mygoui.Button("加载最新").
+							Style(subtleTinyButtonStyle()).
+							OnClick(ctrl.DiscardDraftAndReloadLatest)
+					})
 			})
 
 			// Action error or feedback line
@@ -396,16 +441,19 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 
 	renderSubtleHorizontalRule()
 
-	// 2. Single Continuous Scrollable Selectable Body (F1):
+	// 2. Single Continuous Scrollable Selectable Body (F1 / R4):
 	// Keyed strictly by selectedID so:
 	//   - Background EventBus updates for the same message NEVER remount the ScrollView
 	//     and NEVER disturb active text selection or scroll offset.
 	//   - Switching to another message remounts cleanly, clearing old selection and resetting scroll.
 	//   - No virtualization or paragraph splitting, guaranteeing continuous cross-viewport selection.
+	//   - Minimum readable height is enforced so 900x600 narrow windows never crush or invert the body.
 	mygoui.Column().
+		Label("message-body-container").
 		Style(
 			s.Grow(1),
 			s.Height(0),
+			s.MinHeight(128),
 			s.Width(s.Fill),
 			s.Overflow(s.Clip),
 		).
@@ -425,6 +473,7 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 							s.Height(0),
 							s.Width(s.Fill),
 							s.Padding(16, 20),
+							s.When(isCompactHeight, s.Padding(10, 16)),
 						).
 						Children(func() {
 							mygoui.Text(func() string { return ctrl.bodyContent.Get() }).
@@ -475,6 +524,31 @@ func renderQuickTriageButton(ctrl *inboxController, label string, target domain.
 }
 
 func renderDockedTriagePanel(ctrl *inboxController) {
+	triageMaxHeight := func() s.Length {
+		h := ctrl.uiCtx.Size().Get().Height
+		if h >= 700 {
+			return s.Px(316)
+		}
+		// R4: Adaptively cap the expanded triage editor on 900x600 narrow windows so
+		// the reading body always retains >= 120px readable viewport without overlap/inversion.
+		hasBanner := ctrl.serverUpdateNotice.Get() != "" || ctrl.actionError.Get() != ""
+		hasURL := false
+		if u := ctrl.detail.Get().message.OriginalURL; u != nil && *u != "" {
+			hasURL = true
+		}
+		capPx := float32(204)
+		if hasBanner {
+			capPx -= 32
+		}
+		if hasURL {
+			capPx -= 20
+		}
+		if capPx < 148 {
+			capPx = 148
+		}
+		return s.Px(capPx)
+	}
+
 	mygoui.Column().
 		Label("triage-editor-panel").
 		Style(
@@ -488,15 +562,12 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 				func() {
 					mygoui.ScrollView().
 						Label("triage-editor-scroll").
+						TrackScroll(ctrl.triageScroll).
 						Style(
 							s.Width(s.Fill),
-							s.MaxHeight(func() s.Length {
-								if ctrl.uiCtx.Size().Get().Height < 700 {
-									return s.Px(248)
-								}
-								return s.Px(320)
-							}),
+							s.MaxHeight(triageMaxHeight),
 							s.Padding(12, 20, 12, 20),
+							s.When(func() bool { return ctrl.uiCtx.Size().Get().Height < 700 }, s.Padding(8, 16, 8, 16)),
 						).
 						Children(func() {
 							mygoui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {

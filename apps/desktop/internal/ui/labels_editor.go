@@ -224,6 +224,7 @@ func renderLosslessLabelEditor(ctrl *inboxController) {
 				ta := mygoui.TextArea(ctrl.newLabelInput).
 					Placeholder("输入完整标签（保留空格、逗号与换行）").
 					Lines(1, 2).
+					OnChange(ctrl.OnNewLabelInputChanged).
 					OnSubmit(func() {
 						ctrl.AddDraftLabel(ctrl.newLabelInput.Peek())
 					})
@@ -331,6 +332,7 @@ func renderEditableLabelRow(ctrl *inboxController, idx int, raw string) {
 					)
 					editArea := mygoui.TextArea(ctrl.editingLabelText).
 						Lines(1, 4).
+						OnChange(ctrl.OnEditingLabelTextChanged).
 						OnSubmit(func() {
 							ctrl.SaveEditLabel(idx, ctrl.editingLabelText.Peek())
 						})

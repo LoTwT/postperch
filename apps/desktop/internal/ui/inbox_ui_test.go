@@ -1436,4 +1436,517 @@ func TestRenderPaperSkyScreenshots(t *testing.T) {
 		saveTesterPNG(t, tt, outDir, "04_empty_onboarding_1280x800.png")
 		assertReactiveHygiene(t, tt)
 	}
+
+	// 5. 900x600 Narrow Review Screenshot (R4 background update notice + readable body + inline ultra-long label editing)
+	{
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		origURL := "https://example.com/postperch/desktop-narrow-layout-review"
+		longLbl := "super-long-unbroken-lossless-label-" + strings.Repeat("postperch123", 4)
+		m, _ := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID:   "rss-design",
+			ExternalID: "r4-review-1",
+			Kind:       "article",
+			Title:      "双行标题压力测试：900×600 窄窗叠加后台更新提示与超长标签行内编辑态复核",
+			Content: "即使在 900×600 最小窗口下同时展示双行标题、Markdown 外链、Agent 后台更新提示条与展开的分拣编辑器，" +
+				"正文阅读视口依然保持清晰可读（高度 >= 120px），绝不与分拣面板重叠或发生坐标倒置。\n\n" +
+				"下方超长单标签正处于行内原值编辑态，可完整查看与修改任意空格、逗号或换行。",
+			ContentType: domain.ContentTypeMarkdown,
+			OriginalURL: &origURL,
+		})
+		_, _ = svc.TriageMessage(ctx, domain.MessageTriageInput{
+			MessageID:        m.Message.ID,
+			TriageStatus:     domain.TriageStatusUntriaged,
+			Actor:            domain.TriageActorHuman,
+			ExpectedRevision: 0,
+			Labels:           domain.Set([]string{longLbl, "  含前后空格  "}),
+		})
+
+		tt := mygoui.NewTester(NewMainView(svc), 900, 600)
+		tt.SetScale(2)
+		tt.SetTitleBar(mygoui.TitleBar{Height: 38, Left: 76, Bottom: 32})
+		if err := tt.Click("msg-row-" + m.Message.ID); err != nil {
+			t.Fatalf("select r4 review msg: %v", err)
+		}
+		if err := tt.Click("分拣摘要输入"); err != nil {
+			t.Fatalf("focus summary for r4 screenshot: %v", err)
+		}
+		tt.Type("本地未保存摘要草稿")
+
+		// Trigger background Agent update to display server-update-banner while draft is preserved.
+		_, _ = svc.TriageMessage(ctx, domain.MessageTriageInput{
+			MessageID:        m.Message.ID,
+			TriageStatus:     domain.TriageStatusTriaged,
+			Actor:            domain.TriageActorAgent,
+			ExpectedRevision: 1,
+			Summary:          domain.Set("Agent 后台补充摘要"),
+		})
+		tt.Frame()
+
+		// Open inline editing on the ultra-long label and scroll it neatly into view.
+		if edRect, ok := tt.Find("triage-editor-scroll"); ok {
+			mid := mygoui.Point{X: edRect.X + edRect.W/2, Y: edRect.Y + edRect.H/2}
+			tt.Scroll(mid, 0, 170)
+			tt.Frame()
+			if err := tt.Click("编辑标签 0"); err != nil {
+				t.Fatalf("open inline edit for long label: %v", err)
+			}
+			tt.Scroll(mid, 0, 90)
+			tt.Frame()
+		}
+		saveTesterPNG(t, tt, outDir, "05_narrow_900x600_r4_inline_edit.png")
+		assertReactiveHygiene(t, tt)
+	}
+}
+
+func TestR1QuickTriageConflictRebasesNonDirtyServerLabels(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	out, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r1",
+		ExternalID:  "r1-1",
+		Kind:        "article",
+		Title:       "R1 Quick Triage Rebase Test",
+		Content:     "Body for R1",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	msgID := out.Message.ID
+
+	// Step 1: Initial label is ["A"] (rev 0 -> 1, untriaged).
+	if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+		MessageID:        msgID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+		Labels:           domain.Set([]string{"A"}),
+	}); err != nil {
+		t.Fatalf("seed label A: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	if err := tt.Click("msg-row-" + msgID); err != nil {
+		t.Fatalf("select message: %v", err)
+	}
+
+	// Step 2: User edits ONLY summary (labels remain non-dirty).
+	if err := tt.Click("分拣摘要输入"); err != nil {
+		t.Fatalf("focus summary: %v", err)
+	}
+	tt.Type("Human summary draft")
+
+	// Step 3: Agent updates labels to ["B"] (rev 1 -> 2).
+	if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+		MessageID:        msgID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: 1,
+		Labels:           domain.Set([]string{"B"}),
+	}); err != nil {
+		t.Fatalf("agent update label to B: %v", err)
+	}
+	tt.Frame()
+
+	// Step 4: User triggers quick triage -> hits CAS conflict -> confirms overwrite.
+	if err := tt.Click("快捷分拣-跟进中"); err != nil {
+		t.Fatalf("click quick triage: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("分拣冲突确认") {
+		t.Fatalf("expected triage_conflict modal on quick triage")
+	}
+	if err := tt.Click("确认以我的草稿覆盖"); err != nil {
+		t.Fatalf("confirm quick triage overwrite: %v", err)
+	}
+	tt.Frame()
+
+	// UI draft MUST now rebase non-dirty labels to ["B"] (never keeping stale ["A"]) while preserving summary draft.
+	if !tt.HasExactText("B") {
+		t.Fatalf("expected UI labels to reflect server latest 'B' after quick triage conflict resolution, got texts: %v", tt.Texts())
+	}
+	if tt.HasExactText("A") {
+		t.Fatalf("stale label 'A' must not remain in editor after rebasing from server")
+	}
+
+	// Step 5: User adds label "C" and clicks Save -> DB MUST strictly contain ["B", "C"] (never losing "B" or resurrecting "A").
+	if err := tt.Click("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input: %v", err)
+	}
+	tt.Type("C")
+	if err := tt.Click("添加标签"); err != nil {
+		t.Fatalf("add label C: %v", err)
+	}
+	if err := tt.Click("保存分拣"); err != nil {
+		t.Fatalf("save triage: %v", err)
+	}
+	tt.Frame()
+
+	finalMsg, err := svc.GetMessage(ctx, msgID)
+	if err != nil {
+		t.Fatalf("GetMessage final: %v", err)
+	}
+	wantLabels := []string{"B", "C"}
+	if !slices.Equal(finalMsg.Message.Labels, wantLabels) {
+		t.Fatalf("R1 regression: final DB labels = %#v, want %#v", finalMsg.Message.Labels, wantLabels)
+	}
+	if stringPtrValue(finalMsg.Message.Summary) != "Human summary draft" {
+		t.Fatalf("expected preserved summary 'Human summary draft', got %q", stringPtrValue(finalMsg.Message.Summary))
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR2InFlightLabelEditsSurviveBackgroundRefreshSwitchAndQuickTriage(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	outA, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r2",
+		ExternalID:  "r2-a",
+		Kind:        "article",
+		Title:       "R2 Message Alpha",
+		Content:     "Body Alpha",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage A: %v", err)
+	}
+	outB, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r2",
+		ExternalID:  "r2-b",
+		Kind:        "article",
+		Title:       "R2 Message Beta",
+		Content:     "Body Beta",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage B: %v", err)
+	}
+	idA, idB := outA.Message.ID, outB.Message.ID
+
+	if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+		MessageID:        idA,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+		Labels:           domain.Set([]string{"orig-alpha-label"}),
+	}); err != nil {
+		t.Fatalf("seed label on A: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+
+	// Open A, type in-flight new-label input AND open inline edit on label 0.
+	if err := tt.Click("msg-row-" + idA); err != nil {
+		t.Fatalf("select A: %v", err)
+	}
+	if err := tt.Click("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input A: %v", err)
+	}
+	tt.Type("pending-new-label-A")
+
+	if err := tt.Click("编辑标签 0"); err != nil {
+		t.Fatalf("open inline label edit A: %v", err)
+	}
+	if err := tt.Click("编辑标签-0"); err != nil {
+		t.Fatalf("focus inline label edit A: %v", err)
+	}
+	tt.Key(mygoui.Cmd, mygoui.KeyA)
+	tt.Type("edited-inline-label-A")
+
+	// Case 1: Unrelated message arrives triggering EventBus refresh -> inline edit box & new-label input MUST remain open and intact!
+	if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r2-other",
+		ExternalID:  "r2-unrelated",
+		Kind:        "article",
+		Title:       "Unrelated Background Arrival",
+		Content:     "Should not wipe label edits.",
+		ContentType: domain.ContentTypePlain,
+	}); err != nil {
+		t.Fatalf("CreateMessage unrelated: %v", err)
+	}
+	tt.Frame()
+
+	if _, ok := tt.Find("编辑标签-0"); !ok {
+		t.Fatalf("R2 case 1 failed: background EventBus refresh closed inline label editor")
+	}
+	if err := tt.Focus("编辑标签-0"); err != nil {
+		t.Fatalf("refocus inline label edit A after refresh: %v", err)
+	}
+	if tt.TextInputState().Text != "edited-inline-label-A" {
+		t.Fatalf("R2 case 1 failed: inline edit text = %q, want %q", tt.TextInputState().Text, "edited-inline-label-A")
+	}
+	if err := tt.Focus("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input A after refresh: %v", err)
+	}
+	if tt.TextInputState().Text != "pending-new-label-A" {
+		t.Fatalf("R2 case 1 failed: new label input = %q, want %q", tt.TextInputState().Text, "pending-new-label-A")
+	}
+
+	// Case 2: Switch to B (must NOT leak A's inputs), type B's own new-label input, then switch back to A -> A restores completely!
+	if err := tt.Click("msg-row-" + idB); err != nil {
+		t.Fatalf("switch to B: %v", err)
+	}
+	if _, ok := tt.Find("编辑标签-0"); ok {
+		t.Fatalf("R2 case 2 failed: A's inline edit box leaked into B")
+	}
+	if err := tt.Click("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input B: %v", err)
+	}
+	if tt.TextInputState().Text != "" {
+		t.Fatalf("R2 case 2 failed: A's new label input leaked into B: %q", tt.TextInputState().Text)
+	}
+	tt.Type("pending-new-label-B")
+
+	if err := tt.Click("msg-row-" + idA); err != nil {
+		t.Fatalf("switch back to A: %v", err)
+	}
+	if _, ok := tt.Find("编辑标签-0"); !ok {
+		t.Fatalf("R2 case 2 failed: inline label editor for A was not restored on switch back")
+	}
+	if err := tt.Focus("编辑标签-0"); err != nil {
+		t.Fatalf("focus restored inline label edit A: %v", err)
+	}
+	if tt.TextInputState().Text != "edited-inline-label-A" {
+		t.Fatalf("R2 case 2 failed: restored inline edit text = %q, want %q", tt.TextInputState().Text, "edited-inline-label-A")
+	}
+	if err := tt.Focus("新增标签输入"); err != nil {
+		t.Fatalf("focus restored new label input A: %v", err)
+	}
+	if tt.TextInputState().Text != "pending-new-label-A" {
+		t.Fatalf("R2 case 2 failed: restored new label input = %q, want %q", tt.TextInputState().Text, "pending-new-label-A")
+	}
+
+	// Case 3: Quick triage while inline edit & new-label input are active -> triage succeeds AND in-flight label inputs stay intact!
+	if err := tt.Click("快捷分拣-跟进中"); err != nil {
+		t.Fatalf("quick triage A while editing label: %v", err)
+	}
+	tt.Frame()
+
+	gotA, err := svc.GetMessage(ctx, idA)
+	if err != nil || gotA.Message.TriageStatus != domain.TriageStatusTriaged {
+		t.Fatalf("R2 case 3 failed: expected A triaged, got status=%v err=%v", gotA.Message.TriageStatus, err)
+	}
+	if _, ok := tt.Find("编辑标签-0"); !ok {
+		t.Fatalf("R2 case 3 failed: quick triage closed active inline label edit")
+	}
+	if err := tt.Focus("编辑标签-0"); err != nil {
+		t.Fatalf("focus inline label edit A after quick triage: %v", err)
+	}
+	if tt.TextInputState().Text != "edited-inline-label-A" {
+		t.Fatalf("R2 case 3 failed: inline edit text lost after quick triage: %q", tt.TextInputState().Text)
+	}
+	if err := tt.Focus("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input A after quick triage: %v", err)
+	}
+	if tt.TextInputState().Text != "pending-new-label-A" {
+		t.Fatalf("R2 case 3 failed: new label input lost after quick triage: %q", tt.TextInputState().Text)
+	}
+
+	// Verify B's in-flight new-label input is also still preserved.
+	if err := tt.Click("msg-row-" + idB); err != nil {
+		t.Fatalf("switch back to B: %v", err)
+	}
+	if err := tt.Focus("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input B again: %v", err)
+	}
+	if tt.TextInputState().Text != "pending-new-label-B" {
+		t.Fatalf("R2 case 2 failed: B's new label input lost: %q", tt.TextInputState().Text)
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR3ExpandedLabelFilterWith50LabelsKeepsMessageListVisibleAt900x600(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	out, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r3",
+		ExternalID:  "r3-1",
+		Kind:        "article",
+		Title:       "Message With 50 Distinct Labels",
+		Content:     "Body for R3",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	labels := make([]string, 50)
+	for i := range 50 {
+		labels[i] = fmt.Sprintf("category-tag-%02d", i+1)
+	}
+	if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+		MessageID:        out.Message.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+		Labels:           domain.Set(labels),
+	}); err != nil {
+		t.Fatalf("seed 50 labels: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 900, 600)
+	if err := tt.Click("标签筛选开关"); err != nil {
+		t.Fatalf("expand label filter: %v", err)
+	}
+	tt.Frame()
+
+	filterPanel, okPanel := tt.Find("label-filter-panel")
+	listScroll, okList := tt.Find("message-list-scroll")
+	firstRow, okRow := tt.Find("msg-row-" + out.Message.ID)
+	if !okPanel || !okList || !okRow {
+		t.Fatalf("missing elements: panel=%v list=%v row=%v", okPanel, okList, okRow)
+	}
+	if filterPanel.H > 145 {
+		t.Fatalf("R3: label-filter-panel height = %v > 145", filterPanel.H)
+	}
+	if listScroll.Y >= 340 || listScroll.H < 240 {
+		t.Fatalf("R3: message-list-scroll pushed out of 900x600 viewport: %+v", listScroll)
+	}
+	if firstRow.Y < listScroll.Y-0.5 || firstRow.Y+firstRow.H > 600 {
+		t.Fatalf("R3: first message row outside 600px viewport: row=%+v list=%+v", firstRow, listScroll)
+	}
+	// Verify the first message row is genuinely clickable even while 50-label filter is open.
+	if err := tt.Click("msg-row-" + out.Message.ID); err != nil {
+		t.Fatalf("R3: first message row should be clickable with 50-label filter open: %v", err)
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR4Narrow900x600StressLayoutBodyReadableAndNonInverted(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	origURL := "https://example.com/articles/narrow-900x600-body-readability-stress-test"
+	out, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-stress-source",
+		ExternalID:  "r4-stress-1",
+		Kind:        "article",
+		Title:       "超长双行标题压力测试：在 900×600 窄窗下同时叠加外链、标签、展开分拣编辑器与后台更新提示条时的正文视口保底验证",
+		Content:     "Paragraph 1: Body must stay clearly readable (>= 120px) and strictly above the triage editor panel.\n\nParagraph 2: Zero overlap and zero coordinate inversion.",
+		ContentType: domain.ContentTypeMarkdown,
+		OriginalURL: &origURL,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	msgID := out.Message.ID
+
+	if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+		MessageID:        msgID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+		Labels:           domain.Set([]string{"stress-label-1", "  padded  ", "line1\nline2"}),
+	}); err != nil {
+		t.Fatalf("seed labels: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 900, 600)
+	tt.SetTitleBar(mygoui.TitleBar{Height: 38, Left: 76, Bottom: 32})
+	if err := tt.Click("msg-row-" + msgID); err != nil {
+		t.Fatalf("select stress message: %v", err)
+	}
+	// Modify summary draft, then have Agent update message in background to display server-update-banner.
+	if err := tt.Click("分拣摘要输入"); err != nil {
+		t.Fatalf("focus summary: %v", err)
+	}
+	tt.Type("Local draft triggering background update notice")
+
+	if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+		MessageID:        msgID,
+		TriageStatus:     domain.TriageStatusTriaged,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: 1,
+		Summary:          domain.Set("Agent concurrent update in background"),
+	}); err != nil {
+		t.Fatalf("agent background update: %v", err)
+	}
+	tt.Frame()
+
+	if _, ok := tt.Find("server-update-banner"); !ok {
+		t.Fatalf("expected server-update-banner to be visible")
+	}
+
+	headerRect, okHeader := tt.Find("detail-header")
+	bodyRect, okBody := tt.Find("message-body-scroll")
+	triageRect, okTriage := tt.Find("triage-editor-panel")
+	if !okHeader || !okBody || !okTriage {
+		t.Fatalf("missing detail layout rects: header=%v body=%v triage=%v", okHeader, okBody, okTriage)
+	}
+	if bodyRect.H < 120 {
+		t.Fatalf("R4: body viewport crushed below 120px at 900x600: header=%+v body=%+v triage=%+v", headerRect, bodyRect, triageRect)
+	}
+	if bodyRect.Y < headerRect.Y+headerRect.H-0.5 {
+		t.Fatalf("R4: body overlaps header: header=%+v body=%+v", headerRect, bodyRect)
+	}
+	if bodyRect.Y+bodyRect.H > triageRect.Y+0.5 {
+		t.Fatalf("R4: body overlaps or inverts against triage panel: body=%+v triage=%+v", bodyRect, triageRect)
+	}
+	if triageRect.Y+triageRect.H > 600.5 {
+		t.Fatalf("R4: triage panel overflows 600px window height: triage=%+v", triageRect)
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR5CollapsedTriagePanelShortcutEExpandsAndFocusesSummaryImmediately(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	out, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r5",
+		ExternalID:  "r5-1",
+		Kind:        "article",
+		Title:       "R5 Collapsed Shortcut E Focus Test",
+		Content:     "Body for R5",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	msgID := out.Message.ID
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	if err := tt.Click("msg-row-" + msgID); err != nil {
+		t.Fatalf("select message: %v", err)
+	}
+
+	// Collapse triage panel first.
+	if err := tt.Click("收起分拣"); err != nil {
+		t.Fatalf("collapse triage panel: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("分拣面板已收起") {
+		t.Fatalf("expected triage panel to be collapsed")
+	}
+	if active, _ := tt.TextInputActive(); active {
+		t.Fatalf("TextInputActive should be false while triage panel is collapsed")
+	}
+
+	// Press 'E' -> must expand triage panel AND immediately focus summary TextArea!
+	tt.Key(0, mygoui.KeyE)
+	tt.Frame()
+	if tt.HasText("分拣面板已收起") {
+		t.Fatalf("R5: pressing E did not expand collapsed triage panel")
+	}
+	if active, _ := tt.TextInputActive(); !active {
+		t.Fatalf("R5: pressing E from collapsed state failed to focus summary TextArea (TextInputActive=false)")
+	}
+	tt.Type("typed immediately after E")
+	tt.Frame()
+	if tt.TextInputState().Text != "typed immediately after E" {
+		t.Fatalf("R5: typed text did not land in summary draft: %q", tt.TextInputState().Text)
+	}
+
+	// Save and confirm it persisted to SQLite.
+	if err := tt.Click("保存分拣"); err != nil {
+		t.Fatalf("save summary: %v", err)
+	}
+	tt.Frame()
+	got, err := svc.GetMessage(ctx, msgID)
+	if err != nil || stringPtrValue(got.Message.Summary) != "typed immediately after E" {
+		t.Fatalf("R5: expected summary saved in SQLite, got %q err=%v", stringPtrValue(got.Message.Summary), err)
+	}
+	assertReactiveHygiene(t, tt)
 }
