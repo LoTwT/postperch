@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1024,5 +1025,59 @@ func TestCustomDataDirValidationIsolationKeychainAndSingleInstanceR1(t *testing.
 		Autostart: &fakeAutostart{},
 	}); !errors.Is(err, ErrAlreadyRunning) {
 		t.Fatalf("expected ErrAlreadyRunning for duplicate instance at isoDirA, got %v", err)
+	}
+
+	// 6. R1 Fix Round 2: /tmp, /var, and /private/tmp themselves MUST all be rejected as targets,
+	//    while isolated 0700 or not-yet-created subdirectories under /tmp/<subdir> MUST succeed.
+	if runtime.GOOS == "darwin" {
+		for _, forbidden := range []string{"/tmp", "/var", "/private/tmp"} {
+			if _, err := ResolveDataPaths(PathOptions{
+				DataDir:    forbidden,
+				IsDev:      &prodFlag,
+				IsDevBuild: &prodFlag,
+				AppDataDir: appDataFn,
+			}); !errors.Is(err, ErrInvalidDataDir) {
+				t.Fatalf("expected ErrInvalidDataDir for forbidden root dir %q, got %v", forbidden, err)
+			}
+		}
+
+		tmpParent, err := os.MkdirTemp("/private/tmp", "postperch-r1-test-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp under /private/tmp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmpParent) })
+		if err := os.Chmod(tmpParent, 0o700); err != nil {
+			t.Fatalf("Chmod 0700 tmpParent: %v", err)
+		}
+
+		// Access both an existing 0700 dir and a not-yet-created subdir via /tmp/<...> symlink ancestor.
+		viaTmpExisting := filepath.Join("/tmp", filepath.Base(tmpParent))
+		gotExisting, err := ResolveDataPaths(PathOptions{
+			DataDir:    viaTmpExisting,
+			IsDev:      &prodFlag,
+			IsDevBuild: &prodFlag,
+			AppDataDir: appDataFn,
+		})
+		if err != nil {
+			t.Fatalf("expected existing 0700 subdir via /tmp (%q) to succeed, got %v", viaTmpExisting, err)
+		}
+		if gotExisting.DataDir != tmpParent || !gotExisting.IsIsolated {
+			t.Fatalf("unexpected resolved existing /tmp subdir: %+v (want DataDir=%q IsIsolated=true)", gotExisting, tmpParent)
+		}
+
+		viaTmpNew := filepath.Join("/tmp", filepath.Base(tmpParent), "fresh-child")
+		gotNew, err := ResolveDataPaths(PathOptions{
+			DataDir:    viaTmpNew,
+			IsDev:      &prodFlag,
+			IsDevBuild: &prodFlag,
+			AppDataDir: appDataFn,
+		})
+		if err != nil {
+			t.Fatalf("expected not-yet-created subdir via /tmp (%q) to succeed, got %v", viaTmpNew, err)
+		}
+		wantNew := filepath.Join(tmpParent, "fresh-child")
+		if gotNew.DataDir != wantNew || !gotNew.IsIsolated {
+			t.Fatalf("unexpected resolved new /tmp subdir: %+v (want DataDir=%q IsIsolated=true)", gotNew, wantNew)
+		}
 	}
 }

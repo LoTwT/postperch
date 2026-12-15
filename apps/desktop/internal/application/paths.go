@@ -206,19 +206,26 @@ func validateCustomDataDir(raw string) (string, error) {
 			return "", fmt.Errorf("%w: lstat %q: %v", ErrInvalidDataDir, next, err)
 		}
 
+		isTarget := (i == len(parts)-1)
 		if info.Mode()&os.ModeSymlink != 0 {
-			if canonical, ok := allowDarwinSystemRootSymlink(next); ok {
-				cur = canonical
-				continue
+			canonical, ok := allowDarwinSystemRootSymlink(next)
+			if !ok || isTarget {
+				return "", fmt.Errorf("%w: symlink %q is forbidden", ErrInvalidDataDir, next)
 			}
-			return "", fmt.Errorf("%w: symlink %q is forbidden", ErrInvalidDataDir, next)
+			next = canonical
+			info, err = os.Lstat(next)
+			if err != nil {
+				return "", fmt.Errorf("%w: lstat %q: %v", ErrInvalidDataDir, next, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("%w: symlink %q is forbidden", ErrInvalidDataDir, next)
+			}
 		}
 
 		if !info.IsDir() {
 			return "", fmt.Errorf("%w: %q exists and is not a directory", ErrInvalidDataDir, next)
 		}
 
-		isTarget := (i == len(parts)-1)
 		if isTarget {
 			if perm := info.Mode().Perm(); perm&0o022 != 0 {
 				return "", fmt.Errorf("%w: permissions %04o on %q must not be group or world writable", ErrInvalidDataDir, perm, next)
