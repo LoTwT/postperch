@@ -169,6 +169,15 @@ type Manager struct {
 	diags          map[string]*instanceDiagnostics
 	started        bool
 	closed         bool
+
+	changeMu     sync.RWMutex
+	nextChangeID uint64
+	changeSubs   []changeSubEntry
+}
+
+type changeSubEntry struct {
+	id uint64
+	fn func()
 }
 
 // NewManager constructs a PluginManager with its SourceScheduler and TargetRunner.
@@ -537,6 +546,7 @@ func (m *Manager) InstallPlugin(ctx context.Context, in InstallPluginInput) (dom
 	if inst.Kind == domain.PluginKindTarget && inst.Enabled && !inst.Paused {
 		m.targetRunner.WakeAll()
 	}
+	m.notifyChange()
 	return inst, nil
 }
 
@@ -639,6 +649,7 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 	if updated.Kind == domain.PluginKindTarget && updated.Enabled && !updated.Paused {
 		m.targetRunner.WakeAll()
 	}
+	m.notifyChange()
 	return updated, nil
 }
 
@@ -750,6 +761,7 @@ func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigI
 			m.targetRunner.WakeTarget(targetID)
 		}
 	}
+	m.notifyChange()
 
 	return updated, nil
 }
@@ -790,7 +802,74 @@ func (m *Manager) SetPluginSecrets(ctx context.Context, instanceID string, secre
 	if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
 		m.sourceScheduler.EnsureScheduled(inst.InstanceID)
 	}
+	m.notifyChange()
 	return nil
+}
+
+// DeletePluginSecret removes a single write-only secret ref declared in the instance's approved
+// manifest and invalidates cached sandboxes so subsequent runs observe the cleared state.
+func (m *Manager) DeletePluginSecret(ctx context.Context, instanceID, secretRef string) error {
+	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
+	err := func() error {
+		defer unlockLifecycle()
+
+		inst, err := m.store.PluginInstanceGet(ctx, instanceID)
+		if err != nil {
+			return err
+		}
+		var manifest plugins.Manifest
+		if err := json.Unmarshal(inst.ApprovedManifestJSON, &manifest); err != nil {
+			return fmt.Errorf("decode approved manifest: %w", err)
+		}
+		if !slices.Contains(manifest.Permissions.Secrets, secretRef) {
+			return fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, secretRef)
+		}
+		if err := m.secProvider.DeleteSecret(instanceID, secretRef); err != nil {
+			return fmt.Errorf("delete plugin secret %q: %w", secretRef, err)
+		}
+		m.mu.Lock()
+		m.secretGen[instanceID]++
+		m.mu.Unlock()
+		m.invalidateSandbox(instanceID)
+		return nil
+	}()
+	if err != nil {
+		return err
+	}
+	m.notifyChange()
+	return nil
+}
+
+// PluginSecretStatus returns a boolean presence map (configured vs unconfigured) for every secret
+// declared in the instance's approved manifest. It NEVER returns secret plaintext values.
+func (m *Manager) PluginSecretStatus(ctx context.Context, instanceID string) (map[string]bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	inst, err := m.store.PluginInstanceGet(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	var manifest plugins.Manifest
+	if err := json.Unmarshal(inst.ApprovedManifestJSON, &manifest); err != nil {
+		return nil, fmt.Errorf("decode approved manifest: %w", err)
+	}
+	status := make(map[string]bool, len(manifest.Permissions.Secrets))
+	for _, ref := range manifest.Permissions.Secrets {
+		if ref == "" {
+			continue
+		}
+		val, getErr := m.secProvider.GetSecret(ctx, instanceID, ref)
+		if getErr != nil {
+			if errors.Is(getErr, secrets.ErrSecretNotFound) || errors.Is(getErr, plugins.ErrSecretNotFound) {
+				status[ref] = false
+				continue
+			}
+			return nil, ErrRedactionUnavailable
+		}
+		status[ref] = val != ""
+	}
+	return status, nil
 }
 
 // SetPluginEnabled enables or disables an installed plugin instance.
@@ -808,13 +887,16 @@ func (m *Manager) SetPluginEnabled(ctx context.Context, instanceID string, enabl
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
-	if updated.Enabled && !updated.Paused && updated.Status != domain.PluginStatusReapprovalRequired {
+	if updated.Status == domain.PluginStatusReapprovalRequired {
+		m.sourceScheduler.UnscheduleInstance(updated.InstanceID)
+	} else if updated.Enabled && !updated.Paused {
 		if updated.Kind == domain.PluginKindSource {
 			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
 		} else {
 			m.targetRunner.WakeAll()
 		}
 	}
+	m.notifyChange()
 	return updated, nil
 }
 
@@ -833,13 +915,16 @@ func (m *Manager) SetPluginPaused(ctx context.Context, instanceID string, paused
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
-	if updated.Enabled && !updated.Paused && updated.Status != domain.PluginStatusReapprovalRequired {
+	if updated.Status == domain.PluginStatusReapprovalRequired {
+		m.sourceScheduler.UnscheduleInstance(updated.InstanceID)
+	} else if updated.Enabled && !updated.Paused {
 		if updated.Kind == domain.PluginKindSource {
 			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
 		} else {
 			m.targetRunner.WakeAll()
 		}
 	}
+	m.notifyChange()
 	return updated, nil
 }
 
@@ -895,6 +980,7 @@ func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error 
 	for _, targetID := range deletedTargets {
 		m.targetRunner.WakeTarget(targetID)
 	}
+	m.notifyChange()
 	return nil
 }
 
@@ -999,6 +1085,62 @@ func (m *Manager) SyncNow(ctx context.Context, instanceID string) (SourceRunSumm
 	return m.sourceScheduler.SyncNow(ctx, instanceID)
 }
 
+// SyncAllEnabledSources triggers an immediate non-overlapping sync across every enabled,
+// unpaused Source plugin instance that does not require re-authorization.
+func (m *Manager) SyncAllEnabledSources(ctx context.Context) map[string]error {
+	return m.sourceScheduler.SyncAllNow(ctx)
+}
+
+// SubscribeChanges registers a listener notified whenever plugin inventory, authorization,
+// configuration, or runtime execution status changes. Always invoked outside Manager locks
+// with independent panic recovery.
+func (m *Manager) SubscribeChanges(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	m.changeMu.Lock()
+	m.nextChangeID++
+	id := m.nextChangeID
+	m.changeSubs = append(m.changeSubs, changeSubEntry{id: id, fn: fn})
+	m.changeMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.changeMu.Lock()
+			defer m.changeMu.Unlock()
+			for i, entry := range m.changeSubs {
+				if entry.id == id {
+					m.changeSubs = append(m.changeSubs[:i], m.changeSubs[i+1:]...)
+					break
+				}
+			}
+		})
+	}
+}
+
+func (m *Manager) notifyChange() {
+	m.changeMu.RLock()
+	subs := make([]func(), len(m.changeSubs))
+	for i, entry := range m.changeSubs {
+		subs[i] = entry.fn
+	}
+	m.changeMu.RUnlock()
+
+	for _, fn := range subs {
+		invokeChangeCallbackSafe(fn)
+	}
+}
+
+func invokeChangeCallbackSafe(fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = r
+		}
+	}()
+	fn()
+}
+
 // GetDiagnostics returns bounded, redacted diagnostics for an installed plugin instance (F17).
 func (m *Manager) GetDiagnostics(instanceID string) PluginDiagnostics {
 	d := m.getOrCreateDiags(instanceID)
@@ -1067,6 +1209,16 @@ func (m *Manager) verifyInstanceArtifact(
 		m.markReapprovalRequired(ctx, inst.InstanceID, redactor, redactorErr, err)
 		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, err)
 	}
+
+	// F7: Persisted reapproval_required strictly blocks execution even when on-disk bytes
+	// were reverted to the previously approved SHA-256. Only explicit ReauthorizePlugin may
+	// clear reapproval_required.
+	if inst.Status == domain.PluginStatusReapprovalRequired {
+		m.sourceScheduler.UnscheduleInstance(inst.InstanceID)
+		gateErr := fmt.Errorf("%w: plugin instance %q requires explicit re-authorization before running", plugins.ErrApprovalRequired, inst.InstanceID)
+		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, gateErr)
+	}
+
 	if redactorErr != nil {
 		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, redactorErr)
 	}
@@ -1344,9 +1496,13 @@ func (m *Manager) getOrCreateDiags(instanceID string) *instanceDiagnostics {
 
 func (m *Manager) recordRun(instanceID string, rec RunRecord) {
 	m.getOrCreateDiags(instanceID).runs.Push(rec)
+	m.notifyChange()
 }
 
 func (m *Manager) markReapprovalRequired(ctx context.Context, instanceID string, redactor *plugins.Redactor, redactorErr error, err error) {
+	// F7: Immediately cancel any armed Source timer upon entering reapproval_required so
+	// stale scheduled timers cannot fire after tampering is discovered (e.g. during config update).
+	m.sourceScheduler.UnscheduleInstance(instanceID)
 	summary := safeRedactSummary(redactor, redactorErr, err, maxErrorSummaryBytes)
 	nowISO := domain.FormatUTC(m.clock.Now())
 	persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

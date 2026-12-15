@@ -487,6 +487,17 @@ func (c *Controller) statusLocked() Status {
 	}
 }
 
+func (c *Controller) notifyEpochStatus(es *epochState) {
+	c.mu.Lock()
+	if !c.enabled || c.activeEpoch != es {
+		c.mu.Unlock()
+		return
+	}
+	status := c.statusLocked()
+	c.mu.Unlock()
+	c.notifyStatus(status)
+}
+
 func (c *Controller) notifyStatus(status Status) {
 	c.statusMu.RLock()
 	subs := make([]func(Status), len(c.statusSubs))
@@ -591,6 +602,7 @@ type epochState struct {
 	mcpServer         *mcp.Server
 	streamableHandler *mcp.StreamableHTTPHandler
 	subs              *subscriptionRegistry
+	onStateChange     func()
 
 	mu             sync.Mutex
 	closed         bool
@@ -598,6 +610,19 @@ type epochState struct {
 	sessions       map[string]*mcp.ServerSession // tracked ServerSession handles with Wait() watchers
 	activeSSE      map[string]int
 	inFlightWG     sync.WaitGroup
+}
+
+func (e *epochState) emitStateChange() {
+	if e == nil || e.onStateChange == nil {
+		return
+	}
+	e.mu.Lock()
+	closed := e.closed
+	e.mu.Unlock()
+	if closed {
+		return
+	}
+	e.onStateChange()
 }
 
 func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochState {
@@ -611,6 +636,9 @@ func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochSt
 		activeSessions: make(map[string]struct{}),
 		sessions:       make(map[string]*mcp.ServerSession),
 		activeSSE:      make(map[string]int),
+	}
+	es.onStateChange = func() {
+		c.notifyEpochStatus(es)
 	}
 
 	var mcpServer *mcp.Server
@@ -656,7 +684,11 @@ func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochSt
 				return mcp.ErrSessionMissing
 			}
 			es.trackSession(req.Session)
-			return es.subs.Subscribe(req.Session.ID(), req.Params.URI)
+			if err := es.subs.Subscribe(req.Session.ID(), req.Params.URI); err != nil {
+				return err
+			}
+			es.emitStateChange()
+			return nil
 		},
 		UnsubscribeHandler: func(_ context.Context, req *mcp.UnsubscribeRequest) error {
 			if req == nil || req.Params == nil {
@@ -665,7 +697,11 @@ func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochSt
 			if req.Session == nil {
 				return mcp.ErrSessionMissing
 			}
-			return es.subs.Unsubscribe(req.Session.ID(), req.Params.URI)
+			if err := es.subs.Unsubscribe(req.Session.ID(), req.Params.URI); err != nil {
+				return err
+			}
+			es.emitStateChange()
+			return nil
 		},
 	})
 
@@ -691,10 +727,17 @@ func (e *epochState) registerActiveSession(sid string) {
 		return
 	}
 	e.mu.Lock()
+	added := false
 	if !e.closed {
-		e.activeSessions[sid] = struct{}{}
+		if _, exists := e.activeSessions[sid]; !exists {
+			e.activeSessions[sid] = struct{}{}
+			added = true
+		}
 	}
 	e.mu.Unlock()
+	if added {
+		e.emitStateChange()
+	}
 }
 
 func (e *epochState) unregisterActiveSession(sid string) {
@@ -760,6 +803,7 @@ func (e *epochState) trackSession(ss *mcp.ServerSession) {
 	}
 	e.sessions[sid] = ss
 	e.mu.Unlock()
+	e.emitStateChange()
 
 	go func() {
 		_ = ss.Wait()
@@ -775,6 +819,7 @@ func (e *epochState) onSessionClosed(sid string, ss *mcp.ServerSession) {
 	delete(e.activeSessions, sid)
 	e.mu.Unlock()
 	e.subs.CleanupSession(sid)
+	e.emitStateChange()
 }
 
 func (e *epochState) findSession(sid string) *mcp.ServerSession {
@@ -810,6 +855,7 @@ func (e *epochState) cleanupAndCloseSession(sid string) {
 	if ss != nil {
 		_ = ss.Close()
 	}
+	e.emitStateChange()
 }
 
 func (e *epochState) activeSessionCount() int {

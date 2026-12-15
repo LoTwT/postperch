@@ -903,14 +903,18 @@ func (s *SQLiteStore) PluginInstanceSetEnabledPaused(
 			nextPaused = *paused
 		}
 		nextStatus := cur.Status
-		if cur.Status != domain.PluginStatusReapprovalRequired {
-			nextStatus = derivePluginStatus(nextEnabled, nextPaused, domain.PluginStatusIdle)
-		} else if !nextEnabled {
-			nextStatus = domain.PluginStatusDisabled
-		}
 		var nextRunAt *string
-		if nextEnabled && !nextPaused {
-			nextRunAt = cur.NextRunAt
+		if cur.Status == domain.PluginStatusReapprovalRequired {
+			// R1 / F7: Disabling, re-enabling, pausing, or resuming MUST NEVER clear
+			// reapproval_required or its redacted error summary. Only explicit
+			// PluginInstanceUpdateApproval (ReauthorizePlugin) may clear it.
+			nextStatus = domain.PluginStatusReapprovalRequired
+			nextRunAt = nil
+		} else {
+			nextStatus = derivePluginStatus(nextEnabled, nextPaused, domain.PluginStatusIdle)
+			if nextEnabled && !nextPaused {
+				nextRunAt = cur.NextRunAt
+			}
 		}
 		nowISO := domain.FormatUTC(s.clock.Now())
 
@@ -982,14 +986,13 @@ func (s *SQLiteStore) PluginInstanceRecordRunState(
 			v := *lastRunAt
 			effectiveLastRunAt = &v
 		}
-		// R9: Routine run-state updates must NEVER overwrite reapproval_required back to idle/running/error.
-		// Only explicit reauthorization (PluginInstanceUpdateApproval) or disabling may clear it.
+		// R9 / R1: Routine run-state updates must NEVER overwrite reapproval_required back to
+		// idle/running/error/disabled/paused. Only explicit PluginInstanceUpdateApproval may clear it.
 		effectiveStatus := status
 		effectiveErrorSummary := lastErrorSummary
 		effectiveNextRunAt := nextRunAt
 		if cur.Status == domain.PluginStatusReapprovalRequired &&
-			status != domain.PluginStatusReapprovalRequired &&
-			status != domain.PluginStatusDisabled {
+			status != domain.PluginStatusReapprovalRequired {
 			effectiveStatus = domain.PluginStatusReapprovalRequired
 			effectiveErrorSummary = cur.LastErrorSummary
 			effectiveNextRunAt = nil

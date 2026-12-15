@@ -2631,5 +2631,503 @@ export async function sync() {
 	}
 }
 
+// TestF7ConfigUpdateTamperCancelsArmedTimerAndBlocksRevertedBytesUntilReauthorized closes PR-3b F7:
+//  1. Source has an armed scheduled timer.
+//  2. UpdatePluginConfig discovers disk tampering BEFORE the armed timer fires -> enters reapproval_required
+//     and immediately cancels the armed timer (UnscheduleInstance).
+//  3. Disk bytes are reverted to the EXACT original bytes WITHOUT calling ReauthorizePlugin.
+//  4. Subsequent UpdatePluginConfig (without ReauthorizePlugin), original timer deadline, SyncNow, and
+//     TestPluginConnection MUST all execute 0 times until explicit ReauthorizePlugin is called.
+func TestF7ConfigUpdateTamperCancelsArmedTimerAndBlocksRevertedBytesUntilReauthorized(t *testing.T) {
+	ctx := context.Background()
+
+	var totalHits atomic.Int32
+	hitAfterReauth := make(chan struct{}, 1)
+	var afterReauth atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalHits.Add(1)
+		if afterReauth.Load() {
+			select {
+			case hitAfterReauth <- struct{}{}:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	pluginFile := filepath.Join(t.TempDir(), "f7-source.ts")
+	origSrc := []byte(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.f7-source",
+  "name": "F7 Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export async function testConnection() {
+  const u = host.config.get("feed_url");
+  const resp = host.http.request({ url: u, method: "GET" });
+  return { ok: resp.ok, status: resp.status };
+}
+export async function sync() {
+  const u = host.config.get("feed_url");
+  host.http.request({ url: u, method: "GET" });
+  return { committed: 0, next_delay_ms: 40 };
+}
+`)
+	if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+		t.Fatalf("write plugin: %v", err)
+	}
+
+	st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "f7.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	defer detach()
+
+	// Use a 180ms poll delay so the initial armed timer is still pending when UpdatePluginConfig detects tampering.
+	mgr := NewManager(ManagerOptions{
+		Store:               st,
+		EventBus:            bus,
+		Secrets:             newMemSecretsStore(),
+		DefaultPollInterval: 180 * time.Millisecond,
+		MinPollDelay:        30 * time.Millisecond,
+		MaxPollDelay:        5 * time.Second,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	defer mgr.Close(ctx)
+
+	inst := mustPreviewAndInstall(t, mgr, InstallPluginInput{
+		InstanceID:   "src-f7",
+		ArtifactPath: pluginFile,
+		Config:       map[string]any{"feed_url": srv.URL + "/v1"},
+	})
+
+	// Tamper artifact BEFORE the initial 180ms timer fires, then trigger UpdatePluginConfig.
+	tampered := append(append([]byte(nil), origSrc...), []byte("\n// tampered-before-timer\n")...)
+	if err := os.WriteFile(pluginFile, tampered, 0o600); err != nil {
+		t.Fatalf("tamper plugin: %v", err)
+	}
+	if _, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID: inst.InstanceID,
+		Config:     map[string]any{"feed_url": srv.URL + "/v2"},
+	}); !errors.Is(err, plugins.ErrApprovalRequired) || !errors.Is(err, plugins.ErrArtifactHashMismatch) {
+		t.Fatalf("expected ErrApprovalRequired+ErrArtifactHashMismatch from UpdatePluginConfig, got %v", err)
+	}
+
+	got, err := mgr.GetPlugin(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("GetPlugin: %v", err)
+	}
+	if got.Status != domain.PluginStatusReapprovalRequired {
+		t.Fatalf("expected status=reapproval_required after tamper detection, got %q", got.Status)
+	}
+
+	// Restore exact original bytes WITHOUT calling ReauthorizePlugin, then update config on same host.
+	if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+		t.Fatalf("restore original bytes: %v", err)
+	}
+	updated, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID: inst.InstanceID,
+		Config:     map[string]any{"feed_url": srv.URL + "/v2"},
+	})
+	if err != nil {
+		t.Fatalf("UpdatePluginConfig after restoring bytes: %v", err)
+	}
+	if updated.Status != domain.PluginStatusReapprovalRequired {
+		t.Fatalf("expected status to stay reapproval_required, got %q", updated.Status)
+	}
+
+	// Wait well past the original 180ms timer deadline: original timer MUST have 0 executions!
+	time.Sleep(350 * time.Millisecond)
+	if hits := totalHits.Load(); hits != 0 {
+		t.Fatalf("F7 violation: original armed timer fired after reapproval_required (%d hits, want 0)", hits)
+	}
+
+	// Even direct SyncNow and TestPluginConnection MUST reject execution while status==reapproval_required
+	// despite disk bytes matching the previously approved SHA-256!
+	if _, err := mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) {
+		t.Fatalf("F7 violation: SyncNow must fail with ErrApprovalRequired while reapproval_required, got %v", err)
+	}
+	if _, err := mgr.TestPluginConnection(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) {
+		t.Fatalf("F7 violation: TestPluginConnection must fail with ErrApprovalRequired while reapproval_required, got %v", err)
+	}
+	if hits := totalHits.Load(); hits != 0 {
+		t.Fatalf("F7 violation: plugin executed despite reapproval_required (%d hits, want 0)", hits)
+	}
+
+	// Explicit PreviewArtifact + ReauthorizePlugin clears reapproval_required and resumes execution.
+	afterReauth.Store(true)
+	prev, err := mgr.PreviewArtifact(pluginFile, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	reauth, err := mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             inst.InstanceID,
+		ExpectedArtifactSHA256: prev.ArtifactSHA256,
+		ExpectedManifestHash:   prev.ManifestHash,
+	})
+	if err != nil {
+		t.Fatalf("ReauthorizePlugin: %v", err)
+	}
+	if reauth.Status != domain.PluginStatusIdle {
+		t.Fatalf("expected status=idle after ReauthorizePlugin, got %q", reauth.Status)
+	}
+	select {
+	case <-hitAfterReauth:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected polling to resume after explicit ReauthorizePlugin")
+	}
+}
+
+// TestR1PR4cReapprovalRequiredSurvivesDisableEnableAndRestartForSourceAndTarget verifies PR-4c R1:
+// For BOTH Source and Target plugins:
+// reapproval_required -> disable -> re-enable -> close & reopen DB -> persisted status MUST remain
+// reapproval_required (with original redacted error summary), automatic/manual execution rejected with
+// 0 HTTP hits even with reverted original bytes, until explicit ReauthorizePlugin restores execution.
+func TestR1PR4cReapprovalRequiredSurvivesDisableEnableAndRestartForSourceAndTarget(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("source", func(t *testing.T) {
+		var hits atomic.Int32
+		hitCh := make(chan struct{}, 2)
+		var allowHit atomic.Bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if allowHit.Load() {
+				select {
+				case hitCh <- struct{}{}:
+				default:
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "r1-source.sqlite")
+		pluginFile := filepath.Join(dir, "r1-src.ts")
+		origSrc := []byte(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r1-src",
+  "name": "R1 Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export async function testConnection() {
+  const resp = host.http.request({ url: host.config.get("feed_url"), method: "GET" });
+  return { ok: resp.ok };
+}
+export async function sync() {
+  host.http.request({ url: host.config.get("feed_url"), method: "GET" });
+  return { committed: 0, next_delay_ms: 40 };
+}
+`)
+		if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+			t.Fatalf("write src: %v", err)
+		}
+
+		sec := newMemSecretsStore()
+		openEnv := func() (*store.SQLiteStore, *Manager, func()) {
+			st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			bus := service.NewResourceEventBus()
+			detach := bus.AttachStore(st)
+			mgr := NewManager(ManagerOptions{
+				Store:               st,
+				EventBus:            bus,
+				Secrets:             sec,
+				DefaultPollInterval: 50 * time.Millisecond,
+				MinPollDelay:        30 * time.Millisecond,
+				MaxPollDelay:        5 * time.Second,
+			})
+			if err := mgr.Start(ctx); err != nil {
+				t.Fatalf("mgr.Start: %v", err)
+			}
+			return st, mgr, func() {
+				mgr.Close(ctx)
+				detach()
+				_ = st.Close()
+			}
+		}
+
+		_, mgr1, close1 := openEnv()
+		inst := mustPreviewAndInstall(t, mgr1, InstallPluginInput{
+			InstanceID:   "r1-src-1",
+			ArtifactPath: pluginFile,
+			Config:       map[string]any{"feed_url": srv.URL + "/a"},
+			Paused:       true,
+		})
+
+		// Tamper artifact and detect via UpdatePluginConfig -> enters reapproval_required.
+		if err := os.WriteFile(pluginFile, append(append([]byte(nil), origSrc...), []byte("\n// tampered\n")...), 0o600); err != nil {
+			t.Fatalf("tamper: %v", err)
+		}
+		if _, err := mgr1.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+			InstanceID: inst.InstanceID,
+			Config:     map[string]any{"feed_url": srv.URL + "/a"},
+		}); !errors.Is(err, plugins.ErrApprovalRequired) {
+			t.Fatalf("expected ErrApprovalRequired, got %v", err)
+		}
+		afterTamper, err := mgr1.GetPlugin(ctx, inst.InstanceID)
+		if err != nil || afterTamper.Status != domain.PluginStatusReapprovalRequired || afterTamper.LastErrorSummary == nil {
+			t.Fatalf("expected reapproval_required + summary, got %+v (err=%v)", afterTamper, err)
+		}
+		origSummary := *afterTamper.LastErrorSummary
+
+		// Restore exact original bytes WITHOUT ReauthorizePlugin.
+		if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+			t.Fatalf("restore origSrc: %v", err)
+		}
+
+		// Disable -> re-enable -> unpause: status & summary MUST stay reapproval_required!
+		dis, err := mgr1.SetPluginEnabled(ctx, inst.InstanceID, false)
+		if err != nil {
+			t.Fatalf("SetPluginEnabled(false): %v", err)
+		}
+		if dis.Enabled || dis.Status != domain.PluginStatusReapprovalRequired {
+			t.Fatalf("R1 violation on disable: enabled=%v status=%q, want false/reapproval_required", dis.Enabled, dis.Status)
+		}
+		en, err := mgr1.SetPluginEnabled(ctx, inst.InstanceID, true)
+		if err != nil {
+			t.Fatalf("SetPluginEnabled(true): %v", err)
+		}
+		if !en.Enabled || en.Status != domain.PluginStatusReapprovalRequired {
+			t.Fatalf("R1 violation on re-enable: enabled=%v status=%q, want true/reapproval_required", en.Enabled, en.Status)
+		}
+		unp, err := mgr1.SetPluginPaused(ctx, inst.InstanceID, false)
+		if err != nil {
+			t.Fatalf("SetPluginPaused(false): %v", err)
+		}
+		if unp.Paused || unp.Status != domain.PluginStatusReapprovalRequired {
+			t.Fatalf("R1 violation on unpause: paused=%v status=%q, want false/reapproval_required", unp.Paused, unp.Status)
+		}
+		close1()
+
+		// Reopen SQLite DB + Manager -> status MUST still be reapproval_required, 0 auto/manual HTTP hits!
+		_, mgr2, close2 := openEnv()
+		defer close2()
+
+		reloaded, err := mgr2.GetPlugin(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("GetPlugin after reopen: %v", err)
+		}
+		if reloaded.Status != domain.PluginStatusReapprovalRequired || reloaded.LastErrorSummary == nil || *reloaded.LastErrorSummary != origSummary {
+			t.Fatalf("R1 violation after DB reopen: status=%q summary=%v, want reapproval_required/%q", reloaded.Status, reloaded.LastErrorSummary, origSummary)
+		}
+
+		time.Sleep(220 * time.Millisecond)
+		if _, err := mgr2.SyncNow(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) {
+			t.Fatalf("R1 violation: SyncNow after disable/enable/reopen must fail with ErrApprovalRequired, got %v", err)
+		}
+		if _, err := mgr2.TestPluginConnection(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) {
+			t.Fatalf("R1 violation: TestPluginConnection after disable/enable/reopen must fail with ErrApprovalRequired, got %v", err)
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("R1 violation: source issued %d HTTP hits while reapproval_required, want 0", got)
+		}
+
+		// Explicit ReauthorizePlugin restores execution.
+		allowHit.Store(true)
+		prev, err := mgr2.PreviewArtifact(pluginFile, "")
+		if err != nil {
+			t.Fatalf("PreviewArtifact: %v", err)
+		}
+		reauth, err := mgr2.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+			InstanceID:             inst.InstanceID,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+		})
+		if err != nil || reauth.Status != domain.PluginStatusIdle {
+			t.Fatalf("ReauthorizePlugin: status=%q err=%v", reauth.Status, err)
+		}
+		select {
+		case <-hitCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("expected source to resume polling after ReauthorizePlugin")
+		}
+	})
+
+	t.Run("target", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "r1-target.sqlite")
+		pluginFile := filepath.Join(dir, "r1-tgt.ts")
+		origSrc := []byte(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r1-tgt",
+  "name": "R1 Target",
+  "version": "1.0.0",
+  "role": "target",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["webhook_url"],
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export async function testConnection() {
+  const resp = host.http.request({ url: host.config.get("webhook_url"), method: "GET" });
+  return { ok: resp.ok };
+}
+export async function deliver(delivery, message) {
+  const resp = host.http.request({ url: host.config.get("webhook_url"), method: "POST", body: JSON.stringify({ id: delivery.delivery_id }) });
+  return { outcome: resp.ok ? "delivered" : "failed", receipt: { status: resp.status } };
+}
+`)
+		if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+			t.Fatalf("write tgt: %v", err)
+		}
+
+		sec := newMemSecretsStore()
+		openEnv := func() (*store.SQLiteStore, *Manager, func()) {
+			st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			bus := service.NewResourceEventBus()
+			detach := bus.AttachStore(st)
+			mgr := NewManager(ManagerOptions{
+				Store:    st,
+				EventBus: bus,
+				Secrets:  sec,
+			})
+			if err := mgr.Start(ctx); err != nil {
+				t.Fatalf("mgr.Start: %v", err)
+			}
+			return st, mgr, func() {
+				mgr.Close(ctx)
+				detach()
+				_ = st.Close()
+			}
+		}
+
+		st1, mgr1, close1 := openEnv()
+		inst := mustPreviewAndInstall(t, mgr1, InstallPluginInput{
+			InstanceID:        "r1-tgt-1",
+			ArtifactPath:      pluginFile,
+			Config:            map[string]any{"webhook_url": srv.URL + "/hook"},
+			TargetID:          "r1-target",
+			TargetIdempotency: domain.TargetIdempotencyDeliveryID,
+			TargetMaxAttempts: 2,
+		})
+		msgOut, err := st1.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID: "s1", ExternalID: "r1-m1", Kind: "article", Title: "R1 Msg", Content: "Body", ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("MessageCreate: %v", err)
+		}
+
+		// Tamper artifact and detect via TestPluginConnection -> enters reapproval_required.
+		if err := os.WriteFile(pluginFile, append(append([]byte(nil), origSrc...), []byte("\n// tampered\n")...), 0o600); err != nil {
+			t.Fatalf("tamper: %v", err)
+		}
+		if _, err := mgr1.TestPluginConnection(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) {
+			t.Fatalf("expected ErrApprovalRequired on tampered target, got %v", err)
+		}
+		// Restore exact original bytes WITHOUT ReauthorizePlugin.
+		if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+			t.Fatalf("restore origSrc: %v", err)
+		}
+
+		// Disable -> re-enable -> status MUST remain reapproval_required!
+		if dis, err := mgr1.SetPluginEnabled(ctx, inst.InstanceID, false); err != nil || dis.Status != domain.PluginStatusReapprovalRequired {
+			t.Fatalf("R1 target disable: status=%q err=%v", dis.Status, err)
+		}
+		if en, err := mgr1.SetPluginEnabled(ctx, inst.InstanceID, true); err != nil || en.Status != domain.PluginStatusReapprovalRequired {
+			t.Fatalf("R1 target re-enable: status=%q err=%v", en.Status, err)
+		}
+		close1()
+
+		// Reopen SQLite DB + Manager -> enqueue delivery -> 0 HTTP hits, stays reapproval_required!
+		st2, mgr2, close2 := openEnv()
+		defer close2()
+
+		reloaded, err := mgr2.GetPlugin(ctx, inst.InstanceID)
+		if err != nil || reloaded.Status != domain.PluginStatusReapprovalRequired {
+			t.Fatalf("R1 target after reopen: status=%q err=%v", reloaded.Status, err)
+		}
+		if _, err := mgr2.TestPluginConnection(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) {
+			t.Fatalf("R1 target TestPluginConnection must fail with ErrApprovalRequired, got %v", err)
+		}
+		if _, err := st2.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+			MessageID: msgOut.Message.ID,
+			TargetID:  "r1-target",
+			RequestID: "req-r1-blocked",
+		}); err != nil {
+			t.Fatalf("DeliveryCreate(blocked): %v", err)
+		}
+		time.Sleep(220 * time.Millisecond)
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("R1 violation: target delivered %d HTTP hits while reapproval_required, want 0", got)
+		}
+
+		// Explicit ReauthorizePlugin restores target execution!
+		prev, err := mgr2.PreviewArtifact(pluginFile, "")
+		if err != nil {
+			t.Fatalf("PreviewArtifact: %v", err)
+		}
+		if reauth, err := mgr2.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+			InstanceID:             inst.InstanceID,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+		}); err != nil || reauth.Status != domain.PluginStatusIdle {
+			t.Fatalf("ReauthorizePlugin: status=%q err=%v", reauth.Status, err)
+		}
+		del2, err := st2.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+			MessageID: msgOut.Message.ID,
+			TargetID:  "r1-target",
+			RequestID: "req-r1-after-reauth",
+		})
+		if err != nil {
+			t.Fatalf("DeliveryCreate(after-reauth): %v", err)
+		}
+		done := waitForDeliveryStatus(t, st2, del2.Delivery.ID, domain.DeliveryStatusDelivered)
+		if done.Status != domain.DeliveryStatusDelivered || hits.Load() < 1 {
+			t.Fatalf("expected delivery after ReauthorizePlugin, status=%q hits=%d", done.Status, hits.Load())
+		}
+	})
+}
+
 // Keep secrets import used cleanly across all test fixtures.
 var _ secrets.SecretsStore = (*failingSecretsStore)(nil)

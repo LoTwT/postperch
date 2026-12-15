@@ -378,6 +378,7 @@ func (s *SourceScheduler) executeLocked(
 	startTime := time.Now()
 	nowISO := domain.FormatUTC(s.clock.Now())
 	_, _ = s.manager.store.PluginInstanceRecordRunState(ctx, inst.InstanceID, domain.PluginStatusRunning, nil, nil, nil)
+	s.manager.notifyChange()
 
 	// Load current persisted checkpoint to supply to sync(ctx).
 	var (

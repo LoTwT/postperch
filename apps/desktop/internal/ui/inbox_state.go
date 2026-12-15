@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
@@ -95,10 +96,92 @@ type ShellContext struct {
 	Navigate      func(ShellSection)
 }
 
+// ShellNavigator bridges external native host actions (such as macOS menu bar tray clicks
+// and main-thread tray menu rebuilds) to the active MyGo UI context safely across goroutines.
+type ShellNavigator struct {
+	mu          sync.Mutex
+	pending     *ShellSection
+	pendingPost []func()
+	navigate    func(ShellSection)
+	post        func(func())
+}
+
+func NewShellNavigator() *ShellNavigator {
+	return &ShellNavigator{}
+}
+
+func (n *ShellNavigator) Navigate(sec ShellSection) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	fn := n.navigate
+	if fn == nil {
+		cp := sec
+		n.pending = &cp
+		n.mu.Unlock()
+		return
+	}
+	n.mu.Unlock()
+	fn(sec)
+}
+
+// Post schedules fn onto the attached MyGo UI main thread (or queues it until attach).
+func (n *ShellNavigator) Post(fn func()) {
+	if n == nil || fn == nil {
+		return
+	}
+	n.mu.Lock()
+	postFn := n.post
+	if postFn == nil {
+		n.pendingPost = append(n.pendingPost, fn)
+		n.mu.Unlock()
+		return
+	}
+	n.mu.Unlock()
+	postFn(fn)
+}
+
+func (n *ShellNavigator) attach(postFn func(func()), navFn func(ShellSection)) func() {
+	if n == nil || navFn == nil {
+		return func() {}
+	}
+	n.mu.Lock()
+	n.post = postFn
+	n.navigate = navFn
+	pending := n.pending
+	n.pending = nil
+	queued := n.pendingPost
+	n.pendingPost = nil
+	n.mu.Unlock()
+
+	if postFn != nil {
+		for _, fn := range queued {
+			postFn(fn)
+		}
+	}
+	if pending != nil {
+		navFn(*pending)
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			n.mu.Lock()
+			n.navigate = nil
+			n.post = nil
+			n.pendingPost = nil
+			n.mu.Unlock()
+		})
+	}
+}
+
 // MainViewOptions configures NewMainViewWithOptions, including injectable external URL
 // opening, custom page size for testing pagination, and extension slots for PR-4b / PR-4c.
 type MainViewOptions struct {
 	OpenURL             func(rawURL string) error
+	PickPluginFile      func() (string, error)
+	WriteClipboard      func(text string) error
+	Navigator           *ShellNavigator
 	PageLimit           int
 	DeliveryPageLimit   int
 	DeliveriesView      func(ctx *ShellContext)
@@ -274,12 +357,20 @@ type inboxController struct {
 	// Outbound dispatch, cross-restart pending_dispatches recovery, and Deliveries view controller
 	deliveries *deliveriesController
 
+	// PR-4c Plugins, External MCP, General Settings, and Runtime Diagnostics controllers
+	plugins         *pluginsController
+	mcpSettings     *mcpSettingsController
+	generalSettings *generalSettingsController
+	diagnostics     *diagnosticsController
+
 	// Navigation & global status
-	activeSection *mygoui.Signal[ShellSection]
-	mcpStatus     *mygoui.Signal[mcpserver.Status]
-	pluginCount   *mygoui.Signal[int]
-	sourceOptions *mygoui.Signal[[]sourceOption]
-	knownLabels   *mygoui.Signal[[]string]
+	activeSection     *mygoui.Signal[ShellSection]
+	mcpStatus         *mygoui.Signal[mcpserver.Status]
+	pluginCount       *mygoui.Signal[int]
+	sourcePluginCount *mygoui.Signal[int]
+	reapprovalCount   *mygoui.Signal[int]
+	sourceOptions     *mygoui.Signal[[]sourceOption]
+	knownLabels       *mygoui.Signal[[]string]
 
 	// Inbox filters
 	activeGroup       *mygoui.Signal[InboxGroup]
@@ -347,6 +438,10 @@ func newInboxController(svc *application.AppService, uiCtx *mygoui.Context, opts
 		drafts:      make(map[string]*TriageDraft),
 	}
 	c.deliveries = newDeliveriesController(svc, c, opts)
+	c.plugins = newPluginsController(svc, c, opts)
+	c.mcpSettings = newMCPSettingsController(svc, c, opts)
+	c.generalSettings = newGeneralSettingsController(svc, c)
+	c.diagnostics = newDiagnosticsController(svc, c)
 	return c
 }
 
@@ -394,7 +489,7 @@ func (c *inboxController) init() {
 			c.uiCtx.Post(c.handleDeliveryEventBusUpdate)
 		}
 	})
-	unsubMCP := c.svc.OnMCPStatusChange(func(next mcpserver.Status) {
+	unsubMCP := c.svc.OnMCPStatusChange(func(_ mcpserver.Status) {
 		if c.closed.Load() {
 			return
 		}
@@ -402,7 +497,10 @@ func (c *inboxController) init() {
 			if c.closed.Load() || !c.ready.Load() {
 				return
 			}
-			c.mcpStatus.Set(next)
+			// R7: Read authoritative latest MCPStatus on the UI thread rather than writing
+			// an asynchronously captured snapshot that may arrive out-of-order under concurrency.
+			latest := c.svc.MCPStatus()
+			c.mcpStatus.Set(latest)
 		})
 	})
 	mygoui.OnCleanup(func() {
@@ -417,7 +515,7 @@ func (c *inboxController) init() {
 	}
 
 	initialList := c.queryListPages(GroupUntriaged, false, "", "", 1)
-	initialSources, initialPluginCount := c.loadSourcesAndPluginCount(initialList.messages)
+	initialSources, initialPluginCount, initialSourceCount, initialReapprovalCount := c.loadSourcesAndPluginCount(initialList.messages)
 	initialLabels := collectKnownLabels(initialList.messages, nil)
 
 	if c.opts.afterInitialLoad != nil {
@@ -427,6 +525,8 @@ func (c *inboxController) init() {
 	c.activeSection = mygoui.NewSignal(SectionInbox)
 	c.mcpStatus = mygoui.NewSignalFunc(c.svc.MCPStatus(), mcpStatusEqual)
 	c.pluginCount = mygoui.NewSignal(initialPluginCount)
+	c.sourcePluginCount = mygoui.NewSignal(initialSourceCount)
+	c.reapprovalCount = mygoui.NewSignal(initialReapprovalCount)
 	c.sourceOptions = mygoui.NewSignalFunc(initialSources, sourceOptionsEqual)
 	c.knownLabels = mygoui.NewSignalFunc(initialLabels, slices.Equal[[]string])
 
@@ -468,6 +568,38 @@ func (c *inboxController) init() {
 	c.triageScroll = mygoui.NewScrollState()
 
 	c.deliveries.init()
+	c.plugins.init()
+	c.mcpSettings.init()
+	c.generalSettings.init()
+	c.diagnostics.init()
+
+	if c.opts.Navigator != nil {
+		detachNav := c.opts.Navigator.attach(
+			func(fn func()) {
+				if c.closed.Load() || fn == nil {
+					return
+				}
+				c.uiCtx.Post(func() {
+					if c.closed.Load() {
+						return
+					}
+					fn()
+				})
+			},
+			func(sec ShellSection) {
+				if c.closed.Load() {
+					return
+				}
+				c.uiCtx.Post(func() {
+					if c.closed.Load() {
+						return
+					}
+					c.NavigateToSection(sec)
+				})
+			},
+		)
+		mygoui.OnCleanup(detachNav)
+	}
 
 	c.ready.Store(true)
 	if c.pendingReload.Swap(false) {
@@ -485,10 +617,41 @@ func (c *inboxController) shellContext() *ShellContext {
 		AppService:    c.svc,
 		ActiveSection: c.activeSection,
 		MCPStatus:     c.mcpStatus,
-		Navigate: func(sec ShellSection) {
-			c.activeSection.Set(sec)
-		},
+		Navigate:      c.NavigateToSection,
 	}
+}
+
+func (c *inboxController) NavigateToSection(sec ShellSection) {
+	if c.mcpSettings != nil && sec != SectionMCP {
+		c.mcpSettings.HideToken()
+	}
+	c.activeSection.Set(sec)
+	switch sec {
+	case SectionDeliveries:
+		if c.deliveries != nil {
+			c.deliveries.ReconcilePendingDispatches()
+		}
+	case SectionPlugins:
+		if c.plugins != nil {
+			c.plugins.Refresh(false)
+		}
+	case SectionGeneral:
+		if c.generalSettings != nil {
+			c.generalSettings.RefreshAutostartStatus(false)
+		}
+	case SectionDiagnostics:
+		if c.diagnostics != nil {
+			c.diagnostics.Refresh()
+		}
+	}
+}
+
+func (c *inboxController) writeClipboardText(text string) error {
+	if c.opts.WriteClipboard != nil {
+		return c.opts.WriteClipboard(text)
+	}
+	c.uiCtx.Clipboard().SetText(text)
+	return nil
 }
 
 func (c *inboxController) buildListInput(group InboxGroup, unreadOnly bool, sourceID, label string, cursor *string) domain.MessageListInput {
@@ -547,12 +710,20 @@ func (c *inboxController) queryListPages(group InboxGroup, unreadOnly bool, sour
 	}
 }
 
-func (c *inboxController) loadSourcesAndPluginCount(msgs []domain.Message) ([]sourceOption, int) {
+func (c *inboxController) loadSourcesAndPluginCount(msgs []domain.Message) ([]sourceOption, int, int, int) {
 	seen := make(map[string]sourceOption)
 	var pluginCount int
+	var sourcePluginCount int
+	var reapprovalCount int
 	if allPlugins, err := c.svc.ListPlugins(context.Background(), nil); err == nil {
 		pluginCount = len(allPlugins)
 		for _, inst := range allPlugins {
+			if inst.Status == domain.PluginStatusReapprovalRequired {
+				reapprovalCount++
+			}
+			if inst.Kind == domain.PluginKindSource {
+				sourcePluginCount++
+			}
 			if inst.Kind == domain.PluginKindSource && inst.Enabled {
 				name := inst.DisplayName
 				if strings.TrimSpace(name) == "" {
@@ -598,7 +769,7 @@ func (c *inboxController) loadSourcesAndPluginCount(msgs []domain.Message) ([]so
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out, pluginCount
+	return out, pluginCount, sourcePluginCount, reapprovalCount
 }
 
 func (c *inboxController) reloadListResetPagination() {
@@ -615,8 +786,10 @@ func (c *inboxController) reloadListResetPagination() {
 }
 
 func (c *inboxController) syncDerivedCatalogs(msgs []domain.Message) {
-	sources, pCount := c.loadSourcesAndPluginCount(msgs)
+	sources, pCount, srcCount, reappCount := c.loadSourcesAndPluginCount(msgs)
 	c.pluginCount.Set(pCount)
+	c.sourcePluginCount.Set(srcCount)
+	c.reapprovalCount.Set(reappCount)
 	c.sourceOptions.Set(sources)
 
 	var detailMsg *domain.Message
@@ -766,7 +939,7 @@ func (c *inboxController) LoadMore() {
 
 // SelectGroup switches the active inbox group and resets pagination.
 func (c *inboxController) SelectGroup(group InboxGroup) {
-	c.activeSection.Set(SectionInbox)
+	c.NavigateToSection(SectionInbox)
 	if c.activeGroup.Peek() == group {
 		return
 	}
@@ -782,7 +955,7 @@ func (c *inboxController) ToggleUnreadOnly() {
 
 // SetSourceFilter sets or clears the source_id overlay filter.
 func (c *inboxController) SetSourceFilter(sourceID string) {
-	c.activeSection.Set(SectionInbox)
+	c.NavigateToSection(SectionInbox)
 	if c.sourceFilter.Peek() == sourceID {
 		return
 	}
@@ -1731,7 +1904,13 @@ func formatMCPStatusBadge(status mcpserver.Status) string {
 }
 
 func mcpStatusEqual(a, b mcpserver.Status) bool {
-	return a.Enabled == b.Enabled && a.Endpoint == b.Endpoint
+	return a.Enabled == b.Enabled &&
+		a.Endpoint == b.Endpoint &&
+		a.Host == b.Host &&
+		a.Port == b.Port &&
+		a.ActiveSessions == b.ActiveSessions &&
+		a.ActiveSubscriptions == b.ActiveSubscriptions &&
+		a.HasToken == b.HasToken
 }
 
 func sourceOptionsEqual(a, b []sourceOption) bool {
