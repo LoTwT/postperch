@@ -94,9 +94,16 @@ type NetworkPermissions struct {
 // (Scheme, Host, Port, Methods, PathRules) -> HeaderName: HeaderTemplate.
 // When FromConfigKey is set, Scheme/Host/Port/ExactPaths are derived strictly from the
 // user-approved URL in config[FromConfigKey] (which must be listed in derive_hosts_from_config).
+// When RepoConfigKey is set, each user-approved <owner>/<repo> in config[RepoConfigKey]
+// derives one unified public-only GitHub AuthBinding covering both metadata exact path
+// (/repos/<owner_lower>/<repo_lower>) and whitelisted stream prefixes.
 type AuthBinding struct {
 	SecretRef          string   `json:"secret_ref"`
 	FromConfigKey      string   `json:"from_config_key,omitempty"`
+	RepoConfigKey      string   `json:"repo_config_key,omitempty"`
+	RepoStreams        []string `json:"repo_streams,omitempty"`
+	Optional           bool     `json:"optional,omitempty"`
+	RequirePublicOnly  bool     `json:"require_public_only,omitempty"`
 	Scheme             string   `json:"scheme,omitempty"`
 	Host               string   `json:"host,omitempty"`
 	Port               string   `json:"port,omitempty"`
@@ -304,6 +311,8 @@ func (m *Manifest) normalize() {
 func normalizeAuthBinding(b AuthBinding) AuthBinding {
 	b.SecretRef = strings.TrimSpace(b.SecretRef)
 	b.FromConfigKey = strings.TrimSpace(b.FromConfigKey)
+	b.RepoConfigKey = strings.TrimSpace(b.RepoConfigKey)
+	b.RepoStreams = normalizeStringList(b.RepoStreams, false)
 	b.Scheme = strings.ToLower(strings.TrimSpace(b.Scheme))
 	b.Host = strings.ToLower(strings.TrimSpace(b.Host))
 	b.Port = strings.TrimSpace(b.Port)
@@ -374,10 +383,12 @@ func (m *Manifest) Validate() error {
 	if m.Permissions.Network.MaxRedirects < 0 {
 		return fmt.Errorf("%w: max_redirects must be >= 0", ErrManifestInvalid)
 	}
+	hostSet := make(map[string]struct{}, len(m.Permissions.Network.Hosts))
 	for _, host := range m.Permissions.Network.Hosts {
 		if err := validateAllowlistHostPattern(host); err != nil {
 			return fmt.Errorf("%w: invalid host %q: %v", ErrManifestInvalid, host, err)
 		}
+		hostSet[strings.ToLower(strings.TrimSpace(host))] = struct{}{}
 	}
 	secretSet := make(map[string]struct{}, len(m.Permissions.Secrets))
 	for _, s := range m.Permissions.Secrets {
@@ -396,7 +407,7 @@ func (m *Manifest) Validate() error {
 		deriveKeySet[dk] = struct{}{}
 	}
 	for i, b := range m.Permissions.AuthBindings {
-		if err := validateAuthBindingWithDeriveKeys(b, secretSet, deriveKeySet); err != nil {
+		if err := validateAuthBindingWithDeriveKeys(b, secretSet, deriveKeySet, hostSet); err != nil {
 			return fmt.Errorf("%w: auth_bindings[%d]: %v", ErrManifestInvalid, i, err)
 		}
 	}
@@ -410,10 +421,24 @@ func (m *Manifest) Validate() error {
 }
 
 func validateAuthBinding(b AuthBinding, secretSet map[string]struct{}) error {
-	return validateAuthBindingWithDeriveKeys(b, secretSet, nil)
+	return validateAuthBindingWithDeriveKeys(b, secretSet, nil, nil)
 }
 
-func validateAuthBindingWithDeriveKeys(b AuthBinding, secretSet map[string]struct{}, deriveKeySet map[string]struct{}) error {
+func isAllowedGitHubRepoStream(stream string) bool {
+	switch stream {
+	case "issues", "pulls", "releases":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateAuthBindingWithDeriveKeys(
+	b AuthBinding,
+	secretSet map[string]struct{},
+	deriveKeySet map[string]struct{},
+	allowedHostSet map[string]struct{},
+) error {
 	if b.SecretRef == "" {
 		return fmt.Errorf("secret_ref is required")
 	}
@@ -431,16 +456,68 @@ func validateAuthBindingWithDeriveKeys(b AuthBinding, secretSet map[string]struc
 	if !strings.Contains(b.HeaderTemplate, "{{secret}}") {
 		return fmt.Errorf("header_template must contain {{secret}}")
 	}
+	if b.FromConfigKey != "" && b.RepoConfigKey != "" {
+		return fmt.Errorf("from_config_key and repo_config_key are mutually exclusive")
+	}
 	if b.FromConfigKey != "" {
 		if deriveKeySet != nil {
 			if _, ok := deriveKeySet[b.FromConfigKey]; !ok {
 				return fmt.Errorf("from_config_key %q must be declared in permissions.network.derive_hosts_from_config", b.FromConfigKey)
 			}
 		}
-		if b.Scheme != "" || b.Host != "" || b.Port != "" || len(b.ExactPaths) > 0 || len(b.PathPrefixes) > 0 {
+		if len(b.RepoStreams) > 0 {
+			return fmt.Errorf("from_config_key binding must not specify repo_streams")
+		}
+		if b.RequirePublicOnly {
+			return fmt.Errorf("from_config_key binding must not specify require_public_only")
+		}
+		if b.Scheme != "" || b.Host != "" || b.Port != "" || len(b.ExactPaths) > 0 || b.PathPrefix != "" || len(b.PathPrefixes) > 0 {
 			return fmt.Errorf("from_config_key binding must not specify static scheme/host/port/path rules")
 		}
 		return nil
+	}
+	if b.RepoConfigKey != "" {
+		if len(b.ExactPaths) > 0 || b.PathPrefix != "" || len(b.PathPrefixes) > 0 {
+			return fmt.Errorf("repo_config_key binding must not specify static exact_paths/path_prefix/path_prefixes")
+		}
+		if b.Scheme != "https" {
+			return fmt.Errorf("repo_config_key binding requires scheme https, got %q", b.Scheme)
+		}
+		if b.Host != "api.github.com" {
+			return fmt.Errorf("repo_config_key binding requires host api.github.com, got %q", b.Host)
+		}
+		if allowedHostSet != nil {
+			if _, ok := allowedHostSet[b.Host]; !ok {
+				return fmt.Errorf("repo_config_key host %q must be declared in permissions.network.hosts", b.Host)
+			}
+		}
+		if b.Port != "" && b.Port != "443" {
+			return fmt.Errorf("repo_config_key binding requires port 443, got %q", b.Port)
+		}
+		if len(b.Methods) != 1 || b.Methods[0] != "GET" {
+			return fmt.Errorf("repo_config_key binding only permits methods [\"GET\"], got %v", b.Methods)
+		}
+		if !b.DisallowQueryExact {
+			return fmt.Errorf("repo_config_key binding requires disallow_query_on_exact=true")
+		}
+		if !b.RequirePublicOnly {
+			return fmt.Errorf("repo_config_key binding requires require_public_only=true")
+		}
+		if len(b.RepoStreams) == 0 {
+			return fmt.Errorf("repo_config_key binding requires non-empty repo_streams")
+		}
+		for _, stream := range b.RepoStreams {
+			if !isAllowedGitHubRepoStream(stream) {
+				return fmt.Errorf("repo_config_key binding contains disallowed stream %q", stream)
+			}
+		}
+		if len(b.AllowedQueryParams) == 0 {
+			return fmt.Errorf("repo_config_key binding requires non-empty allowed_query_params")
+		}
+		return nil
+	}
+	if len(b.RepoStreams) > 0 {
+		return fmt.Errorf("repo_streams is only allowed when repo_config_key is set")
 	}
 	if b.Scheme != "http" && b.Scheme != "https" {
 		return fmt.Errorf("scheme must be http or https, got %q", b.Scheme)
@@ -567,19 +644,66 @@ func DeriveNetworkTargetsFromConfig(m *Manifest, config map[string]any) (hosts [
 	return hosts, loopbackAddrs, nil
 }
 
-// ResolveAuthBindings resolves static and config-derived (from_config_key) 5-tuple auth bindings
-// into concrete exact-match AuthBindings for approval and NetworkGuard enforcement.
+// ResolveAuthBindings resolves static and config-derived (from_config_key / repo_config_key)
+// 5-tuple auth bindings into concrete exact-match AuthBindings for approval and NetworkGuard enforcement.
 func ResolveAuthBindings(m *Manifest, config map[string]any) (staticBindings []AuthBinding, derivedBindings []AuthBinding, err error) {
 	if m == nil || len(m.Permissions.AuthBindings) == 0 {
 		return nil, nil, nil
 	}
 	for _, b := range m.Permissions.AuthBindings {
 		nb := normalizeAuthBinding(b)
-		if nb.FromConfigKey == "" {
+		if nb.FromConfigKey == "" && nb.RepoConfigKey == "" {
 			staticBindings = append(staticBindings, nb)
 			continue
 		}
 		if len(config) == 0 {
+			continue
+		}
+		if nb.RepoConfigKey != "" {
+			val, ok := lookupConfigValue(config, nb.RepoConfigKey)
+			if !ok || val == nil {
+				continue
+			}
+			rawRepos, err := extractStringValues(val)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%w: auth_binding repo_config_key %q: %v", ErrManifestInvalid, nb.RepoConfigKey, err)
+			}
+			repoSet := make(map[string]struct{}, len(rawRepos))
+			canonicalRepos := make([]string, 0, len(rawRepos))
+			for _, rawRepo := range rawRepos {
+				canonical, err := parseAndNormalizeGitHubRepo(rawRepo)
+				if err != nil {
+					return nil, nil, fmt.Errorf("%w: auth_binding repo_config_key %q: %v", ErrManifestInvalid, nb.RepoConfigKey, err)
+				}
+				if _, seen := repoSet[canonical]; !seen {
+					repoSet[canonical] = struct{}{}
+					canonicalRepos = append(canonicalRepos, canonical)
+				}
+			}
+			slices.Sort(canonicalRepos)
+			for _, canonical := range canonicalRepos {
+				metaPath := "/repos/" + canonical
+				prefixes := make([]string, 0, len(nb.RepoStreams))
+				for _, stream := range nb.RepoStreams {
+					prefixes = append(prefixes, metaPath+"/"+stream)
+				}
+				concrete := normalizeAuthBinding(AuthBinding{
+					SecretRef:          nb.SecretRef,
+					Optional:           nb.Optional,
+					RequirePublicOnly:  nb.RequirePublicOnly,
+					Scheme:             nb.Scheme,
+					Host:               nb.Host,
+					Port:               nb.Port,
+					Methods:            slices.Clone(nb.Methods),
+					ExactPaths:         []string{metaPath},
+					DisallowQueryExact: nb.DisallowQueryExact,
+					PathPrefixes:       prefixes,
+					AllowedQueryParams: slices.Clone(nb.AllowedQueryParams),
+					HeaderName:         nb.HeaderName,
+					HeaderTemplate:     nb.HeaderTemplate,
+				})
+				derivedBindings = append(derivedBindings, concrete)
+			}
 			continue
 		}
 		val, ok := lookupConfigValue(config, nb.FromConfigKey)
@@ -618,6 +742,8 @@ func ResolveAuthBindings(m *Manifest, config map[string]any) (staticBindings []A
 			}
 			concrete := normalizeAuthBinding(AuthBinding{
 				SecretRef:          nb.SecretRef,
+				Optional:           nb.Optional,
+				RequirePublicOnly:  nb.RequirePublicOnly,
 				Scheme:             u.Scheme,
 				Host:               host,
 				Port:               port,
@@ -632,6 +758,58 @@ func ResolveAuthBindings(m *Manifest, config map[string]any) (staticBindings []A
 		}
 	}
 	return staticBindings, derivedBindings, nil
+}
+
+func parseAndNormalizeGitHubRepo(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("repository entry must not be empty")
+	}
+	if raw != strings.TrimSpace(raw) || strings.ContainsAny(raw, " \t\r\n%?#@\\:") {
+		return "", fmt.Errorf("invalid repository %q", raw)
+	}
+	if strings.Contains(raw, "..") {
+		return "", fmt.Errorf("repository %q must not contain '..'", raw)
+	}
+	if strings.Count(raw, "/") != 1 {
+		return "", fmt.Errorf("repository %q must be formatted as <owner>/<repo>", raw)
+	}
+	owner, repo, _ := strings.Cut(raw, "/")
+	if !isValidGitHubOwner(owner) || !isValidGitHubRepoName(repo) {
+		return "", fmt.Errorf("invalid repository %q", raw)
+	}
+	return strings.ToLower(owner) + "/" + strings.ToLower(repo), nil
+}
+
+func isValidGitHubOwner(owner string) bool {
+	if len(owner) < 1 || len(owner) > 39 {
+		return false
+	}
+	for i := 0; i < len(owner); i++ {
+		c := owner[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 || i == len(owner)-1 {
+			if !isAlnum {
+				return false
+			}
+		} else if !isAlnum && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidGitHubRepoName(repo string) bool {
+	if len(repo) < 1 || len(repo) > 100 || repo == "." || repo == ".." || strings.Contains(repo, "..") {
+		return false
+	}
+	for i := 0; i < len(repo); i++ {
+		c := repo[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlnum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // NewApprovalRecord builds a user approval snapshot bound to the exact artifact SHA-256,
@@ -864,11 +1042,19 @@ func authBindingCoveredBy(cur AuthBinding, approved []AuthBinding) bool {
 	for _, a := range approved {
 		if a.SecretRef != cur.SecretRef ||
 			a.FromConfigKey != cur.FromConfigKey ||
+			a.RepoConfigKey != cur.RepoConfigKey ||
+			a.Optional != cur.Optional ||
 			a.Scheme != cur.Scheme ||
 			a.Host != cur.Host ||
 			a.Port != cur.Port ||
 			!strings.EqualFold(a.HeaderName, cur.HeaderName) ||
 			a.HeaderTemplate != cur.HeaderTemplate {
+			continue
+		}
+		if a.RequirePublicOnly && !cur.RequirePublicOnly {
+			continue
+		}
+		if !isSubset(cur.RepoStreams, a.RepoStreams) {
 			continue
 		}
 		if !isSubset(cur.Methods, a.Methods) {
@@ -923,6 +1109,10 @@ func cloneManifestPermissions(p ManifestPermissions) ManifestPermissions {
 		out.AuthBindings[i] = AuthBinding{
 			SecretRef:          b.SecretRef,
 			FromConfigKey:      b.FromConfigKey,
+			RepoConfigKey:      b.RepoConfigKey,
+			RepoStreams:        slices.Clone(b.RepoStreams),
+			Optional:           b.Optional,
+			RequirePublicOnly:  b.RequirePublicOnly,
 			Scheme:             b.Scheme,
 			Host:               b.Host,
 			Port:               b.Port,

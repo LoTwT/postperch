@@ -31,6 +31,7 @@ type SandboxOptions struct {
 	SecretProvider     SecretProvider
 	Redactor           *Redactor
 	Resolver           IPResolver
+	BaseTransport      http.RoundTripper
 	LogSink            func(LogEntry)
 	DiagnosticHook     func(NetworkDiagnostic)
 	DiagnosticCapacity int
@@ -188,6 +189,7 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 		MaxCompressedBytes:   maxCompBytes,
 		MaxResponseBytes:     maxRespBytes,
 		Resolver:             opts.Resolver,
+		BaseTransport:        opts.BaseTransport,
 		SecretProvider:       opts.SecretProvider,
 		Redactor:             redactor,
 		Diagnostics:          NewRingBuffer[NetworkDiagnostic](diagCap),
@@ -291,6 +293,10 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 			return nil, err
 		}
 	}
+
+	// Reset per-call public-repo verification state and RequirePublicOnly derived bindings
+	// so every Call (sync or testConnection) must freshly verify GET /repos/<o>/<r>.
+	s.netGuard.ResetPublicRepoVerification()
 
 	runCtx, cancel := context.WithTimeout(ctx, s.runTimeout)
 	gen := s.beginRun(runCtx, cancel)
@@ -616,42 +622,72 @@ func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, pro
 
 func resolveDurationLimit(hostOverride, manifestReq, def, ceil time.Duration) time.Duration {
 	limit := def
-	if hostOverride > 0 {
-		limit = hostOverride
+	if manifestReq > 0 {
+		limit = manifestReq
 	}
 	if limit > ceil {
 		limit = ceil
 	}
-	if manifestReq > 0 && manifestReq < limit {
-		limit = manifestReq
+	if hostOverride > 0 {
+		clamped := hostOverride
+		if clamped > ceil {
+			clamped = ceil
+		}
+		if manifestReq > 0 {
+			if clamped < limit {
+				limit = clamped
+			}
+		} else {
+			limit = clamped
+		}
 	}
 	return limit
 }
 
 func resolveInt64Limit(hostOverride, manifestReq, def, ceil int64) int64 {
 	limit := def
-	if hostOverride > 0 {
-		limit = hostOverride
+	if manifestReq > 0 {
+		limit = manifestReq
 	}
 	if limit > ceil {
 		limit = ceil
 	}
-	if manifestReq > 0 && manifestReq < limit {
-		limit = manifestReq
+	if hostOverride > 0 {
+		clamped := hostOverride
+		if clamped > ceil {
+			clamped = ceil
+		}
+		if manifestReq > 0 {
+			if clamped < limit {
+				limit = clamped
+			}
+		} else {
+			limit = clamped
+		}
 	}
 	return limit
 }
 
 func resolveIntLimit(hostOverride, manifestReq, def, ceil int) int {
 	limit := def
-	if hostOverride > 0 {
-		limit = hostOverride
+	if manifestReq > 0 {
+		limit = manifestReq
 	}
 	if limit > ceil {
 		limit = ceil
 	}
-	if manifestReq > 0 && manifestReq < limit {
-		limit = manifestReq
+	if hostOverride > 0 {
+		clamped := hostOverride
+		if clamped > ceil {
+			clamped = ceil
+		}
+		if manifestReq > 0 {
+			if clamped < limit {
+				limit = clamped
+			}
+		} else {
+			limit = clamped
+		}
 	}
 	return limit
 }
