@@ -370,6 +370,16 @@ func (s *SQLiteStore) DeliveryCreate(
 		if target.ConfigRevision < 1 {
 			return domain.Conflict(fmt.Sprintf("target %q has invalid config_revision %d", input.TargetID, target.ConfigRevision))
 		}
+		if input.ExpectedConfigRevision > 0 && target.ConfigRevision != input.ExpectedConfigRevision {
+			return domain.Conflict(
+				fmt.Sprintf(
+					"target %q config_revision mismatch: expected %d, actual %d",
+					target.TargetID,
+					input.ExpectedConfigRevision,
+					target.ConfigRevision,
+				),
+			)
+		}
 
 		nowISO := domain.FormatUTC(s.clock.Now())
 		del := domain.Delivery{
@@ -416,6 +426,210 @@ func (s *SQLiteStore) DeliveryCreate(
 		}
 		if _, err := wtx.appendEvent(ctx, ev); err != nil {
 			return err
+		}
+
+		output = domain.DeliveryCreateOutput{
+			Delivery:     del,
+			Deduplicated: false,
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.DeliveryCreateOutput{}, err
+	}
+	return output, nil
+}
+
+// DeliveryCreateReplacingPendingDispatch atomically verifies inside a single BEGIN IMMEDIATE
+// transaction that OldRequestID still has no materialized delivery and still belongs to the
+// active ExpectedTargetInstance, creates the replacement delivery under NewRequestID, and
+// deletes OldRequestID (and any NewRequestID placeholder) from pending_dispatches.
+// Any failure rolls back the entire transaction so replacement delivery creation and old
+// intent cleanup can never diverge across restarts (R3).
+func (s *SQLiteStore) DeliveryCreateReplacingPendingDispatch(
+	ctx context.Context,
+	input domain.DeliveryCreateReplacingPendingDispatchInput,
+) (domain.DeliveryCreateOutput, error) {
+	if err := domain.ValidateDeliveryCreateReplacingPendingDispatchInput(input); err != nil {
+		return domain.DeliveryCreateOutput{}, err
+	}
+
+	var output domain.DeliveryCreateOutput
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		// 1. Re-verify inside BEGIN IMMEDIATE that OldRequestID has NO materialized delivery.
+		var existingOldDelID string
+		if err := wtx.conn.QueryRowContext(
+			ctx,
+			"SELECT id FROM deliveries WHERE request_id = ?",
+			input.OldRequestID,
+		).Scan(&existingOldDelID); err == nil {
+			return domain.Conflict(
+				fmt.Sprintf(
+					"pending dispatch %q already has materialized delivery %q",
+					input.OldRequestID,
+					existingOldDelID,
+				),
+			)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check materialized delivery for old request_id %q: %w", input.OldRequestID, err)
+		}
+
+		// 2. Verify OldRequestID still exists in pending_dispatches and matches identity.
+		oldPD, err := scanPendingDispatch(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+pendingDispatchSelectColumns+" FROM pending_dispatches WHERE request_id = ?",
+				input.OldRequestID,
+			),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.NotFound(fmt.Sprintf("pending dispatch %q not found", input.OldRequestID))
+		}
+		if err != nil {
+			return fmt.Errorf("lookup old pending dispatch %q: %w", input.OldRequestID, err)
+		}
+		if oldPD.MessageID != input.MessageID ||
+			oldPD.TargetID != input.TargetID ||
+			oldPD.TargetInstanceID != input.ExpectedTargetInstance {
+			return domain.Conflict(
+				fmt.Sprintf("pending dispatch %q identity does not match replacement request", input.OldRequestID),
+			)
+		}
+
+		// 3. Ensure NewRequestID is fresh in deliveries and non-conflicting in pending_dispatches.
+		var existingNewDelID string
+		if err := wtx.conn.QueryRowContext(
+			ctx,
+			"SELECT id FROM deliveries WHERE request_id = ?",
+			input.NewRequestID,
+		).Scan(&existingNewDelID); err == nil {
+			return domain.Conflict(fmt.Sprintf("new request_id %q already exists on delivery %q", input.NewRequestID, existingNewDelID))
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check new request_id %q: %w", input.NewRequestID, err)
+		}
+
+		if newPD, pdErr := scanPendingDispatch(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+pendingDispatchSelectColumns+" FROM pending_dispatches WHERE request_id = ?",
+				input.NewRequestID,
+			),
+		); pdErr == nil {
+			if newPD.MessageID != input.MessageID ||
+				newPD.TargetID != input.TargetID ||
+				newPD.TargetInstanceID != input.ExpectedTargetInstance {
+				return domain.Conflict(
+					fmt.Sprintf("new request_id %q conflicts with existing pending dispatch", input.NewRequestID),
+				)
+			}
+		} else if !errors.Is(pdErr, sql.ErrNoRows) {
+			return fmt.Errorf("lookup new pending dispatch %q: %w", input.NewRequestID, pdErr)
+		}
+
+		// 4. Verify message and active target still match ExpectedTargetInstance (R2 + R5-a).
+		var sourceID string
+		if err := wtx.conn.QueryRowContext(
+			ctx,
+			"SELECT source_id FROM messages WHERE id = ?",
+			input.MessageID,
+		).Scan(&sourceID); errors.Is(err, sql.ErrNoRows) {
+			return domain.NotFound(fmt.Sprintf("message %q not found", input.MessageID))
+		} else if err != nil {
+			return fmt.Errorf("lookup message %q: %w", input.MessageID, err)
+		}
+
+		target, found, err := queryActiveTargetConfigTx(ctx, wtx.conn, input.TargetID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return domain.NotFound(fmt.Sprintf("active target %q not found", input.TargetID))
+		}
+		if target.InstanceID != input.ExpectedTargetInstance {
+			return domain.Conflict(
+				fmt.Sprintf(
+					"pending dispatch %q is bound to target instance %q, not active instance %q",
+					input.OldRequestID,
+					input.ExpectedTargetInstance,
+					target.InstanceID,
+				),
+			)
+		}
+		if target.ConfigRevision < 1 {
+			return domain.Conflict(fmt.Sprintf("target %q has invalid config_revision %d", input.TargetID, target.ConfigRevision))
+		}
+
+		// 5. Insert replacement delivery and emit Outbox event.
+		nowISO := domain.FormatUTC(s.clock.Now())
+		del := domain.Delivery{
+			ID:                s.idGen.NextID(),
+			MessageID:         input.MessageID,
+			TargetID:          target.TargetID,
+			TargetInstanceID:  target.InstanceID,
+			ConfigRevision:    target.ConfigRevision,
+			TargetIdempotency: target.Idempotency,
+			RequestID:         input.NewRequestID,
+			Status:            domain.DeliveryStatusPending,
+			AttemptCount:      0,
+			MaxAttempts:       target.MaxAttempts,
+			SendAttempted:     false,
+			CreatedAt:         nowISO,
+			UpdatedAt:         nowISO,
+		}
+
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			`INSERT INTO deliveries (
+				id, message_id, target_id, target_instance_id, config_revision,
+				target_idempotency, request_id, status, attempt_count, max_attempts,
+				send_attempted, claim_id, lease_expires_at, finalized_by,
+				receipt_json, error_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, 0, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+			del.ID,
+			del.MessageID,
+			del.TargetID,
+			del.TargetInstanceID,
+			del.ConfigRevision,
+			string(del.TargetIdempotency),
+			del.RequestID,
+			del.MaxAttempts,
+			del.CreatedAt,
+			del.UpdatedAt,
+		); err != nil {
+			return fmt.Errorf("insert replacement delivery: %w", err)
+		}
+
+		ev, err := domain.NewDeliveryPendingEvent(del, sourceID, domain.PendingReasonCreated, nowISO)
+		if err != nil {
+			return fmt.Errorf("build delivery.pending event: %w", err)
+		}
+		if _, err := wtx.appendEvent(ctx, ev); err != nil {
+			return err
+		}
+
+		// 6. Atomically remove OldRequestID (and any NewRequestID placeholder) in the SAME tx.
+		res, err := wtx.conn.ExecContext(
+			ctx,
+			"DELETE FROM pending_dispatches WHERE request_id = ?",
+			input.OldRequestID,
+		)
+		if err != nil {
+			return fmt.Errorf("delete replaced pending dispatch %q: %w", input.OldRequestID, err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check replaced pending dispatch rows affected: %w", err)
+		}
+		if affected != 1 {
+			return domain.Conflict(fmt.Sprintf("pending dispatch %q was modified concurrently", input.OldRequestID))
+		}
+
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			"DELETE FROM pending_dispatches WHERE request_id = ?",
+			input.NewRequestID,
+		); err != nil {
+			return fmt.Errorf("delete new pending dispatch placeholder %q: %w", input.NewRequestID, err)
 		}
 
 		output = domain.DeliveryCreateOutput{

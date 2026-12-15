@@ -61,6 +61,7 @@ type shutdownHookEntry struct {
 type AppService struct {
 	buildInfo      buildinfo.Info
 	paths          DataPaths
+	idGen          domain.IDGenerator
 	store          *store.SQLiteStore
 	eventBus       *service.ResourceEventBus
 	leaseTimer     *service.NextDeadlineTimer
@@ -245,9 +246,15 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 	}
 	mcpCtrl := mcpserver.NewController(mcpOpts)
 
+	idGen := opts.IDGenerator
+	if idGen == nil {
+		idGen = domain.RandomIDGenerator{}
+	}
+
 	svc := &AppService{
 		buildInfo:          info,
 		paths:              paths,
+		idGen:              idGen,
 		store:              st,
 		eventBus:           bus,
 		leaseTimer:         leaseTimer,
@@ -399,6 +406,16 @@ func (a *AppService) CreateDelivery(ctx context.Context, in domain.DeliveryCreat
 	return a.store.DeliveryCreate(ctx, in)
 }
 
+// CreateDeliveryReplacingPendingDispatch atomically checks that an unresolved pending_dispatches
+// row still has no materialized delivery and still binds to the active target instance, creates
+// the replacement delivery under NewRequestID, and deletes OldRequestID in one SQLite transaction.
+func (a *AppService) CreateDeliveryReplacingPendingDispatch(
+	ctx context.Context,
+	in domain.DeliveryCreateReplacingPendingDispatchInput,
+) (domain.DeliveryCreateOutput, error) {
+	return a.store.DeliveryCreateReplacingPendingDispatch(ctx, in)
+}
+
 // GetDelivery fetches a single delivery record by ID (lazily settling expired leases).
 func (a *AppService) GetDelivery(ctx context.Context, deliveryID string) (domain.Delivery, error) {
 	return a.store.DeliveryGet(ctx, deliveryID)
@@ -412,6 +429,46 @@ func (a *AppService) ListDeliveries(ctx context.Context, in domain.DeliveryListI
 // ListTargetConfigs lists active (or all) target configurations.
 func (a *AppService) ListTargetConfigs(ctx context.Context, includeDeleted bool) ([]domain.TargetConfig, error) {
 	return a.store.TargetConfigList(ctx, includeDeleted)
+}
+
+// GetTargetConfigByInstanceID retrieves a target configuration by its immutable instance_id,
+// including soft-deleted tombstone records for historical delivery display.
+func (a *AppService) GetTargetConfigByInstanceID(ctx context.Context, instanceID string) (domain.TargetConfig, error) {
+	return a.store.TargetConfigGetByInstanceID(ctx, instanceID)
+}
+
+// NextRequestID generates a fresh unique request_id for an outbound dispatch intent.
+func (a *AppService) NextRequestID() string {
+	if a == nil || a.idGen == nil {
+		return domain.RandomIDGenerator{}.NextID()
+	}
+	return a.idGen.NextID()
+}
+
+// CreatePendingDispatch persists an independent local outbound dispatch intent keyed by request_id.
+func (a *AppService) CreatePendingDispatch(ctx context.Context, in domain.PendingDispatchCreateInput) (domain.PendingDispatch, error) {
+	return a.store.PendingDispatchCreate(ctx, in)
+}
+
+// GetPendingDispatch retrieves a persisted pending dispatch intent by request_id.
+func (a *AppService) GetPendingDispatch(ctx context.Context, requestID string) (domain.PendingDispatch, error) {
+	return a.store.PendingDispatchGet(ctx, requestID)
+}
+
+// ListPendingDispatches lists persisted pending dispatch intents matching optional filters.
+func (a *AppService) ListPendingDispatches(ctx context.Context, in domain.PendingDispatchListInput) ([]domain.PendingDispatch, error) {
+	return a.store.PendingDispatchList(ctx, in)
+}
+
+// DeletePendingDispatch deletes a settled or manually cleared pending dispatch intent by request_id.
+func (a *AppService) DeletePendingDispatch(ctx context.Context, requestID string) error {
+	return a.store.PendingDispatchDelete(ctx, requestID)
+}
+
+// ReconcilePendingDispatch checks whether a persisted pending dispatch intent has a matching
+// delivery record in SQLite without ever automatically replaying or creating a delivery.
+func (a *AppService) ReconcilePendingDispatch(ctx context.Context, requestID string) (domain.PendingDispatchReconcileResult, error) {
+	return a.store.PendingDispatchReconcile(ctx, requestID)
 }
 
 // CreateMessage inserts or deduplicates an inbox message.

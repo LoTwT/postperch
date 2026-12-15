@@ -141,11 +141,7 @@ func NewMainViewWithOptions(svc *application.AppService, opts MainViewOptions) f
 							if ctrl.opts.DeliveriesView != nil {
 								ctrl.opts.DeliveriesView(ctrl.shellContext())
 							} else {
-								renderSectionPlaceholder(
-									ctrl,
-									"交付记录",
-									"交付记录与异常核查视图将在下一阶段（交付管理）接入，届时支持按状态筛选与人工核对重发。",
-								)
+								renderDeliveriesWorkspace(ctrl)
 							}
 						case SectionPlugins:
 							if ctrl.opts.PluginsView != nil {
@@ -188,6 +184,9 @@ func NewMainViewWithOptions(svc *application.AppService, opts MainViewOptions) f
 
 		// Atomic CAS triage_conflict comparison modal
 		renderTriageConflictDialog(ctrl)
+
+		// Terminal unknown delivery secondary checkbox confirmation modal
+		renderUnknownResendDialog(ctrl)
 	}
 }
 
@@ -206,6 +205,9 @@ func registerGlobalShortcuts(uiCtx *mygoui.Context, ctrl *inboxController) {
 			return false
 		}
 		if ctrl.conflictOpen.Peek() {
+			return false
+		}
+		if ctrl.deliveries != nil && ctrl.deliveries.unknownConfirmOpen.Peek() {
 			return false
 		}
 		return ctrl.activeSection.Peek() == SectionInbox
@@ -263,6 +265,10 @@ func registerGlobalShortcuts(uiCtx *mygoui.Context, ctrl *inboxController) {
 	})
 	mygoui.Shortcut(0, mygoui.KeyEscape, func() {
 		if uiCtx.FocusTakesText() || ctrl.conflictOpen.Peek() {
+			return
+		}
+		if ctrl.deliveries != nil && ctrl.deliveries.unknownConfirmOpen.Peek() {
+			ctrl.deliveries.CancelUnknownResend()
 			return
 		}
 		if ctrl.showLabelFilterUI.Peek() {
@@ -380,7 +386,7 @@ func renderSidebar(ctrl *inboxController) {
 						// Group 3: Deliveries & Settings (clean extension entries for PR-4b & PR-4c)
 						mygoui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 							mygoui.Text("工作区与设置").Style(navSectionHeadingStyle())
-							renderSectionNavItem(ctrl, "交付记录", SectionDeliveries)
+							renderDeliveriesNavItem(ctrl)
 							renderSectionNavItem(ctrl, "插件管理", SectionPlugins)
 							renderSectionNavItem(ctrl, "MCP 接入", SectionMCP)
 							renderSectionNavItem(ctrl, "通用设置", SectionGeneral)
@@ -457,6 +463,54 @@ func renderSectionNavItem(ctrl *inboxController, label string, sec ShellSection)
 		func() bool { return ctrl.activeSection.Get() == sec },
 		func() { ctrl.activeSection.Set(sec) },
 	)
+}
+
+func renderDeliveriesNavItem(ctrl *inboxController) {
+	selected := func() bool { return ctrl.activeSection.Get() == SectionDeliveries }
+	mygoui.Row().
+		Label("nav-交付记录").
+		Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Padding(8, 12),
+			s.Gap(8),
+			s.Radius(paperSky.RadiusSurface),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(paperSky.SurfaceHover)),
+			s.When(selected, s.Background(paperSky.AccentSoft)),
+		).
+		OnClick(func() {
+			ctrl.activeSection.Set(SectionDeliveries)
+			if ctrl.deliveries != nil {
+				ctrl.deliveries.ReconcilePendingDispatches()
+			}
+		}).
+		Children(func() {
+			mygoui.Text("交付记录").Style(
+				s.Grow(1),
+				s.Width(0),
+				s.FontSize(13),
+				s.TextColor(paperSky.TextSecondary),
+				s.MaxLines(1),
+				s.Ellipsis("…"),
+				s.When(selected, s.TextColor(paperSky.TextAccent), s.FontWeight(s.Semibold)),
+			)
+			mygoui.Show(
+				func() bool {
+					return ctrl.deliveries != nil && len(ctrl.deliveries.unresolvedPending.Get()) > 0
+				},
+				func() {
+					mygoui.Text("未决").Style(
+						s.FontSize(12),
+						s.TextColor(paperSky.WarningFg),
+						s.Background(paperSky.WarningBg),
+						s.Padding(0, 6),
+						s.Radius(paperSky.RadiusControl),
+						s.NoShrink(true),
+					)
+				},
+			)
+		})
 }
 
 func navSectionHeadingStyle() s.Attr {

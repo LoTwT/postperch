@@ -1295,3 +1295,115 @@ func TestTargetConfigRevisionMaxInt64OverflowGuard(t *testing.T) {
 		t.Fatalf("raw config_revision = %d, want %d", rawRev, int64(math.MaxInt64))
 	}
 }
+
+func TestDeliveryCreateExpectedConfigRevisionCASAndAtomicPendingReplacement(t *testing.T) {
+	clock := newStepClock(time.Date(2026, 4, 2, 14, 0, 0, 0, time.UTC))
+	st := openTestStore(t, Options{
+		Clock:       clock,
+		IDGenerator: newSeqIDGen("r2r3"),
+	})
+	ctx := context.Background()
+
+	msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-1",
+		ExternalID:  "ext-r2r3",
+		Kind:        "article",
+		Title:       "CAS and Atomic Replace Test",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate: %v", err)
+	}
+	cfgA, err := st.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+		TargetID:         "webhook-cas",
+		PluginInstanceID: "plug-cas",
+		Idempotency:      domain.TargetIdempotencyUnknown,
+		MaxAttempts:      1,
+	})
+	if err != nil {
+		t.Fatalf("TargetConfigCreate: %v", err)
+	}
+
+	// Bump revision v1 -> v2, then try DeliveryCreate with ExpectedConfigRevision=1 -> conflict & zero writes!
+	if _, err := st.TargetConfigUpdate(ctx, domain.TargetConfigUpdateInput{
+		TargetID:         cfgA.TargetID,
+		ExpectedRevision: 1,
+	}); err != nil {
+		t.Fatalf("TargetConfigUpdate: %v", err)
+	}
+	eventsBefore := mustCountRows(t, st.db, "events")
+	if _, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID:              msgOut.Message.ID,
+		TargetID:               cfgA.TargetID,
+		RequestID:              "req-cas-stale",
+		ExpectedConfigRevision: 1,
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("DeliveryCreate with stale ExpectedConfigRevision=1: got %v, want conflict", err)
+	}
+	if count := mustCountRows(t, st.db, "deliveries"); count != 0 {
+		t.Fatalf("deliveries count after rejected CAS = %d, want 0", count)
+	}
+	if count := mustCountRows(t, st.db, "events"); count != eventsBefore {
+		t.Fatalf("events count after rejected CAS = %d, want %d", count, eventsBefore)
+	}
+
+	// Matching ExpectedConfigRevision=2 succeeds.
+	okOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID:              msgOut.Message.ID,
+		TargetID:               cfgA.TargetID,
+		RequestID:              "req-cas-v2",
+		ExpectedConfigRevision: 2,
+	})
+	if err != nil || okOut.Delivery.ConfigRevision != 2 {
+		t.Fatalf("DeliveryCreate ExpectedConfigRevision=2 = (%+v, %v)", okOut, err)
+	}
+
+	// Atomic replacement: if OldRequestID already materialized ("req-cas-v2"), MUST reject with conflict!
+	if _, err := st.PendingDispatchCreate(ctx, domain.PendingDispatchCreateInput{
+		RequestID:        "req-cas-v2",
+		MessageID:        msgOut.Message.ID,
+		TargetID:         cfgA.TargetID,
+		TargetInstanceID: cfgA.InstanceID,
+	}); err != nil {
+		t.Fatalf("PendingDispatchCreate materialized: %v", err)
+	}
+	if _, err := st.DeliveryCreateReplacingPendingDispatch(ctx, domain.DeliveryCreateReplacingPendingDispatchInput{
+		OldRequestID:           "req-cas-v2",
+		NewRequestID:           "req-dup-blocked",
+		MessageID:              msgOut.Message.ID,
+		TargetID:               cfgA.TargetID,
+		ExpectedTargetInstance: cfgA.InstanceID,
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("replace already-materialized intent: got %v, want conflict", err)
+	}
+	if count := mustCountRows(t, st.db, "deliveries"); count != 1 {
+		t.Fatalf("deliveries count after blocked replace = %d, want 1", count)
+	}
+
+	// Unmaterialized pending dispatch -> atomic replace creates delivery AND deletes old pending_dispatch in one tx!
+	if _, err := st.PendingDispatchCreate(ctx, domain.PendingDispatchCreateInput{
+		RequestID:        "req-unmat-1",
+		MessageID:        msgOut.Message.ID,
+		TargetID:         cfgA.TargetID,
+		TargetInstanceID: cfgA.InstanceID,
+	}); err != nil {
+		t.Fatalf("PendingDispatchCreate unmat: %v", err)
+	}
+	repOut, err := st.DeliveryCreateReplacingPendingDispatch(ctx, domain.DeliveryCreateReplacingPendingDispatchInput{
+		OldRequestID:           "req-unmat-1",
+		NewRequestID:           "req-unmat-replaced",
+		MessageID:              msgOut.Message.ID,
+		TargetID:               cfgA.TargetID,
+		ExpectedTargetInstance: cfgA.InstanceID,
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreateReplacingPendingDispatch: %v", err)
+	}
+	if repOut.Delivery.RequestID != "req-unmat-replaced" {
+		t.Fatalf("replacement delivery request_id = %q, want req-unmat-replaced", repOut.Delivery.RequestID)
+	}
+	if _, err := st.PendingDispatchGet(ctx, "req-unmat-1"); !domain.IsErrorCode(err, domain.ErrCodeNotFound) {
+		t.Fatalf("old pending_dispatch must be atomically deleted, got err=%v", err)
+	}
+}
