@@ -1950,3 +1950,288 @@ func TestR5CollapsedTriagePanelShortcutEExpandsAndFocusesSummaryImmediately(t *t
 	}
 	assertReactiveHygiene(t, tt)
 }
+
+func TestR2OrphanedInlineLabelPreservedAlongsideNewLabelInput(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	out1, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r2-orphan",
+		ExternalID:  "orphan-1",
+		Kind:        "article",
+		Title:       "R2 Orphaned Label Recovery Test",
+		Content:     "Body 1",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage 1: %v", err)
+	}
+	out2, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r2-orphan",
+		ExternalID:  "orphan-2",
+		Kind:        "article",
+		Title:       "R2 Second Message For Isolation",
+		Content:     "Body 2",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage 2: %v", err)
+	}
+	id1, id2 := out1.Message.ID, out2.Message.ID
+
+	if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+		MessageID:        id1,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+		Labels:           domain.Set([]string{"A"}),
+	}); err != nil {
+		t.Fatalf("seed label A: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	if err := tt.Click("msg-row-" + id1); err != nil {
+		t.Fatalf("select M1: %v", err)
+	}
+
+	// 1. Type "pending-new" in NewLabelInput AND edit label "A" inline to "edited-A".
+	if err := tt.Click("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input: %v", err)
+	}
+	tt.Type("pending-new")
+
+	if err := tt.Click("编辑标签 0"); err != nil {
+		t.Fatalf("start inline edit of A: %v", err)
+	}
+	if err := tt.Click("编辑标签-0"); err != nil {
+		t.Fatalf("focus inline edit textarea: %v", err)
+	}
+	tt.Key(mygoui.Cmd, mygoui.KeyA)
+	tt.Type("edited-A")
+
+	// 2. Concurrent Agent replaces labels ["A"] -> ["B"] in background!
+	if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+		MessageID:        id1,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: 1,
+		Labels:           domain.Set([]string{"B"}),
+	}); err != nil {
+		t.Fatalf("agent replace label A -> B: %v", err)
+	}
+	tt.Frame()
+
+	// 3. BOTH "pending-new" AND "edited-A" MUST be preserved simultaneously alongside server's "B"!
+	if _, ok := tt.Find("orphaned-label-recovery"); !ok {
+		t.Fatalf("R2: expected orphaned-label-recovery card when server removed edited label A")
+	}
+	if !tt.HasExactText("B") {
+		t.Fatalf("R2: expected server label B to be displayed")
+	}
+	if err := tt.Focus("待恢复标签编辑"); err != nil {
+		t.Fatalf("focus orphaned label edit input: %v", err)
+	}
+	if tt.TextInputState().Text != "edited-A" {
+		t.Fatalf("R2: orphaned edit text = %q, want %q", tt.TextInputState().Text, "edited-A")
+	}
+	if err := tt.Focus("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input after orphan rebase: %v", err)
+	}
+	if tt.TextInputState().Text != "pending-new" {
+		t.Fatalf("R2: NewLabelInput was clobbered or lost: got %q, want %q", tt.TextInputState().Text, "pending-new")
+	}
+
+	// 4. Switch to M2 and trigger another background event, then switch back to M1 -> isolated & preserved!
+	if err := tt.Click("msg-row-" + id2); err != nil {
+		t.Fatalf("switch to M2: %v", err)
+	}
+	if _, ok := tt.Find("orphaned-label-recovery"); ok {
+		t.Fatalf("R2: orphaned label recovery leaked from M1 into M2")
+	}
+	if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r2-orphan",
+		ExternalID:  "orphan-bg-3",
+		Kind:        "article",
+		Title:       "Unrelated Background Message",
+		Content:     "Body 3",
+		ContentType: domain.ContentTypePlain,
+	}); err != nil {
+		t.Fatalf("CreateMessage bg 3: %v", err)
+	}
+	tt.Frame()
+
+	if err := tt.Click("msg-row-" + id1); err != nil {
+		t.Fatalf("switch back to M1: %v", err)
+	}
+	if _, ok := tt.Find("orphaned-label-recovery"); !ok {
+		t.Fatalf("R2: orphaned label recovery not restored after switching back to M1")
+	}
+	if err := tt.Focus("待恢复标签编辑"); err != nil {
+		t.Fatalf("focus restored orphaned label input: %v", err)
+	}
+	if tt.TextInputState().Text != "edited-A" {
+		t.Fatalf("R2: restored orphaned edit text = %q, want %q", tt.TextInputState().Text, "edited-A")
+	}
+	if err := tt.Focus("新增标签输入"); err != nil {
+		t.Fatalf("focus restored new label input: %v", err)
+	}
+	if tt.TextInputState().Text != "pending-new" {
+		t.Fatalf("R2: restored NewLabelInput = %q, want %q", tt.TextInputState().Text, "pending-new")
+	}
+
+	// 5. Click "另存为新标签" -> adds "edited-A" alongside "B" without losing "pending-new"!
+	if err := tt.Click("另存为新标签"); err != nil {
+		t.Fatalf("click 另存为新标签: %v", err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("orphaned-label-recovery"); ok {
+		t.Fatalf("R2: orphaned recovery card should close after saving as new label")
+	}
+	if err := tt.Focus("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input after save-as-new: %v", err)
+	}
+	if tt.TextInputState().Text != "pending-new" {
+		t.Fatalf("R2: save-as-new must preserve pending-new, got %q", tt.TextInputState().Text)
+	}
+
+	// 6. Save triage -> DB MUST contain ["B", "edited-A"] and pending-new STILL stays in NewLabelInput!
+	if err := tt.Click("保存分拣"); err != nil {
+		t.Fatalf("save triage after recovery: %v", err)
+	}
+	tt.Frame()
+	got1, err := svc.GetMessage(ctx, id1)
+	if err != nil {
+		t.Fatalf("GetMessage M1 final: %v", err)
+	}
+	wantLabels := []string{"B", "edited-A"}
+	if !slices.Equal(got1.Message.Labels, wantLabels) {
+		t.Fatalf("R2: final DB labels = %#v, want %#v", got1.Message.Labels, wantLabels)
+	}
+	if err := tt.Focus("新增标签输入"); err != nil {
+		t.Fatalf("focus new label input after final save: %v", err)
+	}
+	if tt.TextInputState().Text != "pending-new" {
+		t.Fatalf("R2: final save must preserve pending-new, got %q", tt.TextInputState().Text)
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR4SmoothHeightBudgetAcrossSixWindowSizesLastLabelClickable(t *testing.T) {
+	sizes := []struct {
+		name string
+		w, h float32
+	}{
+		{"900x600", 900, 600},
+		{"900x699", 900, 699},
+		{"900x700", 900, 700},
+		{"900x720", 900, 720},
+		{"900x750", 900, 750},
+		{"1280x800", 1280, 800},
+	}
+
+	for _, sz := range sizes {
+		t.Run(sz.name, func(t *testing.T) {
+			ctx := context.Background()
+			svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+			origURL := "https://example.com/articles/r4-six-sizes-smooth-height-verification"
+			out, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+				SourceID:    "rss-r4-matrix",
+				ExternalID:  "r4-" + sz.name,
+				Kind:        "article",
+				Title:       "超长双行标题矩阵压力测试：验证任意窗口高度下正文可读、分拣面板不越底边且末尾标签按钮可点击",
+				Content:     "Paragraph 1: Body must retain >= 120px height.\n\nParagraph 2: Triage panel must stay strictly inside window height.",
+				ContentType: domain.ContentTypeMarkdown,
+				OriginalURL: &origURL,
+			})
+			if err != nil {
+				t.Fatalf("CreateMessage: %v", err)
+			}
+			msgID := out.Message.ID
+
+			seedLabels := []string{"tag-1", "tag-2", "tag-3", "tag-4", "tag-5"}
+			if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+				MessageID:        msgID,
+				TriageStatus:     domain.TriageStatusUntriaged,
+				Actor:            domain.TriageActorHuman,
+				ExpectedRevision: 0,
+				Labels:           domain.Set(seedLabels),
+			}); err != nil {
+				t.Fatalf("seed 5 labels: %v", err)
+			}
+
+			tt := mygoui.NewTester(NewMainView(svc), sz.w, sz.h)
+			tt.SetTitleBar(mygoui.TitleBar{Height: 38, Left: 76, Bottom: 32})
+			if err := tt.Click("msg-row-" + msgID); err != nil {
+				t.Fatalf("select message: %v", err)
+			}
+			// Edit summary draft and trigger concurrent Agent update to display server-update-banner.
+			if err := tt.Click("分拣摘要输入"); err != nil {
+				t.Fatalf("focus summary: %v", err)
+			}
+			tt.Type("Unsaved draft for " + sz.name)
+
+			if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
+				MessageID:        msgID,
+				TriageStatus:     domain.TriageStatusTriaged,
+				Actor:            domain.TriageActorAgent,
+				ExpectedRevision: 1,
+				Summary:          domain.Set("Agent concurrent update " + sz.name),
+			}); err != nil {
+				t.Fatalf("agent update: %v", err)
+			}
+			tt.Frame()
+
+			if _, ok := tt.Find("server-update-banner"); !ok {
+				t.Fatalf("%s: expected server-update-banner visible", sz.name)
+			}
+
+			headerRect, okHeader := tt.Find("detail-header")
+			bodyRect, okBody := tt.Find("message-body-scroll")
+			triageRect, okTriage := tt.Find("triage-editor-panel")
+			edScrollRect, okEdScroll := tt.Find("triage-editor-scroll")
+			if !okHeader || !okBody || !okTriage || !okEdScroll {
+				t.Fatalf("%s: missing layout rects header=%v body=%v triage=%v edScroll=%v",
+					sz.name, okHeader, okBody, okTriage, okEdScroll)
+			}
+
+			if bodyRect.H < 120 {
+				t.Fatalf("%s: bodyHeight=%v < 120 (header=%+v body=%+v triage=%+v)",
+					sz.name, bodyRect.H, headerRect, bodyRect, triageRect)
+			}
+			if bodyRect.Y < headerRect.Y+headerRect.H-0.5 {
+				t.Fatalf("%s: body overlaps header (header=%+v body=%+v)", sz.name, headerRect, bodyRect)
+			}
+			if bodyRect.Y+bodyRect.H > triageRect.Y+0.5 {
+				t.Fatalf("%s: body overlaps/inverts triage panel (body=%+v triage=%+v)", sz.name, bodyRect, triageRect)
+			}
+			if triageRect.Y+triageRect.H > sz.h+0.5 {
+				t.Fatalf("%s: triage panel bottom=%v overflows winH=%v (triage=%+v)",
+					sz.name, triageRect.Y+triageRect.H, sz.h, triageRect)
+			}
+
+			// Scroll triage editor all the way to the bottom and verify the last label's delete button
+			// ("删除标签 4") lies strictly inside winH AND responds to a real click!
+			edMid := mygoui.Point{X: edScrollRect.X + edScrollRect.W/2, Y: edScrollRect.Y + edScrollRect.H/2}
+			tt.Scroll(edMid, 0, 1200)
+			tt.Frame()
+
+			delRect, okDel := tt.Find("删除标签 4")
+			if !okDel {
+				t.Fatalf("%s: last label delete button not found after scrolling to bottom", sz.name)
+			}
+			if delRect.Y+delRect.H > sz.h+0.5 || delRect.Y < edScrollRect.Y-0.5 {
+				t.Fatalf("%s: last label delete button out of viewport (del=%+v edScroll=%+v winH=%v)",
+					sz.name, delRect, edScrollRect, sz.h)
+			}
+			if err := tt.Click("删除标签 4"); err != nil {
+				t.Fatalf("%s: failed to click last label delete button at bottom of scrolled triage panel: %v", sz.name, err)
+			}
+			tt.Frame()
+			if tt.HasExactText("tag-5") {
+				t.Fatalf("%s: clicking last label delete button did not remove tag-5", sz.name)
+			}
+			assertReactiveHygiene(t, tt)
+		})
+	}
+}

@@ -271,6 +271,59 @@ func renderLosslessLabelEditor(ctrl *inboxController) {
 			})
 		})
 
+		// Orphaned inline label recovery card (R2): shown when the server removed the label
+		// being edited while NewLabelInput may independently hold another draft.
+		mygoui.Show(func() bool { return ctrl.editingLabelOrphaned.Get() }, func() {
+			mygoui.Column().
+				Label("orphaned-label-recovery").
+				Style(
+					s.Width(s.Fill),
+					s.Padding(8, 12),
+					s.Gap(6),
+					s.Radius(paperSky.RadiusSurface),
+					s.Background(paperSky.WarningBg),
+					s.BorderWidth(1),
+					s.BorderColor(paperSky.BorderDefault),
+				).
+				Children(func() {
+					mygoui.Text(func() string {
+						return "原标签已在后台被移除，已保留你的修改（原值：" + ctrl.orphanedLabelOrig.Get() + "）"
+					}).PreserveSpaces().Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.TextColor(paperSky.WarningFg),
+					)
+					orphanArea := mygoui.TextArea(ctrl.orphanedLabelText).
+						Lines(1, 3).
+						OnChange(ctrl.OnOrphanedLabelTextChanged).
+						OnSubmit(func() {
+							ctrl.SaveOrphanedLabelAsNew()
+						})
+					orphanArea.Label("待恢复标签编辑").Style(
+						s.Width(s.Fill),
+						s.MinHeight(36),
+						s.Height(36),
+						s.FontSize(13),
+						s.Padding(6, 10),
+						s.Radius(paperSky.RadiusControl),
+						s.Background(paperSky.SurfaceElevated),
+						s.BorderWidth(1),
+						s.BorderColor(paperSky.BorderStrong),
+						s.TextColor(paperSky.TextPrimary),
+					)
+					mygoui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+						mygoui.Button("放弃修改").
+							Style(secondaryCompactButtonStyle()).
+							OnClick(ctrl.DiscardOrphanedLabelEdit)
+						mygoui.Button("另存为新标签").
+							Style(primaryCompactButtonStyle()).
+							OnClick(func() {
+								ctrl.SaveOrphanedLabelAsNew()
+							})
+					})
+				})
+		})
+
 		// Existing labels list (one row per exact label, safe wrapping at 900px width)
 		mygoui.Show(
 			func() bool { return len(ctrl.editorLabels.Get()) == 0 },

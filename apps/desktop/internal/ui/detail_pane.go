@@ -128,8 +128,59 @@ func renderDetailErrorState(ctrl *inboxController) {
 		})
 }
 
+func isCompactDetailLayout(winW, winH float32) bool {
+	return winW < 1080 || winH < 760
+}
+
+// computeTriagePanelMaxHeight computes a smooth, jump-free vertical cap for the docked
+// triage editor panel across all valid window dimensions (>= 900x600) so:
+//   - The reading body retains >= 120px readable viewport without overlap or inversion.
+//   - The triage editor panel bottom edge never exceeds winH, keeping scrolled controls clickable.
+func computeTriagePanelMaxHeight(winW, winH float32, hasURL, hasBanner bool) float32 {
+	const (
+		minBodyReserve float32 = 136
+		minTriageCap   float32 = 132
+		maxTriageCap   float32 = 316
+		dividers       float32 = 2
+	)
+	if winH <= 0 {
+		winH = defaultWindowHeight
+	}
+	if winW <= 0 {
+		winW = defaultWindowWidth
+	}
+
+	topBudget := float32(204)
+	if isCompactDetailLayout(winW, winH) {
+		topBudget = 224
+	}
+	if hasURL {
+		topBudget += 32
+	}
+	if hasBanner {
+		topBudget += 44
+	}
+
+	avail := winH - topBudget - minBodyReserve - dividers
+	pctCap := winH * 0.44
+	capPx := avail
+	if capPx > pctCap {
+		capPx = pctCap
+	}
+	if capPx > maxTriageCap {
+		capPx = maxTriageCap
+	}
+	if capPx < minTriageCap {
+		capPx = minTriageCap
+	}
+	return capPx
+}
+
 func renderSelectedMessageDetail(ctrl *inboxController) {
-	isCompactHeight := func() bool { return ctrl.uiCtx.Size().Get().Height < 700 }
+	isCompactHeight := func() bool {
+		sz := ctrl.uiCtx.Size().Get()
+		return isCompactDetailLayout(sz.Width, sz.Height)
+	}
 
 	// 1. Pinned Top Header + Quick Triage Bar (F4 / R4): stays fixed above the body ScrollView
 	// so long messages (>=50 KB) can be triaged or returned to untriaged without scrolling,
@@ -524,29 +575,18 @@ func renderQuickTriageButton(ctrl *inboxController, label string, target domain.
 }
 
 func renderDockedTriagePanel(ctrl *inboxController) {
+	isCompact := func() bool {
+		sz := ctrl.uiCtx.Size().Get()
+		return isCompactDetailLayout(sz.Width, sz.Height)
+	}
 	triageMaxHeight := func() s.Length {
-		h := ctrl.uiCtx.Size().Get().Height
-		if h >= 700 {
-			return s.Px(316)
-		}
-		// R4: Adaptively cap the expanded triage editor on 900x600 narrow windows so
-		// the reading body always retains >= 120px readable viewport without overlap/inversion.
+		sz := ctrl.uiCtx.Size().Get()
 		hasBanner := ctrl.serverUpdateNotice.Get() != "" || ctrl.actionError.Get() != ""
 		hasURL := false
 		if u := ctrl.detail.Get().message.OriginalURL; u != nil && *u != "" {
 			hasURL = true
 		}
-		capPx := float32(204)
-		if hasBanner {
-			capPx -= 32
-		}
-		if hasURL {
-			capPx -= 20
-		}
-		if capPx < 148 {
-			capPx = 148
-		}
-		return s.Px(capPx)
+		return s.Px(computeTriagePanelMaxHeight(sz.Width, sz.Height, hasURL, hasBanner))
 	}
 
 	mygoui.Column().
@@ -554,7 +594,8 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 		Style(
 			s.Width(s.Fill),
 			s.Background(paperSky.SurfaceElevated),
-			s.NoShrink(true),
+			s.Shrink(1),
+			s.Overflow(s.Clip),
 		).
 		Children(func() {
 			mygoui.Show(
@@ -566,8 +607,9 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 						Style(
 							s.Width(s.Fill),
 							s.MaxHeight(triageMaxHeight),
+							s.Shrink(1),
 							s.Padding(12, 20, 12, 20),
-							s.When(func() bool { return ctrl.uiCtx.Size().Get().Height < 700 }, s.Padding(8, 16, 8, 16)),
+							s.When(isCompact, s.Padding(8, 16, 8, 16)),
 						).
 						Children(func() {
 							mygoui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {

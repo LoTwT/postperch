@@ -140,10 +140,13 @@ type TriageDraft struct {
 	LabelsDirty  bool
 
 	// In-flight label editor inputs (R2: isolated per message & immune to background refreshes)
-	NewLabelInput     string
-	EditingLabelIndex int
-	EditingLabelOrig  string
-	EditingLabelText  string
+	NewLabelInput        string
+	EditingLabelIndex    int
+	EditingLabelOrig     string
+	EditingLabelText     string
+	EditingLabelOrphaned bool
+	OrphanedLabelOrig    string
+	OrphanedLabelText    string
 }
 
 func (d *TriageDraft) IsDirty() bool {
@@ -157,7 +160,7 @@ func (d *TriageDraft) HasInFlightLabelInput() bool {
 	if d == nil {
 		return false
 	}
-	return d.NewLabelInput != "" || d.EditingLabelIndex >= 0
+	return d.NewLabelInput != "" || d.EditingLabelIndex >= 0 || d.EditingLabelOrphaned
 }
 
 func (d *TriageDraft) HasPendingEdits() bool {
@@ -198,10 +201,11 @@ func (d *TriageDraft) RebaseFromServer(fresh domain.Message, adoptStatus bool) {
 				// Target label moved to a new index; follow its identity safely.
 				d.EditingLabelIndex = newIdx
 			} else {
-				// Server removed the exact label being edited; close stale row index without losing typed text.
-				if d.EditingLabelText != "" && d.EditingLabelText != d.EditingLabelOrig && d.NewLabelInput == "" {
-					d.NewLabelInput = d.EditingLabelText
-				}
+				// Server removed the exact label being edited: preserve the user's in-flight edit
+				// in dedicated orphaned-label recovery state without EVER touching NewLabelInput (R2).
+				d.EditingLabelOrphaned = true
+				d.OrphanedLabelOrig = d.EditingLabelOrig
+				d.OrphanedLabelText = d.EditingLabelText
 				d.EditingLabelIndex = -1
 				d.EditingLabelOrig = ""
 				d.EditingLabelText = ""
@@ -292,20 +296,23 @@ type inboxController struct {
 	drafts map[string]*TriageDraft
 
 	// Active editor signals for the currently selected message
-	editorExpanded     *mygoui.Signal[bool]
-	editorStatus       *mygoui.Signal[domain.TriageStatus]
-	editorSummary      *mygoui.Signal[string]
-	editorLabels       *mygoui.Signal[[]string]
-	editorDirty        *mygoui.Signal[bool]
-	editorSummaryDirty *mygoui.Signal[bool]
-	editorLabelsDirty  *mygoui.Signal[bool]
-	newLabelInput      *mygoui.Signal[string]
-	labelError         *mygoui.Signal[string]
-	editingLabelIndex  *mygoui.Signal[int]
-	editingLabelText   *mygoui.Signal[string]
-	actionFeedback     *mygoui.Signal[string]
-	actionError        *mygoui.Signal[string]
-	serverUpdateNotice *mygoui.Signal[string]
+	editorExpanded       *mygoui.Signal[bool]
+	editorStatus         *mygoui.Signal[domain.TriageStatus]
+	editorSummary        *mygoui.Signal[string]
+	editorLabels         *mygoui.Signal[[]string]
+	editorDirty          *mygoui.Signal[bool]
+	editorSummaryDirty   *mygoui.Signal[bool]
+	editorLabelsDirty    *mygoui.Signal[bool]
+	newLabelInput        *mygoui.Signal[string]
+	labelError           *mygoui.Signal[string]
+	editingLabelIndex    *mygoui.Signal[int]
+	editingLabelText     *mygoui.Signal[string]
+	editingLabelOrphaned *mygoui.Signal[bool]
+	orphanedLabelOrig    *mygoui.Signal[string]
+	orphanedLabelText    *mygoui.Signal[string]
+	actionFeedback       *mygoui.Signal[string]
+	actionError          *mygoui.Signal[string]
+	serverUpdateNotice   *mygoui.Signal[string]
 
 	// Atomic CAS conflict modal
 	conflictOpen  *mygoui.Signal[bool]
@@ -411,6 +418,9 @@ func (c *inboxController) init() {
 	c.labelError = mygoui.NewSignal("")
 	c.editingLabelIndex = mygoui.NewSignal(-1)
 	c.editingLabelText = mygoui.NewSignal("")
+	c.editingLabelOrphaned = mygoui.NewSignal(false)
+	c.orphanedLabelOrig = mygoui.NewSignal("")
+	c.orphanedLabelText = mygoui.NewSignal("")
 	c.actionFeedback = mygoui.NewSignal("")
 	c.actionError = mygoui.NewSignal("")
 	c.serverUpdateNotice = mygoui.NewSignal("")
@@ -972,6 +982,9 @@ func (c *inboxController) syncEditorFromMessage(msg domain.Message) {
 	c.newLabelInput.Set("")
 	c.editingLabelIndex.Set(-1)
 	c.editingLabelText.Set("")
+	c.editingLabelOrphaned.Set(false)
+	c.orphanedLabelOrig.Set("")
+	c.orphanedLabelText.Set("")
 	c.labelError.Set("")
 }
 
@@ -985,6 +998,9 @@ func (c *inboxController) applyDraftToEditor(d *TriageDraft) {
 	c.newLabelInput.Set(d.NewLabelInput)
 	c.editingLabelIndex.Set(d.EditingLabelIndex)
 	c.editingLabelText.Set(d.EditingLabelText)
+	c.editingLabelOrphaned.Set(d.EditingLabelOrphaned)
+	c.orphanedLabelOrig.Set(d.OrphanedLabelOrig)
+	c.orphanedLabelText.Set(d.OrphanedLabelText)
 }
 
 func (c *inboxController) commitDraftDirtyState(d *TriageDraft) {
@@ -1041,6 +1057,63 @@ func (c *inboxController) OnEditingLabelTextChanged() {
 	}
 	d.EditingLabelText = c.editingLabelText.Peek()
 	c.commitDraftDirtyState(d)
+}
+
+// OnOrphanedLabelTextChanged persists edits to a label whose original value was removed
+// concurrently on the server, without touching NewLabelInput (R2).
+func (c *inboxController) OnOrphanedLabelTextChanged() {
+	d := c.ensureDraftForSelected()
+	if d == nil {
+		return
+	}
+	d.OrphanedLabelText = c.orphanedLabelText.Peek()
+	c.commitDraftDirtyState(d)
+}
+
+// SaveOrphanedLabelAsNew appends the preserved orphaned label edit as a new lossless label
+// without altering existing server labels or NewLabelInput (R2).
+func (c *inboxController) SaveOrphanedLabelAsNew() bool {
+	d := c.ensureDraftForSelected()
+	if d == nil || !d.EditingLabelOrphaned {
+		return false
+	}
+	raw := c.orphanedLabelText.Peek()
+	if strings.TrimSpace(raw) == "" {
+		c.labelError.Set("标签不能全为空白字符")
+		return false
+	}
+	if slices.Contains(d.Labels, raw) {
+		c.labelError.Set("已存在完全相同的标签")
+		return false
+	}
+	c.labelError.Set("")
+	d.Labels = append(cloneStringSlice(d.Labels), raw)
+	d.LabelsDirty = !slices.Equal(d.Labels, d.BaseLabels)
+	d.EditingLabelOrphaned = false
+	d.OrphanedLabelOrig = ""
+	d.OrphanedLabelText = ""
+	c.editorLabels.Set(cloneStringSlice(d.Labels))
+	c.editingLabelOrphaned.Set(false)
+	c.orphanedLabelOrig.Set("")
+	c.orphanedLabelText.Set("")
+	c.commitDraftDirtyState(d)
+	return true
+}
+
+// DiscardOrphanedLabelEdit dismisses the orphaned label recovery card without touching NewLabelInput (R2).
+func (c *inboxController) DiscardOrphanedLabelEdit() {
+	if selID := c.selectedID.Peek(); selID != "" {
+		if d := c.drafts[selID]; d != nil {
+			d.EditingLabelOrphaned = false
+			d.OrphanedLabelOrig = ""
+			d.OrphanedLabelText = ""
+			c.commitDraftDirtyState(d)
+		}
+	}
+	c.editingLabelOrphaned.Set(false)
+	c.orphanedLabelOrig.Set("")
+	c.orphanedLabelText.Set("")
+	c.labelError.Set("")
 }
 
 // AddDraftLabel appends an exact lossless label (preserving commas, newlines, leading/trailing spaces).
