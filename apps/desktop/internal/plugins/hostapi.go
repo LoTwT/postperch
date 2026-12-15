@@ -1,0 +1,776 @@
+package plugins
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MoeForge/moejs"
+	"github.com/MoeForge/moejs/engine"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/encoding/ianaindex"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
+)
+
+// KVStore provides per-instance isolated key-value storage (e.g., ETag/Last-Modified cache).
+// PR-3b implements this interface backed by SQLite plugin_kv.
+type KVStore interface {
+	Get(ctx context.Context, instanceID, key string) (value string, found bool, err error)
+	Set(ctx context.Context, instanceID, key, value string) error
+	Delete(ctx context.Context, instanceID, key string) error
+}
+
+// MemoryKVStore is an in-memory instance-isolated KVStore implementation for tests and headless runs.
+type MemoryKVStore struct {
+	mu   sync.RWMutex
+	data map[string]map[string]string
+}
+
+func NewMemoryKVStore() *MemoryKVStore {
+	return &MemoryKVStore{data: make(map[string]map[string]string)}
+}
+
+func (m *MemoryKVStore) Get(ctx context.Context, instanceID, key string) (string, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := checkRunValidator(ctx); err != nil {
+		return "", false, err
+	}
+	ns, ok := m.data[instanceID]
+	if !ok {
+		return "", false, nil
+	}
+	v, exists := ns[key]
+	return v, exists, nil
+}
+
+func (m *MemoryKVStore) Set(ctx context.Context, instanceID, key, value string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := checkRunValidator(ctx); err != nil {
+		return err
+	}
+	ns, ok := m.data[instanceID]
+	if !ok {
+		ns = make(map[string]string)
+		m.data[instanceID] = ns
+	}
+	ns[key] = value
+	return nil
+}
+
+func (m *MemoryKVStore) Delete(ctx context.Context, instanceID, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := checkRunValidator(ctx); err != nil {
+		return err
+	}
+	if ns, ok := m.data[instanceID]; ok {
+		delete(ns, key)
+	}
+	return nil
+}
+
+// BatchCommitRequest carries a redacted batch of messages and checkpoint for atomic persistence.
+type BatchCommitRequest struct {
+	InstanceID       string           `json:"instance_id"`
+	Messages         []map[string]any `json:"messages"`
+	Checkpoint       json.RawMessage  `json:"checkpoint"`
+	ExpectedRevision int64            `json:"expected_revision"`
+}
+
+// BatchCommitResult reports the result of an atomic source batch commit.
+type BatchCommitResult struct {
+	Committed int   `json:"committed"`
+	Revision  int64 `json:"revision"`
+}
+
+// BatchCommitter persists source batches atomically.
+// PR-3b implements this interface backed by SQLite BEGIN IMMEDIATE transactions.
+type BatchCommitter interface {
+	CommitBatch(ctx context.Context, req BatchCommitRequest) (BatchCommitResult, error)
+}
+
+// runState tracks per-Call execution context, generation, and thrown host errors so Go callers
+// can still inspect sentinel errors via errors.Is when a host error propagates uncaught out of JS.
+type runState struct {
+	ctx            context.Context
+	gen            uint64
+	readOnly       bool
+	mu             sync.Mutex
+	hostErrors     map[*engine.Object]error
+	lastExpiredErr error
+}
+
+func isReadOnlyHook(hookName string) bool {
+	return hookName == "testConnection"
+}
+
+func newRunState(ctx context.Context, gen uint64, readOnly bool) *runState {
+	return &runState{
+		ctx:        ctx,
+		gen:        gen,
+		readOnly:   readOnly,
+		hostErrors: make(map[*engine.Object]error),
+	}
+}
+
+func (rs *runState) recordHostError(obj *engine.Object, err error) {
+	if rs == nil || obj == nil || err == nil {
+		return
+	}
+	rs.mu.Lock()
+	rs.hostErrors[obj] = err
+	if errors.Is(err, ErrRunExpired) {
+		rs.lastExpiredErr = err
+	}
+	rs.mu.Unlock()
+}
+
+func (rs *runState) lastExpiredError() error {
+	if rs == nil {
+		return nil
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.lastExpiredErr
+}
+
+func (rs *runState) lookupHostError(v engine.Value) (error, bool) {
+	if rs == nil || !v.IsObject() {
+		return nil, false
+	}
+	rs.mu.Lock()
+	err, ok := rs.hostErrors[v.AsObject()]
+	rs.mu.Unlock()
+	return err, ok
+}
+
+func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
+	realm := rt.Realm()
+
+	hostObj := realm.NewObject()
+	setFrozenProp(realm, hostObj, "instanceId", moejs.String(s.instanceID))
+
+	// host.config
+	configObj := realm.NewObject()
+	setFrozenProp(realm, configObj, "get", rt.Function("get", 1, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		keyStr, err := r.ToString(engine.Arg(args, 0))
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		val, ok := lookupConfigValue(s.config, keyStr.String())
+		if !ok {
+			return engine.Undefined(), nil
+		}
+		return rt.FromGo(s.redactor.RedactValue(val))
+	}))
+	configObj.Freeze(realm)
+	setFrozenProp(realm, hostObj, "config", engine.ObjectValue(configObj))
+
+	// host.http
+	httpObj := realm.NewObject()
+	setFrozenProp(realm, httpObj, "request", rt.Function("request", 1, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		return handleHostHTTPRequest(rt, r, s, rs, engine.Arg(args, 0))
+	}))
+	httpObj.Freeze(realm)
+	setFrozenProp(realm, hostObj, "http", engine.ObjectValue(httpObj))
+
+	// host.crypto
+	cryptoObj := realm.NewObject()
+	setFrozenProp(realm, cryptoObj, "sha256", rt.Function("sha256", 1, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		data, err := extractBytesArg(r, engine.Arg(args, 0), s.maxDecodeBytes)
+		if err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		sum := sha256.Sum256(data)
+		return moejs.String(hex.EncodeToString(sum[:])), nil
+	}))
+	setFrozenProp(realm, cryptoObj, "hmacSha256", rt.Function("hmacSha256", 2, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		refStr, err := r.ToString(engine.Arg(args, 0))
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		payload, err := extractBytesArg(r, engine.Arg(args, 1), s.maxDecodeBytes)
+		if err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		secretRef := strings.TrimSpace(refStr.String())
+		if !slices.Contains(s.manifest.Permissions.CryptoHMACSecrets, secretRef) {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %q is not authorized in crypto_hmac_secrets", ErrSecretNotAuthorized, secretRef))
+		}
+		if s.secrets == nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: secret provider unavailable", ErrSecretNotAuthorized))
+		}
+		secretVal, err := s.secrets.GetSecret(rs.ctx, s.instanceID, secretRef)
+		if err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %v", ErrSecretNotAuthorized, err))
+		}
+		s.redactor.AddSecret(secretVal)
+		mac := hmac.New(sha256.New, []byte(secretVal))
+		_, _ = mac.Write(payload)
+		return moejs.String(hex.EncodeToString(mac.Sum(nil))), nil
+	}))
+	cryptoObj.Freeze(realm)
+	setFrozenProp(realm, hostObj, "crypto", engine.ObjectValue(cryptoObj))
+
+	// host.text
+	textObj := realm.NewObject()
+	setFrozenProp(realm, textObj, "decode", rt.Function("decode", 2, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		rawBytes, err := extractBytesArg(r, engine.Arg(args, 0), s.maxDecodeBytes)
+		if err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		encStr, err := r.ToString(engine.Arg(args, 1))
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		decoded, err := decodeTextWithEncoding(rawBytes, encStr.String(), s.maxDecodeBytes)
+		if err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		// Always redact decoded text before returning to JS.
+		return moejs.String(s.redactor.RedactString(decoded)), nil
+	}))
+	textObj.Freeze(realm)
+	setFrozenProp(realm, hostObj, "text", engine.ObjectValue(textObj))
+
+	// host.kv
+	kvObj := realm.NewObject()
+	setFrozenProp(realm, kvObj, "get", rt.Function("get", 1, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		keyStr, err := r.ToString(engine.Arg(args, 0))
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		if s.kv == nil {
+			return engine.Null(), nil
+		}
+		val, found, err := s.kv.Get(rs.ctx, s.instanceID, keyStr.String())
+		if err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		if !found {
+			return engine.Null(), nil
+		}
+		return moejs.String(s.redactor.RedactString(val)), nil
+	}))
+	setFrozenProp(realm, kvObj, "set", rt.Function("set", 2, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if rs.readOnly {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: host.kv.set is disabled in read-only hook", ErrUnsupportedRoleCapability))
+		}
+		// Entry check before any JS conversion (which may trigger user-defined toString()).
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		keyStr, err := r.ToString(engine.Arg(args, 0))
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		valStr, err := r.ToString(engine.Arg(args, 1))
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		key := keyStr.String()
+		val := valStr.String()
+		if len(key)+len(val) > s.maxDecodeBytes {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: kv entry exceeds %d bytes", ErrInputTooLarge, s.maxDecodeBytes))
+		}
+		redactedKey := s.redactor.RedactString(key)
+		redactedVal := s.redactor.RedactString(val)
+		// Write-point re-check AFTER conversion & redaction, immediately before persistence (R1-b / R02).
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		if s.kv == nil {
+			return engine.Undefined(), nil
+		}
+		if err := s.kv.Set(rs.ctx, s.instanceID, redactedKey, redactedVal); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		return engine.Undefined(), nil
+	}))
+	setFrozenProp(realm, kvObj, "delete", rt.Function("delete", 1, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if rs.readOnly {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: host.kv.delete is disabled in read-only hook", ErrUnsupportedRoleCapability))
+		}
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		keyStr, err := r.ToString(engine.Arg(args, 0))
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		redactedKey := s.redactor.RedactString(keyStr.String())
+		// Write-point re-check AFTER conversion & redaction, immediately before persistence (R02).
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		if s.kv == nil {
+			return engine.Undefined(), nil
+		}
+		if err := s.kv.Delete(rs.ctx, s.instanceID, redactedKey); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		return engine.Undefined(), nil
+	}))
+	kvObj.Freeze(realm)
+	setFrozenProp(realm, hostObj, "kv", engine.ObjectValue(kvObj))
+
+	// host.commitBatch — ONLY exposed for Source role outside read-only hooks like testConnection (R05).
+	if s.manifest.Role == RoleSource && !rs.readOnly {
+		setFrozenProp(realm, hostObj, "commitBatch", rt.Function("commitBatch", 3, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+			return handleCommitBatch(rt, r, s, rs, args)
+		}))
+	}
+
+	// host.log
+	setFrozenProp(realm, hostObj, "log", rt.Function("log", 2, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		levelStr, err := r.ToString(engine.Arg(args, 0))
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		msgStr, err := r.ToString(engine.Arg(args, 1))
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		// Write-point re-check after JS argument conversion.
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		level := strings.ToLower(strings.TrimSpace(levelStr.String()))
+		switch level {
+		case "info", "warn", "error":
+		default:
+			level = "info"
+		}
+		// ALWAYS redact BEFORE truncating (R2-b).
+		entry := LogEntry{
+			Timestamp: time.Now().UTC(),
+			Level:     level,
+			Message:   s.redactor.RedactAndTruncate(msgStr.String(), s.maxLogBytes),
+		}
+		s.logs.Push(entry)
+		if s.logSink != nil {
+			s.logSink(entry)
+		}
+		return engine.Undefined(), nil
+	}))
+
+	hostObj.Freeze(realm)
+	// Define global `host` as non-writable, non-configurable so plugin code cannot replace it.
+	desc := engine.DataDescriptor(engine.ObjectValue(hostObj), 0)
+	desc.SetWritable(false)
+	desc.SetConfigurable(false)
+	desc.SetEnumerable(true)
+	if err := realm.Global.DefinePropertyOrThrow(realm, engine.InternKey("host"), desc); err != nil {
+		return err
+	}
+	return nil
+}
+
+func setFrozenProp(r *engine.Realm, obj *engine.Object, name string, val engine.Value) {
+	desc := engine.DataDescriptor(val, 0)
+	desc.SetWritable(false)
+	desc.SetConfigurable(false)
+	desc.SetEnumerable(true)
+	_, _ = obj.DefineOwnProperty(r, engine.InternKey(name), desc)
+}
+
+func handleHostHTTPRequest(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runState, optsVal engine.Value) (engine.Value, error) {
+	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+	if !optsVal.IsObject() {
+		return engine.Undefined(), r.TypeError("host.http.request requires an options object")
+	}
+	optsObj := optsVal.AsObject()
+
+	urlVal, err := optsObj.GetProp(r, engine.InternKey("url"))
+	if err != nil {
+		return engine.Undefined(), err
+	}
+	urlStr, err := r.ToString(urlVal)
+	if err != nil {
+		return engine.Undefined(), err
+	}
+	rawURL := strings.TrimSpace(urlStr.String())
+	if rawURL == "" {
+		return engine.Undefined(), r.TypeError("host.http.request: url is required")
+	}
+
+	method := http.MethodGet
+	if mVal, err := optsObj.GetProp(r, engine.InternKey("method")); err != nil {
+		return engine.Undefined(), err
+	} else if !mVal.IsUndefined() && !mVal.IsNull() {
+		mStr, err := r.ToString(mVal)
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		if m := strings.ToUpper(strings.TrimSpace(mStr.String())); m != "" {
+			method = m
+		}
+	}
+
+	reqHeaders := make(http.Header)
+	if hVal, err := optsObj.GetProp(r, engine.InternKey("headers")); err != nil {
+		return engine.Undefined(), err
+	} else if !hVal.IsUndefined() && !hVal.IsNull() {
+		rawHdrs, err := rt.ToGoWith(hVal, moejs.DecodeOptions{MaxBytes: s.maxDecodeBytes})
+		if err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: headers: %w", ErrInputTooLarge, err))
+		}
+		hdrMap, ok := rawHdrs.(map[string]any)
+		if !ok {
+			return engine.Undefined(), r.TypeError("host.http.request: headers must be an object")
+		}
+		for k, v := range hdrMap {
+			if v == nil {
+				continue
+			}
+			reqHeaders.Set(k, fmt.Sprint(v))
+		}
+	}
+
+	var bodyBytes []byte
+	if bVal, err := optsObj.GetProp(r, engine.InternKey("body")); err != nil {
+		return engine.Undefined(), err
+	} else if !bVal.IsUndefined() && !bVal.IsNull() {
+		bodyBytes, err = extractBytesArg(r, bVal, s.maxDecodeBytes)
+		if err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+	}
+
+	var timeoutMs int64
+	if tVal, err := optsObj.GetProp(r, engine.InternKey("timeoutMs")); err != nil {
+		return engine.Undefined(), err
+	} else if !tVal.IsUndefined() && !tVal.IsNull() {
+		f, err := r.ToNumber(tVal)
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		if f > 0 {
+			timeoutMs = int64(f)
+		}
+	}
+
+	asBytes := false
+	if abVal, err := optsObj.GetProp(r, engine.InternKey("asBytes")); err != nil {
+		return engine.Undefined(), err
+	} else if !abVal.IsUndefined() && !abVal.IsNull() {
+		asBytes = abVal.AsBool()
+	}
+
+	// Re-check runCtx & runGen after all JS property reads/conversions.
+	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+
+	// Derive request context from runCtx: plugin timeoutMs may ONLY shorten the remaining host budget.
+	reqCtx := rs.ctx
+	var reqCancel context.CancelFunc
+	if timeoutMs > 0 {
+		reqCtx, reqCancel = context.WithTimeout(rs.ctx, time.Duration(timeoutMs)*time.Millisecond)
+		defer reqCancel()
+	}
+
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return engine.Undefined(), throwNetworkError(r, rs, s.redactor, fmt.Errorf("%w: invalid URL: %v", ErrDomainDenied, err))
+	}
+
+	var bodyReader io.Reader
+	if len(bodyBytes) > 0 {
+		bodyReader = bytes.NewReader(bodyBytes)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, parsedURL.String(), bodyReader)
+	if err != nil {
+		return engine.Undefined(), throwNetworkError(r, rs, s.redactor, err)
+	}
+	for k, vals := range reqHeaders {
+		if strings.EqualFold(k, "Host") {
+			if len(vals) > 0 {
+				req.Host = vals[0]
+			}
+			continue
+		}
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
+	}
+
+	resp, err := s.netGuard.Client().Do(req)
+	if err != nil {
+		return engine.Undefined(), throwNetworkError(r, rs, s.redactor, err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return engine.Undefined(), throwNetworkError(r, rs, s.redactor, err)
+	}
+
+	// Re-check runCtx & runGen before handing response back into JS.
+	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+
+	// Build JS response object (statusText, headers, url, body are already redacted by NetworkGuard).
+	resObj := r.NewObject()
+	_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("status"), engine.IntValue(resp.StatusCode))
+	statusText := strings.TrimPrefix(resp.Status, strconv.Itoa(resp.StatusCode)+" ")
+	_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("status_text"), moejs.String(statusText))
+	_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("statusText"), moejs.String(statusText))
+	_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("ok"), engine.Bool(resp.StatusCode >= 200 && resp.StatusCode < 300))
+
+	finalURL := rawURL
+	redirected := false
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+		if resp.Request.Response != nil {
+			redirected = true
+		}
+	}
+	_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("url"), moejs.String(s.redactor.RedactString(finalURL)))
+	_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("redirected"), engine.Bool(redirected))
+
+	hdrObj := r.NewObject()
+	for k, vals := range resp.Header {
+		_ = hdrObj.CreateDataPropertyOrThrow(r, engine.InternKey(strings.ToLower(k)), moejs.String(strings.Join(vals, ", ")))
+	}
+	_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("headers"), engine.ObjectValue(hdrObj))
+
+	if asBytes {
+		copied := append([]byte(nil), respBytes...)
+		if err := r.ChargeMemory(len(copied)); err != nil {
+			return engine.Undefined(), err
+		}
+		u8, err := r.NewUint8Array(copied, nil)
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("body"), engine.ObjectValue(u8))
+		_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("body_bytes"), engine.ObjectValue(u8))
+	} else {
+		_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("body"), moejs.String(string(respBytes)))
+	}
+
+	return engine.ObjectValue(resObj), nil
+}
+
+func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runState, args []engine.Value) (engine.Value, error) {
+	if rs.readOnly {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: host.commitBatch is disabled in read-only hook", ErrUnsupportedRoleCapability))
+	}
+	// Entry check before JS argument decoding.
+	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+	if s.committer == nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: no batch committer configured", ErrUnsupportedRoleCapability))
+	}
+
+	messagesVal := engine.Arg(args, 0)
+	checkpointVal := engine.Arg(args, 1)
+	expectedRevVal := engine.Arg(args, 2)
+
+	decodeOpts := moejs.DecodeOptions{MaxBytes: s.maxDecodeBytes}
+	rawMessages, err := rt.ToGoWith(messagesVal, decodeOpts)
+	if err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: messages: %w", ErrInputTooLarge, err))
+	}
+	msgSlice, ok := rawMessages.([]any)
+	if !ok {
+		return engine.Undefined(), r.TypeError("host.commitBatch: messages must be an array")
+	}
+
+	messages := make([]map[string]any, 0, len(msgSlice))
+	for i, item := range msgSlice {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return engine.Undefined(), r.TypeError("host.commitBatch: messages[%d] must be an object", i)
+		}
+		redactedMap, _ := s.redactor.RedactValue(m).(map[string]any)
+		messages = append(messages, redactedMap)
+	}
+
+	var checkpointJSON json.RawMessage
+	if !checkpointVal.IsUndefined() && !checkpointVal.IsNull() {
+		if err := rt.UnmarshalWith(checkpointVal, &checkpointJSON, decodeOpts); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: checkpoint: %w", ErrInputTooLarge, err))
+		}
+		checkpointJSON = s.redactor.RedactJSON(checkpointJSON)
+	}
+
+	var expectedRevision int64
+	if !expectedRevVal.IsUndefined() && !expectedRevVal.IsNull() {
+		f, err := r.ToNumber(expectedRevVal)
+		if err != nil {
+			return engine.Undefined(), err
+		}
+		expectedRevision = int64(f)
+	}
+
+	// Write-point re-check AFTER all JS conversions/getters/toJSON (R1-b).
+	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+
+	res, err := s.committer.CommitBatch(rs.ctx, BatchCommitRequest{
+		InstanceID:       s.instanceID,
+		Messages:         messages,
+		Checkpoint:       checkpointJSON,
+		ExpectedRevision: expectedRevision,
+	})
+	if err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+
+	outObj := r.NewObject()
+	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("committed"), engine.IntValue(res.Committed))
+	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("revision"), engine.Int64Value(res.Revision))
+	return engine.ObjectValue(outObj), nil
+}
+
+func extractBytesArg(r *engine.Realm, v engine.Value, maxBytes int) ([]byte, error) {
+	if v.IsObject() {
+		obj := v.AsObject()
+		if data, ok := obj.BufferData(); ok {
+			if maxBytes > 0 && len(data) > maxBytes {
+				return nil, fmt.Errorf("%w: binary input %d bytes exceeds limit %d", ErrInputTooLarge, len(data), maxBytes)
+			}
+			copied := make([]byte, len(data))
+			copy(copied, data)
+			return copied, nil
+		}
+	}
+	s, err := r.ToString(v)
+	if err != nil {
+		return nil, err
+	}
+	str := s.String()
+	if maxBytes > 0 && len(str) > maxBytes {
+		return nil, fmt.Errorf("%w: string input %d bytes exceeds limit %d", ErrInputTooLarge, len(str), maxBytes)
+	}
+	return []byte(str), nil
+}
+
+func decodeTextWithEncoding(raw []byte, encName string, maxOutputBytes int) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(encName))
+	if norm == "" {
+		norm = "utf-8"
+	}
+
+	var enc encoding.Encoding
+	switch norm {
+	case "utf-8", "utf8":
+		enc = unicode.UTF8
+	case "gbk":
+		enc = simplifiedchinese.GBK
+	case "gb18030":
+		enc = simplifiedchinese.GB18030
+	case "gb2312", "gb_2312-80":
+		enc = simplifiedchinese.GBK
+	case "shift_jis", "shift-jis", "sjis", "x-sjis":
+		enc = japanese.ShiftJIS
+	case "euc-jp", "eucjp":
+		enc = japanese.EUCJP
+	case "iso-8859-1", "iso_8859-1", "latin1", "latin-1":
+		enc = charmap.ISO8859_1
+	case "windows-1252", "cp1252":
+		enc = charmap.Windows1252
+	default:
+		var err error
+		if enc, err = htmlindex.Get(norm); err != nil {
+			if enc, err = ianaindex.IANA.Encoding(norm); err != nil || enc == nil {
+				return "", fmt.Errorf("%w: unsupported text encoding %q", ErrUnsupportedEncoding, encName)
+			}
+		}
+	}
+
+	reader := transform.NewReader(bytes.NewReader(raw), enc.NewDecoder())
+	limit := int64(maxOutputBytes)
+	if limit <= 0 {
+		limit = DefaultMaxDecodeBytes
+	}
+	out, err := readBounded(reader, limit)
+	if err != nil {
+		if errors.Is(err, ErrResponseTooLarge) {
+			return "", fmt.Errorf("%w: decoded text exceeds %d bytes", ErrInputTooLarge, limit)
+		}
+		return "", err
+	}
+	return string(out), nil
+}
+
+func throwHostError(r *engine.Realm, rs *runState, redactor *Redactor, err error) error {
+	redacted := WrapRedactedError(err, redactor)
+	errObj := r.NewError(engine.KindError, "%s", redacted.Error())
+	rs.recordHostError(errObj, redacted)
+	return r.Throw(engine.ObjectValue(errObj))
+}
+
+func throwNetworkError(r *engine.Realm, rs *runState, redactor *Redactor, err error) error {
+	phase, mayHaveSent := ClassifyNetworkError(err)
+	redacted := WrapRedactedError(err, redactor)
+	netErr := &NetworkError{
+		Phase:       phase,
+		Message:     redacted.Error(),
+		MayHaveSent: mayHaveSent,
+		Err:         redacted,
+	}
+	errObj := r.NewError(engine.KindError, "%s", netErr.Error())
+	_ = errObj.CreateDataPropertyOrThrow(r, engine.InternKey("error_phase"), moejs.String(string(phase)))
+	_ = errObj.CreateDataPropertyOrThrow(r, engine.InternKey("code"), moejs.String(string(phase)))
+	_ = errObj.CreateDataPropertyOrThrow(r, engine.InternKey("may_have_sent"), engine.Bool(mayHaveSent))
+	rs.recordHostError(errObj, netErr)
+	return r.Throw(engine.ObjectValue(errObj))
+}

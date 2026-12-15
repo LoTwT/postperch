@@ -1,0 +1,881 @@
+package plugins
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+// PluginRole identifies the sandbox capability profile ("source" or "target").
+type PluginRole string
+
+const (
+	RoleSource PluginRole = "source"
+	RoleTarget PluginRole = "target"
+)
+
+func (r PluginRole) IsValid() bool {
+	return r == RoleSource || r == RoleTarget
+}
+
+// EntryLang identifies the single-file plugin source language ("js" or "ts").
+type EntryLang string
+
+const (
+	EntryLangJS EntryLang = "js"
+	EntryLangTS EntryLang = "ts"
+)
+
+func (l EntryLang) IsValid() bool {
+	return l == EntryLangJS || l == EntryLangTS
+}
+
+// Host ceiling defaults (plugins may only tighten limits, never exceed host ceilings).
+const (
+	DefaultRunTimeout        = 15 * time.Second
+	MaxRunTimeout            = 60 * time.Second
+	DefaultMemoryLimitBytes  = int64(32 << 20) // 32 MiB
+	MaxMemoryLimitBytes      = int64(64 << 20) // 64 MiB
+	DefaultMaxResponseBytes  = int64(4 << 20)  // 4 MiB
+	MaxResponseBytesCeiling  = int64(16 << 20) // 16 MiB
+	DefaultMaxReturnBytes    = 2 << 20         // 2 MiB
+	MaxReturnBytesCeiling    = 4 << 20         // 4 MiB
+	DefaultMaxDecodeBytes    = 4 << 20         // 4 MiB
+	DefaultMaxRedirects      = 3
+	MaxPublicRedirectsCeil   = 5
+	DefaultMaxLogBytes       = 4096
+	DefaultDiagnosticCap     = 64
+	SupportedManifestVersion = 1
+)
+
+// Manifest is the static, zero-execution declaration of a single-file plugin.
+type Manifest struct {
+	SchemaVersion int                 `json:"schema_version"`
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	Version       string              `json:"version"`
+	Role          PluginRole          `json:"role"`
+	Entry         string              `json:"entry,omitempty"`
+	EntryLang     EntryLang           `json:"entry_lang,omitempty"`
+	Exports       []string            `json:"exports,omitempty"`
+	Permissions   ManifestPermissions `json:"permissions"`
+	ConfigSchema  json.RawMessage     `json:"config_schema,omitempty"`
+	Limits        ManifestLimits      `json:"limits,omitempty"`
+}
+
+// ManifestPermissions declares all static network, credential, and HMAC permissions.
+type ManifestPermissions struct {
+	Network           NetworkPermissions `json:"network"`
+	Secrets           []string           `json:"secrets,omitempty"`
+	AuthBindings      []AuthBinding      `json:"auth_bindings,omitempty"`
+	CryptoHMACSecrets []string           `json:"crypto_hmac_secrets,omitempty"`
+}
+
+// NetworkPermissions declares static hosts, config-derived host keys, redirect policy, and loopback opt-in.
+type NetworkPermissions struct {
+	Hosts                 []string `json:"hosts,omitempty"`
+	DeriveHostsFromConfig []string `json:"derive_hosts_from_config,omitempty"`
+	AllowPublicRedirects  bool     `json:"allow_public_redirects,omitempty"`
+	MaxRedirects          int      `json:"max_redirects,omitempty"`
+	AllowLoopbackConfig   bool     `json:"allow_loopback_config,omitempty"`
+}
+
+// AuthBinding defines a 5-tuple credential injection rule:
+// (Scheme, Host, Port, Methods, PathRules) -> HeaderName: HeaderTemplate.
+type AuthBinding struct {
+	SecretRef          string   `json:"secret_ref"`
+	Scheme             string   `json:"scheme"`
+	Host               string   `json:"host"`
+	Port               string   `json:"port,omitempty"`
+	Methods            []string `json:"methods"`
+	ExactPaths         []string `json:"exact_paths,omitempty"`
+	DisallowQueryExact bool     `json:"disallow_query_on_exact,omitempty"`
+	PathPrefix         string   `json:"path_prefix,omitempty"`
+	PathPrefixes       []string `json:"path_prefixes,omitempty"`
+	AllowedQueryParams []string `json:"allowed_query_params,omitempty"`
+	HeaderName         string   `json:"header_name"`
+	HeaderTemplate     string   `json:"header_template"`
+}
+
+// ManifestLimits lets a plugin tighten execution budgets below host ceilings.
+type ManifestLimits struct {
+	RunTimeoutMS     int   `json:"run_timeout_ms,omitempty"`
+	MemoryLimitBytes int64 `json:"memory_limit_bytes,omitempty"`
+	MaxResponseBytes int64 `json:"max_response_bytes,omitempty"`
+	MaxReturnBytes   int   `json:"max_return_bytes,omitempty"`
+}
+
+// ApprovalRecord persists the user's explicit authorization bound to an exact artifact SHA-256
+// and approved permission/derived-host snapshot.
+type ApprovalRecord struct {
+	PluginID              string              `json:"plugin_id"`
+	ApprovedRole          PluginRole          `json:"approved_role,omitempty"`
+	ArtifactHash          string              `json:"artifact_hash"`
+	ManifestHash          string              `json:"manifest_hash"`
+	ApprovedPermissions   ManifestPermissions `json:"approved_permissions"`
+	ApprovedHosts         []string            `json:"approved_hosts"`
+	ApprovedLoopbackAddrs []string            `json:"approved_loopback_addrs,omitempty"`
+	ApprovedAt            time.Time           `json:"approved_at"`
+}
+
+// manifestWire accepts the canonical docs/specs/moejs-plugins.md schema plus convenient
+// alias fields (kind, allowed_hosts, secret_slots) so callers using either form parse cleanly.
+type manifestWire struct {
+	SchemaVersion *int                 `json:"schema_version"`
+	ID            string               `json:"id"`
+	Name          string               `json:"name"`
+	Version       string               `json:"version"`
+	Role          PluginRole           `json:"role"`
+	Kind          PluginRole           `json:"kind"`
+	Entry         string               `json:"entry"`
+	EntryLang     EntryLang            `json:"entry_lang"`
+	Exports       []string             `json:"exports"`
+	Permissions   *ManifestPermissions `json:"permissions"`
+	AllowedHosts  []string             `json:"allowed_hosts"`
+	SecretSlots   []string             `json:"secret_slots"`
+	ConfigSchema  json.RawMessage      `json:"config_schema"`
+	Limits        ManifestLimits       `json:"limits"`
+}
+
+// ParseManifestJSON parses and validates a standalone JSON manifest without executing any JS/TS.
+func ParseManifestJSON(data []byte) (*Manifest, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	var wire manifestWire
+	if err := dec.Decode(&wire); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrManifestInvalid, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("%w: trailing content after manifest JSON", ErrManifestInvalid)
+	}
+
+	m := &Manifest{
+		SchemaVersion: SupportedManifestVersion,
+		ID:            strings.TrimSpace(wire.ID),
+		Name:          strings.TrimSpace(wire.Name),
+		Version:       strings.TrimSpace(wire.Version),
+		Role:          wire.Role,
+		Entry:         strings.TrimSpace(wire.Entry),
+		EntryLang:     wire.EntryLang,
+		Exports:       wire.Exports,
+		ConfigSchema:  wire.ConfigSchema,
+		Limits:        wire.Limits,
+	}
+	if wire.SchemaVersion != nil {
+		m.SchemaVersion = *wire.SchemaVersion
+	}
+	if m.Role == "" && wire.Kind != "" {
+		m.Role = wire.Kind
+	}
+	if wire.Permissions != nil {
+		m.Permissions = *wire.Permissions
+	}
+	if len(wire.AllowedHosts) > 0 && len(m.Permissions.Network.Hosts) == 0 {
+		m.Permissions.Network.Hosts = wire.AllowedHosts
+	}
+	if len(wire.SecretSlots) > 0 && len(m.Permissions.Secrets) == 0 {
+		m.Permissions.Secrets = wire.SecretSlots
+	}
+
+	m.normalize()
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+const embeddedManifestMarker = "@postperch-manifest"
+
+// ParseEmbeddedManifest statically extracts and validates the top-of-file JSON manifest block
+// (`/* @postperch-manifest ... */`) from a single-file JS/TS plugin WITHOUT compiling or
+// executing any JavaScript/TypeScript code.
+func ParseEmbeddedManifest(source []byte) (*Manifest, error) {
+	s := strings.TrimPrefix(string(source), "\xef\xbb\xbf") // strip optional UTF-8 BOM
+
+	// Skip optional shebang, leading whitespace, and leading // comments before the manifest block.
+	i := 0
+	if strings.HasPrefix(s, "#!") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			i = nl + 1
+		} else {
+			return nil, fmt.Errorf("%w: missing embedded %s header block", ErrManifestInvalid, embeddedManifestMarker)
+		}
+	}
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+		if strings.HasPrefix(s[i:], "//") {
+			nl := strings.IndexByte(s[i:], '\n')
+			if nl < 0 {
+				break
+			}
+			i += nl + 1
+			continue
+		}
+		break
+	}
+
+	if !strings.HasPrefix(s[i:], "/*") {
+		return nil, fmt.Errorf("%w: missing leading /* %s ... */ header block", ErrManifestInvalid, embeddedManifestMarker)
+	}
+	end := strings.Index(s[i+2:], "*/")
+	if end < 0 {
+		return nil, fmt.Errorf("%w: unterminated manifest header comment", ErrManifestInvalid)
+	}
+	commentBody := s[i+2 : i+2+end]
+	// Handle optional /** doc-comment style leading '*' lines.
+	commentBody = strings.TrimPrefix(commentBody, "*")
+	lines := strings.Split(commentBody, "\n")
+	cleaned := make([]string, 0, len(lines))
+	foundMarker := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "*") {
+			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "*"))
+		}
+		if !foundMarker {
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmed, embeddedManifestMarker) {
+				foundMarker = true
+				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, embeddedManifestMarker))
+				if rest != "" {
+					cleaned = append(cleaned, rest)
+				}
+				continue
+			}
+			return nil, fmt.Errorf("%w: leading comment does not begin with %s", ErrManifestInvalid, embeddedManifestMarker)
+		}
+		cleaned = append(cleaned, trimmed)
+	}
+	if !foundMarker {
+		return nil, fmt.Errorf("%w: missing %s marker", ErrManifestInvalid, embeddedManifestMarker)
+	}
+	rawJSON := strings.TrimSpace(strings.Join(cleaned, "\n"))
+	if rawJSON == "" {
+		return nil, fmt.Errorf("%w: empty embedded manifest JSON", ErrManifestInvalid)
+	}
+	return ParseManifestJSON([]byte(rawJSON))
+}
+
+func (m *Manifest) normalize() {
+	m.Role = PluginRole(strings.ToLower(strings.TrimSpace(string(m.Role))))
+	m.EntryLang = EntryLang(strings.ToLower(strings.TrimSpace(string(m.EntryLang))))
+	if m.EntryLang == "" && m.Entry != "" {
+		switch strings.ToLower(filepath.Ext(m.Entry)) {
+		case ".ts", ".mts":
+			m.EntryLang = EntryLangTS
+		case ".js", ".mjs":
+			m.EntryLang = EntryLangJS
+		}
+	}
+	if m.EntryLang == "" {
+		m.EntryLang = EntryLangJS
+	}
+
+	m.Exports = normalizeStringList(m.Exports, false)
+	m.Permissions.Network.Hosts = normalizeHostList(m.Permissions.Network.Hosts)
+	m.Permissions.Network.DeriveHostsFromConfig = normalizeStringList(m.Permissions.Network.DeriveHostsFromConfig, false)
+	m.Permissions.Secrets = normalizeStringList(m.Permissions.Secrets, false)
+	m.Permissions.CryptoHMACSecrets = normalizeStringList(m.Permissions.CryptoHMACSecrets, false)
+
+	for i := range m.Permissions.AuthBindings {
+		m.Permissions.AuthBindings[i] = normalizeAuthBinding(m.Permissions.AuthBindings[i])
+	}
+}
+
+func normalizeAuthBinding(b AuthBinding) AuthBinding {
+	b.SecretRef = strings.TrimSpace(b.SecretRef)
+	b.Scheme = strings.ToLower(strings.TrimSpace(b.Scheme))
+	b.Host = strings.ToLower(strings.TrimSpace(b.Host))
+	b.Port = strings.TrimSpace(b.Port)
+	if b.Port == "" {
+		b.Port = defaultPortForScheme(b.Scheme)
+	}
+	methods := make([]string, 0, len(b.Methods))
+	for _, m := range b.Methods {
+		m = strings.ToUpper(strings.TrimSpace(m))
+		if m != "" && !slices.Contains(methods, m) {
+			methods = append(methods, m)
+		}
+	}
+	slices.Sort(methods)
+	b.Methods = methods
+
+	b.ExactPaths = normalizeStringList(b.ExactPaths, false)
+
+	prefixes := make([]string, 0, len(b.PathPrefixes)+1)
+	if p := strings.TrimSpace(b.PathPrefix); p != "" {
+		prefixes = append(prefixes, p)
+	}
+	for _, p := range b.PathPrefixes {
+		p = strings.TrimSpace(p)
+		if p != "" && !slices.Contains(prefixes, p) {
+			prefixes = append(prefixes, p)
+		}
+	}
+	slices.Sort(prefixes)
+	b.PathPrefix = ""
+	b.PathPrefixes = prefixes
+
+	b.AllowedQueryParams = normalizeStringList(b.AllowedQueryParams, false)
+	b.HeaderName = strings.TrimSpace(b.HeaderName)
+	b.HeaderTemplate = strings.TrimSpace(b.HeaderTemplate)
+	return b
+}
+
+// Validate checks all static security invariants of the manifest.
+func (m *Manifest) Validate() error {
+	if m == nil {
+		return fmt.Errorf("%w: nil manifest", ErrManifestInvalid)
+	}
+	if m.SchemaVersion != SupportedManifestVersion {
+		return fmt.Errorf("%w: unsupported schema_version %d", ErrManifestInvalid, m.SchemaVersion)
+	}
+	if m.ID == "" {
+		return fmt.Errorf("%w: id is required", ErrManifestInvalid)
+	}
+	if strings.ContainsAny(m.ID, " \t\r\n/\\") {
+		return fmt.Errorf("%w: invalid id %q", ErrManifestInvalid, m.ID)
+	}
+	if m.Name == "" {
+		return fmt.Errorf("%w: name is required", ErrManifestInvalid)
+	}
+	if m.Version == "" {
+		return fmt.Errorf("%w: version is required", ErrManifestInvalid)
+	}
+	if !m.Role.IsValid() {
+		return fmt.Errorf("%w: role must be %q or %q, got %q", ErrManifestInvalid, RoleSource, RoleTarget, m.Role)
+	}
+	if !m.EntryLang.IsValid() {
+		return fmt.Errorf("%w: entry_lang must be %q or %q, got %q", ErrManifestInvalid, EntryLangJS, EntryLangTS, m.EntryLang)
+	}
+	if m.Role == RoleTarget && m.Permissions.Network.AllowPublicRedirects {
+		return fmt.Errorf("%w: target plugins cannot enable allow_public_redirects", ErrManifestInvalid)
+	}
+	if m.Permissions.Network.MaxRedirects < 0 {
+		return fmt.Errorf("%w: max_redirects must be >= 0", ErrManifestInvalid)
+	}
+	for _, host := range m.Permissions.Network.Hosts {
+		if err := validateAllowlistHostPattern(host); err != nil {
+			return fmt.Errorf("%w: invalid host %q: %v", ErrManifestInvalid, host, err)
+		}
+	}
+	secretSet := make(map[string]struct{}, len(m.Permissions.Secrets))
+	for _, s := range m.Permissions.Secrets {
+		if s == "" {
+			return fmt.Errorf("%w: secret name cannot be empty", ErrManifestInvalid)
+		}
+		secretSet[s] = struct{}{}
+	}
+	for _, hmacRef := range m.Permissions.CryptoHMACSecrets {
+		if _, ok := secretSet[hmacRef]; !ok {
+			return fmt.Errorf("%w: crypto_hmac_secrets entry %q must be declared in permissions.secrets", ErrManifestInvalid, hmacRef)
+		}
+	}
+	for i, b := range m.Permissions.AuthBindings {
+		if err := validateAuthBinding(b, secretSet); err != nil {
+			return fmt.Errorf("%w: auth_bindings[%d]: %v", ErrManifestInvalid, i, err)
+		}
+	}
+	if m.Limits.RunTimeoutMS < 0 || m.Limits.MemoryLimitBytes < 0 || m.Limits.MaxResponseBytes < 0 || m.Limits.MaxReturnBytes < 0 {
+		return fmt.Errorf("%w: limits must be non-negative", ErrManifestInvalid)
+	}
+	if len(m.ConfigSchema) > 0 && !json.Valid(m.ConfigSchema) {
+		return fmt.Errorf("%w: config_schema must be valid JSON", ErrManifestInvalid)
+	}
+	return nil
+}
+
+func validateAuthBinding(b AuthBinding, secretSet map[string]struct{}) error {
+	if b.SecretRef == "" {
+		return fmt.Errorf("secret_ref is required")
+	}
+	if secretSet != nil {
+		if _, ok := secretSet[b.SecretRef]; !ok {
+			return fmt.Errorf("secret_ref %q not declared in permissions.secrets", b.SecretRef)
+		}
+	}
+	if b.Scheme != "http" && b.Scheme != "https" {
+		return fmt.Errorf("scheme must be http or https, got %q", b.Scheme)
+	}
+	if b.Host == "" || strings.ContainsAny(b.Host, "/* \t\r\n") {
+		return fmt.Errorf("host %q must be an exact hostname", b.Host)
+	}
+	if b.Port == "" {
+		return fmt.Errorf("port is required")
+	}
+	if len(b.Methods) == 0 {
+		return fmt.Errorf("methods must not be empty")
+	}
+	if len(b.ExactPaths) == 0 && len(b.PathPrefixes) == 0 {
+		return fmt.Errorf("at least one exact_paths or path_prefixes rule is required")
+	}
+	for _, p := range b.ExactPaths {
+		if !strings.HasPrefix(p, "/") || hasUnsafeRawPath(p) {
+			return fmt.Errorf("invalid exact path %q", p)
+		}
+	}
+	for _, p := range b.PathPrefixes {
+		if !strings.HasPrefix(p, "/") || hasUnsafeRawPath(p) {
+			return fmt.Errorf("invalid path prefix %q", p)
+		}
+	}
+	if b.HeaderName == "" {
+		return fmt.Errorf("header_name is required")
+	}
+	if !strings.Contains(b.HeaderTemplate, "{{secret}}") {
+		return fmt.Errorf("header_template must contain {{secret}}")
+	}
+	return nil
+}
+
+func validateAllowlistHostPattern(h string) error {
+	if h == "" || h == "*" || strings.ContainsAny(h, " \t\r\n/:@") {
+		return fmt.Errorf("disallowed host pattern")
+	}
+	if strings.HasPrefix(h, "*.") {
+		rest := h[2:]
+		if rest == "" || strings.Contains(rest, "*") || strings.HasPrefix(rest, ".") || strings.HasSuffix(rest, ".") {
+			return fmt.Errorf("malformed wildcard host")
+		}
+		return nil
+	}
+	if strings.Contains(h, "*") {
+		return fmt.Errorf("wildcard only allowed as leading '*.'")
+	}
+	return nil
+}
+
+// ComputeArtifactHash returns the lowercase hex SHA-256 digest of the raw single-file plugin bytes.
+func ComputeArtifactHash(artifactBytes []byte) string {
+	sum := sha256.Sum256(artifactBytes)
+	return hex.EncodeToString(sum[:])
+}
+
+// ComputeManifestHash returns a deterministic SHA-256 digest of the normalized manifest.
+func ComputeManifestHash(m *Manifest) (string, error) {
+	if err := m.Validate(); err != nil {
+		return "", err
+	}
+	cp := *m
+	cp.normalize()
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// DeriveNetworkTargetsFromConfig extracts authorized dynamic hosts and exact loopback ip:port
+// addresses from user configuration keys listed in permissions.network.derive_hosts_from_config.
+func DeriveNetworkTargetsFromConfig(m *Manifest, config map[string]any) (hosts []string, loopbackAddrs []string, err error) {
+	if m == nil || len(m.Permissions.Network.DeriveHostsFromConfig) == 0 || len(config) == 0 {
+		return nil, nil, nil
+	}
+	hostSet := make(map[string]struct{})
+	loopSet := make(map[string]struct{})
+
+	for _, key := range m.Permissions.Network.DeriveHostsFromConfig {
+		val, ok := lookupConfigValue(config, key)
+		if !ok || val == nil {
+			continue
+		}
+		urls, err := extractStringValues(val)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: config key %q: %v", ErrManifestInvalid, key, err)
+		}
+		for _, rawURL := range urls {
+			rawURL = strings.TrimSpace(rawURL)
+			if rawURL == "" {
+				continue
+			}
+			u, err := url.Parse(rawURL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+				return nil, nil, fmt.Errorf("%w: config key %q contains invalid URL %q", ErrManifestInvalid, key, rawURL)
+			}
+			host := strings.ToLower(u.Hostname())
+			port := u.Port()
+			if port == "" {
+				port = defaultPortForScheme(u.Scheme)
+			}
+			if isLoopbackHost(host) {
+				if !m.Permissions.Network.AllowLoopbackConfig {
+					return nil, nil, fmt.Errorf("%w: loopback URL %q requires allow_loopback_config", ErrDerivedHostNotAuthorized, rawURL)
+				}
+				// Record exact host/ip:port for loopback authorization.
+				loopTarget := normalizeLoopbackAddr(host, port)
+				loopSet[loopTarget] = struct{}{}
+				hostSet[host] = struct{}{}
+				continue
+			}
+			hostSet[host] = struct{}{}
+		}
+	}
+
+	hosts = make([]string, 0, len(hostSet))
+	for h := range hostSet {
+		hosts = append(hosts, h)
+	}
+	slices.Sort(hosts)
+
+	loopbackAddrs = make([]string, 0, len(loopSet))
+	for a := range loopSet {
+		loopbackAddrs = append(loopbackAddrs, a)
+	}
+	slices.Sort(loopbackAddrs)
+	return hosts, loopbackAddrs, nil
+}
+
+// NewApprovalRecord builds a user approval snapshot bound to the exact artifact SHA-256,
+// normalized manifest permissions, and current config-derived hosts/loopback addresses.
+func NewApprovalRecord(m *Manifest, artifactBytes []byte, config map[string]any, now time.Time) (*ApprovalRecord, error) {
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	cp := *m
+	cp.normalize()
+
+	manifestHash, err := ComputeManifestHash(&cp)
+	if err != nil {
+		return nil, err
+	}
+	derivedHosts, derivedLoopbacks, err := DeriveNetworkTargetsFromConfig(&cp, config)
+	if err != nil {
+		return nil, err
+	}
+	allHosts := mergeUniqueSorted(cp.Permissions.Network.Hosts, derivedHosts)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return &ApprovalRecord{
+		PluginID:              cp.ID,
+		ApprovedRole:          cp.Role,
+		ArtifactHash:          ComputeArtifactHash(artifactBytes),
+		ManifestHash:          manifestHash,
+		ApprovedPermissions:   cloneManifestPermissions(cp.Permissions),
+		ApprovedHosts:         allHosts,
+		ApprovedLoopbackAddrs: derivedLoopbacks,
+		ApprovedAt:            now.UTC(),
+	}, nil
+}
+
+// VerifyApproval enforces zero-trust re-authorization checks before compiling or executing
+// a plugin. It rejects if:
+//  1. the single-file artifact SHA-256 hash differs from approval;
+//  2. the manifest expands any permission (hosts, redirects, loopback, secrets, auth bindings, HMAC, derived keys);
+//  3. user config derives any host or loopback address not present in the approved snapshot.
+func VerifyApproval(m *Manifest, artifactBytes []byte, config map[string]any, approval *ApprovalRecord) error {
+	if err := m.Validate(); err != nil {
+		return err
+	}
+	if approval == nil {
+		return ErrApprovalRequired
+	}
+	cp := *m
+	cp.normalize()
+
+	if approval.PluginID != cp.ID {
+		return fmt.Errorf("%w: approval plugin_id %q does not match manifest id %q", ErrApprovalRequired, approval.PluginID, cp.ID)
+	}
+	if approval.ApprovedRole != "" && approval.ApprovedRole != cp.Role {
+		return fmt.Errorf("%w: %w: role changed from %q to %q", ErrApprovalRequired, ErrPermissionExpanded, approval.ApprovedRole, cp.Role)
+	}
+	actualHash := ComputeArtifactHash(artifactBytes)
+	if !strings.EqualFold(actualHash, approval.ArtifactHash) {
+		return fmt.Errorf("%w: %w: expected %s, got %s", ErrApprovalRequired, ErrArtifactHashMismatch, approval.ArtifactHash, actualHash)
+	}
+
+	approvedPerms := cloneManifestPermissions(approval.ApprovedPermissions)
+	approvedPerms.Network.Hosts = normalizeHostList(approvedPerms.Network.Hosts)
+	approvedPerms.Network.DeriveHostsFromConfig = normalizeStringList(approvedPerms.Network.DeriveHostsFromConfig, false)
+	approvedPerms.Secrets = normalizeStringList(approvedPerms.Secrets, false)
+	approvedPerms.CryptoHMACSecrets = normalizeStringList(approvedPerms.CryptoHMACSecrets, false)
+	for i := range approvedPerms.AuthBindings {
+		approvedPerms.AuthBindings[i] = normalizeAuthBinding(approvedPerms.AuthBindings[i])
+	}
+
+	if reason, expanded := checkPermissionsExpanded(approvedPerms, cp.Permissions); expanded {
+		return fmt.Errorf("%w: %w: %s", ErrApprovalRequired, ErrPermissionExpanded, reason)
+	}
+
+	derivedHosts, derivedLoopbacks, err := DeriveNetworkTargetsFromConfig(&cp, config)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrApprovalRequired, err)
+	}
+
+	approvedHostSet := make(map[string]struct{}, len(approval.ApprovedHosts))
+	for _, h := range approval.ApprovedHosts {
+		approvedHostSet[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
+	}
+	for _, h := range derivedHosts {
+		if _, ok := approvedHostSet[h]; !ok {
+			return fmt.Errorf("%w: %w: host %q", ErrApprovalRequired, ErrDerivedHostNotAuthorized, h)
+		}
+	}
+
+	approvedLoopSet := make(map[string]struct{}, len(approval.ApprovedLoopbackAddrs))
+	for _, addr := range approval.ApprovedLoopbackAddrs {
+		approvedLoopSet[strings.ToLower(strings.TrimSpace(addr))] = struct{}{}
+	}
+	for _, addr := range derivedLoopbacks {
+		if _, ok := approvedLoopSet[addr]; !ok {
+			return fmt.Errorf("%w: %w: loopback %q", ErrApprovalRequired, ErrDerivedHostNotAuthorized, addr)
+		}
+	}
+	return nil
+}
+
+func checkPermissionsExpanded(approved, current ManifestPermissions) (string, bool) {
+	if !isSubset(current.Network.Hosts, approved.Network.Hosts) {
+		return "static network hosts expanded", true
+	}
+	if !isSubset(current.Network.DeriveHostsFromConfig, approved.Network.DeriveHostsFromConfig) {
+		return "derive_hosts_from_config keys expanded", true
+	}
+	if current.Network.AllowPublicRedirects && !approved.Network.AllowPublicRedirects {
+		return "allow_public_redirects enabled", true
+	}
+	if current.Network.AllowPublicRedirects && effectiveMaxRedirects(current.Network) > effectiveMaxRedirects(approved.Network) {
+		return "max_redirects increased", true
+	}
+	if current.Network.AllowLoopbackConfig && !approved.Network.AllowLoopbackConfig {
+		return "allow_loopback_config enabled", true
+	}
+	if !isSubset(current.Secrets, approved.Secrets) {
+		return "secrets expanded", true
+	}
+	if !isSubset(current.CryptoHMACSecrets, approved.CryptoHMACSecrets) {
+		return "crypto_hmac_secrets expanded", true
+	}
+	for _, cur := range current.AuthBindings {
+		if !authBindingCoveredBy(cur, approved.AuthBindings) {
+			return fmt.Sprintf("auth_binding for secret %q on %s://%s expanded", cur.SecretRef, cur.Scheme, cur.Host), true
+		}
+	}
+	return "", false
+}
+
+func authBindingCoveredBy(cur AuthBinding, approved []AuthBinding) bool {
+	for _, a := range approved {
+		if a.SecretRef != cur.SecretRef ||
+			a.Scheme != cur.Scheme ||
+			a.Host != cur.Host ||
+			a.Port != cur.Port ||
+			!strings.EqualFold(a.HeaderName, cur.HeaderName) ||
+			a.HeaderTemplate != cur.HeaderTemplate {
+			continue
+		}
+		if !isSubset(cur.Methods, a.Methods) {
+			continue
+		}
+		if !isSubset(cur.ExactPaths, a.ExactPaths) {
+			continue
+		}
+		if !isSubset(cur.PathPrefixes, a.PathPrefixes) {
+			continue
+		}
+		if a.DisallowQueryExact && !cur.DisallowQueryExact {
+			continue
+		}
+		if len(a.AllowedQueryParams) > 0 {
+			if len(cur.AllowedQueryParams) == 0 || !isSubset(cur.AllowedQueryParams, a.AllowedQueryParams) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func effectiveMaxRedirects(n NetworkPermissions) int {
+	if !n.AllowPublicRedirects {
+		return 0
+	}
+	if n.MaxRedirects <= 0 {
+		return DefaultMaxRedirects
+	}
+	if n.MaxRedirects > MaxPublicRedirectsCeil {
+		return MaxPublicRedirectsCeil
+	}
+	return n.MaxRedirects
+}
+
+func cloneManifestPermissions(p ManifestPermissions) ManifestPermissions {
+	out := ManifestPermissions{
+		Network: NetworkPermissions{
+			Hosts:                 slices.Clone(p.Network.Hosts),
+			DeriveHostsFromConfig: slices.Clone(p.Network.DeriveHostsFromConfig),
+			AllowPublicRedirects:  p.Network.AllowPublicRedirects,
+			MaxRedirects:          p.Network.MaxRedirects,
+			AllowLoopbackConfig:   p.Network.AllowLoopbackConfig,
+		},
+		Secrets:           slices.Clone(p.Secrets),
+		CryptoHMACSecrets: slices.Clone(p.CryptoHMACSecrets),
+		AuthBindings:      make([]AuthBinding, len(p.AuthBindings)),
+	}
+	for i, b := range p.AuthBindings {
+		out.AuthBindings[i] = AuthBinding{
+			SecretRef:          b.SecretRef,
+			Scheme:             b.Scheme,
+			Host:               b.Host,
+			Port:               b.Port,
+			Methods:            slices.Clone(b.Methods),
+			ExactPaths:         slices.Clone(b.ExactPaths),
+			DisallowQueryExact: b.DisallowQueryExact,
+			PathPrefix:         b.PathPrefix,
+			PathPrefixes:       slices.Clone(b.PathPrefixes),
+			AllowedQueryParams: slices.Clone(b.AllowedQueryParams),
+			HeaderName:         b.HeaderName,
+			HeaderTemplate:     b.HeaderTemplate,
+		}
+	}
+	return out
+}
+
+func isSubset(sub, super []string) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	set := make(map[string]struct{}, len(super))
+	for _, s := range super {
+		set[s] = struct{}{}
+	}
+	for _, s := range sub {
+		if _, ok := set[s]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeHostList(items []string) []string {
+	return normalizeStringList(items, true)
+}
+
+func normalizeStringList(items []string, lower bool) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		s = strings.TrimSpace(s)
+		if lower {
+			s = strings.ToLower(s)
+		}
+		if s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func mergeUniqueSorted(a, b []string) []string {
+	set := make(map[string]struct{}, len(a)+len(b))
+	for _, s := range a {
+		if s != "" {
+			set[s] = struct{}{}
+		}
+	}
+	for _, s := range b {
+		if s != "" {
+			set[s] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func lookupConfigValue(cfg map[string]any, key string) (any, bool) {
+	if v, ok := cfg[key]; ok {
+		return v, true
+	}
+	parts := strings.Split(key, ".")
+	if len(parts) <= 1 {
+		return nil, false
+	}
+	var cur any = cfg
+	for _, p := range parts {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		v, exists := m[p]
+		if !exists {
+			return nil, false
+		}
+		cur = v
+	}
+	return cur, true
+}
+
+func extractStringValues(val any) ([]string, error) {
+	switch x := val.(type) {
+	case string:
+		return []string{x}, nil
+	case []string:
+		return x, nil
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("expected string element, got %T", item)
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("expected string or string slice, got %T", val)
+	}
+}
+
+func defaultPortForScheme(scheme string) string {
+	switch strings.ToLower(scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+func normalizeLoopbackAddr(host, port string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if addr, err := netip.ParseAddr(h); err == nil {
+		h = addr.Unmap().String()
+	}
+	return net.JoinHostPort(h, port)
+}
