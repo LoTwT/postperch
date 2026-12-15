@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
@@ -147,33 +146,25 @@ func NewMainViewWithOptions(svc *application.AppService, opts MainViewOptions) f
 							if ctrl.opts.PluginsView != nil {
 								ctrl.opts.PluginsView(ctrl.shellContext())
 							} else {
-								renderPluginsPlaceholder(ctrl)
+								renderPluginsWorkspace(ctrl)
 							}
 						case SectionMCP:
 							if ctrl.opts.MCPSettingsView != nil {
 								ctrl.opts.MCPSettingsView(ctrl.shellContext())
 							} else {
-								renderMCPPlaceholder(ctrl)
+								renderMCPSettingsWorkspace(ctrl)
 							}
 						case SectionGeneral:
 							if ctrl.opts.GeneralSettingsView != nil {
 								ctrl.opts.GeneralSettingsView(ctrl.shellContext())
 							} else {
-								renderSectionPlaceholder(
-									ctrl,
-									"通用设置",
-									"登录自启、菜单栏常驻与数据目录设置界面将在后续设置模块接入。",
-								)
+								renderGeneralSettingsWorkspace(ctrl)
 							}
 						case SectionDiagnostics:
 							if ctrl.opts.DiagnosticsView != nil {
 								ctrl.opts.DiagnosticsView(ctrl.shellContext())
 							} else {
-								renderSectionPlaceholder(
-									ctrl,
-									"运行诊断",
-									"核心运行态与脱敏插件执行诊断视图将在后续设置模块接入。",
-								)
+								renderDiagnosticsWorkspace(ctrl)
 							}
 						default:
 							renderInboxWorkspace(ctrl)
@@ -187,6 +178,11 @@ func NewMainViewWithOptions(svc *application.AppService, opts MainViewOptions) f
 
 		// Terminal unknown delivery secondary checkbox confirmation modal
 		renderUnknownResendDialog(ctrl)
+
+		// PR-4c modals: Static Manifest Permission Review, Plugin Uninstall, MCP Token Rotation
+		renderPluginReviewDialog(ctrl)
+		renderPluginUninstallDialog(ctrl)
+		renderMCPRotateTokenDialog(ctrl)
 	}
 }
 
@@ -208,6 +204,12 @@ func registerGlobalShortcuts(uiCtx *mygoui.Context, ctrl *inboxController) {
 			return false
 		}
 		if ctrl.deliveries != nil && ctrl.deliveries.unknownConfirmOpen.Peek() {
+			return false
+		}
+		if ctrl.plugins != nil && (ctrl.plugins.reviewOpen.Peek() || ctrl.plugins.uninstallOpen.Peek()) {
+			return false
+		}
+		if ctrl.mcpSettings != nil && ctrl.mcpSettings.rotateConfirmOpen.Peek() {
 			return false
 		}
 		return ctrl.activeSection.Peek() == SectionInbox
@@ -271,6 +273,18 @@ func registerGlobalShortcuts(uiCtx *mygoui.Context, ctrl *inboxController) {
 			ctrl.deliveries.CancelUnknownResend()
 			return
 		}
+		if ctrl.plugins != nil && ctrl.plugins.reviewOpen.Peek() {
+			ctrl.plugins.CancelReview()
+			return
+		}
+		if ctrl.plugins != nil && ctrl.plugins.uninstallOpen.Peek() {
+			ctrl.plugins.CancelUninstall()
+			return
+		}
+		if ctrl.mcpSettings != nil && ctrl.mcpSettings.rotateConfirmOpen.Peek() {
+			ctrl.mcpSettings.CancelRotateToken()
+			return
+		}
 		if ctrl.showLabelFilterUI.Peek() {
 			ctrl.showLabelFilterUI.Set(false)
 			return
@@ -331,34 +345,41 @@ func renderSidebar(ctrl *inboxController) {
 					)
 				})
 
-			// Scrollable navigation groups separated by 24px whitespace (no decorative horizontal lines)
+			// Scrollable navigation groups separated by whitespace (compact spacing at <=660px height)
+			compactNav := func() bool { return ctrl.uiCtx.Size().Get().Height <= 660 }
 			mygoui.ScrollView().
+				Label("nav-scroll").
 				Style(
 					s.Grow(1),
 					s.Height(0),
 					s.Width(s.Fill),
-					s.Padding(0, 12, 16, 12),
+					s.Padding(0, 12, 12, 12),
 				).
 				Children(func() {
-					mygoui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
+					mygoui.Column().Style(
+						s.Width(s.Fill),
+						s.Gap(24),
+						s.When(compactNav, s.Gap(12)),
+					).Children(func() {
 						// Group 1: Inbox 5 Groups
-						mygoui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+						mygoui.Column().Style(s.Width(s.Fill), s.Gap(4), s.When(compactNav, s.Gap(2))).Children(func() {
 							mygoui.Text("收件箱").Style(navSectionHeadingStyle())
 							for _, spec := range inboxGroupSpecs {
 								g := spec
 								isSelected := func() bool {
 									return ctrl.activeSection.Get() == SectionInbox && ctrl.activeGroup.Get() == g.ID
 								}
-								renderNavItem(g.Title, g.ID == GroupAgentDismissed, isSelected, func() {
+								renderNavItem(ctrl, g.Title, g.ID == GroupAgentDismissed, isSelected, func() {
 									ctrl.SelectGroup(g.ID)
 								})
 							}
 						})
 
 						// Group 2: Quick Source Filters
-						mygoui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+						mygoui.Column().Style(s.Width(s.Fill), s.Gap(4), s.When(compactNav, s.Gap(2))).Children(func() {
 							mygoui.Text("快捷来源").Style(navSectionHeadingStyle())
 							renderNavItem(
+								ctrl,
 								"全部来源",
 								false,
 								func() bool {
@@ -372,6 +393,7 @@ func renderSidebar(ctrl *inboxController) {
 								func(opt sourceOption) {
 									srcID := opt.ID
 									renderNavItem(
+										ctrl,
 										opt.DisplayName,
 										false,
 										func() bool {
@@ -383,11 +405,11 @@ func renderSidebar(ctrl *inboxController) {
 							)
 						})
 
-						// Group 3: Deliveries & Settings (clean extension entries for PR-4b & PR-4c)
-						mygoui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+						// Group 3: Deliveries & Settings
+						mygoui.Column().Style(s.Width(s.Fill), s.Gap(4), s.When(compactNav, s.Gap(2))).Children(func() {
 							mygoui.Text("工作区与设置").Style(navSectionHeadingStyle())
 							renderDeliveriesNavItem(ctrl)
-							renderSectionNavItem(ctrl, "插件管理", SectionPlugins)
+							renderPluginsNavItem(ctrl)
 							renderSectionNavItem(ctrl, "MCP 接入", SectionMCP)
 							renderSectionNavItem(ctrl, "通用设置", SectionGeneral)
 							renderSectionNavItem(ctrl, "运行诊断", SectionDiagnostics)
@@ -419,13 +441,15 @@ func renderSidebar(ctrl *inboxController) {
 		})
 }
 
-func renderNavItem(label string, isAgentGroup bool, selected func() bool, onClick func()) {
+func renderNavItem(ctrl *inboxController, label string, isAgentGroup bool, selected func() bool, onClick func()) {
+	compactNav := func() bool { return ctrl.uiCtx.Size().Get().Height <= 660 }
 	mygoui.Row().
 		Label("nav-"+label).
 		Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
 			s.Padding(8, 12),
+			s.When(compactNav, s.Padding(5, 12)),
 			s.Gap(8),
 			s.Radius(paperSky.RadiusSurface),
 			s.Cursor(s.CursorPointer),
@@ -458,21 +482,24 @@ func renderNavItem(label string, isAgentGroup bool, selected func() bool, onClic
 
 func renderSectionNavItem(ctrl *inboxController, label string, sec ShellSection) {
 	renderNavItem(
+		ctrl,
 		label,
 		false,
 		func() bool { return ctrl.activeSection.Get() == sec },
-		func() { ctrl.activeSection.Set(sec) },
+		func() { ctrl.NavigateToSection(sec) },
 	)
 }
 
-func renderDeliveriesNavItem(ctrl *inboxController) {
-	selected := func() bool { return ctrl.activeSection.Get() == SectionDeliveries }
+func renderPluginsNavItem(ctrl *inboxController) {
+	selected := func() bool { return ctrl.activeSection.Get() == SectionPlugins }
+	compactNav := func() bool { return ctrl.uiCtx.Size().Get().Height <= 660 }
 	mygoui.Row().
-		Label("nav-交付记录").
+		Label("nav-插件管理").
 		Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
 			s.Padding(8, 12),
+			s.When(compactNav, s.Padding(5, 12)),
 			s.Gap(8),
 			s.Radius(paperSky.RadiusSurface),
 			s.Cursor(s.CursorPointer),
@@ -480,10 +507,52 @@ func renderDeliveriesNavItem(ctrl *inboxController) {
 			s.When(selected, s.Background(paperSky.AccentSoft)),
 		).
 		OnClick(func() {
-			ctrl.activeSection.Set(SectionDeliveries)
-			if ctrl.deliveries != nil {
-				ctrl.deliveries.ReconcilePendingDispatches()
-			}
+			ctrl.NavigateToSection(SectionPlugins)
+		}).
+		Children(func() {
+			mygoui.Text("插件管理").Style(
+				s.Grow(1),
+				s.Width(0),
+				s.FontSize(13),
+				s.TextColor(paperSky.TextSecondary),
+				s.MaxLines(1),
+				s.Ellipsis("…"),
+				s.When(selected, s.TextColor(paperSky.TextAccent), s.FontWeight(s.Semibold)),
+			)
+			mygoui.Show(
+				func() bool { return ctrl.reapprovalCount.Get() > 0 },
+				func() {
+					mygoui.Text("重授").Style(
+						s.FontSize(12),
+						s.TextColor(paperSky.WarningFg),
+						s.Background(paperSky.WarningBg),
+						s.Padding(0, 6),
+						s.Radius(paperSky.RadiusControl),
+						s.NoShrink(true),
+					)
+				},
+			)
+		})
+}
+
+func renderDeliveriesNavItem(ctrl *inboxController) {
+	selected := func() bool { return ctrl.activeSection.Get() == SectionDeliveries }
+	compactNav := func() bool { return ctrl.uiCtx.Size().Get().Height <= 660 }
+	mygoui.Row().
+		Label("nav-交付记录").
+		Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Padding(8, 12),
+			s.When(compactNav, s.Padding(5, 12)),
+			s.Gap(8),
+			s.Radius(paperSky.RadiusSurface),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(paperSky.SurfaceHover)),
+			s.When(selected, s.Background(paperSky.AccentSoft)),
+		).
+		OnClick(func() {
+			ctrl.NavigateToSection(SectionDeliveries)
 		}).
 		Children(func() {
 			mygoui.Text("交付记录").Style(
@@ -804,6 +873,9 @@ func renderListEmptyState(ctrl *inboxController) {
 	hasOverlayFilter := func() bool {
 		return ctrl.unreadOnly.Get() || ctrl.sourceFilter.Get() != "" || ctrl.labelFilter.Get() != ""
 	}
+	needsSourceOnboarding := func() bool {
+		return !hasOverlayFilter() && ctrl.sourcePluginCount.Get() == 0
+	}
 	mygoui.Column().
 		Style(
 			s.Grow(1),
@@ -811,7 +883,7 @@ func renderListEmptyState(ctrl *inboxController) {
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.Padding(20),
-			s.Gap(8),
+			s.Gap(10),
 		).
 		Children(func() {
 			mygoui.Text("收件箱暂无消息").Style(
@@ -823,8 +895,8 @@ func renderListEmptyState(ctrl *inboxController) {
 				if hasOverlayFilter() {
 					return "当前筛选条件下没有匹配的消息。"
 				}
-				if ctrl.pluginCount.Get() == 0 {
-					return "尚未安装来源插件，导入并授权插件后新消息将自动显示在这里。"
+				if ctrl.sourcePluginCount.Get() == 0 {
+					return "尚未安装来源插件，前往插件管理导入并授权本地来源插件后，新消息将自动同步到这里。"
 				}
 				return "当前分组下暂无消息，新消息到达后将自动刷新。"
 			}).Style(
@@ -836,6 +908,14 @@ func renderListEmptyState(ctrl *inboxController) {
 				mygoui.Button("清除筛选").
 					Style(secondaryCompactButtonStyle()).
 					OnClick(ctrl.ClearAllOverlayFilters)
+			})
+			mygoui.Show(needsSourceOnboarding, func() {
+				mygoui.Button("前往插件管理").
+					Label("empty-goto-plugins-btn").
+					Style(primaryCompactButtonStyle()).
+					OnClick(func() {
+						ctrl.NavigateToSection(SectionPlugins)
+					})
 			})
 		})
 }
@@ -925,84 +1005,6 @@ func renderMessageRow(ctrl *inboxController, m domain.Message) {
 					s.NoShrink(true),
 				)
 			})
-		})
-}
-
-func renderPluginsPlaceholder(ctrl *inboxController) {
-	renderSectionPlaceholderDynamic(
-		ctrl,
-		"插件管理",
-		func() string {
-			n := ctrl.pluginCount.Get()
-			if n == 0 {
-				return "当前已安装 0 个插件。完整的本地单文件插件导入、静态权限审查、配置与凭据管理界面将在后续设置与插件管理阶段接入。"
-			}
-			return fmt.Sprintf("当前已安装 %d 个插件实例。完整的插件配置、启停与状态诊断界面将在后续设置与插件管理阶段接入。", n)
-		},
-	)
-}
-
-func renderMCPPlaceholder(ctrl *inboxController) {
-	renderSectionPlaceholderDynamic(
-		ctrl,
-		"MCP 接入",
-		func() string {
-			st := ctrl.mcpStatus.Get()
-			if st.Enabled {
-				return "外部 MCP 服务当前已开启。完整的开关控制、令牌轮换与客户端配置复制界面将在后续设置阶段接入。"
-			}
-			return "外部 MCP 服务默认处于关闭状态。完整的本地回环开关、高熵令牌管理与权限边界说明界面将在后续设置阶段接入。"
-		},
-	)
-}
-
-func renderSectionPlaceholder(ctrl *inboxController, title, desc string) {
-	renderSectionPlaceholderDynamic(ctrl, title, func() string { return desc })
-}
-
-func renderSectionPlaceholderDynamic(ctrl *inboxController, title string, desc func() string) {
-	mygoui.Column().
-		Style(
-			s.Grow(1),
-			s.Width(0),
-			s.Height(s.Fill),
-			s.Background(paperSky.SurfaceElevated),
-		).
-		Children(func() {
-			mygoui.Row().
-				DragWindow().
-				Style(
-					s.Width(s.Fill),
-					s.Height(func() s.Length { return s.Px(titleBarBandHeight(ctrl.uiCtx)) }),
-					s.NoShrink(true),
-				)
-			mygoui.Column().
-				Style(
-					s.Grow(1),
-					s.Width(s.Fill),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.Padding(32),
-					s.Gap(12),
-				).
-				Children(func() {
-					mygoui.Text(title).Style(
-						s.FontSize(20),
-						s.FontWeight(s.Semibold),
-						s.TextColor(paperSky.TextPrimary),
-					)
-					mygoui.Text(desc).Style(
-						s.FontSize(14),
-						s.TextColor(paperSky.TextSecondary),
-						s.MaxWidth(460),
-						s.TextAlign(s.Center),
-					)
-					mygoui.Button("返回收件箱").
-						Style(secondaryCompactButtonStyle()).
-						OnClick(func() {
-							ctrl.activeSection.Set(SectionInbox)
-						})
-				})
 		})
 }
 

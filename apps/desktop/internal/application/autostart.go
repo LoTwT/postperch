@@ -1,10 +1,31 @@
 package application
 
 import (
+	"errors"
+	"strings"
 	"sync"
 
 	"github.com/egoist/mygo"
 )
+
+// ErrAutostartRequiresApproval indicates that macOS registered the login item in SMAppService
+// RequiresApproval state and the user must approve it in System Settings > General > Login Items.
+var ErrAutostartRequiresApproval = errors.New("autostart requires approval in System Settings > General > Login Items")
+
+// IsAutostartRequiresApproval reports whether err represents a macOS SMAppService RequiresApproval
+// pending state (either our typed sentinel or MyGo's darwin SMAppService approval message).
+func IsAutostartRequiresApproval(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrAutostartRequiresApproval) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "login items") ||
+		strings.Contains(lower, "requiresapproval") ||
+		strings.Contains(lower, "requires approval")
+}
 
 // AutostartManager controls whether PostPerch Desktop launches automatically at user login.
 // Consumed by the PR-4c General Settings UI and startup visibility logic.

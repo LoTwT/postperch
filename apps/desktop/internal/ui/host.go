@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
@@ -22,16 +24,18 @@ const (
 	defaultWindowHeight = 800
 	minWindowWidth      = 900
 	minWindowHeight     = 600
+	trayActionTimeout   = 30 * time.Second
 )
 
 // Host owns the thin native main window, macOS menu bar tray, close-to-tray interception,
-// and graceful shutdown bridge to AppService.
+// section navigation bridge, and graceful shutdown bridge to AppService.
 type Host struct {
-	svc           *application.AppService
-	win           *mygo.Window
-	tray          *mygo.Tray
-	mcpStatusItem *mygo.MenuItem
-	quitting      atomic.Bool
+	svc       *application.AppService
+	win       *mygo.Window
+	tray      *mygo.Tray
+	trayCtrl  *TrayController
+	navigator *ShellNavigator
+	quitting  atomic.Bool
 
 	mu         sync.Mutex
 	unsubHooks []func()
@@ -57,61 +61,88 @@ func FormatTrayToolTip(status mcpserver.Status) string {
 	return "PostPerch · 外部 MCP 已关闭"
 }
 
-// StartHost creates the main window and menu bar tray. Must be called from mygo.App.WhenReady.
+// StartHost creates the main window and full reactive menu bar tray. Must be called from mygo.App.WhenReady.
 func StartHost(svc *application.AppService) (*Host, error) {
 	if svc == nil {
 		return nil, fmt.Errorf("ui: AppService must not be nil")
 	}
 
-	h := &Host{svc: svc}
-	initialMCPStatus := svc.MCPStatus()
-	h.mcpStatusItem = &mygo.MenuItem{
-		ID:       "mcp-status",
-		Label:    FormatTrayMCPStatus(initialMCPStatus),
-		Disabled: true,
+	h := &Host{
+		svc:       svc,
+		navigator: NewShellNavigator(),
 	}
 
-	menu := mygo.NewMenu([]*mygo.MenuItem{
-		h.mcpStatusItem,
-		mygo.Separator(),
-		{
-			Label: "打开 PostPerch 收件箱",
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				h.ShowMainWindow()
-			},
+	callbacks := TrayActionCallbacks{
+		OpenInbox: func() {
+			h.OpenSection(SectionInbox)
 		},
-		mygo.Separator(),
-		{
-			Label: "退出 PostPerch",
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				h.Quit()
-			},
+		OpenSettings: func() {
+			h.OpenSection(SectionPlugins)
 		},
+		SyncAllSources: func() {
+			if h.quitting.Load() {
+				return
+			}
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), trayActionTimeout)
+				defer cancel()
+				_ = svc.SyncAllEnabledSources(ctx)
+			}()
+		},
+		ToggleSourcePaused: func(instanceID string, paused bool) {
+			if h.quitting.Load() {
+				return
+			}
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), trayActionTimeout)
+				defer cancel()
+				_, _ = svc.SetPluginPaused(ctx, instanceID, paused)
+			}()
+		},
+		SyncSourceNow: func(instanceID string) {
+			if h.quitting.Load() {
+				return
+			}
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), trayActionTimeout)
+				defer cancel()
+				_, _ = svc.SyncPluginNow(ctx, instanceID)
+			}()
+		},
+		Quit: func() {
+			h.Quit()
+		},
+	}
+
+	h.trayCtrl = NewTrayController(svc, callbacks, func(snap TraySnapshot, items []*mygo.MenuItem) {
+		if h.quitting.Load() {
+			return
+		}
+		h.mu.Lock()
+		tray := h.tray
+		h.mu.Unlock()
+		if tray != nil {
+			tray.SetMenu(mygo.NewMenu(items))
+			tray.SetToolTip(snap.ToolTip)
+		}
 	})
 
+	initialSnap, initialItems := h.trayCtrl.Snapshot()
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:             "postperch-tray",
 		Icon:           trayIconPNG(),
 		IconIsTemplate: true,
-		ToolTip:        FormatTrayToolTip(initialMCPStatus),
-		Menu:           menu,
+		ToolTip:        initialSnap.ToolTip,
+		Menu:           mygo.NewMenu(initialItems),
 	})
 	if err != nil {
+		h.trayCtrl.Close()
 		return nil, fmt.Errorf("ui: create menu bar tray: %w", err)
 	}
+	h.mu.Lock()
 	h.tray = tray
-
-	h.addUnsub(svc.OnMCPStatusChange(func(status mcpserver.Status) {
-		if h.quitting.Load() {
-			return
-		}
-		if h.mcpStatusItem != nil {
-			h.mcpStatusItem.SetLabel(FormatTrayMCPStatus(status))
-		}
-		if h.tray != nil {
-			h.tray.SetToolTip(FormatTrayToolTip(status))
-		}
-	}))
+	h.mu.Unlock()
+	h.addUnsub(h.trayCtrl.Close)
 
 	startHidden := svc.Autostart() != nil && svc.Autostart().WasOpenedAtLogin()
 	h.win = mygo.NewWindow(mygo.WindowOptions{
@@ -122,7 +153,9 @@ func StartHost(svc *application.AppService) (*Host, error) {
 		MinHeight:     minWindowHeight,
 		Hidden:        startHidden,
 		TitleBarStyle: mygo.TitleBarHiddenInset,
-		Content:       mygoui.View(NewMainView(svc)),
+		Content: mygoui.View(NewMainViewWithOptions(svc, MainViewOptions{
+			Navigator: h.navigator,
+		})),
 	})
 
 	h.win.OnClose(func(e *mygo.CloseEvent) {
@@ -152,6 +185,17 @@ func StartHost(svc *application.AppService) (*Host, error) {
 	}))
 
 	return h, nil
+}
+
+// OpenSection switches the main view to sec and brings the main window to the foreground.
+func (h *Host) OpenSection(sec ShellSection) {
+	if h == nil {
+		return
+	}
+	if h.navigator != nil {
+		h.navigator.Navigate(sec)
+	}
+	h.ShowMainWindow()
 }
 
 // ShowMainWindow reveals and focuses the main window (restoring it if minimized or hidden).
@@ -184,9 +228,12 @@ func (h *Host) addUnsub(fn func()) {
 }
 
 func (h *Host) destroyTray() {
-	if h.tray != nil {
-		h.tray.Destroy()
-		h.tray = nil
+	h.mu.Lock()
+	tray := h.tray
+	h.tray = nil
+	h.mu.Unlock()
+	if tray != nil {
+		tray.Destroy()
 	}
 }
 

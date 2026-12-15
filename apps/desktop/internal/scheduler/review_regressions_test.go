@@ -2631,5 +2631,170 @@ export async function sync() {
 	}
 }
 
+// TestF7ConfigUpdateTamperCancelsArmedTimerAndBlocksRevertedBytesUntilReauthorized closes PR-3b F7:
+//  1. Source has an armed scheduled timer.
+//  2. UpdatePluginConfig discovers disk tampering BEFORE the armed timer fires -> enters reapproval_required
+//     and immediately cancels the armed timer (UnscheduleInstance).
+//  3. Disk bytes are reverted to the EXACT original bytes WITHOUT calling ReauthorizePlugin.
+//  4. Subsequent UpdatePluginConfig (without ReauthorizePlugin), original timer deadline, SyncNow, and
+//     TestPluginConnection MUST all execute 0 times until explicit ReauthorizePlugin is called.
+func TestF7ConfigUpdateTamperCancelsArmedTimerAndBlocksRevertedBytesUntilReauthorized(t *testing.T) {
+	ctx := context.Background()
+
+	var totalHits atomic.Int32
+	hitAfterReauth := make(chan struct{}, 1)
+	var afterReauth atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalHits.Add(1)
+		if afterReauth.Load() {
+			select {
+			case hitAfterReauth <- struct{}{}:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	pluginFile := filepath.Join(t.TempDir(), "f7-source.ts")
+	origSrc := []byte(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.f7-source",
+  "name": "F7 Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export async function testConnection() {
+  const u = host.config.get("feed_url");
+  const resp = host.http.request({ url: u, method: "GET" });
+  return { ok: resp.ok, status: resp.status };
+}
+export async function sync() {
+  const u = host.config.get("feed_url");
+  host.http.request({ url: u, method: "GET" });
+  return { committed: 0, next_delay_ms: 40 };
+}
+`)
+	if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+		t.Fatalf("write plugin: %v", err)
+	}
+
+	st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "f7.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	defer detach()
+
+	// Use a 180ms poll delay so the initial armed timer is still pending when UpdatePluginConfig detects tampering.
+	mgr := NewManager(ManagerOptions{
+		Store:               st,
+		EventBus:            bus,
+		Secrets:             newMemSecretsStore(),
+		DefaultPollInterval: 180 * time.Millisecond,
+		MinPollDelay:        30 * time.Millisecond,
+		MaxPollDelay:        5 * time.Second,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	defer mgr.Close(ctx)
+
+	inst := mustPreviewAndInstall(t, mgr, InstallPluginInput{
+		InstanceID:   "src-f7",
+		ArtifactPath: pluginFile,
+		Config:       map[string]any{"feed_url": srv.URL + "/v1"},
+	})
+
+	// Tamper artifact BEFORE the initial 180ms timer fires, then trigger UpdatePluginConfig.
+	tampered := append(append([]byte(nil), origSrc...), []byte("\n// tampered-before-timer\n")...)
+	if err := os.WriteFile(pluginFile, tampered, 0o600); err != nil {
+		t.Fatalf("tamper plugin: %v", err)
+	}
+	if _, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID: inst.InstanceID,
+		Config:     map[string]any{"feed_url": srv.URL + "/v2"},
+	}); !errors.Is(err, plugins.ErrApprovalRequired) || !errors.Is(err, plugins.ErrArtifactHashMismatch) {
+		t.Fatalf("expected ErrApprovalRequired+ErrArtifactHashMismatch from UpdatePluginConfig, got %v", err)
+	}
+
+	got, err := mgr.GetPlugin(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("GetPlugin: %v", err)
+	}
+	if got.Status != domain.PluginStatusReapprovalRequired {
+		t.Fatalf("expected status=reapproval_required after tamper detection, got %q", got.Status)
+	}
+
+	// Restore exact original bytes WITHOUT calling ReauthorizePlugin, then update config on same host.
+	if err := os.WriteFile(pluginFile, origSrc, 0o600); err != nil {
+		t.Fatalf("restore original bytes: %v", err)
+	}
+	updated, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID: inst.InstanceID,
+		Config:     map[string]any{"feed_url": srv.URL + "/v2"},
+	})
+	if err != nil {
+		t.Fatalf("UpdatePluginConfig after restoring bytes: %v", err)
+	}
+	if updated.Status != domain.PluginStatusReapprovalRequired {
+		t.Fatalf("expected status to stay reapproval_required, got %q", updated.Status)
+	}
+
+	// Wait well past the original 180ms timer deadline: original timer MUST have 0 executions!
+	time.Sleep(350 * time.Millisecond)
+	if hits := totalHits.Load(); hits != 0 {
+		t.Fatalf("F7 violation: original armed timer fired after reapproval_required (%d hits, want 0)", hits)
+	}
+
+	// Even direct SyncNow and TestPluginConnection MUST reject execution while status==reapproval_required
+	// despite disk bytes matching the previously approved SHA-256!
+	if _, err := mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) {
+		t.Fatalf("F7 violation: SyncNow must fail with ErrApprovalRequired while reapproval_required, got %v", err)
+	}
+	if _, err := mgr.TestPluginConnection(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) {
+		t.Fatalf("F7 violation: TestPluginConnection must fail with ErrApprovalRequired while reapproval_required, got %v", err)
+	}
+	if hits := totalHits.Load(); hits != 0 {
+		t.Fatalf("F7 violation: plugin executed despite reapproval_required (%d hits, want 0)", hits)
+	}
+
+	// Explicit PreviewArtifact + ReauthorizePlugin clears reapproval_required and resumes execution.
+	afterReauth.Store(true)
+	prev, err := mgr.PreviewArtifact(pluginFile, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	reauth, err := mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             inst.InstanceID,
+		ExpectedArtifactSHA256: prev.ArtifactSHA256,
+		ExpectedManifestHash:   prev.ManifestHash,
+	})
+	if err != nil {
+		t.Fatalf("ReauthorizePlugin: %v", err)
+	}
+	if reauth.Status != domain.PluginStatusIdle {
+		t.Fatalf("expected status=idle after ReauthorizePlugin, got %q", reauth.Status)
+	}
+	select {
+	case <-hitAfterReauth:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected polling to resume after explicit ReauthorizePlugin")
+	}
+}
+
 // Keep secrets import used cleanly across all test fixtures.
 var _ secrets.SecretsStore = (*failingSecretsStore)(nil)

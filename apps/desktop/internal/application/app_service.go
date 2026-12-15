@@ -361,6 +361,17 @@ func (a *AppService) SetPluginSecrets(ctx context.Context, instanceID string, se
 	return a.pluginManager.SetPluginSecrets(ctx, instanceID, secretValues)
 }
 
+// DeletePluginSecret clears a declared write-only secret ref on an installed plugin instance.
+func (a *AppService) DeletePluginSecret(ctx context.Context, instanceID, secretRef string) error {
+	return a.pluginManager.DeletePluginSecret(ctx, instanceID, secretRef)
+}
+
+// PluginSecretStatus returns configured/unconfigured presence booleans for declared secrets
+// without ever returning plaintext secret values.
+func (a *AppService) PluginSecretStatus(ctx context.Context, instanceID string) (map[string]bool, error) {
+	return a.pluginManager.PluginSecretStatus(ctx, instanceID)
+}
+
 // SetPluginEnabled enables or disables an installed plugin instance.
 func (a *AppService) SetPluginEnabled(ctx context.Context, instanceID string, enabled bool) (domain.PluginInstance, error) {
 	return a.pluginManager.SetPluginEnabled(ctx, instanceID, enabled)
@@ -394,6 +405,29 @@ func (a *AppService) TestPluginConnection(ctx context.Context, instanceID string
 // SyncPluginNow triggers an immediate non-overlapping sync for a Source plugin instance.
 func (a *AppService) SyncPluginNow(ctx context.Context, instanceID string) (scheduler.SourceRunSummary, error) {
 	return a.pluginManager.SyncNow(ctx, instanceID)
+}
+
+// SyncAllEnabledSources triggers an immediate non-overlapping sync across every enabled,
+// non-paused Source plugin instance that does not require re-authorization.
+func (a *AppService) SyncAllEnabledSources(ctx context.Context) map[string]error {
+	if a == nil || a.pluginManager == nil {
+		return nil
+	}
+	return a.pluginManager.SyncAllEnabledSources(ctx)
+}
+
+// OnPluginStateChange registers a listener notified whenever plugin inventory, authorization,
+// configuration, or runtime execution status changes.
+func (a *AppService) OnPluginStateChange(fn func()) func() {
+	if a == nil || a.pluginManager == nil {
+		return func() {}
+	}
+	return a.pluginManager.SubscribeChanges(fn)
+}
+
+// SchemaVersion returns the Desktop SQLite schema version supported by this build.
+func (a *AppService) SchemaVersion() int {
+	return store.SupportedSchemaVersion
 }
 
 // GetPluginDiagnostics returns bounded, redacted run/log/network diagnostics for a plugin instance.
