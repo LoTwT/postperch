@@ -34,6 +34,7 @@ type Options struct {
 	RollbackTimeout time.Duration
 	LeaseTTL        time.Duration
 	MaxOpenConns    int
+	PluginKVLimits  PluginKVLimits
 	OnHookPanic     func(recovered any)
 }
 
@@ -50,6 +51,7 @@ type SQLiteStore struct {
 	idGen           domain.IDGenerator
 	rollbackTimeout time.Duration
 	leaseTTL        time.Duration
+	kvLimits        PluginKVLimits
 	onHookPanic     func(recovered any)
 
 	writeMu sync.Mutex
@@ -144,6 +146,7 @@ func Open(ctx context.Context, opts Options) (*SQLiteStore, error) {
 		idGen:           idGen,
 		rollbackTimeout: rollbackTimeout,
 		leaseTTL:        leaseTTL,
+		kvLimits:        resolvePluginKVLimits(opts.PluginKVLimits),
 		onHookPanic:     opts.OnHookPanic,
 	}
 

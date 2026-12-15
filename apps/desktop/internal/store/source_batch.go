@@ -1,0 +1,346 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+)
+
+// CommitSourceBatchInput defines an atomic source ingestion batch with optional revision and
+// checkpoint value CAS, forced source_id binding, and write-point runGen verification (R4 / R1-b).
+type CommitSourceBatchInput struct {
+	InstanceID         string
+	Messages           []domain.MessageCreateInput
+	CheckpointJSON     json.RawMessage
+	HasCheckpoint      bool
+	ExpectedRevision   *int64
+	ExpectedCheckpoint *json.RawMessage
+	CheckpointKVKey    string
+	BeforeWriteGuard   func(ctx context.Context) error
+}
+
+// CommitSourceBatchOutput reports the outcome of CommitSourceBatch.
+type CommitSourceBatchOutput struct {
+	InsertedCount     int
+	DeduplicatedCount int
+	Revision          int64
+	Messages          []domain.Message
+}
+
+// SourceCheckpointGet reads the current persisted source checkpoint for instanceID.
+func (s *SQLiteStore) SourceCheckpointGet(
+	ctx context.Context,
+	instanceID string,
+) (domain.SourceCheckpoint, bool, error) {
+	if strings.TrimSpace(instanceID) == "" {
+		return domain.SourceCheckpoint{}, false, domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+
+	var (
+		cp     domain.SourceCheckpoint
+		cpJSON sql.NullString
+	)
+	err := s.db.QueryRowContext(
+		ctx,
+		"SELECT instance_id, revision, checkpoint_json, updated_at FROM source_checkpoints WHERE instance_id = ?",
+		instanceID,
+	).Scan(&cp.InstanceID, &cp.Revision, &cpJSON, &cp.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.SourceCheckpoint{}, false, nil
+	}
+	if err != nil {
+		return domain.SourceCheckpoint{}, false, fmt.Errorf("read source checkpoint %q: %w", instanceID, err)
+	}
+	if cpJSON.Valid {
+		cp.CheckpointJSON = json.RawMessage(cpJSON.String)
+	}
+	return cp, true, nil
+}
+
+// CommitSourceBatch atomically ingests a batch of source messages, appends outbox events,
+// advances monotonic resource watermarks (events + inbox), and updates the instance's
+// checkpoint (and optional isolated KV checkpoint key) inside a single BEGIN IMMEDIATE tx (R4).
+func (s *SQLiteStore) CommitSourceBatch(
+	ctx context.Context,
+	input CommitSourceBatchInput,
+) (CommitSourceBatchOutput, error) {
+	if strings.TrimSpace(input.InstanceID) == "" {
+		return CommitSourceBatchOutput{}, domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+	if input.ExpectedRevision != nil && *input.ExpectedRevision < 0 {
+		return CommitSourceBatchOutput{}, domain.InvalidArgument("expected_revision must be a non-negative integer")
+	}
+	if input.HasCheckpoint && len(bytes.TrimSpace(input.CheckpointJSON)) > 0 && !json.Valid(input.CheckpointJSON) {
+		return CommitSourceBatchOutput{}, domain.InvalidArgument("checkpoint must be valid JSON")
+	}
+	if input.ExpectedCheckpoint != nil && len(bytes.TrimSpace(*input.ExpectedCheckpoint)) > 0 && !json.Valid(*input.ExpectedCheckpoint) {
+		return CommitSourceBatchOutput{}, domain.InvalidArgument("expected_checkpoint must be valid JSON")
+	}
+
+	var output CommitSourceBatchOutput
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		// 1. Re-verify runGen / cancellation inside BEGIN IMMEDIATE after acquiring writeMu (R1-b).
+		if input.BeforeWriteGuard != nil {
+			if err := input.BeforeWriteGuard(ctx); err != nil {
+				return err
+			}
+		}
+
+		// 2. Read current checkpoint revision & payload.
+		var (
+			currentRev    int64
+			currentCPNull sql.NullString
+		)
+		err := wtx.conn.QueryRowContext(
+			ctx,
+			"SELECT revision, checkpoint_json FROM source_checkpoints WHERE instance_id = ?",
+			input.InstanceID,
+		).Scan(&currentRev, &currentCPNull)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read source checkpoint %q: %w", input.InstanceID, err)
+		}
+		var currentCP json.RawMessage
+		if currentCPNull.Valid {
+			currentCP = json.RawMessage(currentCPNull.String)
+		}
+
+		// 3. Revision CAS check.
+		if input.ExpectedRevision != nil && *input.ExpectedRevision != currentRev {
+			return domain.Conflict(
+				fmt.Sprintf(
+					"source %q checkpoint revision mismatch: expected %d, actual %d",
+					input.InstanceID,
+					*input.ExpectedRevision,
+					currentRev,
+				),
+			)
+		}
+
+		// 4. Optional expected_checkpoint value CAS check (against plugin_kv key when specified,
+		//    or source_checkpoints.checkpoint_json otherwise).
+		if input.ExpectedCheckpoint != nil {
+			var actualCP json.RawMessage
+			if input.CheckpointKVKey != "" {
+				var kvVal string
+				kvErr := wtx.conn.QueryRowContext(
+					ctx,
+					"SELECT value FROM plugin_kv WHERE instance_id = ? AND key = ?",
+					input.InstanceID,
+					input.CheckpointKVKey,
+				).Scan(&kvVal)
+				if kvErr == nil {
+					actualCP = json.RawMessage(kvVal)
+				} else if !errors.Is(kvErr, sql.ErrNoRows) {
+					return fmt.Errorf("read plugin_kv checkpoint (%q, %q): %w", input.InstanceID, input.CheckpointKVKey, kvErr)
+				}
+			} else {
+				actualCP = currentCP
+			}
+			matches, matchErr := checkpointsEqual(*input.ExpectedCheckpoint, actualCP)
+			if matchErr != nil {
+				return fmt.Errorf("compare expected checkpoint for %q: %w", input.InstanceID, matchErr)
+			}
+			if !matches {
+				return domain.Conflict(fmt.Sprintf("source %q checkpoint CAS mismatch", input.InstanceID))
+			}
+		}
+
+		// 5. Insert/deduplicate all messages with source_id hard-bound to input.InstanceID.
+		nowISO := domain.FormatUTC(s.clock.Now())
+		outMessages := make([]domain.Message, 0, len(input.Messages))
+		insertedCount := 0
+		dedupCount := 0
+
+		for idx, rawMsg := range input.Messages {
+			msgInput := rawMsg
+			// Hard-bind source_id = instance.InstanceID so plugins can never forge another source.
+			msgInput.SourceID = input.InstanceID
+			if err := domain.ValidateMessageCreateInput(msgInput); err != nil {
+				return fmt.Errorf("messages[%d]: %w", idx, err)
+			}
+
+			var normalizedOccurredAt *string
+			if msgInput.OccurredAt != nil {
+				norm, normErr := domain.NormalizeRFC3339UTC(*msgInput.OccurredAt)
+				if normErr != nil {
+					return fmt.Errorf("messages[%d]: %w", idx, normErr)
+				}
+				normalizedOccurredAt = &norm
+			}
+
+			existing, lookupErr := scanMessage(
+				wtx.conn.QueryRowContext(
+					ctx,
+					"SELECT "+messageSelectColumns+" FROM messages WHERE source_id = ? AND external_id = ?",
+					msgInput.SourceID,
+					msgInput.ExternalID,
+				),
+			)
+			if lookupErr == nil {
+				dedupCount++
+				outMessages = append(outMessages, existing)
+				continue
+			}
+			if !errors.Is(lookupErr, sql.ErrNoRows) {
+				return fmt.Errorf("lookup message (%q, %q): %w", msgInput.SourceID, msgInput.ExternalID, lookupErr)
+			}
+
+			id := s.idGen.NextID()
+			var occurredAtArg any
+			if normalizedOccurredAt != nil {
+				occurredAtArg = *normalizedOccurredAt
+			}
+			var originalURLArg any
+			if msgInput.OriginalURL != nil {
+				originalURLArg = *msgInput.OriginalURL
+			}
+			var metadataArg any
+			var metadataCopy json.RawMessage
+			if len(msgInput.Metadata) > 0 {
+				metadataArg = string(msgInput.Metadata)
+				metadataCopy = append(json.RawMessage(nil), msgInput.Metadata...)
+			}
+
+			_, err := wtx.conn.ExecContext(
+				ctx,
+				`INSERT INTO messages (
+					id, source_id, external_id, kind, title, content, content_type,
+					received_at, occurred_at, original_url, metadata_json,
+					read_status, read_at, triage_status, labels_json,
+					summary, triaged_by, triaged_at, triage_revision
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', NULL, 'untriaged', '[]', NULL, NULL, NULL, 0)`,
+				id,
+				msgInput.SourceID,
+				msgInput.ExternalID,
+				msgInput.Kind,
+				msgInput.Title,
+				msgInput.Content,
+				string(msgInput.ContentType),
+				nowISO,
+				occurredAtArg,
+				originalURLArg,
+				metadataArg,
+			)
+			if err != nil {
+				return fmt.Errorf("insert batch message[%d]: %w", idx, err)
+			}
+
+			persisted := domain.Message{
+				ID:             id,
+				SourceID:       msgInput.SourceID,
+				ExternalID:     msgInput.ExternalID,
+				Kind:           msgInput.Kind,
+				Title:          msgInput.Title,
+				Content:        msgInput.Content,
+				ContentType:    msgInput.ContentType,
+				ReceivedAt:     nowISO,
+				ReadStatus:     domain.ReadStatusUnread,
+				TriageStatus:   domain.TriageStatusUntriaged,
+				Labels:         []string{},
+				Metadata:       metadataCopy,
+				TriageRevision: 0,
+			}
+			if normalizedOccurredAt != nil {
+				v := *normalizedOccurredAt
+				persisted.OccurredAt = &v
+			}
+			if msgInput.OriginalURL != nil {
+				v := *msgInput.OriginalURL
+				persisted.OriginalURL = &v
+			}
+
+			ev, err := domain.NewMessageReceivedEvent(persisted)
+			if err != nil {
+				return fmt.Errorf("build message.received event: %w", err)
+			}
+			if _, err := wtx.appendEvent(ctx, ev); err != nil {
+				return err
+			}
+
+			insertedCount++
+			outMessages = append(outMessages, persisted)
+		}
+
+		// 6. Atomically advance checkpoint revision and persist checkpoint payload in the same tx.
+		nextRev := currentRev + 1
+		nextCP := currentCP
+		if input.HasCheckpoint {
+			trimmed := bytes.TrimSpace(input.CheckpointJSON)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				nextCP = nil
+			} else {
+				nextCP = append(json.RawMessage(nil), trimmed...)
+			}
+		}
+
+		var cpArg any
+		if len(nextCP) > 0 {
+			cpArg = string(nextCP)
+		}
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			`INSERT INTO source_checkpoints (instance_id, revision, checkpoint_json, updated_at)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(instance_id) DO UPDATE SET
+			   revision = excluded.revision,
+			   checkpoint_json = excluded.checkpoint_json,
+			   updated_at = excluded.updated_at`,
+			input.InstanceID,
+			nextRev,
+			cpArg,
+			nowISO,
+		); err != nil {
+			return fmt.Errorf("upsert source checkpoint %q: %w", input.InstanceID, err)
+		}
+
+		if input.CheckpointKVKey != "" && input.HasCheckpoint {
+			if len(nextCP) == 0 {
+				if _, err := wtx.conn.ExecContext(
+					ctx,
+					"DELETE FROM plugin_kv WHERE instance_id = ? AND key = ?",
+					input.InstanceID,
+					input.CheckpointKVKey,
+				); err != nil {
+					return fmt.Errorf("clear plugin_kv checkpoint (%q, %q): %w", input.InstanceID, input.CheckpointKVKey, err)
+				}
+			} else {
+				if err := s.upsertPluginKVTx(ctx, wtx.conn, input.InstanceID, input.CheckpointKVKey, string(nextCP), nowISO); err != nil {
+					return err
+				}
+			}
+		}
+
+		output = CommitSourceBatchOutput{
+			InsertedCount:     insertedCount,
+			DeduplicatedCount: dedupCount,
+			Revision:          nextRev,
+			Messages:          outMessages,
+		}
+		return nil
+	})
+	if err != nil {
+		return CommitSourceBatchOutput{}, err
+	}
+	return output, nil
+}
+
+func checkpointsEqual(expected, actual json.RawMessage) (bool, error) {
+	expTrim := bytes.TrimSpace(expected)
+	actTrim := bytes.TrimSpace(actual)
+
+	expNull := len(expTrim) == 0 || bytes.Equal(expTrim, []byte("null"))
+	actNull := len(actTrim) == 0 || bytes.Equal(actTrim, []byte("null"))
+	if expNull || actNull {
+		return expNull && actNull, nil
+	}
+	if json.Valid(expTrim) && json.Valid(actTrim) {
+		return domain.DeepJSONEqual(expTrim, actTrim)
+	}
+	return bytes.Equal(expTrim, actTrim), nil
+}

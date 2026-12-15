@@ -95,6 +95,29 @@ CREATE TABLE resource_watermarks (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE plugin_instances (
+  instance_id TEXT PRIMARY KEY,
+  plugin_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  artifact_path TEXT NOT NULL,
+  approved_sha256 TEXT NOT NULL,
+  approved_manifest_json TEXT NOT NULL,
+  approval_record_json TEXT NOT NULL,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  paused INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'idle',
+  last_run_at TEXT,
+  last_error_summary TEXT,
+  next_run_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_plugin_instances_kind_enabled
+  ON plugin_instances (kind, enabled, paused, instance_id);
+
 CREATE TABLE source_checkpoints (
   instance_id TEXT PRIMARY KEY,
   revision INTEGER NOT NULL DEFAULT 0,
@@ -232,7 +255,16 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 }
 
 func verifyDesktopSchemaV1(ctx context.Context, conn *sql.Conn) error {
-	requiredTables := []string{"messages", "target_configs", "deliveries", "events", "resource_watermarks"}
+	requiredTables := []string{
+		"messages",
+		"target_configs",
+		"deliveries",
+		"events",
+		"resource_watermarks",
+		"plugin_instances",
+		"source_checkpoints",
+		"plugin_kv",
+	}
 	for _, table := range requiredTables {
 		var name string
 		err := conn.QueryRowContext(

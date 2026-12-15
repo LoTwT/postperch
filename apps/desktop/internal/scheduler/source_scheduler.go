@@ -1,0 +1,626 @@
+package scheduler
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
+	"github.com/LoTwT/postperch/apps/desktop/internal/service"
+)
+
+const (
+	DefaultSourcePollInterval = 5 * time.Minute
+	DefaultSourceMinDelay     = 1 * time.Second
+	DefaultSourceMaxDelay     = 1 * time.Hour
+	DefaultSourceInitBackoff  = 5 * time.Second
+	DefaultSourceMaxBackoff   = 30 * time.Minute
+	DefaultResumeJitterMax    = 5 * time.Second
+)
+
+// SourceSchedulerOptions configures SourceScheduler timings and dependencies.
+type SourceSchedulerOptions struct {
+	Clock               domain.Clock
+	TimerScheduler      service.TimerScheduler
+	DefaultPollInterval time.Duration
+	MinPollDelay        time.Duration
+	MaxPollDelay        time.Duration
+	InitialBackoff      time.Duration
+	MaxBackoff          time.Duration
+	ResumeJitterMax     time.Duration
+	RandInt63n          func(n int64) int64
+}
+
+// SourceRunSummary reports the result of a single Source plugin sync execution.
+type SourceRunSummary struct {
+	InstanceID        string        `json:"instance_id"`
+	Committed         int           `json:"committed"`
+	Deduplicated      int           `json:"deduplicated"`
+	Revision          int64         `json:"revision"`
+	NextDelay         time.Duration `json:"next_delay"`
+	ConsecutiveErrors int           `json:"consecutive_errors"`
+	RawResult         any           `json:"-"`
+}
+
+type sourceSlot struct {
+	runMu             sync.Mutex
+	timer             service.TimerHandle
+	timerGen          uint64
+	consecutiveErrors int
+	scheduled         bool
+}
+
+// SourceScheduler manages independent per-instance timers, anti-overlap mutexes,
+// dynamic next_delay_ms/retry_after_ms clamping, exponential backoff, and Power.OnResume jitter.
+type SourceScheduler struct {
+	manager        *Manager
+	clock          domain.Clock
+	timerScheduler service.TimerScheduler
+	defaultPoll    time.Duration
+	minDelay       time.Duration
+	maxDelay       time.Duration
+	initBackoff    time.Duration
+	maxBackoff     time.Duration
+	resumeJitter   time.Duration
+	randInt63n     func(n int64) int64
+
+	runCtx    context.Context
+	runCancel context.CancelFunc
+
+	mu      sync.Mutex
+	stopped bool
+	slots   map[string]*sourceSlot
+
+	wg sync.WaitGroup
+}
+
+func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceScheduler {
+	clk := opts.Clock
+	if clk == nil {
+		clk = domain.SystemClock{}
+	}
+	ts := opts.TimerScheduler
+	if ts == nil {
+		ts = service.RealTimerScheduler{}
+	}
+	minDelay := opts.MinPollDelay
+	if minDelay <= 0 {
+		minDelay = DefaultSourceMinDelay
+	}
+	maxDelay := opts.MaxPollDelay
+	if maxDelay <= 0 {
+		maxDelay = DefaultSourceMaxDelay
+	}
+	if maxDelay < minDelay {
+		maxDelay = minDelay
+	}
+	defaultPoll := opts.DefaultPollInterval
+	if defaultPoll <= 0 {
+		defaultPoll = DefaultSourcePollInterval
+	}
+	defaultPoll = clampDelay(defaultPoll, minDelay, maxDelay)
+
+	initBackoff := opts.InitialBackoff
+	if initBackoff <= 0 {
+		initBackoff = DefaultSourceInitBackoff
+	}
+	maxBackoff := opts.MaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = DefaultSourceMaxBackoff
+	}
+	if maxBackoff < initBackoff {
+		maxBackoff = initBackoff
+	}
+	resumeJitter := opts.ResumeJitterMax
+	if resumeJitter <= 0 {
+		resumeJitter = DefaultResumeJitterMax
+	}
+	randFn := opts.RandInt63n
+	if randFn == nil {
+		randFn = cryptoRandInt63n
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	return &SourceScheduler{
+		manager:        mgr,
+		clock:          clk,
+		timerScheduler: ts,
+		defaultPoll:    defaultPoll,
+		minDelay:       minDelay,
+		maxDelay:       maxDelay,
+		initBackoff:    initBackoff,
+		maxBackoff:     maxBackoff,
+		resumeJitter:   resumeJitter,
+		randInt63n:     randFn,
+		runCtx:         ctx,
+		runCancel:      cancel,
+		slots:          make(map[string]*sourceSlot),
+	}
+}
+
+// Start loads all persisted enabled, unpaused Source instances and arms their independent timers.
+func (s *SourceScheduler) Start(ctx context.Context) error {
+	kind := domain.PluginKindSource
+	instances, err := s.manager.store.PluginInstanceList(ctx, &kind)
+	if err != nil {
+		return err
+	}
+	for _, inst := range instances {
+		if inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
+			s.ScheduleInstance(inst.InstanceID)
+		}
+	}
+	return nil
+}
+
+// ScheduleInstance ensures an independent timer is armed for instanceID.
+func (s *SourceScheduler) ScheduleInstance(instanceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return
+	}
+	slot := s.getOrCreateSlotLocked(instanceID)
+	slot.scheduled = true
+	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
+}
+
+// ScheduleInstanceAfter arms instanceID to run after the specified delay (clamped to host bounds).
+func (s *SourceScheduler) ScheduleInstanceAfter(instanceID string, delay time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return
+	}
+	slot := s.getOrCreateSlotLocked(instanceID)
+	slot.scheduled = true
+	s.armSlotLocked(instanceID, slot, clampDelay(delay, s.minDelay, s.maxDelay), "scheduled")
+}
+
+// UnscheduleInstance cancels any armed timer for instanceID.
+func (s *SourceScheduler) UnscheduleInstance(instanceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slot, ok := s.slots[instanceID]; ok {
+		slot.scheduled = false
+		s.stopSlotTimerLocked(slot)
+	}
+}
+
+// OnResume handles Power.OnResume by re-arming all enabled, unpaused Source instances
+// with bounded random jitter so the network stack can settle after wake-from-sleep.
+func (s *SourceScheduler) OnResume() {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	kind := domain.PluginKindSource
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	instances, err := s.manager.store.PluginInstanceList(ctx, &kind)
+	if err != nil {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return
+	}
+	for _, inst := range instances {
+		if !inst.Enabled || inst.Paused || inst.Status == domain.PluginStatusReapprovalRequired {
+			continue
+		}
+		slot := s.getOrCreateSlotLocked(inst.InstanceID)
+		slot.scheduled = true
+		jitter := s.computeResumeJitter()
+		s.armSlotLocked(inst.InstanceID, slot, jitter, "resume")
+	}
+}
+
+// SyncNow executes a Source plugin sync synchronously. If the instance is already running,
+// SyncNow returns ErrSyncInProgress without causing concurrent overlap.
+func (s *SourceScheduler) SyncNow(ctx context.Context, instanceID string) (SourceRunSummary, error) {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return SourceRunSummary{}, plugins.ErrInstanceClosed
+	}
+	slot := s.getOrCreateSlotLocked(instanceID)
+	s.mu.Unlock()
+
+	if !slot.runMu.TryLock() {
+		return SourceRunSummary{}, ErrSyncInProgress
+	}
+	defer slot.runMu.Unlock()
+
+	return s.executeLocked(ctx, instanceID, slot, "manual")
+}
+
+// SyncAllNow triggers SyncNow across all enabled, non-paused Source instances and returns
+// per-instance errors (skipping none, never overlapping active runs).
+func (s *SourceScheduler) SyncAllNow(ctx context.Context) map[string]error {
+	kind := domain.PluginKindSource
+	instances, err := s.manager.store.PluginInstanceList(ctx, &kind)
+	if err != nil {
+		return map[string]error{"": err}
+	}
+	errs := make(map[string]error)
+	for _, inst := range instances {
+		if !inst.Enabled || inst.Paused || inst.Status == domain.PluginStatusReapprovalRequired {
+			continue
+		}
+		if _, runErr := s.SyncNow(ctx, inst.InstanceID); runErr != nil {
+			errs[inst.InstanceID] = runErr
+		}
+	}
+	return errs
+}
+
+// Stop cancels all timers and in-flight source syncs and waits up to ctx.Done().
+func (s *SourceScheduler) Stop(ctx context.Context) {
+	s.mu.Lock()
+	s.stopped = true
+	for _, slot := range s.slots {
+		slot.scheduled = false
+		s.stopSlotTimerLocked(slot)
+	}
+	s.mu.Unlock()
+
+	s.runCancel()
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (s *SourceScheduler) onTimerFired(instanceID string, gen uint64, trigger string) {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	slot, ok := s.slots[instanceID]
+	if !ok || slot.timerGen != gen || !slot.scheduled {
+		s.mu.Unlock()
+		return
+	}
+	slot.timer = nil
+	s.mu.Unlock()
+
+	if !slot.runMu.TryLock() {
+		// Another run (e.g., manual SyncNow) is already executing; it will re-arm upon completion.
+		return
+	}
+	defer slot.runMu.Unlock()
+
+	_, _ = s.executeLocked(s.runCtx, instanceID, slot, trigger)
+}
+
+func (s *SourceScheduler) executeLocked(
+	ctx context.Context,
+	instanceID string,
+	slot *sourceSlot,
+	trigger string,
+) (SourceRunSummary, error) {
+	if ctx == nil {
+		ctx = s.runCtx
+	}
+
+	inst, sb, err := s.manager.loadVerifiedSandbox(ctx, instanceID, 0)
+	if err != nil {
+		// Do not reschedule if approval/hash check failed or instance disabled/deleted.
+		if errors.Is(err, plugins.ErrApprovalRequired) ||
+			errors.Is(err, plugins.ErrArtifactHashMismatch) ||
+			errors.Is(err, plugins.ErrInstanceDisabled) ||
+			errors.Is(err, plugins.ErrInstanceClosed) ||
+			domain.IsErrorCode(err, domain.ErrCodeNotFound) {
+			s.UnscheduleInstance(instanceID)
+		}
+		return SourceRunSummary{InstanceID: instanceID}, err
+	}
+	if inst.Kind != domain.PluginKindSource {
+		return SourceRunSummary{InstanceID: instanceID}, fmt.Errorf("%w: instance %q is not a source plugin", plugins.ErrUnsupportedRoleCapability, instanceID)
+	}
+	if trigger != "manual" && inst.Paused {
+		s.UnscheduleInstance(instanceID)
+		return SourceRunSummary{InstanceID: instanceID}, nil
+	}
+
+	// Mark running in SQLite.
+	startTime := time.Now()
+	nowISO := domain.FormatUTC(s.clock.Now())
+	_, _ = s.manager.store.PluginInstanceRecordRunState(ctx, inst.InstanceID, domain.PluginStatusRunning, nil, nil, nil)
+
+	// Load current persisted checkpoint to supply to sync(ctx).
+	var (
+		cpVal any
+		cpRev int64
+	)
+	if cp, found, cpErr := s.manager.store.SourceCheckpointGet(ctx, inst.InstanceID); cpErr == nil && found {
+		cpRev = cp.Revision
+		if len(cp.CheckpointJSON) > 0 {
+			var parsed any
+			if uErr := json.Unmarshal(cp.CheckpointJSON, &parsed); uErr == nil {
+				cpVal = parsed
+			}
+		}
+	}
+
+	syncArg := map[string]any{
+		"instance_id": inst.InstanceID,
+		"checkpoint":  cpVal,
+		"revision":    cpRev,
+		"trigger":     trigger,
+	}
+
+	rawRes, callErr := sb.Call(ctx, "sync", syncArg)
+	duration := time.Since(startTime)
+	finishedAt := s.clock.Now()
+	finishedISO := domain.FormatUTC(finishedAt)
+
+	if callErr != nil {
+		s.mu.Lock()
+		slot.consecutiveErrors++
+		consecErrs := slot.consecutiveErrors
+		s.mu.Unlock()
+
+		backoff := clampDelay(computeExpBackoff(s.initBackoff, s.maxBackoff, consecErrs), s.minDelay, s.maxDelay)
+		redactedErr := redactAndTruncateError(sb.Redactor(), callErr, maxErrorSummaryBytes)
+
+		var nextRunPtr *string
+		if inst.Enabled && !inst.Paused && !s.isStopped() {
+			nextISO := domain.FormatUTC(finishedAt.Add(backoff))
+			nextRunPtr = &nextISO
+			s.rearmIfActive(inst.InstanceID, slot, backoff)
+		}
+
+		persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = s.manager.store.PluginInstanceRecordRunState(
+			persistCtx,
+			inst.InstanceID,
+			domain.PluginStatusError,
+			&finishedISO,
+			&redactedErr,
+			nextRunPtr,
+		)
+		cancel()
+
+		s.manager.recordRun(inst.InstanceID, RunRecord{
+			Timestamp:    finishedAt.UTC(),
+			Hook:         "sync",
+			Trigger:      trigger,
+			Success:      false,
+			Duration:     duration,
+			ErrorSummary: redactedErr,
+		})
+		return SourceRunSummary{
+			InstanceID:        inst.InstanceID,
+			NextDelay:         backoff,
+			ConsecutiveErrors: consecErrs,
+		}, callErr
+	}
+
+	// Success: reset exponential backoff and adopt plugin's clamped next_delay_ms / retry_after_ms.
+	s.mu.Lock()
+	slot.consecutiveErrors = 0
+	s.mu.Unlock()
+
+	summary := parseSyncResult(inst.InstanceID, rawRes, s.defaultPoll, s.minDelay, s.maxDelay)
+	summary.RawResult = rawRes
+
+	// Check current persisted enabled/paused state before re-arming (in case user paused/disabled mid-run).
+	latest, latestErr := s.manager.store.PluginInstanceGet(context.Background(), inst.InstanceID)
+	status := domain.PluginStatusIdle
+	var nextRunPtr *string
+	if latestErr == nil {
+		if !latest.Enabled {
+			status = domain.PluginStatusDisabled
+		} else if latest.Paused {
+			status = domain.PluginStatusPaused
+		} else if latest.Status == domain.PluginStatusReapprovalRequired {
+			status = domain.PluginStatusReapprovalRequired
+		} else if !s.isStopped() {
+			nextISO := domain.FormatUTC(finishedAt.Add(summary.NextDelay))
+			nextRunPtr = &nextISO
+			s.rearmIfActive(inst.InstanceID, slot, summary.NextDelay)
+		}
+	}
+
+	persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _ = s.manager.store.PluginInstanceRecordRunState(
+		persistCtx,
+		inst.InstanceID,
+		status,
+		&nowISO,
+		nil,
+		nextRunPtr,
+	)
+	cancel()
+
+	s.manager.recordRun(inst.InstanceID, RunRecord{
+		Timestamp:    finishedAt.UTC(),
+		Hook:         "sync",
+		Trigger:      trigger,
+		Success:      true,
+		Duration:     duration,
+		Committed:    summary.Committed,
+		Deduplicated: summary.Deduplicated,
+	})
+	return summary, nil
+}
+
+func (s *SourceScheduler) rearmIfActive(instanceID string, slot *sourceSlot, delay time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped || !slot.scheduled {
+		return
+	}
+	s.armSlotLocked(instanceID, slot, delay, "scheduled")
+}
+
+func (s *SourceScheduler) getOrCreateSlotLocked(instanceID string) *sourceSlot {
+	slot, ok := s.slots[instanceID]
+	if !ok {
+		slot = &sourceSlot{}
+		s.slots[instanceID] = slot
+	}
+	return slot
+}
+
+func (s *SourceScheduler) armSlotLocked(instanceID string, slot *sourceSlot, delay time.Duration, trigger string) {
+	s.stopSlotTimerLocked(slot)
+	if s.stopped {
+		return
+	}
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	gen := slot.timerGen
+	s.wg.Add(1)
+	slot.timer = s.timerScheduler.AfterFunc(delay, func() {
+		defer s.wg.Done()
+		s.onTimerFired(instanceID, gen, trigger)
+	})
+}
+
+func (s *SourceScheduler) stopSlotTimerLocked(slot *sourceSlot) {
+	slot.timerGen++
+	if slot.timer != nil {
+		h := slot.timer
+		slot.timer = nil
+		if h.Stop() {
+			s.wg.Done()
+		}
+	}
+}
+
+func (s *SourceScheduler) isStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped
+}
+
+func (s *SourceScheduler) computeResumeJitter() time.Duration {
+	maxNanos := int64(s.resumeJitter)
+	if maxNanos <= int64(time.Millisecond) {
+		return time.Millisecond
+	}
+	n := s.randInt63n(maxNanos)
+	if n < int64(time.Millisecond) {
+		n = int64(time.Millisecond)
+	}
+	return time.Duration(n)
+}
+
+func parseSyncResult(instanceID string, raw any, defaultPoll, minDelay, maxDelay time.Duration) SourceRunSummary {
+	summary := SourceRunSummary{
+		InstanceID: instanceID,
+		NextDelay:  defaultPoll,
+	}
+	m, ok := raw.(map[string]any)
+	if !ok || m == nil {
+		return summary
+	}
+	summary.Committed = int(extractNumber(m["committed"]))
+	summary.Deduplicated = int(extractNumber(m["deduplicated"]))
+	summary.Revision = int64(extractNumber(m["revision"]))
+
+	nextDelayMs := extractNumber(m["next_delay_ms"])
+	retryAfterMs := extractNumber(m["retry_after_ms"])
+
+	chosenMs := 0.0
+	if retryAfterMs > 0 && nextDelayMs > 0 {
+		chosenMs = math.Max(retryAfterMs, nextDelayMs)
+	} else if retryAfterMs > 0 {
+		chosenMs = retryAfterMs
+	} else if nextDelayMs > 0 {
+		chosenMs = nextDelayMs
+	}
+	if chosenMs > 0 {
+		if chosenMs > float64(maxDelay.Milliseconds()) {
+			summary.NextDelay = maxDelay
+		} else {
+			summary.NextDelay = clampDelay(time.Duration(chosenMs)*time.Millisecond, minDelay, maxDelay)
+		}
+	}
+	return summary
+}
+
+func extractNumber(v any) float64 {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0
+		}
+		return x
+	case float32:
+		return float64(x)
+	case int:
+		return float64(x)
+	case int64:
+		return float64(x)
+	case int32:
+		return float64(x)
+	case json.Number:
+		f, err := x.Float64()
+		if err != nil {
+			return 0
+		}
+		return f
+	default:
+		return 0
+	}
+}
+
+func clampDelay(d, minD, maxD time.Duration) time.Duration {
+	if d < minD {
+		return minD
+	}
+	if d > maxD {
+		return maxD
+	}
+	return d
+}
+
+func computeExpBackoff(base, maxD time.Duration, consecutiveErrors int) time.Duration {
+	delay := base
+	for i := 1; i < consecutiveErrors; i++ {
+		if delay >= maxD/2 {
+			return maxD
+		}
+		delay *= 2
+	}
+	if delay > maxD {
+		return maxD
+	}
+	return delay
+}
+
+func cryptoRandInt63n(n int64) int64 {
+	if n <= 1 {
+		return 0
+	}
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return n / 2
+	}
+	v := int64(binary.LittleEndian.Uint64(buf[:]) & ((1 << 63) - 1))
+	return v % n
+}

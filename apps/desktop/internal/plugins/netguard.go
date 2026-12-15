@@ -99,6 +99,12 @@ func withRunValidator(ctx context.Context, fn runValidatorFunc) context.Context 
 	return context.WithValue(ctx, runValidatorContextKey{}, fn)
 }
 
+// ValidateRunContext verifies that the plugin run context and generation bound to ctx are still active (R1-b).
+// Host storage adapters call this inside BEGIN IMMEDIATE write transactions after acquiring writeMu.
+func ValidateRunContext(ctx context.Context) error {
+	return checkRunValidator(ctx)
+}
+
 func checkRunValidator(ctx context.Context) error {
 	if ctx == nil {
 		return nil

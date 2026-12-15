@@ -92,10 +92,13 @@ type NetworkPermissions struct {
 
 // AuthBinding defines a 5-tuple credential injection rule:
 // (Scheme, Host, Port, Methods, PathRules) -> HeaderName: HeaderTemplate.
+// When FromConfigKey is set, Scheme/Host/Port/ExactPaths are derived strictly from the
+// user-approved URL in config[FromConfigKey] (which must be listed in derive_hosts_from_config).
 type AuthBinding struct {
 	SecretRef          string   `json:"secret_ref"`
-	Scheme             string   `json:"scheme"`
-	Host               string   `json:"host"`
+	FromConfigKey      string   `json:"from_config_key,omitempty"`
+	Scheme             string   `json:"scheme,omitempty"`
+	Host               string   `json:"host,omitempty"`
 	Port               string   `json:"port,omitempty"`
 	Methods            []string `json:"methods"`
 	ExactPaths         []string `json:"exact_paths,omitempty"`
@@ -118,14 +121,15 @@ type ManifestLimits struct {
 // ApprovalRecord persists the user's explicit authorization bound to an exact artifact SHA-256
 // and approved permission/derived-host snapshot.
 type ApprovalRecord struct {
-	PluginID              string              `json:"plugin_id"`
-	ApprovedRole          PluginRole          `json:"approved_role,omitempty"`
-	ArtifactHash          string              `json:"artifact_hash"`
-	ManifestHash          string              `json:"manifest_hash"`
-	ApprovedPermissions   ManifestPermissions `json:"approved_permissions"`
-	ApprovedHosts         []string            `json:"approved_hosts"`
-	ApprovedLoopbackAddrs []string            `json:"approved_loopback_addrs,omitempty"`
-	ApprovedAt            time.Time           `json:"approved_at"`
+	PluginID                   string              `json:"plugin_id"`
+	ApprovedRole               PluginRole          `json:"approved_role,omitempty"`
+	ArtifactHash               string              `json:"artifact_hash"`
+	ManifestHash               string              `json:"manifest_hash"`
+	ApprovedPermissions        ManifestPermissions `json:"approved_permissions"`
+	ApprovedHosts              []string            `json:"approved_hosts"`
+	ApprovedLoopbackAddrs      []string            `json:"approved_loopback_addrs,omitempty"`
+	ApprovedDerivedAuthBinding []AuthBinding       `json:"approved_derived_auth_bindings,omitempty"`
+	ApprovedAt                 time.Time           `json:"approved_at"`
 }
 
 // manifestWire accepts the canonical docs/specs/moejs-plugins.md schema plus convenient
@@ -299,10 +303,11 @@ func (m *Manifest) normalize() {
 
 func normalizeAuthBinding(b AuthBinding) AuthBinding {
 	b.SecretRef = strings.TrimSpace(b.SecretRef)
+	b.FromConfigKey = strings.TrimSpace(b.FromConfigKey)
 	b.Scheme = strings.ToLower(strings.TrimSpace(b.Scheme))
 	b.Host = strings.ToLower(strings.TrimSpace(b.Host))
 	b.Port = strings.TrimSpace(b.Port)
-	if b.Port == "" {
+	if b.FromConfigKey == "" && b.Port == "" {
 		b.Port = defaultPortForScheme(b.Scheme)
 	}
 	methods := make([]string, 0, len(b.Methods))
@@ -386,8 +391,12 @@ func (m *Manifest) Validate() error {
 			return fmt.Errorf("%w: crypto_hmac_secrets entry %q must be declared in permissions.secrets", ErrManifestInvalid, hmacRef)
 		}
 	}
+	deriveKeySet := make(map[string]struct{}, len(m.Permissions.Network.DeriveHostsFromConfig))
+	for _, dk := range m.Permissions.Network.DeriveHostsFromConfig {
+		deriveKeySet[dk] = struct{}{}
+	}
 	for i, b := range m.Permissions.AuthBindings {
-		if err := validateAuthBinding(b, secretSet); err != nil {
+		if err := validateAuthBindingWithDeriveKeys(b, secretSet, deriveKeySet); err != nil {
 			return fmt.Errorf("%w: auth_bindings[%d]: %v", ErrManifestInvalid, i, err)
 		}
 	}
@@ -401,6 +410,10 @@ func (m *Manifest) Validate() error {
 }
 
 func validateAuthBinding(b AuthBinding, secretSet map[string]struct{}) error {
+	return validateAuthBindingWithDeriveKeys(b, secretSet, nil)
+}
+
+func validateAuthBindingWithDeriveKeys(b AuthBinding, secretSet map[string]struct{}, deriveKeySet map[string]struct{}) error {
 	if b.SecretRef == "" {
 		return fmt.Errorf("secret_ref is required")
 	}
@@ -408,6 +421,26 @@ func validateAuthBinding(b AuthBinding, secretSet map[string]struct{}) error {
 		if _, ok := secretSet[b.SecretRef]; !ok {
 			return fmt.Errorf("secret_ref %q not declared in permissions.secrets", b.SecretRef)
 		}
+	}
+	if len(b.Methods) == 0 {
+		return fmt.Errorf("methods must not be empty")
+	}
+	if b.HeaderName == "" {
+		return fmt.Errorf("header_name is required")
+	}
+	if !strings.Contains(b.HeaderTemplate, "{{secret}}") {
+		return fmt.Errorf("header_template must contain {{secret}}")
+	}
+	if b.FromConfigKey != "" {
+		if deriveKeySet != nil {
+			if _, ok := deriveKeySet[b.FromConfigKey]; !ok {
+				return fmt.Errorf("from_config_key %q must be declared in permissions.network.derive_hosts_from_config", b.FromConfigKey)
+			}
+		}
+		if b.Scheme != "" || b.Host != "" || b.Port != "" || len(b.ExactPaths) > 0 || len(b.PathPrefixes) > 0 {
+			return fmt.Errorf("from_config_key binding must not specify static scheme/host/port/path rules")
+		}
+		return nil
 	}
 	if b.Scheme != "http" && b.Scheme != "https" {
 		return fmt.Errorf("scheme must be http or https, got %q", b.Scheme)
@@ -417,9 +450,6 @@ func validateAuthBinding(b AuthBinding, secretSet map[string]struct{}) error {
 	}
 	if b.Port == "" {
 		return fmt.Errorf("port is required")
-	}
-	if len(b.Methods) == 0 {
-		return fmt.Errorf("methods must not be empty")
 	}
 	if len(b.ExactPaths) == 0 && len(b.PathPrefixes) == 0 {
 		return fmt.Errorf("at least one exact_paths or path_prefixes rule is required")
@@ -433,12 +463,6 @@ func validateAuthBinding(b AuthBinding, secretSet map[string]struct{}) error {
 		if !strings.HasPrefix(p, "/") || hasUnsafeRawPath(p) {
 			return fmt.Errorf("invalid path prefix %q", p)
 		}
-	}
-	if b.HeaderName == "" {
-		return fmt.Errorf("header_name is required")
-	}
-	if !strings.Contains(b.HeaderTemplate, "{{secret}}") {
-		return fmt.Errorf("header_template must contain {{secret}}")
 	}
 	return nil
 }
@@ -541,6 +565,71 @@ func DeriveNetworkTargetsFromConfig(m *Manifest, config map[string]any) (hosts [
 	return hosts, loopbackAddrs, nil
 }
 
+// ResolveAuthBindings resolves static and config-derived (from_config_key) 5-tuple auth bindings
+// into concrete exact-match AuthBindings for approval and NetworkGuard enforcement.
+func ResolveAuthBindings(m *Manifest, config map[string]any) (staticBindings []AuthBinding, derivedBindings []AuthBinding, err error) {
+	if m == nil || len(m.Permissions.AuthBindings) == 0 {
+		return nil, nil, nil
+	}
+	for _, b := range m.Permissions.AuthBindings {
+		nb := normalizeAuthBinding(b)
+		if nb.FromConfigKey == "" {
+			staticBindings = append(staticBindings, nb)
+			continue
+		}
+		if len(config) == 0 {
+			continue
+		}
+		val, ok := lookupConfigValue(config, nb.FromConfigKey)
+		if !ok || val == nil {
+			continue
+		}
+		urls, err := extractStringValues(val)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: auth_binding from_config_key %q: %v", ErrManifestInvalid, nb.FromConfigKey, err)
+		}
+		for _, rawURL := range urls {
+			rawURL = strings.TrimSpace(rawURL)
+			if rawURL == "" {
+				continue
+			}
+			u, err := url.Parse(rawURL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+				return nil, nil, fmt.Errorf("%w: auth_binding from_config_key %q invalid URL %q", ErrManifestInvalid, nb.FromConfigKey, rawURL)
+			}
+			host := strings.ToLower(u.Hostname())
+			port := u.Port()
+			if port == "" {
+				port = defaultPortForScheme(u.Scheme)
+			}
+			if isLoopbackHost(host) && !m.Permissions.Network.AllowLoopbackConfig {
+				return nil, nil, fmt.Errorf("%w: loopback URL %q requires allow_loopback_config", ErrDerivedHostNotAuthorized, rawURL)
+			}
+			exactPath := u.Path
+			if exactPath == "" {
+				exactPath = "/"
+			}
+			if !strings.HasPrefix(exactPath, "/") || hasUnsafeRawPath(exactPath) || (u.RawPath != "" && hasUnsafeRawPath(u.RawPath)) {
+				return nil, nil, fmt.Errorf("%w: auth_binding from_config_key %q has unsafe path %q", ErrManifestInvalid, nb.FromConfigKey, exactPath)
+			}
+			concrete := normalizeAuthBinding(AuthBinding{
+				SecretRef:          nb.SecretRef,
+				Scheme:             u.Scheme,
+				Host:               host,
+				Port:               port,
+				Methods:            slices.Clone(nb.Methods),
+				ExactPaths:         []string{exactPath},
+				DisallowQueryExact: nb.DisallowQueryExact,
+				AllowedQueryParams: slices.Clone(nb.AllowedQueryParams),
+				HeaderName:         nb.HeaderName,
+				HeaderTemplate:     nb.HeaderTemplate,
+			})
+			derivedBindings = append(derivedBindings, concrete)
+		}
+	}
+	return staticBindings, derivedBindings, nil
+}
+
 // NewApprovalRecord builds a user approval snapshot bound to the exact artifact SHA-256,
 // normalized manifest permissions, and current config-derived hosts/loopback addresses.
 func NewApprovalRecord(m *Manifest, artifactBytes []byte, config map[string]any, now time.Time) (*ApprovalRecord, error) {
@@ -558,19 +647,24 @@ func NewApprovalRecord(m *Manifest, artifactBytes []byte, config map[string]any,
 	if err != nil {
 		return nil, err
 	}
+	_, derivedAuthBindings, err := ResolveAuthBindings(&cp, config)
+	if err != nil {
+		return nil, err
+	}
 	allHosts := mergeUniqueSorted(cp.Permissions.Network.Hosts, derivedHosts)
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	return &ApprovalRecord{
-		PluginID:              cp.ID,
-		ApprovedRole:          cp.Role,
-		ArtifactHash:          ComputeArtifactHash(artifactBytes),
-		ManifestHash:          manifestHash,
-		ApprovedPermissions:   cloneManifestPermissions(cp.Permissions),
-		ApprovedHosts:         allHosts,
-		ApprovedLoopbackAddrs: derivedLoopbacks,
-		ApprovedAt:            now.UTC(),
+		PluginID:                   cp.ID,
+		ApprovedRole:               cp.Role,
+		ArtifactHash:               ComputeArtifactHash(artifactBytes),
+		ManifestHash:               manifestHash,
+		ApprovedPermissions:        cloneManifestPermissions(cp.Permissions),
+		ApprovedHosts:              allHosts,
+		ApprovedLoopbackAddrs:      derivedLoopbacks,
+		ApprovedDerivedAuthBinding: derivedAuthBindings,
+		ApprovedAt:                 now.UTC(),
 	}, nil
 }
 
@@ -637,6 +731,22 @@ func VerifyApproval(m *Manifest, artifactBytes []byte, config map[string]any, ap
 			return fmt.Errorf("%w: %w: loopback %q", ErrApprovalRequired, ErrDerivedHostNotAuthorized, addr)
 		}
 	}
+
+	_, derivedAuthBindings, err := ResolveAuthBindings(&cp, config)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrApprovalRequired, err)
+	}
+	if len(derivedAuthBindings) > 0 {
+		approvedDerived := make([]AuthBinding, len(approval.ApprovedDerivedAuthBinding))
+		for i, b := range approval.ApprovedDerivedAuthBinding {
+			approvedDerived[i] = normalizeAuthBinding(b)
+		}
+		for _, cur := range derivedAuthBindings {
+			if !authBindingCoveredBy(cur, approvedDerived) {
+				return fmt.Errorf("%w: %w: derived auth binding for %s://%s:%s", ErrApprovalRequired, ErrDerivedHostNotAuthorized, cur.Scheme, cur.Host, cur.Port)
+			}
+		}
+	}
 	return nil
 }
 
@@ -673,6 +783,7 @@ func checkPermissionsExpanded(approved, current ManifestPermissions) (string, bo
 func authBindingCoveredBy(cur AuthBinding, approved []AuthBinding) bool {
 	for _, a := range approved {
 		if a.SecretRef != cur.SecretRef ||
+			a.FromConfigKey != cur.FromConfigKey ||
 			a.Scheme != cur.Scheme ||
 			a.Host != cur.Host ||
 			a.Port != cur.Port ||
@@ -731,6 +842,7 @@ func cloneManifestPermissions(p ManifestPermissions) ManifestPermissions {
 	for i, b := range p.AuthBindings {
 		out.AuthBindings[i] = AuthBinding{
 			SecretRef:          b.SecretRef,
+			FromConfigKey:      b.FromConfigKey,
 			Scheme:             b.Scheme,
 			Host:               b.Host,
 			Port:               b.Port,

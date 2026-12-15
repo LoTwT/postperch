@@ -134,6 +134,13 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 	if err != nil {
 		return nil, err
 	}
+	staticAuthBindings, derivedAuthBindings, err := ResolveAuthBindings(&manifestCopy, opts.Config)
+	if err != nil {
+		return nil, err
+	}
+	effectiveAuthBindings := make([]AuthBinding, 0, len(staticAuthBindings)+len(derivedAuthBindings))
+	effectiveAuthBindings = append(effectiveAuthBindings, staticAuthBindings...)
+	effectiveAuthBindings = append(effectiveAuthBindings, derivedAuthBindings...)
 	allAllowedHosts := mergeUniqueSorted(manifestCopy.Permissions.Network.Hosts, derivedHosts)
 
 	runTimeout := resolveDurationLimit(opts.RunTimeout, time.Duration(manifestCopy.Limits.RunTimeoutMS)*time.Millisecond, DefaultRunTimeout, MaxRunTimeout)
@@ -170,7 +177,7 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 		AllowLoopbackConfig:  manifestCopy.Permissions.Network.AllowLoopbackConfig,
 		AllowedLoopbackAddrs: derivedLoopbacks,
 		DeclaredSecrets:      slices.Clone(manifestCopy.Permissions.Secrets),
-		AuthBindings:         manifestCopy.Permissions.AuthBindings,
+		AuthBindings:         effectiveAuthBindings,
 		MaxCompressedBytes:   maxCompBytes,
 		MaxResponseBytes:     maxRespBytes,
 		Resolver:             opts.Resolver,
