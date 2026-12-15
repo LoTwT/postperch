@@ -22,9 +22,8 @@ import (
 )
 
 const (
-	defaultNotifyTimeout      = 5 * time.Second
-	defaultSSEDrainTimeout    = 2 * time.Second
-	maxRevokedSessionTracking = 10000
+	defaultNotifyTimeout   = 5 * time.Second
+	defaultSSEDrainTimeout = 2 * time.Second
 )
 
 // ControllerOptions configures a local loopback Streamable HTTP MCP Controller.
@@ -59,6 +58,10 @@ type statusSubEntry struct {
 
 // Controller manages the lifecycle of the optional local loopback Streamable HTTP MCP server.
 // By default it is disabled and binds no TCP port until Enable is explicitly invoked.
+//
+// Lock ordering invariant (strictly acyclic): lifecycleMu -> mu -> epoch.mu.
+// HTTP request handlers only acquire mu and epoch.mu; status callbacks are always invoked
+// after releasing lifecycleMu and mu so re-entrant lifecycle calls cannot interleave or deadlock.
 type Controller struct {
 	store          *store.SQLiteStore
 	eventBus       *service.ResourceEventBus
@@ -69,21 +72,22 @@ type Controller struct {
 	sessionTimeout time.Duration
 	logger         *slog.Logger
 
-	mu            sync.Mutex
-	enabled       bool
-	host          string
-	port          int
-	path          string
-	endpoint      string
-	allowedHosts  []string
-	token         string
-	hasToken      bool
-	epochCounter  uint64
-	activeEpoch   *epochState
-	sessionEpochs map[string]uint64
-	httpServer    *http.Server
-	listener      net.Listener
-	serveDone     chan struct{}
+	lifecycleMu sync.Mutex
+
+	mu           sync.Mutex
+	enabled      bool
+	host         string
+	port         int
+	path         string
+	endpoint     string
+	allowedHosts []string
+	token        string
+	hasToken     bool
+	epochCounter uint64
+	activeEpoch  *epochState
+	httpServer   *http.Server
+	listener     net.Listener
+	serveDone    chan struct{}
 
 	statusMu     sync.RWMutex
 	nextStatusID uint64
@@ -113,7 +117,7 @@ func NewController(opts ControllerOptions) *Controller {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
-	c := &Controller{
+	return &Controller{
 		store:          opts.Store,
 		eventBus:       opts.EventBus,
 		secrets:        opts.Secrets,
@@ -123,23 +127,13 @@ func NewController(opts ControllerOptions) *Controller {
 		sessionTimeout: sessionTimeout,
 		logger:         logger,
 		path:           DefaultPath,
-		sessionEpochs:  make(map[string]uint64),
 	}
-
-	// Probe whether a persisted token already exists (without generating one while disabled).
-	if c.secrets != nil {
-		if raw, err := c.secrets.Get(c.secretKey); err == nil && isValidStoredToken(string(raw)) {
-			c.token = string(raw)
-			c.hasToken = true
-		}
-	}
-
-	return c
 }
 
 // Enable starts the loopback-only Streamable HTTP MCP server.
-// On first enable (when no valid token is stored), it generates a >= 256-bit random
-// Bearer token and persists it via internal/secrets.
+// Every disabled -> enabled transition (and listener reconfiguration) generates a fresh
+// >= 256-bit random Bearer token and persists it via internal/secrets so tokens from
+// prior disabled runs are never reused (R1).
 func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, error) {
 	if c.store == nil {
 		return Status{}, domain.InvalidArgument("mcpserver: store is required")
@@ -153,51 +147,73 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 		return Status{}, err
 	}
 
-	// Ensure a high-entropy bearer token exists in the secrets store before binding any port.
-	token, err := c.ensureToken()
-	if err != nil {
-		return Status{}, err
-	}
+	c.lifecycleMu.Lock()
 
 	c.mu.Lock()
-	if c.enabled {
-		sameConfig := c.host == cfg.canonicalHost && c.path == cfg.path && (cfg.port == 0 || cfg.port == c.port)
-		if sameConfig {
-			status := c.statusLocked()
-			c.mu.Unlock()
-			return status, nil
-		}
+	wasEnabled := c.enabled
+	sameConfig := wasEnabled && c.host == cfg.canonicalHost && c.path == cfg.path && (cfg.port == 0 || cfg.port == c.port)
+	if sameConfig {
+		status := c.statusLocked()
 		c.mu.Unlock()
-		if err := c.Disable(ctx); err != nil {
+		c.lifecycleMu.Unlock()
+		return status, nil
+	}
+	c.mu.Unlock()
+
+	var disabledStatus Status
+	if wasEnabled {
+		var err error
+		disabledStatus, err = c.disableLocked(ctx)
+		if err != nil {
+			c.lifecycleMu.Unlock()
+			c.notifyStatus(disabledStatus)
 			return Status{}, err
 		}
-		c.mu.Lock()
+	}
+
+	// Generate and persist a brand-new >= 256-bit token inside lifecycleMu so no concurrent
+	// RotateToken or Disable can interleave with listener startup (R1, R2).
+	token, err := c.mintAndPersistTokenLocked()
+	if err != nil {
+		c.lifecycleMu.Unlock()
+		if wasEnabled {
+			c.notifyStatus(disabledStatus)
+		}
+		return Status{}, err
 	}
 
 	bindAddr := net.JoinHostPort(cfg.bindIP, strconv.Itoa(cfg.port))
 	ln, err := net.Listen(cfg.network, bindAddr)
 	if err != nil {
-		c.mu.Unlock()
+		_ = c.deletePersistedTokenLocked()
+		c.lifecycleMu.Unlock()
+		if wasEnabled {
+			c.notifyStatus(disabledStatus)
+		}
 		return Status{}, fmt.Errorf("mcpserver: listen on %s: %w", bindAddr, err)
 	}
 
 	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok {
 		_ = ln.Close()
-		c.mu.Unlock()
+		_ = c.deletePersistedTokenLocked()
+		c.lifecycleMu.Unlock()
+		if wasEnabled {
+			c.notifyStatus(disabledStatus)
+		}
 		return Status{}, errors.New("mcpserver: listener did not bind a TCP address")
 	}
 
 	boundPort := tcpAddr.Port
-	c.epochCounter++
-	epoch := c.newEpochStateLocked(c.epochCounter, token)
-
 	httpSrv := &http.Server{
 		Handler:           http.HandlerFunc(c.serveHTTP),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	serveDone := make(chan struct{})
 
+	c.mu.Lock()
+	c.epochCounter++
+	epoch := c.newEpochStateLocked(c.epochCounter, token)
 	c.enabled = true
 	c.host = cfg.canonicalHost
 	c.port = boundPort
@@ -210,7 +226,6 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 	c.httpServer = httpSrv
 	c.listener = ln
 	c.serveDone = serveDone
-
 	status := c.statusLocked()
 	c.mu.Unlock()
 
@@ -219,18 +234,35 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 		_ = httpSrv.Serve(ln)
 	}()
 
+	c.lifecycleMu.Unlock()
+
 	c.notifyStatus(status)
 	return status, nil
 }
 
 // Disable immediately terminates all active SSE streams, revokes all active MCP sessions,
-// unsubscribes all EventBus listeners, and closes the TCP listener.
+// unsubscribes all EventBus listeners, closes the TCP listener, and deletes the persisted
+// Bearer token so old tokens cannot be reused after re-enabling (F12, R1).
 func (c *Controller) Disable(ctx context.Context) error {
-	c.mu.Lock()
-	if !c.enabled {
-		c.mu.Unlock()
-		return nil
+	c.lifecycleMu.Lock()
+	status, changed, err := c.disableAndReportLocked(ctx)
+	c.lifecycleMu.Unlock()
+
+	if changed {
+		c.notifyStatus(status)
 	}
+	return err
+}
+
+func (c *Controller) disableLocked(ctx context.Context) (Status, error) {
+	status, _, err := c.disableAndReportLocked(ctx)
+	return status, err
+}
+
+func (c *Controller) disableAndReportLocked(_ context.Context) (Status, bool, error) {
+	c.mu.Lock()
+	wasEnabled := c.enabled
+	hadToken := c.hasToken
 	oldEpoch := c.activeEpoch
 	httpSrv := c.httpServer
 	serveDone := c.serveDone
@@ -240,31 +272,46 @@ func (c *Controller) Disable(ctx context.Context) error {
 	c.port = 0
 	c.endpoint = ""
 	c.allowedHosts = nil
+	c.token = ""
+	c.hasToken = false
 	c.activeEpoch = nil
 	c.httpServer = nil
 	c.listener = nil
 	c.serveDone = nil
-	// Advance epoch so any session from the disabled run is permanently revoked even if re-enabled later.
-	c.epochCounter++
-
+	if wasEnabled {
+		c.epochCounter++
+	}
 	status := c.statusLocked()
 	c.mu.Unlock()
+
+	if !wasEnabled && !hadToken {
+		// Still ensure no stale token lingers in secrets if one exists.
+		if err := c.deletePersistedTokenLocked(); err != nil {
+			return status, false, err
+		}
+		return status, false, nil
+	}
 
 	if oldEpoch != nil {
 		oldEpoch.shutdown()
 	}
 
-	var closeErr error
+	var errs []error
 	if httpSrv != nil {
 		httpSrv.SetKeepAlivesEnabled(false)
-		closeErr = httpSrv.Close()
+		if closeErr := httpSrv.Close(); closeErr != nil {
+			errs = append(errs, closeErr)
+		}
 		if serveDone != nil {
 			<-serveDone
 		}
 	}
 
-	c.notifyStatus(status)
-	return closeErr
+	if delErr := c.deletePersistedTokenLocked(); delErr != nil {
+		errs = append(errs, delErr)
+	}
+
+	return status, wasEnabled || hadToken, errors.Join(errs...)
 }
 
 // Close gracefully disables the MCP server and cleans up all connections and subscriptions.
@@ -280,12 +327,12 @@ func (c *Controller) RotateToken(ctx context.Context) (string, error) {
 		return "", domain.InvalidArgument("mcpserver: secrets store is required")
 	}
 
-	newToken, err := generateBearerToken()
+	c.lifecycleMu.Lock()
+
+	newToken, err := c.mintAndPersistTokenLocked()
 	if err != nil {
+		c.lifecycleMu.Unlock()
 		return "", err
-	}
-	if err := c.secrets.Set(c.secretKey, []byte(newToken)); err != nil {
-		return "", fmt.Errorf("mcpserver: persist rotated bearer token: %w", err)
 	}
 
 	c.mu.Lock()
@@ -304,6 +351,8 @@ func (c *Controller) RotateToken(ctx context.Context) (string, error) {
 	if oldEpoch != nil {
 		oldEpoch.shutdown()
 	}
+
+	c.lifecycleMu.Unlock()
 
 	c.notifyStatus(status)
 	return newToken, nil
@@ -361,6 +410,17 @@ func (c *Controller) BusSubscriptionCount() int {
 	return epoch.subs.BusSubscriptionCount()
 }
 
+// ActiveTrackedSessions returns the number of currently tracked active sessions in the current epoch.
+func (c *Controller) ActiveTrackedSessions() int {
+	c.mu.Lock()
+	epoch := c.activeEpoch
+	c.mu.Unlock()
+	if epoch == nil {
+		return 0
+	}
+	return epoch.trackedSessionCount()
+}
+
 // SubscribeStatus registers a callback invoked whenever MCP status changes (enable/disable/rotate).
 func (c *Controller) SubscribeStatus(fn func(Status)) func() {
 	if fn == nil {
@@ -387,25 +447,25 @@ func (c *Controller) SubscribeStatus(fn func(Status)) func() {
 	}
 }
 
-func (c *Controller) ensureToken() (string, error) {
-	raw, err := c.secrets.Get(c.secretKey)
-	if err == nil {
-		token := string(raw)
-		if isValidStoredToken(token) {
-			return token, nil
-		}
-	} else if !errors.Is(err, secrets.ErrSecretNotFound) {
-		return "", fmt.Errorf("mcpserver: read bearer token from secrets: %w", err)
-	}
-
+func (c *Controller) mintAndPersistTokenLocked() (string, error) {
 	token, err := generateBearerToken()
 	if err != nil {
 		return "", err
 	}
 	if err := c.secrets.Set(c.secretKey, []byte(token)); err != nil {
-		return "", fmt.Errorf("mcpserver: store bearer token in secrets: %w", err)
+		return "", fmt.Errorf("mcpserver: persist bearer token in secrets: %w", err)
 	}
 	return token, nil
+}
+
+func (c *Controller) deletePersistedTokenLocked() error {
+	if c.secrets == nil {
+		return nil
+	}
+	if err := c.secrets.Delete(c.secretKey); err != nil && !errors.Is(err, secrets.ErrSecretNotFound) {
+		return fmt.Errorf("mcpserver: revoke bearer token in secrets: %w", err)
+	}
+	return nil
 }
 
 func (c *Controller) statusLocked() Status {
@@ -449,36 +509,12 @@ func invokeStatusCallbackSafe(fn func(Status), status Status) {
 	fn(status)
 }
 
-func (c *Controller) recordIssuedSession(sid string, epoch uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.sessionEpochs) >= maxRevokedSessionTracking {
-		// Evict entries older than the current epoch before growing unbounded.
-		for k, ep := range c.sessionEpochs {
-			if ep != c.epochCounter {
-				delete(c.sessionEpochs, k)
-				if len(c.sessionEpochs) < maxRevokedSessionTracking {
-					break
-				}
-			}
-		}
-	}
-	c.sessionEpochs[sid] = epoch
-}
-
 func (c *Controller) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	c.mu.Lock()
 	enabled := c.enabled
 	allowedHosts := c.allowedHosts
 	endpointPath := c.path
 	epoch := c.activeEpoch
-	sessionIDs := req.Header.Values("Mcp-Session-Id")
-	var sessionRevoked bool
-	if len(sessionIDs) == 1 && sessionIDs[0] != "" && epoch != nil {
-		if issuedEpoch, known := c.sessionEpochs[sessionIDs[0]]; known && issuedEpoch != epoch.epoch {
-			sessionRevoked = true
-		}
-	}
 	c.mu.Unlock()
 
 	if !enabled || epoch == nil {
@@ -486,13 +522,13 @@ func (c *Controller) serveHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// 1. Exact Host header check (DNS rebinding protection).
+	// 1. Exact Host header check (DNS rebinding protection, pure-ASCII).
 	if !isAllowedHost(req.Host, allowedHosts) {
 		writeJSONError(w, http.StatusForbidden, "forbidden_host", "Forbidden Host header")
 		return
 	}
 
-	// 2. Strict Origin header check (allows missing Origin; rejects "null" and non-loopback).
+	// 2. Strict Origin header check (allows missing Origin; rejects "null" and non-loopback, pure-ASCII).
 	if !isAllowedOrigin(req.Header.Values("Origin")) {
 		writeJSONError(w, http.StatusForbidden, "forbidden_origin", "Forbidden Origin header")
 		return
@@ -505,15 +541,21 @@ func (c *Controller) serveHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// 4. Reject ambiguous or revoked Mcp-Session-Id (F12: even with a newly rotated token).
+	// 4. Reject ambiguous or non-active Mcp-Session-Id with HTTP 401 (F12, R4).
+	// Any Mcp-Session-Id not present in the current active epoch's live session set
+	// (including revoked old-epoch IDs, rotated IDs, closed IDs, or forged IDs) receives 401
+	// without maintaining any unbounded historical revocation map.
+	sessionIDs := req.Header.Values("Mcp-Session-Id")
 	if len(sessionIDs) > 1 {
 		writeJSONError(w, http.StatusBadRequest, "invalid_argument", "Duplicate Mcp-Session-Id header")
 		return
 	}
-	if sessionRevoked {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="postperch"`)
-		writeJSONError(w, http.StatusUnauthorized, "session_revoked", "Session has been revoked")
-		return
+	if len(sessionIDs) == 1 && sessionIDs[0] != "" {
+		if !epoch.hasActiveSession(sessionIDs[0]) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="postperch"`)
+			writeJSONError(w, http.StatusUnauthorized, "session_revoked", "Session is not active or has been revoked")
+			return
+		}
 	}
 
 	// 5. Exact endpoint path check.
@@ -550,23 +592,25 @@ type epochState struct {
 	streamableHandler *mcp.StreamableHTTPHandler
 	subs              *subscriptionRegistry
 
-	mu         sync.Mutex
-	closed     bool
-	sessions   map[string]*mcp.ServerSession
-	activeSSE  map[string]int
-	inFlightWG sync.WaitGroup
+	mu             sync.Mutex
+	closed         bool
+	activeSessions map[string]struct{}           // live Mcp-Session-Id set (strictly O(active sessions))
+	sessions       map[string]*mcp.ServerSession // tracked ServerSession handles with Wait() watchers
+	activeSSE      map[string]int
+	inFlightWG     sync.WaitGroup
 }
 
 func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochState {
 	epochCtx, epochCancel := context.WithCancel(context.Background())
 
 	es := &epochState{
-		epoch:     epochNum,
-		token:     token,
-		ctx:       epochCtx,
-		cancel:    epochCancel,
-		sessions:  make(map[string]*mcp.ServerSession),
-		activeSSE: make(map[string]int),
+		epoch:          epochNum,
+		token:          token,
+		ctx:            epochCtx,
+		cancel:         epochCancel,
+		activeSessions: make(map[string]struct{}),
+		sessions:       make(map[string]*mcp.ServerSession),
+		activeSSE:      make(map[string]int),
 	}
 
 	var mcpServer *mcp.Server
@@ -597,7 +641,6 @@ func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochSt
 			if err != nil {
 				return ""
 			}
-			c.recordIssuedSession(sid, epochNum)
 			return sid
 		},
 		InitializedHandler: func(_ context.Context, req *mcp.InitializedRequest) {
@@ -616,11 +659,13 @@ func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochSt
 			return es.subs.Subscribe(req.Session.ID(), req.Params.URI)
 		},
 		UnsubscribeHandler: func(_ context.Context, req *mcp.UnsubscribeRequest) error {
-			if req == nil || req.Params == nil || req.Session == nil {
-				return nil
+			if req == nil || req.Params == nil {
+				return mcp.ResourceNotFoundError("")
 			}
-			es.subs.Unsubscribe(req.Session.ID(), req.Params.URI)
-			return nil
+			if req.Session == nil {
+				return mcp.ErrSessionMissing
+			}
+			return es.subs.Unsubscribe(req.Session.ID(), req.Params.URI)
 		},
 	})
 
@@ -641,6 +686,58 @@ func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochSt
 	return es
 }
 
+func (e *epochState) registerActiveSession(sid string) {
+	if sid == "" {
+		return
+	}
+	e.mu.Lock()
+	if !e.closed {
+		e.activeSessions[sid] = struct{}{}
+	}
+	e.mu.Unlock()
+}
+
+func (e *epochState) unregisterActiveSession(sid string) {
+	if sid == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.activeSessions, sid)
+	e.mu.Unlock()
+}
+
+func (e *epochState) hasActiveSession(sid string) bool {
+	if sid == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return false
+	}
+	_, ok := e.activeSessions[sid]
+	return ok
+}
+
+func (e *epochState) trackedSessionCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.activeSessions)
+}
+
+func (e *epochState) ensureSessionTracked(sid string) {
+	if sid == "" {
+		return
+	}
+	ss := e.findSession(sid)
+	if ss == nil {
+		// Session already closed or failed initialization; ensure it does not linger in activeSessions.
+		e.unregisterActiveSession(sid)
+		return
+	}
+	e.trackSession(ss)
+}
+
 func (e *epochState) trackSession(ss *mcp.ServerSession) {
 	if ss == nil {
 		return
@@ -656,6 +753,7 @@ func (e *epochState) trackSession(ss *mcp.ServerSession) {
 		_ = ss.Close()
 		return
 	}
+	e.activeSessions[sid] = struct{}{}
 	if _, exists := e.sessions[sid]; exists {
 		e.mu.Unlock()
 		return
@@ -674,6 +772,7 @@ func (e *epochState) onSessionClosed(sid string, ss *mcp.ServerSession) {
 	if current, ok := e.sessions[sid]; ok && current == ss {
 		delete(e.sessions, sid)
 	}
+	delete(e.activeSessions, sid)
 	e.mu.Unlock()
 	e.subs.CleanupSession(sid)
 }
@@ -700,13 +799,17 @@ func (e *epochState) cleanupAndCloseSession(sid string) {
 		return
 	}
 	e.subs.CleanupSession(sid)
-	ss := e.findSession(sid)
+	e.mu.Lock()
+	delete(e.activeSessions, sid)
+	ss := e.sessions[sid]
+	delete(e.sessions, sid)
+	e.mu.Unlock()
+	if ss == nil {
+		ss = e.findSession(sid)
+	}
 	if ss != nil {
 		_ = ss.Close()
 	}
-	e.mu.Lock()
-	delete(e.sessions, sid)
-	e.mu.Unlock()
 }
 
 func (e *epochState) activeSessionCount() int {
@@ -774,7 +877,30 @@ func (e *epochState) serveHTTP(w http.ResponseWriter, req *http.Request) {
 		tw := &statusTrackingResponseWriter{ResponseWriter: w}
 		e.streamableHandler.ServeHTTP(tw, req)
 		if tw.statusCode >= 200 && tw.statusCode < 300 {
-			e.subs.CleanupSession(sessionID)
+			e.cleanupAndCloseSession(sessionID)
+		}
+		return
+	}
+
+	if req.Method == http.MethodPost && sessionID == "" {
+		// New session initialization: register the issued Mcp-Session-Id BEFORE headers
+		// hit the wire so immediate follow-up requests from the client are recognized,
+		// and attach a Wait() watcher so closing/timeout removes it from activeSessions (R4).
+		var issuedSID string
+		tw := &statusTrackingResponseWriter{
+			ResponseWriter: w,
+			onWriteHeader: func(code int, hdr http.Header) {
+				if code == http.StatusOK {
+					if sid := hdr.Get("Mcp-Session-Id"); sid != "" {
+						issuedSID = sid
+						e.registerActiveSession(sid)
+					}
+				}
+			},
+		}
+		e.streamableHandler.ServeHTTP(tw, req)
+		if issuedSID != "" {
+			e.ensureSessionTracked(issuedSID)
 		}
 		return
 	}
@@ -794,6 +920,7 @@ func (e *epochState) shutdown() {
 		tracked = append(tracked, ss)
 	}
 	e.sessions = make(map[string]*mcp.ServerSession)
+	e.activeSessions = make(map[string]struct{})
 	e.mu.Unlock()
 
 	// 1. Cancel epoch context to unblock all in-flight SSE streams immediately.
@@ -832,14 +959,18 @@ func (e *epochState) shutdown() {
 
 type statusTrackingResponseWriter struct {
 	http.ResponseWriter
-	statusCode  int
-	wroteHeader bool
+	statusCode    int
+	wroteHeader   bool
+	onWriteHeader func(code int, hdr http.Header)
 }
 
 func (w *statusTrackingResponseWriter) WriteHeader(code int) {
 	if !w.wroteHeader {
 		w.statusCode = code
 		w.wroteHeader = true
+		if w.onWriteHeader != nil {
+			w.onWriteHeader(code, w.ResponseWriter.Header())
+		}
 	}
 	w.ResponseWriter.WriteHeader(code)
 }

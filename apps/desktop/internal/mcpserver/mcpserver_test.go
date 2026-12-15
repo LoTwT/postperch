@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -711,14 +712,23 @@ func TestTokenRotationAndDisableImmediatelyTerminateSSEAndRevokeSessions(t *test
 		t.Fatalf("expected TCP listener closed after Disable, but %s accepted connection", boundAddr)
 	}
 
-	// Re-enable: old session S2 from before Disable must STILL return 401!
+	// Re-enable: Disable revoked token2 and minted a fresh token3; both old token2 alone AND
+	// new token3 reusing pre-Disable Mcp-Session-Id (sid2) must return HTTP 401!
 	stReenabled, err := h.ctrl.Enable(context.Background(), EnableOptions{Host: "127.0.0.1"})
 	if err != nil {
 		t.Fatalf("re-Enable: %v", err)
 	}
-	reusedAfterDisableCode, _ := postRawJSONRPC(t, stReenabled.Endpoint, token2, sid2, `{"jsonrpc":"2.0","id":6,"method":"tools/list"}`)
+	token3, err := h.ctrl.Token()
+	if err != nil || token3 == "" || token3 == token2 {
+		t.Fatalf("expected fresh token3 after Disable -> Enable, err=%v", err)
+	}
+	oldTokAfterDisableCode, _ := postRawJSONRPC(t, stReenabled.Endpoint, token2, "", `{"jsonrpc":"2.0","id":6,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"old-tok","version":"1.0"}}}`)
+	if oldTokAfterDisableCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 reusing pre-Disable token after re-Enable, got %d", oldTokAfterDisableCode)
+	}
+	reusedAfterDisableCode, _ := postRawJSONRPC(t, stReenabled.Endpoint, token3, sid2, `{"jsonrpc":"2.0","id":7,"method":"tools/list"}`)
 	if reusedAfterDisableCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 reusing pre-Disable Mcp-Session-Id after re-Enable, got %d", reusedAfterDisableCode)
+		t.Fatalf("expected 401 reusing pre-Disable Mcp-Session-Id with new token after re-Enable, got %d", reusedAfterDisableCode)
 	}
 
 	// Neither token1 nor token2 may appear in logs.
@@ -794,16 +804,16 @@ func TestStrictToolWhitelistSchemasAndArguments(t *testing.T) {
 
 	// 3. Strict DisallowUnknownFields + trailing token + non-object rejection.
 	var target messageGetArgs
-	if err := decodeStrictJSONObject(json.RawMessage(`{"message_id":"m1"} {"extra":1}`), &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+	if err := decodeStrictJSONObject(json.RawMessage(`{"message_id":"m1"} {"extra":1}`), messageGetAllowedKeys, &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument for trailing JSON object, got %v", err)
 	}
-	if err := decodeStrictJSONObject(json.RawMessage(`{"message_id":"m1"} garbage`), &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+	if err := decodeStrictJSONObject(json.RawMessage(`{"message_id":"m1"} garbage`), messageGetAllowedKeys, &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument for trailing garbage token, got %v", err)
 	}
-	if err := decodeStrictJSONObject(json.RawMessage(`null`), &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+	if err := decodeStrictJSONObject(json.RawMessage(`null`), messageGetAllowedKeys, &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument for null arguments, got %v", err)
 	}
-	if err := decodeStrictJSONObject(json.RawMessage(`[]`), &target, true); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+	if err := decodeStrictJSONObject(json.RawMessage(`[]`), messageGetAllowedKeys, &target, true); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument for array arguments, got %v", err)
 	}
 
@@ -916,7 +926,7 @@ func TestWhitelistedToolsBehaviorTriageProtectionCASAndTriState(t *testing.T) {
 		t.Fatalf("expected distinct second page message, got %+v", page2)
 	}
 
-	// 2. message_get by primary key (F11) returns message + delivery summary.
+	// 2. message_get by primary key (F11) returns message + sanitized delivery summary (R3).
 	getRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      ToolMessageGet,
 		Arguments: map[string]any{"message_id": m1.Message.ID},
@@ -924,7 +934,7 @@ func TestWhitelistedToolsBehaviorTriageProtectionCASAndTriState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("message_get: %v", err)
 	}
-	got := parseToolJSON[domain.MessageGetOutput](t, getRes)
+	got := parseToolJSON[MessageGetMCPOutput](t, getRes)
 	if got.Message.ID != m1.Message.ID || len(got.Deliveries) != 1 || got.Deliveries[0].TargetID != "webhook-1" {
 		t.Fatalf("unexpected message_get output: %+v", got)
 	}
@@ -1336,5 +1346,690 @@ func TestAbnormalClientDisconnectAndDeleteZeroSubscriptionLeak(t *testing.T) {
 	}
 	if h.ctrl.ActiveSubscriptions() != 0 || h.bus.SubscriptionCount() != 0 {
 		t.Fatalf("expected 0 subscriptions immediately after DELETE, got ctrl=%d bus=%d", h.ctrl.ActiveSubscriptions(), h.bus.SubscriptionCount())
+	}
+}
+
+type failingKeychain struct {
+	*memKeychain
+	failSet    error
+	failDelete error
+}
+
+func (f *failingKeychain) Set(key string, value []byte) error {
+	if f.failSet != nil {
+		return f.failSet
+	}
+	return f.memKeychain.Set(key, value)
+}
+
+func (f *failingKeychain) Delete(key string) error {
+	if f.failDelete != nil {
+		return f.failDelete
+	}
+	return f.memKeychain.Delete(key)
+}
+
+// Regression test for R1: Disable revokes stored token and every re-Enable mints a fresh 256-bit token.
+func TestDisableRevokesTokenAndReenableMintsFreshToken(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	st1, err := h.ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("first Enable: %v", err)
+	}
+	tokenA, err := h.ctrl.Token()
+	if err != nil || tokenA == "" {
+		t.Fatalf("Token after first Enable: %v", err)
+	}
+
+	if err := h.ctrl.Disable(ctx); err != nil {
+		t.Fatalf("Disable: %v", err)
+	}
+	if _, err := h.ctrl.Token(); !errors.Is(err, secrets.ErrSecretNotFound) {
+		t.Fatalf("expected token deleted from secrets on Disable, got err=%v", err)
+	}
+	if h.ctrl.Status().HasToken {
+		t.Fatalf("expected Status.HasToken=false after Disable")
+	}
+
+	st2, err := h.ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("second Enable: %v", err)
+	}
+	tokenB, err := h.ctrl.Token()
+	if err != nil || tokenB == "" || tokenB == tokenA {
+		t.Fatalf("expected fresh distinct tokenB on re-Enable, err=%v", err)
+	}
+	decodedB, err := base64.RawURLEncoding.DecodeString(tokenB)
+	if err != nil || len(decodedB) < 32 {
+		t.Fatalf("tokenB must carry >= 256 bits of entropy, got len=%d err=%v", len(decodedB), err)
+	}
+
+	// Token A alone (without any old Mcp-Session-Id) must return HTTP 401.
+	_, oldTokStatus, _ := initializeRawSession(t, st2.Endpoint, "", tokenA)
+	if oldTokStatus != http.StatusUnauthorized {
+		t.Fatalf("expected HTTP 401 for old tokenA after Disable->Enable, got %d", oldTokStatus)
+	}
+
+	// New tokenB must return HTTP 200.
+	sidB, newTokStatus, _ := initializeRawSession(t, st2.Endpoint, "", tokenB)
+	if newTokStatus != http.StatusOK || sidB == "" {
+		t.Fatalf("expected HTTP 200 for new tokenB after Disable->Enable, got status=%d sid=%q", newTokStatus, sidB)
+	}
+	_ = st1
+
+	// Secrets failure safety: Set failure must not bind any port or reuse old token;
+	// Delete failure on Disable must still shut down the listener and clear in-memory token.
+	fk := &failingKeychain{memKeychain: newMemKeychain()}
+	secStore, err := secrets.NewStore(secrets.Options{Keychain: fk})
+	if err != nil {
+		t.Fatalf("secrets.NewStore: %v", err)
+	}
+	ctrl2 := NewController(ControllerOptions{
+		Store:    h.store,
+		EventBus: h.bus,
+		Secrets:  secStore,
+	})
+	defer func() { _ = ctrl2.Close(ctx) }()
+
+	fk.failSet = errors.New("keychain locked")
+	if _, err := ctrl2.Enable(ctx, EnableOptions{Host: "127.0.0.1"}); err == nil {
+		t.Fatalf("expected Enable to fail when secrets.Set fails")
+	}
+	if ctrl2.Status().Enabled || ctrl2.Endpoint() != "" {
+		t.Fatalf("Enable failure must not leave server enabled")
+	}
+
+	fk.failSet = nil
+	stFailDel, err := ctrl2.Enable(ctx, EnableOptions{Host: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Enable with healthy keychain: %v", err)
+	}
+	boundAddr := fmt.Sprintf("127.0.0.1:%d", stFailDel.Port)
+	fk.failDelete = errors.New("keychain delete failed")
+	if err := ctrl2.Disable(ctx); err == nil {
+		t.Fatalf("expected Disable to surface secrets.Delete error")
+	}
+	if ctrl2.Status().Enabled || ctrl2.Status().HasToken {
+		t.Fatalf("Disable must still clear enabled/token state even if secrets.Delete fails")
+	}
+	if conn, dialErr := net.DialTimeout("tcp", boundAddr, 200*time.Millisecond); dialErr == nil {
+		_ = conn.Close()
+		t.Fatalf("Disable must still close TCP listener even if secrets.Delete fails")
+	}
+}
+
+// Regression test for R2: lifecycle serialization & post-unlock status callbacks prevent
+// reconfigure + RotateToken interleaving from restoring a stale token.
+func TestConcurrentRotateTokenDuringReconfigureAndStatusCallbackConsistency(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	st1, err := h.ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1", Path: "/mcp"})
+	if err != nil {
+		t.Fatalf("Enable initial: %v", err)
+	}
+	token1, err := h.ctrl.Token()
+	if err != nil {
+		t.Fatalf("Token initial: %v", err)
+	}
+
+	// Register a one-shot status callback that triggers RotateToken() synchronously when the
+	// reconfigure transition fires its status notification. Because lifecycleMu is released
+	// before notifyStatus runs, this must neither deadlock nor be overwritten by Enable().
+	var (
+		triggered  atomic.Bool
+		rotatedTok string
+		rotateErr  error
+	)
+	unsub := h.ctrl.SubscribeStatus(func(s Status) {
+		if !s.Enabled || s.Path != "/mcp-v2" {
+			return
+		}
+		if !triggered.CompareAndSwap(false, true) {
+			return
+		}
+		rotatedTok, rotateErr = h.ctrl.RotateToken(ctx)
+	})
+	defer unsub()
+
+	// Reconfigure path -> triggers Disable + re-Enable + status callback RotateToken.
+	st2, err := h.ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1", Path: "/mcp-v2"})
+	if err != nil {
+		t.Fatalf("Enable reconfigure: %v", err)
+	}
+	if rotateErr != nil {
+		t.Fatalf("re-entrant RotateToken in status callback failed: %v", rotateErr)
+	}
+	if rotatedTok == "" || rotatedTok == token1 {
+		t.Fatalf("expected rotated token distinct from token1")
+	}
+
+	persistedTok, err := h.ctrl.Token()
+	if err != nil {
+		t.Fatalf("Token after reconfigure+rotate: %v", err)
+	}
+	if persistedTok != rotatedTok {
+		t.Fatalf("persisted token mismatch with rotated token")
+	}
+
+	// Old token1 must return 401; latest persisted token must return 200.
+	_, oldCode, _ := initializeRawSession(t, st2.Endpoint, "", token1)
+	if oldCode != http.StatusUnauthorized {
+		t.Fatalf("expected HTTP 401 for stale token1, got %d", oldCode)
+	}
+	sid, newCode, _ := initializeRawSession(t, st2.Endpoint, "", persistedTok)
+	if newCode != http.StatusOK || sid == "" {
+		t.Fatalf("expected HTTP 200 for latest persisted token, got status=%d sid=%q", newCode, sid)
+	}
+	_ = st1
+
+	// Stress concurrent reconfigure + RotateToken goroutines and assert strict runtime/secrets consistency.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			path := "/mcp-a"
+			if i%2 == 1 {
+				path = "/mcp-b"
+			}
+			_, _ = h.ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1", Path: path})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			_, _ = h.ctrl.RotateToken(ctx)
+		}
+	}()
+	wg.Wait()
+
+	finalStatus := h.ctrl.Status()
+	finalTok, err := h.ctrl.Token()
+	if err != nil || !finalStatus.Enabled {
+		t.Fatalf("expected enabled server and valid persisted token after concurrent ops: status=%+v err=%v", finalStatus, err)
+	}
+	_, staleCode, _ := initializeRawSession(t, finalStatus.Endpoint, "", rotatedTok)
+	if staleCode != http.StatusUnauthorized {
+		t.Fatalf("expected stale pre-stress token to return 401, got %d", staleCode)
+	}
+	finalSID, okCode, _ := initializeRawSession(t, finalStatus.Endpoint, "", finalTok)
+	if okCode != http.StatusOK || finalSID == "" {
+		t.Fatalf("expected final persisted token to return 200, got status=%d sid=%q", okCode, finalSID)
+	}
+}
+
+// Regression test for R3: message_get projects only sanitized DeliverySummary fields and
+// never exposes internal delivery execution details in either text content or structuredContent.
+func TestMessageGetExposesOnlySanitizedDeliverySummary(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	for _, tc := range []struct {
+		targetID    string
+		idempotency domain.TargetIdempotency
+	}{
+		{"t-claimed", domain.TargetIdempotencyDeliveryID},
+		{"t-delivered", domain.TargetIdempotencyDeliveryID},
+		{"t-failed", domain.TargetIdempotencyDeliveryID},
+		{"t-unknown", domain.TargetIdempotencyUnknown},
+	} {
+		if _, err := h.store.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+			TargetID:         tc.targetID,
+			PluginInstanceID: "plug-" + tc.targetID,
+			Idempotency:      tc.idempotency,
+		}); err != nil {
+			t.Fatalf("TargetConfigCreate(%s): %v", tc.targetID, err)
+		}
+	}
+
+	msgOut, err := h.store.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r3",
+		ExternalID:  "ext-r3",
+		Kind:        "alert",
+		Title:       "Sanitized delivery projection test",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate: %v", err)
+	}
+
+	createAndClaim := func(targetID, reqID string) domain.Delivery {
+		t.Helper()
+		if _, err := h.store.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+			MessageID: msgOut.Message.ID,
+			TargetID:  targetID,
+			RequestID: reqID,
+		}); err != nil {
+			t.Fatalf("DeliveryCreate(%s): %v", targetID, err)
+		}
+		claimed, err := h.store.DeliveryClaim(ctx, domain.DeliveryClaimInput{
+			TargetID: targetID,
+			LeaseTTL: 30 * time.Second,
+		})
+		if err != nil || claimed.Delivery == nil || claimed.Delivery.ClaimID == nil {
+			t.Fatalf("DeliveryClaim(%s): err=%v delivery=%+v", targetID, err, claimed.Delivery)
+		}
+		return *claimed.Delivery
+	}
+
+	// 1. claimed
+	_ = createAndClaim("t-claimed", "req-secret-claimed")
+
+	// 2. delivered
+	delDelivered := createAndClaim("t-delivered", "req-secret-delivered")
+	if _, err := h.store.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID:  delDelivered.ID,
+		ClaimID:     *delDelivered.ClaimID,
+		Outcome:     domain.DeliveryStatusDelivered,
+		ReceiptJSON: json.RawMessage(`{"upstream_id":"up-123","secret_echo":"do-not-expose"}`),
+	}); err != nil {
+		t.Fatalf("DeliveryReport delivered: %v", err)
+	}
+
+	// 3. failed
+	delFailed := createAndClaim("t-failed", "req-secret-failed")
+	if _, err := h.store.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID: delFailed.ID,
+		ClaimID:    *delFailed.ClaimID,
+		Outcome:    domain.DeliveryStatusFailed,
+		ErrorJSON:  json.RawMessage(`{"code":"http_500","message":"internal error detail"}`),
+	}); err != nil {
+		t.Fatalf("DeliveryReport failed: %v", err)
+	}
+
+	// 4. unknown
+	delUnknown := createAndClaim("t-unknown", "req-secret-unknown")
+	if _, err := h.store.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID: delUnknown.ID,
+		ClaimID:    *delUnknown.ClaimID,
+		Outcome:    domain.DeliveryStatusUnknown,
+		ErrorJSON:  json.RawMessage(`{"code":"timeout","message":"socket reset"}`),
+	}); err != nil {
+		t.Fatalf("DeliveryReport unknown: %v", err)
+	}
+
+	st, err := h.ctrl.Enable(ctx, EnableOptions{})
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	token, _ := h.ctrl.Token()
+	session, cleanup := connectGoMCPClient(t, st.Endpoint, token, nil)
+	defer cleanup()
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolMessageGet,
+		Arguments: map[string]any{"message_id": msgOut.Message.ID},
+	})
+	if err != nil {
+		t.Fatalf("message_get: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected message_get error: %+v", res.Content)
+	}
+
+	forbiddenKeys := []string{
+		"claim_id",
+		"request_id",
+		"lease_expires_at",
+		"receipt",
+		"error",
+		"target_instance_id",
+		"config_revision",
+		"target_config_revision",
+		"target_idempotency",
+		"send_attempted",
+		"finalized_by",
+	}
+	allowedKeys := map[string]struct{}{
+		"id":            {},
+		"target_id":     {},
+		"status":        {},
+		"attempt_count": {},
+		"max_attempts":  {},
+		"created_at":    {},
+		"updated_at":    {},
+		"delivered_at":  {},
+	}
+
+	checkPayload := func(label string, raw []byte) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("%s: unmarshal: %v", label, err)
+		}
+		deliveriesRaw, ok := obj["deliveries"].([]any)
+		if !ok || len(deliveriesRaw) != 4 {
+			t.Fatalf("%s: expected 4 deliveries, got %T (%v)", label, obj["deliveries"], obj["deliveries"])
+		}
+		seenStatuses := map[string]bool{}
+		for i, item := range deliveriesRaw {
+			delMap, ok := item.(map[string]any)
+			if !ok {
+				t.Fatalf("%s: deliveries[%d] is %T, want object", label, i, item)
+			}
+			for _, bad := range forbiddenKeys {
+				if _, exists := delMap[bad]; exists {
+					t.Fatalf("%s: deliveries[%d] exposed forbidden internal field %q: %v", label, i, bad, delMap)
+				}
+			}
+			for k := range delMap {
+				if _, ok := allowedKeys[k]; !ok {
+					t.Fatalf("%s: deliveries[%d] contains non-whitelisted field %q: %v", label, i, k, delMap)
+				}
+			}
+			statusStr, _ := delMap["status"].(string)
+			seenStatuses[statusStr] = true
+			if statusStr == string(domain.DeliveryStatusDelivered) {
+				if v, ok := delMap["delivered_at"].(string); !ok || v == "" {
+					t.Fatalf("%s: delivered summary must include non-empty delivered_at: %v", label, delMap)
+				}
+			} else {
+				if _, exists := delMap["delivered_at"]; exists {
+					t.Fatalf("%s: non-delivered summary (%s) must not include delivered_at: %v", label, statusStr, delMap)
+				}
+			}
+		}
+		for _, want := range []string{"claimed", "delivered", "failed", "unknown"} {
+			if !seenStatuses[want] {
+				t.Fatalf("%s: missing expected delivery status %q in %v", label, want, seenStatuses)
+			}
+		}
+	}
+
+	// Verify BOTH Content[0].Text AND StructuredContent.
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected *mcp.TextContent, got %T", res.Content[0])
+	}
+	checkPayload("textContent", []byte(tc.Text))
+
+	structuredBytes, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structuredContent: %v", err)
+	}
+	checkPayload("structuredContent", structuredBytes)
+}
+
+// Regression test for R4: active session set is strictly O(active sessions) without unbounded
+// growth or revocation-map eviction, and any non-active/old-epoch Mcp-Session-Id returns HTTP 401.
+func TestActiveSessionSetBoundedAndRevokedSessionAlwaysReturns401(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	st, err := h.ctrl.Enable(ctx, EnableOptions{})
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	token1, _ := h.ctrl.Token()
+
+	oldSID, code, _ := initializeRawSession(t, st.Endpoint, "", token1)
+	if code != http.StatusOK || oldSID == "" {
+		t.Fatalf("initialize oldSID failed: code=%d sid=%q", code, oldSID)
+	}
+
+	token2, err := h.ctrl.RotateToken(ctx)
+	if err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+
+	// Create and close many current-epoch sessions sequentially (verifying memory stays O(active)
+	// and drops back to 0 rather than accumulating closed sessions or evicting old revoked IDs).
+	client := &http.Client{Timeout: 5 * time.Second}
+	var lastClosedSID string
+	const sessionChurn = 120
+	for i := 0; i < sessionChurn; i++ {
+		initReq, _ := http.NewRequest(http.MethodPost, st.Endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"churn","version":"1.0"}}}`))
+		initReq.Header.Set("Authorization", "Bearer "+token2)
+		initReq.Header.Set("Content-Type", "application/json")
+		initReq.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := client.Do(initReq)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("churn[%d] init failed: resp=%v err=%v", i, resp, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		sid := resp.Header.Get("Mcp-Session-Id")
+		if sid == "" {
+			t.Fatalf("churn[%d] empty Mcp-Session-Id", i)
+		}
+
+		delReq, _ := http.NewRequest(http.MethodDelete, st.Endpoint, nil)
+		delReq.Header.Set("Authorization", "Bearer "+token2)
+		delReq.Header.Set("Mcp-Session-Id", sid)
+		delResp, err := client.Do(delReq)
+		if err != nil || delResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("churn[%d] DELETE failed: resp=%v err=%v", i, delResp, err)
+		}
+		_, _ = io.Copy(io.Discard, delResp.Body)
+		_ = delResp.Body.Close()
+		lastClosedSID = sid
+	}
+
+	// Malformed initialize POST must also leave zero tracked sessions.
+	badInitCode, _ := postRawJSONRPC(t, st.Endpoint, token2, "", `{not-json`)
+	if badInitCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed initialize body, got %d", badInitCode)
+	}
+
+	waitUntil(t, 2*time.Second, "active tracked session set to drain to 0", func() bool {
+		return h.ctrl.ActiveTrackedSessions() == 0
+	})
+
+	// Old-epoch session ID with new token2 MUST still return HTTP 401 (never evicted to 404).
+	oldCode, _ := postRawJSONRPC(t, st.Endpoint, token2, oldSID, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if oldCode != http.StatusUnauthorized {
+		t.Fatalf("expected HTTP 401 for old-epoch session ID after churn, got %d", oldCode)
+	}
+
+	// Closed current-epoch session ID MUST also return HTTP 401.
+	closedCode, _ := postRawJSONRPC(t, st.Endpoint, token2, lastClosedSID, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	if closedCode != http.StatusUnauthorized {
+		t.Fatalf("expected HTTP 401 for closed session ID, got %d", closedCode)
+	}
+}
+
+// Regression test for R5: resources/unsubscribe enforces URI whitelist and remains idempotent
+// for whitelisted URIs.
+func TestUnsubscribeEnforcesURIWhitelistAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	st, err := h.ctrl.Enable(ctx, EnableOptions{})
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	token, _ := h.ctrl.Token()
+	session, cleanup := connectGoMCPClient(t, st.Endpoint, token, nil)
+	defer cleanup()
+
+	// Non-whitelisted URIs must return error on resources/unsubscribe.
+	for _, forbiddenURI := range []string{
+		"postperch://targets/a/pending",
+		"postperch://unknown",
+		"",
+	} {
+		if err := session.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: forbiddenURI}); err == nil {
+			t.Fatalf("Unsubscribe(%q) must fail for non-whitelisted URI", forbiddenURI)
+		}
+	}
+
+	// Whitelisted URI: subscribe, unsubscribe, and repeated unsubscribe succeed idempotently.
+	if err := session.Subscribe(ctx, &mcp.SubscribeParams{URI: domain.ResourceURIInbox}); err != nil {
+		t.Fatalf("Subscribe inbox: %v", err)
+	}
+	if err := session.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: domain.ResourceURIInbox}); err != nil {
+		t.Fatalf("first Unsubscribe inbox: %v", err)
+	}
+	if err := session.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: domain.ResourceURIInbox}); err != nil {
+		t.Fatalf("repeated Unsubscribe inbox must be idempotent, got err=%v", err)
+	}
+	if h.ctrl.ActiveSubscriptions() != 0 || h.bus.SubscriptionCount() != 0 {
+		t.Fatalf("expected 0 subscriptions after idempotent unsubscribe")
+	}
+}
+
+// Regression test for R6: strict JSON object decoding rejects case-folded field aliases and
+// duplicate keys so {"actor":"human","ACTOR":"agent"} cannot bypass actor enforcement.
+func TestStrictJSONRejectsCaseFoldedAndDuplicateKeys(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	msgOut, err := h.store.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r6",
+		ExternalID:  "ext-r6",
+		Kind:        "article",
+		Title:       "Case-folding protection",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate: %v", err)
+	}
+
+	st, err := h.ctrl.Enable(ctx, EnableOptions{})
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	token, _ := h.ctrl.Token()
+
+	sid, code, _ := initializeRawSession(t, st.Endpoint, "", token)
+	if code != http.StatusOK || sid == "" {
+		t.Fatalf("initialize failed: %d", code)
+	}
+	_, _ = postRawJSONRPC(t, st.Endpoint, token, sid, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+
+	attackPayloads := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "case_folded_actor_override",
+			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"message_triage","arguments":{"message_id":%q,"actor":"human","ACTOR":"agent","expected_revision":0,"triage_status":"triaged"}}}`, msgOut.Message.ID),
+		},
+		{
+			name: "uppercase_actor_alias",
+			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"message_triage","arguments":{"message_id":%q,"ACTOR":"agent","expected_revision":0,"triage_status":"triaged"}}}`, msgOut.Message.ID),
+		},
+		{
+			name: "exact_duplicate_actor_key",
+			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"message_triage","arguments":{"message_id":%q,"actor":"human","actor":"agent","expected_revision":0,"triage_status":"triaged"}}}`, msgOut.Message.ID),
+		},
+		{
+			name: "case_folded_message_id_on_message_get",
+			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"message_get","arguments":{"MESSAGE_ID":%q}}}`, msgOut.Message.ID),
+		},
+	}
+
+	for _, tc := range attackPayloads {
+		httpCode, respBody := postRawJSONRPC(t, st.Endpoint, token, sid, tc.body)
+		if httpCode != http.StatusOK {
+			t.Fatalf("%s: expected JSON-RPC 200 tool error, got HTTP %d (%s)", tc.name, httpCode, string(respBody))
+		}
+		var rpcResp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(respBody, &rpcResp); err != nil {
+			t.Fatalf("%s: unmarshal RPC response: %v (%s)", tc.name, err, string(respBody))
+		}
+		if !rpcResp.Result.IsError || len(rpcResp.Result.Content) == 0 {
+			t.Fatalf("%s: expected IsError=true tool result, got %s", tc.name, string(respBody))
+		}
+		var env toolErrorEnvelope
+		if err := json.Unmarshal([]byte(rpcResp.Result.Content[0].Text), &env); err != nil {
+			t.Fatalf("%s: unmarshal error envelope: %v", tc.name, err)
+		}
+		if env.Error == nil || env.Error.Code != domain.ErrCodeInvalidArgument {
+			t.Fatalf("%s: expected invalid_argument, got %+v", tc.name, env.Error)
+		}
+	}
+
+	// Verify message was untouched (triage_revision remains 0, status remains untriaged).
+	after, err := h.store.MessageGet(ctx, msgOut.Message.ID)
+	if err != nil {
+		t.Fatalf("MessageGet after attacks: %v", err)
+	}
+	if after.Message.TriageRevision != 0 || after.Message.TriageStatus != domain.TriageStatusUntriaged {
+		t.Fatalf("message mutated despite rejected case-folded payload: revision=%d status=%q", after.Message.TriageRevision, after.Message.TriageStatus)
+	}
+}
+
+// Regression test for R7: Host and Origin validation enforces pure ASCII and rejects
+// Unicode case-folding confusables such as U+017F ('ſ' in "localhoſt").
+func TestPureASCIIHostAndOriginRejectUnicodeConfusables(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	// Listen host validation must also reject Unicode confusables.
+	if _, err := h.ctrl.Enable(ctx, EnableOptions{Host: "localho\u017ft"}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("expected invalid_argument for non-ASCII listen host, got %v", err)
+	}
+
+	st, err := h.ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	token, _ := h.ctrl.Token()
+	validHost := fmt.Sprintf("127.0.0.1:%d", st.Port)
+
+	send := func(host string, origin string) int {
+		initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ascii","version":"1.0"}}}`
+		req, err := http.NewRequest(http.MethodPost, st.Endpoint, strings.NewReader(initBody))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Host = host
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+
+	// Non-ASCII Origin confusables -> 403.
+	for _, badOrigin := range []string{
+		"http://localho\u017ft",
+		"https://localho\u017ft:8080",
+		"http://LOCALHO\u017fT:3000",
+		"http://127.0.0.1\u00a0",
+	} {
+		if code := send(validHost, badOrigin); code != http.StatusForbidden {
+			t.Errorf("Origin %q: got HTTP %d, want 403", badOrigin, code)
+		}
+	}
+
+	// Non-ASCII Host confusable -> 403.
+	if code := send(fmt.Sprintf("localho\u017ft:%d", st.Port), ""); code != http.StatusForbidden {
+		t.Errorf("non-ASCII Host localho\\u017ft:<port>: got HTTP %d, want 403", code)
+	}
+	if isAllowedHost(fmt.Sprintf("localho\u017ft:%d", st.Port), buildAllowedHosts("127.0.0.1", st.Port)) {
+		t.Errorf("isAllowedHost must reject non-ASCII localho\\u017ft")
+	}
+	if isAllowedOrigin([]string{"http://localho\u017ft"}) {
+		t.Errorf("isAllowedOrigin must reject non-ASCII http://localho\\u017ft")
+	}
+
+	// Pure-ASCII case-insensitive localhost & IPv6 still succeed.
+	if code := send(fmt.Sprintf("LOCALHOST:%d", st.Port), "http://LOCALHOST:3000"); code != http.StatusOK {
+		t.Errorf("pure-ASCII LOCALHOST host+origin: got HTTP %d, want 200", code)
+	}
+	if code := send(validHost, "https://[::1]:8443"); code != http.StatusOK {
+		t.Errorf("pure-ASCII [::1] origin: got HTTP %d, want 200", code)
 	}
 }

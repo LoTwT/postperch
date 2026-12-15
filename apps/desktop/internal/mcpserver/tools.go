@@ -18,12 +18,84 @@ const (
 	ToolEventList     = "event_list"
 )
 
+var (
+	messageListAllowedKeys = map[string]struct{}{
+		"source_id":       {},
+		"kind":            {},
+		"read_status":     {},
+		"triage_status":   {},
+		"triaged_by":      {},
+		"label":           {},
+		"received_after":  {},
+		"received_before": {},
+		"limit":           {},
+		"cursor":          {},
+	}
+	messageGetAllowedKeys = map[string]struct{}{
+		"message_id": {},
+	}
+	messageTriageAllowedKeys = map[string]struct{}{
+		"message_id":        {},
+		"triage_status":     {},
+		"actor":             {},
+		"expected_revision": {},
+		"summary":           {},
+		"labels":            {},
+	}
+	eventListAllowedKeys = map[string]struct{}{
+		"after_seq": {},
+		"types":     {},
+		"source_id": {},
+		"target_id": {},
+		"limit":     {},
+	}
+)
+
 type messageGetArgs struct {
 	MessageID string `json:"message_id"`
 }
 
+// DeliverySummary is the sanitized delivery projection exposed to external MCP agents (R3).
+// Internal execution fields (claim_id, request_id, lease_expires_at, receipt, error,
+// target_instance_id, config_revision, target_idempotency, send_attempted, finalized_by)
+// are strictly excluded.
+type DeliverySummary struct {
+	ID           string                `json:"id"`
+	TargetID     string                `json:"target_id"`
+	Status       domain.DeliveryStatus `json:"status"`
+	AttemptCount int                   `json:"attempt_count"`
+	MaxAttempts  int                   `json:"max_attempts"`
+	CreatedAt    string                `json:"created_at"`
+	UpdatedAt    string                `json:"updated_at"`
+	DeliveredAt  *string               `json:"delivered_at,omitempty"`
+}
+
+// MessageGetMCPOutput is the external MCP response payload for message_get.
+type MessageGetMCPOutput struct {
+	Message    domain.Message    `json:"message"`
+	Deliveries []DeliverySummary `json:"deliveries"`
+}
+
+func toDeliverySummary(d domain.Delivery) DeliverySummary {
+	summary := DeliverySummary{
+		ID:           d.ID,
+		TargetID:     d.TargetID,
+		Status:       d.Status,
+		AttemptCount: d.AttemptCount,
+		MaxAttempts:  d.MaxAttempts,
+		CreatedAt:    d.CreatedAt,
+		UpdatedAt:    d.UpdatedAt,
+	}
+	if d.Status == domain.DeliveryStatusDelivered {
+		deliveredAt := d.UpdatedAt
+		summary.DeliveredAt = &deliveredAt
+	}
+	return summary
+}
+
 // messageTriageArgs intentionally excludes override_human so external MCP agents cannot
-// pass or bypass human triage protection. Unknown fields are rejected by DisallowUnknownFields.
+// pass or bypass human triage protection. Unknown fields and case-folded aliases are
+// rejected by decodeStrictJSONObject.
 type messageTriageArgs struct {
 	MessageID        string                      `json:"message_id"`
 	TriageStatus     domain.TriageStatus         `json:"triage_status"`
@@ -63,7 +135,7 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 		}`),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var in domain.MessageListInput
-		if err := decodeStrictJSONObject(req.Params.Arguments, &in, true); err != nil {
+		if err := decodeStrictJSONObject(req.Params.Arguments, messageListAllowedKeys, &in, true); err != nil {
 			return domainErrorToolResult(err), nil
 		}
 		out, err := st.MessageList(ctx, in)
@@ -89,17 +161,21 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 		}`),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var args messageGetArgs
-		if err := decodeStrictJSONObject(req.Params.Arguments, &args, false); err != nil {
+		if err := decodeStrictJSONObject(req.Params.Arguments, messageGetAllowedKeys, &args, false); err != nil {
 			return domainErrorToolResult(err), nil
 		}
 		out, err := st.MessageGet(ctx, args.MessageID)
 		if err != nil {
 			return handleStoreToolError(err)
 		}
-		if out.Deliveries == nil {
-			out.Deliveries = []domain.Delivery{}
+		summaries := make([]DeliverySummary, 0, len(out.Deliveries))
+		for _, del := range out.Deliveries {
+			summaries = append(summaries, toDeliverySummary(del))
 		}
-		return okToolResult(out)
+		return okToolResult(MessageGetMCPOutput{
+			Message:    out.Message,
+			Deliveries: summaries,
+		})
 	})
 
 	server.AddTool(&mcp.Tool{
@@ -124,7 +200,7 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 		}`),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var args messageTriageArgs
-		if err := decodeStrictJSONObject(req.Params.Arguments, &args, false); err != nil {
+		if err := decodeStrictJSONObject(req.Params.Arguments, messageTriageAllowedKeys, &args, false); err != nil {
 			return domainErrorToolResult(err), nil
 		}
 		if args.Actor != nil {
@@ -183,7 +259,7 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 		}`),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var in domain.EventListInput
-		if err := decodeStrictJSONObject(req.Params.Arguments, &in, true); err != nil {
+		if err := decodeStrictJSONObject(req.Params.Arguments, eventListAllowedKeys, &in, true); err != nil {
 			return domainErrorToolResult(err), nil
 		}
 		out, err := st.EventList(ctx, in)

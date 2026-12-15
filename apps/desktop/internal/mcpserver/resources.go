@@ -127,9 +127,12 @@ func (r *subscriptionRegistry) Subscribe(sessionID, uri string) error {
 	return nil
 }
 
-func (r *subscriptionRegistry) Unsubscribe(sessionID, uri string) {
-	if sessionID == "" || uri == "" {
-		return
+func (r *subscriptionRegistry) Unsubscribe(sessionID, uri string) error {
+	if !isWhitelistedResourceURI(uri) {
+		return mcp.ResourceNotFoundError(uri)
+	}
+	if sessionID == "" {
+		return mcp.ErrSessionMissing
 	}
 
 	var unsub func()
@@ -153,6 +156,7 @@ func (r *subscriptionRegistry) Unsubscribe(sessionID, uri string) {
 	if unsub != nil {
 		unsub()
 	}
+	return nil
 }
 
 func (r *subscriptionRegistry) CleanupSession(sessionID string) {
