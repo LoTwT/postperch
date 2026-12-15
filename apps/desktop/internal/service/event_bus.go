@@ -234,6 +234,17 @@ func (b *ResourceEventBus) Clear() {
 	b.mu.Unlock()
 }
 
+// SubscriptionCount returns the total number of currently registered URI and event listeners.
+func (b *ResourceEventBus) SubscriptionCount() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	total := len(b.eventListeners)
+	for _, entries := range b.uriListeners {
+		total += len(entries)
+	}
+	return total
+}
+
 func cloneEvents(events []domain.DomainEvent) []domain.DomainEvent {
 	out := make([]domain.DomainEvent, len(events))
 	for i, ev := range events {

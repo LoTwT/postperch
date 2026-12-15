@@ -9,6 +9,7 @@ import (
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/LoTwT/postperch/apps/desktop/internal/service"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
@@ -29,6 +30,7 @@ type Options struct {
 	TimerScheduler     service.TimerScheduler
 	Secrets            secrets.SecretsStore
 	SecretsOptions     secrets.Options
+	MCPOptions         *mcpserver.ControllerOptions
 	Power              PowerController
 	Autostart          AutostartManager
 	SingleInstance     SingleInstanceGuard
@@ -59,6 +61,7 @@ type AppService struct {
 	eventBus       *service.ResourceEventBus
 	leaseTimer     *service.NextDeadlineTimer
 	secrets        secrets.SecretsStore
+	mcp            *mcpserver.Controller
 	power          PowerController
 	autostart      AutostartManager
 	singleInstance SingleInstanceGuard
@@ -174,6 +177,18 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 		releaseKeep = powerCtrl.KeepRunning(reason)
 	}
 
+	var mcpOpts mcpserver.ControllerOptions
+	if opts.MCPOptions != nil {
+		mcpOpts = *opts.MCPOptions
+	}
+	mcpOpts.Store = st
+	mcpOpts.EventBus = bus
+	mcpOpts.Secrets = secStore
+	if mcpOpts.ServerVersion == "" {
+		mcpOpts.ServerVersion = info.ProductVersion
+	}
+	mcpCtrl := mcpserver.NewController(mcpOpts)
+
 	svc := &AppService{
 		buildInfo:          info,
 		paths:              paths,
@@ -181,6 +196,7 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 		eventBus:           bus,
 		leaseTimer:         leaseTimer,
 		secrets:            secStore,
+		mcp:                mcpCtrl,
 		power:              powerCtrl,
 		autostart:          autostartMgr,
 		singleInstance:     guard,
@@ -205,6 +221,46 @@ func (a *AppService) EventBus() *service.ResourceEventBus    { return a.eventBus
 func (a *AppService) LeaseTimer() *service.NextDeadlineTimer { return a.leaseTimer }
 func (a *AppService) Secrets() secrets.SecretsStore          { return a.secrets }
 func (a *AppService) Autostart() AutostartManager            { return a.autostart }
+func (a *AppService) MCP() *mcpserver.Controller             { return a.mcp }
+
+// EnableMCP explicitly starts the controlled local loopback Streamable HTTP MCP server.
+func (a *AppService) EnableMCP(ctx context.Context, opts mcpserver.EnableOptions) (mcpserver.Status, error) {
+	return a.mcp.Enable(ctx, opts)
+}
+
+// DisableMCP stops the external MCP server, terminates all SSE streams, and revokes sessions.
+func (a *AppService) DisableMCP(ctx context.Context) error {
+	return a.mcp.Disable(ctx)
+}
+
+// RotateMCPToken rotates the external MCP Bearer token, terminating SSE streams and revoking old sessions.
+func (a *AppService) RotateMCPToken(ctx context.Context) (string, error) {
+	return a.mcp.RotateToken(ctx)
+}
+
+// MCPStatus returns the current external MCP runtime status (never exposing the Bearer token).
+func (a *AppService) MCPStatus() mcpserver.Status {
+	if a == nil || a.mcp == nil {
+		return mcpserver.Status{}
+	}
+	return a.mcp.Status()
+}
+
+// MCPEndpoint returns the active local loopback MCP HTTP endpoint, or "" when disabled.
+func (a *AppService) MCPEndpoint() string {
+	if a == nil || a.mcp == nil {
+		return ""
+	}
+	return a.mcp.Endpoint()
+}
+
+// OnMCPStatusChange registers a listener notified whenever external MCP status changes.
+func (a *AppService) OnMCPStatusChange(fn func(mcpserver.Status)) func() {
+	if a == nil || a.mcp == nil {
+		return func() {}
+	}
+	return a.mcp.SubscribeStatus(fn)
+}
 
 // CreateMessage inserts or deduplicates an inbox message.
 func (a *AppService) CreateMessage(ctx context.Context, in domain.MessageCreateInput) (domain.MessageCreateOutput, error) {
@@ -229,6 +285,11 @@ func (a *AppService) SetMessageRead(ctx context.Context, in domain.MessageSetRea
 // TriageMessage executes an atomic triage update with human protection and CAS.
 func (a *AppService) TriageMessage(ctx context.Context, in domain.MessageTriageInput) (domain.Message, error) {
 	return a.store.MessageTriage(ctx, in)
+}
+
+// ListEvents reads durable domain events inside a single read-only snapshot transaction.
+func (a *AppService) ListEvents(ctx context.Context, in domain.EventListInput) (domain.EventListOutput, error) {
+	return a.store.EventList(ctx, in)
 }
 
 // RegisterResumeHook registers an additional callback invoked after LeaseTimer.OnResume()
@@ -370,6 +431,14 @@ func (a *AppService) Close() error {
 			for i := len(shutdownHooks) - 1; i >= 0; i-- {
 				fn := shutdownHooks[i]
 				invokeSafe(func() { fn(shutdownCtx) })
+			}
+			cancel()
+		}
+
+		if a.mcp != nil {
+			mcpShutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownHookTTL)
+			if err := a.mcp.Close(mcpShutdownCtx); err != nil {
+				errs = append(errs, err)
 			}
 			cancel()
 		}
