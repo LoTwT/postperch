@@ -27,6 +27,11 @@ const (
 	trayActionTimeout   = 30 * time.Second
 )
 
+// HostOptions configures StartHostWithOptions.
+type HostOptions struct {
+	Startup *StartupTracker
+}
+
 // Host owns the thin native main window, macOS menu bar tray, close-to-tray interception,
 // section navigation bridge, and graceful shutdown bridge to AppService.
 type Host struct {
@@ -35,6 +40,7 @@ type Host struct {
 	tray       *mygo.Tray
 	trayCtrl   *TrayController
 	navigator  *ShellNavigator
+	startup    *StartupTracker
 	quitting   atomic.Bool
 	syncingAll atomic.Bool
 	opCtx      context.Context
@@ -66,6 +72,11 @@ func FormatTrayToolTip(status mcpserver.Status) string {
 
 // StartHost creates the main window and full reactive menu bar tray. Must be called from mygo.App.WhenReady.
 func StartHost(svc *application.AppService) (*Host, error) {
+	return StartHostWithOptions(svc, HostOptions{})
+}
+
+// StartHostWithOptions creates the main window, menu bar tray, and F15 startup milestone hooks.
+func StartHostWithOptions(svc *application.AppService, opts HostOptions) (*Host, error) {
 	if svc == nil {
 		return nil, fmt.Errorf("ui: AppService must not be nil")
 	}
@@ -74,6 +85,7 @@ func StartHost(svc *application.AppService) (*Host, error) {
 	h := &Host{
 		svc:       svc,
 		navigator: NewShellNavigator(),
+		startup:   opts.Startup,
 		opCtx:     opCtx,
 		opCancel:  opCancel,
 	}
@@ -159,6 +171,10 @@ func StartHost(svc *application.AppService) (*Host, error) {
 	h.mu.Unlock()
 	h.addUnsub(h.trayCtrl.Close)
 
+	// Post onto the UI main thread after BOTH OnReadyToShow (first frame drawn) and the first
+	// error-free inbox list load succeed so first_interactive reflects a genuinely interactive inbox (F15).
+	startupCoord := NewStartupCoordinator(h.startup, h.navigator.Post)
+
 	startHidden := svc.Autostart() != nil && svc.Autostart().WasOpenedAtLogin()
 	h.win = mygo.NewWindow(mygo.WindowOptions{
 		Title:         "PostPerch",
@@ -169,9 +185,13 @@ func StartHost(svc *application.AppService) (*Host, error) {
 		Hidden:        startHidden,
 		TitleBarStyle: mygo.TitleBarHiddenInset,
 		Content: mygoui.View(NewMainViewWithOptions(svc, MainViewOptions{
-			Navigator: h.navigator,
+			Navigator:           h.navigator,
+			Startup:             h.startup,
+			OnInitialInboxReady: startupCoord.NotifyInboxReady,
 		})),
 	})
+
+	h.addUnsub(h.win.OnReadyToShow(startupCoord.NotifyWindowReady))
 
 	h.win.OnClose(func(e *mygo.CloseEvent) {
 		if !h.quitting.Load() {

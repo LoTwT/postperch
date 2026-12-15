@@ -131,7 +131,11 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 
 	secStore := opts.Secrets
 	if secStore == nil {
-		secStore, err = secrets.NewStore(opts.SecretsOptions)
+		secOpts := opts.SecretsOptions
+		if secOpts.Service == "" && paths.KeychainService != "" {
+			secOpts.Service = paths.KeychainService
+		}
+		secStore, err = secrets.NewStore(secOpts)
 		if err != nil {
 			cleanupOnErr(true, nil, nil)
 			return nil, fmt.Errorf("application: initialize secrets store: %w", err)

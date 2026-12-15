@@ -9,6 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DESKTOP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${DESKTOP_DIR}/../.." && pwd)"
 ROOT_PKG_JSON="${REPO_ROOT}/package.json"
+NOTICES_SRC="${DESKTOP_DIR}/THIRD_PARTY_NOTICES"
 
 BUILDINFO_PKG="github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
 VERSION_STAMP_PREFIX="postperch.version="
@@ -115,6 +116,11 @@ sys.stdout.write(v.strip())
   echo "error: node or python3 is required to read ${ROOT_PKG_JSON}" >&2
   exit 1
 }
+
+if [ ! -f "${NOTICES_SRC}" ]; then
+  echo "error: THIRD_PARTY_NOTICES not found at ${NOTICES_SRC}" >&2
+  exit 1
+fi
 
 verify_ldflags_symbols() {
   if ! (cd "${DESKTOP_DIR}" && GOTOOLCHAIN=auto go doc "${BUILDINFO_PKG}.ProductVersion" >/dev/null 2>&1); then
@@ -235,6 +241,11 @@ case "${GOFLAGS:-}" in
     ;;
 esac
 
+if [ ! -f "${NOTICES_SRC}" ]; then
+  echo "error: THIRD_PARTY_NOTICES not found at ${NOTICES_SRC}" >&2
+  exit 1
+fi
+
 verify_ldflags_symbols
 
 if [ -z "${PLATFORM}" ]; then
@@ -283,6 +294,8 @@ PLATFORM_DIR="$(printf '%s' "${PLATFORM}" | tr '/' '-')"
 APP_PATH="${ABS_OUT_DIR}/${PLATFORM_DIR}/PostPerch.app"
 BIN_PATH="${APP_PATH}/Contents/MacOS/PostPerch"
 INFO_PLIST="${APP_PATH}/Contents/Info.plist"
+RESOURCES_DIR="${APP_PATH}/Contents/Resources"
+NOTICES_DST="${RESOURCES_DIR}/THIRD_PARTY_NOTICES"
 
 if [ ! -f "${INFO_PLIST}" ]; then
   echo "error: expected Info.plist not found at ${INFO_PLIST}" >&2
@@ -293,12 +306,21 @@ fi
 # while keeping CFBundleShortVersionString / CFBundleVersion strictly numeric for macOS.
 plutil -replace CFBundleGetInfoString -string "${PRODUCT_VERSION}" "${INFO_PLIST}"
 
+# Bundle THIRD_PARTY_NOTICES inside Contents/Resources before codesign so the signature seals it.
+mkdir -p "${RESOURCES_DIR}"
+cp "${NOTICES_SRC}" "${NOTICES_DST}"
+
 if [ "${SIGN_IDENTITY}" = "-" ]; then
   codesign --force --sign - "${APP_PATH}"
 else
   codesign --force --sign "${SIGN_IDENTITY}" --options runtime --timestamp "${APP_PATH}"
 fi
 codesign --verify --strict "${APP_PATH}"
+
+if [ ! -f "${NOTICES_DST}" ] || ! cmp -s "${NOTICES_SRC}" "${NOTICES_DST}"; then
+  echo "error: bundled THIRD_PARTY_NOTICES missing or does not match ${NOTICES_SRC}" >&2
+  exit 1
+fi
 
 # Verify Info.plist metadata and actual injected runtime version in the compiled binary.
 PLIST_SHORT="$(plutil -extract CFBundleShortVersionString raw "${INFO_PLIST}")"
@@ -313,6 +335,7 @@ verify_built_binary "${BIN_PATH}" "${PLATFORM}" "${COMMIT_SHA}" "1"
 
 printf 'Built PostPerch.app\n'
 printf '  app:             %s\n' "${APP_PATH}"
+printf '  notices:         %s\n' "${NOTICES_DST}"
 printf '  product_version: %s\n' "${PRODUCT_VERSION}"
 printf '  bundle_version:  %s\n' "${SHORT_VERSION}"
 printf '  commit:          %s\n' "${COMMIT_SHA}"

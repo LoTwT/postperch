@@ -1,16 +1,175 @@
 # 开发与验证指南
 
-## 环境要求
+本文档覆盖 **PostPerch Desktop（`apps/desktop`，纯 Go 原生桌面端）** 与 **维护冻结中的 TypeScript Monorepo（`src/`、`plugins/*`、`apps/web-inbox`）** 两套工具链的本地环境准备、开发运行、自动化门禁与 macOS 实机点验流程。
 
-- Node.js `>= 26.0.0`（使用内置 `node:sqlite` 与 `node:http`，无原生编译依赖）
-- pnpm `12.x`（启用 `pnpm-workspace.yaml` 管理 `plugins/*` 与 `apps/*`）
+> 版本号管理规则（含当前开发版本 `0.0.1-dev.0`、首发目标 `0.0.1`、禁止未授权创建 Tag/Release 及历史里程碑 `v0.1`～`v0.4` 的区分）见 [版本管理与发布说明](release.md)。
 
-## 常用命令
+---
+
+## 一、环境要求
+
+- **PostPerch Desktop（`apps/desktop`）**：
+  - macOS `12.0+`（原生窗口、`codesign` 与 `footprint` 采样均面向 macOS）
+  - Go `1.27.3`（配合 `GOTOOLCHAIN=auto` 自动解析，强制 `CGO_ENABLED=0`）
+  - Node.js `>= 26.0.0` 与根目录已执行 `pnpm install --frozen-lockfile`（用于 `internal/mcpserver` 与 `internal/ui` 中对接真实 `@modelcontextprotocol/sdk` TypeScript Client 的互操作验收测试）
+- **TS Monorepo（维护冻结基线）**：
+  - Node.js `>= 26.0.0`（内置 `node:sqlite` 与 `node:http`）
+  - pnpm `12.x`（`pnpm-workspace.yaml` 管理 `plugins/*` 与 `apps/web-inbox`，显式排除 `!apps/desktop`）
+
+---
+
+## 二、PostPerch Desktop（`apps/desktop`）开发与验收命令
+
+### 2.1 Go 质量门禁（本地必跑）
+
+> `pnpm check` 仅覆盖 TS 根包、`plugins/*` 与 `apps/web-inbox`，**不覆盖 Go 代码**。凡修改 `apps/desktop/` 均必须在本地跑通全套 Go 门禁并确认 `pnpm check` 零破坏。
 
 ```bash
-pnpm install        # 安装核心、plugins/* 与 apps/* 工作区依赖
+# 1. 在仓库根目录确保 node_modules 就绪（供真实 TS MCP Client 互操作测试使用）
+pnpm install --frozen-lockfile
+
+# 2. 在 apps/desktop/ 目录下执行全套 Go 门禁
+cd apps/desktop
+gofmt -l .                                         # 必须输出为空
+GOTOOLCHAIN=auto CGO_ENABLED=0 go vet ./...
+GOTOOLCHAIN=auto CGO_ENABLED=0 go tool mygo vet
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -count=1 ./...
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -race -count=1 ./...
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -tags postperch_dev -count=1 ./internal/buildinfo ./internal/secrets ./internal/application
+
+# 3. 回到仓库根目录验证 TS 基线零破坏
+cd ../..
+pnpm check
+```
+
+### 2.2 构建可签名本地 macOS `.app`（`CGO_ENABLED=0`）
+
+[`apps/desktop/scripts/build-macos.sh`](../apps/desktop/scripts/build-macos.sh) 从仓库根 [`package.json`](../package.json) 派生注入产品版本（当前 `0.0.1-dev.0`），将 [`apps/desktop/THIRD_PARTY_NOTICES`](../apps/desktop/THIRD_PARTY_NOTICES) 复制进 `PostPerch.app/Contents/Resources/THIRD_PARTY_NOTICES` 后执行签名，并自动核验 `Info.plist`、`codesign --verify --strict`、二进制 `CGO_ENABLED=0`、禁用 `postperch_dev` tag、`--version` 精确匹配及 `THIRD_PARTY_NOTICES` 逐字节一致：
+
+```bash
+# 仅打印从根 package.json 派生的版本
+bash apps/desktop/scripts/build-macos.sh --print-version
+
+# 构建 darwin/arm64（默认自动匹配宿主机架构）到指定输出目录（勿提交到仓库）
+bash apps/desktop/scripts/build-macos.sh --out /tmp/postperch-build --platform darwin/arm64
+
+# 产物溯源与动态库校验（R7）
+APP_BIN="/tmp/postperch-build/darwin-arm64/PostPerch.app/Contents/MacOS/PostPerch"
+GOTOOLCHAIN=auto go version -m "$APP_BIN"   # 核验 CGO_ENABLED=0、vcs.revision == HEAD、vcs.modified=false
+otool -L "$APP_BIN"                         # 核验仅链接 macOS 系统框架/库
+"$APP_BIN" --version                        # 核验精确输出 PostPerch 0.0.1-dev.0 (<HEAD>)
+cmp apps/desktop/THIRD_PARTY_NOTICES \
+  /tmp/postperch-build/darwin-arm64/PostPerch.app/Contents/Resources/THIRD_PARTY_NOTICES
+```
+
+> **隔离运行边界（`POSTPERCH_DATA_DIR`）**：
+> - 通过 `POSTPERCH_DATA_DIR=/private/tmp/postperch-isolated-data`（或 `/tmp/...` 经系统根路径规范化）启动干净 `.app` 时，宿主在启动早期对路径执行严格校验：**必须为绝对路径**、**拒绝目标目录或其既有祖先为符号链接**、**拒绝已存在且为 group/other 可写（`mode & 0o022 != 0`）的目录**，且**严禁开发构建指向默认生产数据目录或生产构建指向默认开发数据目录**；
+> - 通过校验的隔离目录会自动派生独立的 Keychain service 命名空间（`<bundleID>.isolated.<sha256(canonicalDir)[:12]>`）与独立的单实例锁标识（`<appName>-isolated-<hash12>`），确保隔离运行（含关闭/清理 MCP 令牌）绝不触碰日常生产/开发数据目录、Keychain 凭据或单实例进程；生产构建仍编译期移除文件凭据后端并彻底忽略 `POSTPERCH_DEV_SECRETS_FILE`；
+> - 启动日志会按顺序输出 `F15` 三阶段打点：`milestone=core_ready`、`milestone=window_ready`、`milestone=first_interactive`（仅在首屏收件箱查询成功无错且渲染可交互后触发一次）。
+
+### 2.3 开发态凭据隔离（`-tags postperch_dev` 与 `POSTPERCH_DEV_SECRETS_FILE`）
+
+生产构建（默认无 `postperch_dev` tag）在编译期彻底移除文件凭据后端，**仅链接 `mygo.Secrets`（macOS Keychain）**，即使环境变量中存在 `POSTPERCH_DEV_SECRETS_FILE` 也会被彻底忽略。
+
+日常开发运行 `go run` / `mygo dev` 时：
+
+1. **首选**：在 Xcode `Settings > Accounts > Manage Certificates` 配置免费 Apple Development 证书签名，使开发态二进制保持稳定身份、无弹窗使用真实 macOS Keychain。
+2. **无证书开发隔离（仅 `-tags postperch_dev` 生效）**：显式传入 `-tags postperch_dev` 并设置 `POSTPERCH_DEV_SECRETS_FILE` 指向一个非符号链接、权限不宽松于 `0600` 的本地文件（权限宽松或指向 symlink 时会显式报错拒绝，绝不静默降级）：
+
+```bash
+cd apps/desktop
+mkdir -m 0700 -p /private/tmp/postperch-dev-data
+touch /private/tmp/postperch-dev-secrets.json && chmod 600 /private/tmp/postperch-dev-secrets.json
+POSTPERCH_DATA_DIR=/private/tmp/postperch-dev-data \
+POSTPERCH_DEV_SECRETS_FILE=/private/tmp/postperch-dev-secrets.json \
+GOTOOLCHAIN=auto CGO_ENABLED=0 go run -tags postperch_dev ./cmd/postperch
+```
+
+### 2.4 外置 Canary 插件端到端验证（`apps/desktop/testdata/canary/`）
+
+生产应用默认 0 内置插件、0 消息；底座验证使用外置单文件插件：
+
+- 来源插件：[`apps/desktop/testdata/canary/canary-source.ts`](../apps/desktop/testdata/canary/canary-source.ts)
+- 目标插件：[`apps/desktop/testdata/canary/canary-target.ts`](../apps/desktop/testdata/canary/canary-target.ts)
+
+自动化全链路验收与 200 轮 `moejs` + SQLite 压测命令：
+
+```bash
+cd apps/desktop
+
+# 运行 M5 全链路端到端验收（空库导入 Canary Source -> SyncNow -> 外部 MCP + 真实 TS SDK ->
+# UI 令牌轮换断旧 SSE 与 401 -> 导入 Canary Target -> 详情页外发 F19/HMAC/Bearer -> 交付视图 -> 重启零静默重放）
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestM5FullBaseEndToEndAcceptance|TestM5StartupMilestonesF15'
+
+# 运行 200 轮 moejs + SQLite 压测（F6/F14/F18），可选导出每轮 JSONL 采样序列
+POSTPERCH_STRESS_LOG_PATH=/tmp/stress-samples.jsonl \
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestM5MultiRoundMoeJSSQLiteStressF6F14'
+```
+
+---
+
+## 三、自动化 + 干净 `.app` 与 macOS 实机图形桌面签收边界（`F2` / §5.3）
+
+> **重要边界区分（诚实报告红线）**：
+> - **`mygoui.NewTester` + 自动化测试与无头 `.app` 实测可独立验证项**：构建产物溯源（`R7` `go version -m` / `otool -L` / `codesign` / `THIRD_PARTY_NOTICES` 逐字节校验）、隔离目录与 Keychain 命名空间隔离（`POSTPERCH_DATA_DIR`）、真实 `.app` 启动 `F15` 三阶段打点（`core_ready` / `window_ready` / `first_interactive`）、`footprint` / `ps rss` / 空闲 CPU 采样、以及内存 `ui.Tester` 下的完整外置 Canary 导入→同步→真实 TS MCP Client 分拣/轮换→外发 `F19`/HMAC/Bearer→跨重启零静默重放与 200 轮压测。
+> - **必须由用户在 macOS 实机图形桌面签收项**：无头自动化环境无法替代 macOS 原生系统输入法（IME）、系统粘贴板（`NSPasteboard`）跨应用复制粘贴、原生 `NSOpenPanel` 文件选择对话框点击，以及物理盒盖/系统休眠唤醒。下列 5 项必须在真实 macOS 图形桌面运行干净构建的 `PostPerch.app` 手工点验并记录签收结果。
+
+### macOS 实机手工点验清单（5 项）
+
+启动前建议先创建隔离临时目录运行干净 `.app`（避免影响日常生产数据与 Keychain）：
+
+```bash
+mkdir -m 0700 -p /private/tmp/postperch-manual-check
+POSTPERCH_DATA_DIR=/private/tmp/postperch-manual-check \
+  /path/to/PostPerch.app/Contents/MacOS/PostPerch
+```
+
+1. **外置 Canary Source / Target 经原生文件选择导入、静态审查、同步与本地 Webhook 外发（§5.3）**：
+   - 确认全新空库启动后收件箱展示空态引导、插件管理列表为 **0 个已安装实例**（无任何内置 Canary）；
+   - 点击「前往插件管理」→「选择本地插件文件」，在 macOS 原生文件选择框中导入 `apps/desktop/testdata/canary/canary-source.ts`，核对静态权限审查弹窗与本机回环风险勾选框，填写本地 mock `feed_url` 授权安装并点击「立即同步」，确认消息入库且收件箱自动刷新；
+   - 同理导入 `apps/desktop/testdata/canary/canary-target.ts`，填写本地 mock `webhook_url` 与只写不回显凭据（`webhook_token`、`hmac_secret`）并授权安装；在收件箱详情发起外发，确认本地 mock Webhook 收到含蛇形 `delivery_id`、`X-PostPerch-Signature-256` 与 `Authorization: Bearer` 的请求，且「交付记录」视图显示已送达状态。
+2. **原生窗口人工分拣与外部 MCP Agent 协同**：
+   - 在收件箱原生窗口执行人工分拣（更改状态、编辑摘要与无损标签、切换已读/未读，验证打开不自动标已读）；
+   - 进入「MCP 接入」确认默认关闭，显式开启后连接本地 MCP Agent 对未分拣消息执行分拣，确认人工已分拣消息受保护不被 Agent 覆盖，且收件箱实时同步 Agent 分拣与「Agent 忽略」分组；点击「轮换令牌」确认旧令牌/旧会话立即失效。
+3. **关窗常驻菜单栏、macOS 休眠唤醒与重启状态恢复**：
+   - 核验融合标题栏红黄绿交通灯区域无控件遮挡、窗口拖缩至 `900×600` 三栏无溢出或坍缩；
+   - 点击主窗口关闭按钮确认窗口隐藏至 macOS 菜单栏常驻而非退出进程，通过菜单栏项重新打开窗口与触发同步；
+   - 触发一次真实 macOS 休眠与唤醒（盒盖或「睡眠」菜单），确认唤醒后菜单栏与插件调度恢复正常、无挂死；
+   - 通过菜单栏「退出 PostPerch」确认干净退出（无残留 `PostPerch` 进程），同 `POSTPERCH_DATA_DIR` 再次启动，确认已安装插件、消息、分拣状态与未决外发记录（零静默重放）完整恢复。
+4. **中文 IME 组合输入与 `FocusTakesText()` 快捷键守卫（`F2`）**：
+   - 在收件箱详情「分拣摘要」多行输入框、无损标签「新增标签 / 单条编辑」输入框、以及「按标签筛选」输入框中切换至 macOS 系统中文输入法（拼音/五笔）；
+   - 输入带候选词的拼音串（含数字选词 `1`–`3`、方向键 `↑`/`↓` 翻选候选词、`Esc` 取消组合、`Enter` 确认上屏）；
+   - **预期**：组合输入期间全局快捷键（`j`/`k`/`1`/`2`/`3`/`0`/`e`/`m`/`Esc`）绝不被误触发，候选框位置正常，中文上屏完整无吞字或乱序。
+5. **macOS 系统剪贴板跨应用粘贴（`Cmd+C` / `Cmd+V`，`F2`）**：
+   - 在收件箱详情长文阅读区拖选跨屏文本（含中英文与换行）按 `Cmd+C`，切到外部应用（终端、备忘录或编辑器）按 `Cmd+V`，验证粘贴内容逐字一致；
+   - 在外部应用复制含中文、逗号与换行的文本，切回 PostPerch 摘要框或无损标签输入框按 `Cmd+V`，验证粘贴完整且未触发意外切分或裁剪；
+   - 在「MCP 接入」页点击「复制客户端配置」，切到外部编辑器按 `Cmd+V`，验证粘贴出包含当前回环端点与 Bearer Token 的合法 JSON。
+
+---
+
+## 四、Desktop Go 测试结构
+
+- `apps/desktop/internal/buildinfo/`：SemVer 与短版本号派生、`build-macos.sh` 参数/产物校验、`THIRD_PARTY_NOTICES` 覆盖全部链接模块校验。
+- `apps/desktop/internal/domain/`：时间格式、游标编解码、三态补丁、高精度 JSON 等价比较、目标配置失配与重试矩阵单元测试。
+- `apps/desktop/internal/store/`：独立 Schema v2 初始化与拒开旧 TS v1 / 高版本库、`R1-a` 独立清理上下文回滚与坏连接丢弃、`R5-a`/`R5-b` 交付状态机、单调 `resource_watermarks` 与 `pending_dispatches` 测试。
+- `apps/desktop/internal/service/`：`F9` 释放写锁后逐监听器 `recover()` 异常隔离 EventBus 与 `NextDeadlineTimer` 单闹钟测试。
+- `apps/desktop/internal/secrets/`：编译期隔离测试（默认生产构建拒绝/忽略 `POSTPERCH_DEV_SECRETS_FILE`；`-tags postperch_dev` 验证 `0600` 与拒 symlink）。
+- `apps/desktop/internal/mcpserver/`：回环/`Host`/`Origin`/Bearer Token/4 工具与 2 资源白名单/轮换断 SSE（`F12`）及真实 TS `@modelcontextprotocol/sdk` Client 互操作测试。
+- `apps/desktop/internal/plugins/`：`moejs` 解释器无 JIT 断言、静态 Manifest 预审与 SHA-256 绑定、`R1-b` 超时/重入/`runGen` 过期拒写、`R2-a`/`F20` 受控解压双阶段上限、`R2-b` SHA-256 入站探针与全出口脱敏、`R3` IP 级 SSRF 与分层重定向（含 `304` 放行）。
+- `apps/desktop/internal/scheduler/`：Source 调度与 `Retry-After`、Target Runner 托管生命周期、`Power.OnResume` 与 `R4`/`R5` 回归测试。
+- `apps/desktop/internal/application/`：单实例锁、开发/生产数据目录隔离、登录自启与优雅退出顺序测试。
+- `apps/desktop/internal/ui/`：Paper · Sky 主题与三栏护栏、收件箱 5 分组与草稿/冲突/无损标签/跨视口选区（`F1`/`F3`/`F4`）、外发与交付记录恢复、插件审查/MCP/通用/诊断与菜单栏联动，以及 `m5_acceptance_test.go`（`F15` 启动打点、外置 Canary + 真实 TS MCP Client 全链路端到端验收、200 轮 `moejs` + SQLite 压测 `F6`/`F14`/`F18`）。
+
+---
+
+## 五、TypeScript Monorepo 命令与测试（维护冻结）
+
+### 常用命令
+
+```bash
+pnpm install        # 安装核心、plugins/* 与 apps/web-inbox 工作区依赖
 pnpm build          # 编译核心 TypeScript 到 dist/
-pnpm lint           # 运行 oxlint（含 typeAware 规则，覆盖核心、plugins/* 与 apps/*）
+pnpm lint           # 运行 oxlint（含 typeAware 规则，覆盖核心、plugins/* 与 apps/web-inbox）
 pnpm format         # 使用 oxfmt 格式化
 pnpm format:check   # 检查代码格式
 pnpm typecheck      # 运行核心 tsc --noEmit
@@ -18,15 +177,13 @@ pnpm test           # 运行核心 Vitest 单测与验收测试（需先 build �
 pnpm version:check  # 校验根包与全部工作区包版本号一致（防漂移）
 pnpm version:sync   # 以根 package.json 为权威来源，幂等同步全部工作区包版本
 pnpm version:set <semver>  # 统一更新根包与全部工作区包版本（不创建 commit/tag，不发布）
-pnpm check          # 全量检查：version:check + lint + format:check + 核心、插件与 apps/* typecheck/build/test
+pnpm check          # 全量检查：version:check + lint + format:check + 核心、插件与 apps/web-inbox typecheck/build/test
 pnpm demo:loop      # 一键启动本地 v0.3 里程碑最小闭环联调（网关 + 本地 RSS + webhook-target + sink）
 ```
 
-> 版本号管理规则（含当前开发版本 `0.0.1-dev.0`、首发目标 `0.0.1` 及历史里程碑 `v0.1`～`v0.4` 的区分）见 [版本管理与发布说明](release.md)。
+### 本地启动示例（旧 TS 网关与进程外插件参考）
 
-## 本地启动示例
-
-### 1. 启动 PostPerch 核心网关
+#### 1. 启动 PostPerch TS 核心网关
 
 静态配置为 JSON 文件，包含 `sources`、`targets`（`idempotency` 默认 `unknown`、`max_attempts` 可选覆盖）、正数 `lease_ttl`（毫秒数或如 `"30s"`、`"500ms"` 的时长字符串）以及可选的 `default_max_attempts`（默认 `3`）：
 
@@ -49,7 +206,7 @@ pnpm build && pnpm --filter "./plugins/*" build
 node dist/cli.js --config ./config.json --db ./postperch.sqlite --transport http --host 127.0.0.1 --port 3721
 ```
 
-### 2. 运行参考插件（独立进程，统一连同一个 HTTP 网关）
+#### 2. 运行进程外参考插件（统一连同一个 HTTP 网关）
 
 拉取 RSS / Atom（单次同步或持续拉取后续批次）：
 
@@ -69,30 +226,20 @@ node plugins/rss-source/dist/cli.js \
   --poll 5m
 ```
 
-同步指定 GitHub.com 仓库的 Issue / PR 当前状态快照（单次同步或持续轮询，详见 [GitHub 只读来源插件规格](specs/github-source.md)）：
+同步指定 GitHub.com 仓库的 Issue / PR 当前状态快照（详见 [GitHub 只读来源插件规格](specs/github-source.md)）：
 
 ```bash
-# 仅通过专用环境变量提供 Fine-grained PAT（最小只读权限 Issues / Pull requests / Metadata）
 export POSTPERCH_GITHUB_TOKEN="github_pat_..."
 
-# 单次同步公开仓库（需显式指定本地检查点文件 --state-file）
 node plugins/github-source/dist/cli.js \
   --postperch-url http://127.0.0.1:3721/mcp \
   --source-id github-public \
   --repo owner/repo \
   --state-file ./state/github-public.json \
   --once
-
-# 持续定时轮询（私有仓库须另行显式传 --allow-private，且建议使用独立 DB/网关并禁用外发）
-node plugins/github-source/dist/cli.js \
-  --postperch-url http://127.0.0.1:3721/mcp \
-  --source-id github-public \
-  --repo owner/repo \
-  --state-file ./state/github-public.json \
-  --poll 3m
 ```
 
-启动 Webhook 目标发送端（默认发送 `postperch.delivery.v1` JSON 信封；可选 `--format ntfy` 对接零鉴权 ntfy）：
+启动 Webhook 目标发送端（默认发送 `postperch.delivery.v1` JSON 信封；可选 `--format ntfy`）：
 
 ```bash
 node plugins/webhook-target/dist/cli.js \
@@ -103,29 +250,7 @@ node plugins/webhook-target/dist/cli.js \
   --lease-ttl 30s
 ```
 
-### 3. 一键本地联调与 MCP Agent 接入
-
-直接运行 `pnpm build && pnpm --filter "./plugins/*" build && pnpm demo:loop` 会自动在 `.postperch-demo/` 下拉起：PostPerch HTTP 网关（`http://127.0.0.1:3721/mcp`）、内置示例 RSS 与本地 Webhook Sink、`webhook-target` 进程，并执行一次 `rss-source --once` 入库示例消息。
-
-将现有 MCP Agent 接入 `http://127.0.0.1:3721/mcp`（Streamable HTTP）后，按人触发的中枢闭环使用：
-
-```json
-{
-  "mcpServers": {
-    "postperch": {
-      "url": "http://127.0.0.1:3721/mcp"
-    }
-  }
-}
-```
-
-1. 调用 `message_list({ triage_status: "untriaged" })` 拉取待分拣消息；
-2. 对噪音调用 `message_triage({ message_id, actor: "agent", triage_status: "dismissed", labels: ["noise"], summary: "..." })`；
-3. 对重要消息调用 `message_triage({ message_id, actor: "agent", triage_status: "triaged", labels: [...], summary: "..." })`，再按需调用 `delivery_create({ message_id, target_id: "webhook-local", request_id: "..." })` 触发实时外推。
-
-### 4. 启动本地 Web 收件箱（`apps/web-inbox`）
-
-生产模式（由 BFF 直接托管构建后的 `dist/public` 静态页面并附带严格 CSP 与同源校验）：
+#### 3. 启动本地 Web 收件箱（`apps/web-inbox`）
 
 ```bash
 pnpm --filter @postperch/web-inbox build
@@ -135,21 +260,9 @@ node apps/web-inbox/dist/cli.js \
   --port 3722
 ```
 
-就绪后访问 `http://127.0.0.1:3722`（仅允许回环地址 `--host`：`127.0.0.1`、`::1`、`localhost`；支持环境变量 `POSTPERCH_URL`、`POSTPERCH_WEB_HOST`、`POSTPERCH_WEB_PORT`）。
+#### 4. 按需 Agent 分拣 Prompt（Desktop 外部 MCP 与旧网关通用）
 
-前端开发模式（先启动上述 BFF，再启动 Vite 开发服务器，默认监听 `http://127.0.0.1:5173`）：
-
-```bash
-POSTPERCH_WEB_BFF_URL=http://127.0.0.1:3722 pnpm --filter @postperch/web-inbox dev
-```
-
-`vite.config.ts` 的 `/api` 代理会先严格校验入站回环 `Host` 与写请求同源 `Origin`（异源或缺失直接返回 `403`），仅对通过校验的请求改写 `Origin` 转发给 BFF，不放宽 BFF 生产校验。
-
-### 5. 按需 Agent 分拣 Prompt（配合「Agent 忽略」查漏视图）
-
-> 安全建议：在 Agent 宿主层尽量只开放 `message_list`、`message_get`、`message_triage` 三个工具，而不只依赖 Prompt 限制写外发/入库权限。
-
-将 MCP Agent 连接到 `http://127.0.0.1:3721/mcp` 后，可按需发送以下标准分拣指令：
+> 安全建议：Desktop 外部 MCP 已在服务端硬隔离为仅开放 `message_list`、`message_get`、`message_triage`、`event_list` 四个工具且强制 `actor = "agent"`、禁止 `override_human`；接入旧 TS 网关时，请在 Agent 宿主层同样收紧工具白名单。
 
 ```text
 请使用 PostPerch MCP 工具分拣当前待处理收件箱消息，严格遵守以下规则：
@@ -157,30 +270,15 @@ POSTPERCH_WEB_BFF_URL=http://127.0.0.1:3722 pnpm --filter @postperch/web-inbox d
 2. 调用 message_list({ triage_status: "untriaged", limit: 20 }) 拉取待分拣消息。
 3. 对明显推广、无关周刊或重复噪音，调用 message_triage({ message_id, actor: "agent", triage_status: "dismissed", labels: [...], summary: "简短忽略理由" })。
 4. 对值得关注或需人工决策的消息，调用 message_triage({ message_id, actor: "agent", triage_status: "triaged", labels: [...], summary: "核心要点" })。
-5. 若遇到人工已分拣保护（conflict）直接跳过，不得擅自传 override_human: true。
-6. 未经我本轮明确授权，绝不调用 delivery_create 或 message_create。
+5. 若遇到人工已分拣保护（conflict / human_triage_protected）直接跳过，不得试图覆盖人工结论。
+6. 未经我本轮明确授权，绝不触发任何外发或写入操作。
 完成后汇总已跟进和已忽略的条数及简要清单。
 ```
 
-人工随后可在 Web 收件箱的「跟进中」与「Agent 忽略」视图中复核；修改任意「Agent 忽略」消息的分拣状态后，该条将自动移出「Agent 忽略」视图。
+### TS 测试结构
 
-### 6. 启动 stdio MCP 服务（单客户端场景）
-
-```bash
-node dist/cli.js --config ./config.json --db ./postperch.sqlite --transport stdio --bound-source github-issues
-```
-
-CLI 启动日志统一输出到 `stderr`，避免污染 `stdio` 传输的 `stdout` JSON-RPC 通道。
-
-## 测试结构
-
-- `tests/unit/`：
-  - `domain.test.ts`：`domain/` 纯逻辑单元测试（配置解析、RFC 3339 亚毫秒与跨时区比较、游标与 URI 编解码、入参校验、状态转移与超限结算）。
-  - `store.test.ts`：`SqliteStore` 迁移（`PRAGMA user_version`）、同毫秒分页、重试让位、惰性结算、事务中回滚原子性、提交后异常隔离与 `NextDeadlineTimer` 退避单元测试。
+- `tests/unit/`：`domain.test.ts` 与 `store.test.ts`。
 - `tests/harness/`：MCP 测试客户端、模拟来源/发送端/两类模拟目标与真实 HTTP 子进程启停工具。
-- `tests/acceptance/v0.1.acceptance.test.ts`：按 v0.2 Style A 工具名回归验证 [PostPerch v0.1 规格草案](specs/postperch-v0.1.md) 的五组既有不变量（`v0.1`～`v0.4` 为历史开发里程碑编号，非已发布版本；文件名保留以维持追溯）。
-- `tests/acceptance/v0.2.acceptance.test.ts`：对应 [PostPerch v0.2 规格](specs/postperch-v0.2.md) 的 6 组端到端验收场景。
-- `tests/acceptance/v0.3.loop.acceptance.test.ts`：对应 [PostPerch v0.3 规格](specs/postperch-v0.3.md) 的不依赖 LLM 确定性端到端闭环验收（真实 `rss-source` CLI → 确定性中枢分拣与外发 → 真实 `webhook-target` CLI → 本地 sink）。
-- `tests/acceptance/stdio.test.ts`：`stdio` 传输 11 个工具清单、进程级可信来源绑定、同进程 `resources/subscribe` 推送与端到端收发验证。
-- `plugins/*/tests/`：各进程外插件各自的单元与真实 HTTP 网关集成测试（`target-worker`、`webhook-target`、`rss-source`、`github-source`）。
-- `apps/web-inbox/tests/`：`@postperch/web-inbox` 的单元测试（目标 URI 解析、配置与安全校验、外链、分拣草稿与未决外发记录）、Web 组件回归测试（`tests/client/`：外发幂等恢复与分拣表单草稿/标签保护）以及对抗真实编译后 PostPerch HTTP 网关的 BFF、SSE 重连与 Vite dev proxy 安全集成测试。
+- `tests/acceptance/`：`v0.1.acceptance.test.ts`、`v0.2.acceptance.test.ts`、`v0.3.loop.acceptance.test.ts`、`stdio.test.ts`（`v0.1`～`v0.4` 为历史开发里程碑编号，非已发布版本）。
+- `plugins/*/tests/`：各进程外插件各自的单元与真实 HTTP 网关集成测试。
+- `apps/web-inbox/tests/`：`@postperch/web-inbox` 的单元、Web 组件回归与 BFF/SSE/Vite proxy 安全集成测试。

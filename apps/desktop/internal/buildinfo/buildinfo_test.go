@@ -248,3 +248,59 @@ func TestBuildScriptRejectsUninjectedVersionAndAcceptsInjectedBinary(t *testing.
 		t.Fatalf("expected --verify-binary to accept valid cross-arch binary: %v\n%s", err, out)
 	}
 }
+
+func TestThirdPartyNoticesCoversAllLinkedModules(t *testing.T) {
+	_, desktopDir := repoPaths(t)
+
+	noticesPath := filepath.Join(desktopDir, "THIRD_PARTY_NOTICES")
+	raw, err := os.ReadFile(noticesPath)
+	if err != nil {
+		t.Fatalf("read THIRD_PARTY_NOTICES: %v", err)
+	}
+	notices := string(raw)
+
+	// Query every non-stdlib module actually compiled into ./cmd/postperch with CGO_ENABLED=0.
+	cmd := exec.Command("go", "list", "-deps", "-f", `{{if and (not .Standard) .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}}{{end}}`, "./cmd/postperch")
+	cmd.Dir = desktopDir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=auto")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps ./cmd/postperch: %v\n%s", err, out)
+	}
+
+	seen := make(map[string]struct{})
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		entry := strings.TrimSpace(line)
+		if entry == "" {
+			continue
+		}
+		if _, ok := seen[entry]; ok {
+			continue
+		}
+		seen[entry] = struct{}{}
+		if !strings.Contains(notices, entry) {
+			t.Errorf("THIRD_PARTY_NOTICES missing linked module entry %q", entry)
+		}
+	}
+	if len(seen) == 0 {
+		t.Fatalf("expected non-empty linked module list")
+	}
+
+	// Verify key upstream embedded data/code notices required by desktop.md §7.2 are present.
+	for _, required := range []string{
+		"go1.27.3",
+		"Unicode CLDR 48.0",
+		"Unicode Character Database & IDNA 17.0.0",
+		"ICU 78.3",
+		"V8 branch-heads/13.6",
+		"IANA Time Zone Database 2026c",
+		"SQLite 3.54.1",
+		"musl libc",
+		"NixOS/nixpkgs",
+		"go-netdb",
+	} {
+		if !strings.Contains(notices, required) {
+			t.Errorf("THIRD_PARTY_NOTICES missing required upstream notice %q", required)
+		}
+	}
+}

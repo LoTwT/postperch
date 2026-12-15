@@ -6,8 +6,8 @@
 
 例如「修改模块边界时查阅 `architecture.md`」。若项目规定发布前必须查看 `release.md`，则将它标为「发布前必读」。
 
-- 了解模块分层、事务约束与双传输边界时，查阅 [架构说明](architecture.md)。
-- 本地搭建、启动服务或运行检查与验收测试时，查阅 [开发与验证指南](development.md)。
+- 了解 PostPerch Desktop 纯 Go 原生架构（单核心 SQLite v2、MyGo UI、`moejs` 插件底座、受控外部 MCP）与维护冻结中的 TS 旧栈模块边界时，查阅 [架构说明](architecture.md)。
+- 本地搭建、运行 Desktop Go 质量门禁、构建 macOS `.app`、执行外置 Canary 端到端验收/实机手工点验或运行 TS `pnpm check` 时，查阅 [开发与验证指南](development.md)。
 - 修改版本号、排查版本漂移或准备发布时，查阅 [版本管理与发布说明](release.md)（版本变更与发布前必读）。
 - 设计、实现或验收首版 MCP 服务（历史开发里程碑 `v0.1`，非已发布版本）时，查阅 [PostPerch v0.1 规格草案](specs/postperch-v0.1.md)。
 - 评审、设计或实现 `v0.2` 里程碑的检索、站内消费（Triage）、重领上限与事件驱动推送（历史开发里程碑，非已发布版本）时，查阅 [PostPerch v0.2 规格草案](specs/postperch-v0.2.md)。
