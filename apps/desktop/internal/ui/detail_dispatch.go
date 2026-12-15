@@ -1,0 +1,380 @@
+package ui
+
+import (
+	"fmt"
+
+	s "github.com/egoist/mygo/style"
+	mygoui "github.com/egoist/mygo/ui"
+)
+
+func computeDispatchStripReserve(winW, winH float32, hasTargets, hasDeliveries, hasPending, expanded bool) float32 {
+	compact := isCompactDetailLayout(winW, winH)
+	if !hasTargets && !hasDeliveries && !hasPending {
+		if compact {
+			return 28
+		}
+		return 32
+	}
+	if hasPending || expanded {
+		if compact {
+			return 72
+		}
+		return 116
+	}
+	if compact {
+		return 40
+	}
+	return 48
+}
+
+// renderDetailDispatchStrip renders the compact, restrained Paper · Sky outbound dispatch
+// & pending-intent section inside the Inbox detail pane's docked bottom area.
+// Its vertical budget is strictly bounded so the message body always keeps >= 120px height
+// across 900x600..1280x800 viewports.
+func renderDetailDispatchStrip(ctrl *inboxController) {
+	dc := ctrl.deliveries
+	if dc == nil {
+		return
+	}
+
+	isCompact := func() bool {
+		sz := ctrl.uiCtx.Size().Get()
+		return isCompactDetailLayout(sz.Width, sz.Height)
+	}
+
+	stripMaxHeight := func() s.Length {
+		sz := ctrl.uiCtx.Size().Get()
+		selID := ctrl.selectedID.Get()
+		targets := dc.activeTargets.Get()
+		dels := ctrl.detail.Get().deliveries
+		pending := dc.PendingForMessage(selID)
+		exp := dc.dispatchExpanded.Get()
+		return s.Px(computeDispatchStripReserve(sz.Width, sz.Height, len(targets) > 0, len(dels) > 0, len(pending) > 0, exp) + 12)
+	}
+
+	mygoui.ScrollView().
+		Label("detail-dispatch-section").
+		Style(
+			s.Width(s.Fill),
+			s.MaxHeight(stripMaxHeight),
+			s.NoShrink(true),
+			s.Background(paperSky.SurfaceCanvas),
+			s.Padding(6, 20),
+			s.When(isCompact, s.Padding(4, 16)),
+		).
+		Children(func() {
+			mygoui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				// Top compact row: label + active targets + "发起外发" + delivery status summary + jump link
+				mygoui.Row().
+					Style(
+						s.Width(s.Fill),
+						s.Wrap(true),
+						s.Align(s.Center),
+						s.Gap(6),
+						s.When(isCompact, s.Gap(4)),
+					).
+					Children(func() {
+						mygoui.Text("外发").Style(
+							s.FontSize(12),
+							s.FontWeight(s.Semibold),
+							s.TextColor(paperSky.TextSecondary),
+							s.NoShrink(true),
+						)
+
+						mygoui.Show(
+							func() bool { return len(dc.activeTargets.Get()) == 0 },
+							func() {
+								mygoui.Text("暂无活跃目标").Style(
+									s.FontSize(12),
+									s.TextColor(paperSky.TextMuted),
+								)
+							},
+							func() {
+								mygoui.For(
+									func() []targetOption { return dc.activeTargets.Get() },
+									func(opt targetOption) string { return opt.TargetID },
+									func(opt targetOption) {
+										tid := opt.TargetID
+										isSelected := func() bool { return dc.selectedDispatchTarget.Get() == tid }
+										mygoui.Button(opt.DisplayName).
+											Label("target-pick-"+tid).
+											Style(
+												s.NoShrink(true),
+												s.FontSize(12),
+												s.Padding(2, 8),
+												s.Radius(paperSky.RadiusControl),
+												s.Background(paperSky.SurfaceElevated),
+												s.TextColor(paperSky.TextSecondary),
+												s.BorderWidth(1),
+												s.BorderColor(paperSky.BorderDefault),
+												s.Hover(s.Background(paperSky.SurfaceSubtle), s.TextColor(paperSky.TextPrimary)),
+												s.When(isSelected,
+													s.Background(paperSky.AccentSoft),
+													s.TextColor(paperSky.TextAccent),
+													s.BorderColor(paperSky.AccentPrimary),
+													s.FontWeight(s.Medium),
+												),
+											).
+											OnClick(func() {
+												dc.SelectDispatchTarget(tid)
+											})
+									},
+								)
+
+								mygoui.Button("发起外发").
+									Label("发起外发").
+									Disabled(func() bool { return dc.selectedDispatchTarget.Get() == "" }).
+									Style(
+										s.NoShrink(true),
+										s.FontSize(12),
+										s.FontWeight(s.Medium),
+										s.Padding(4, 10),
+										s.Radius(paperSky.RadiusControl),
+										s.Background(paperSky.AccentPrimary),
+										s.TextColor(paperSky.AccentContrast),
+										s.Hover(s.Background(paperSky.AccentHover)),
+										s.Pressed(s.Background(paperSky.AccentPressed)),
+										s.When(isCompact, s.Padding(2, 8)),
+									).
+									OnClick(dc.DispatchSelectedMessage)
+							},
+						)
+
+						// Delivery status summary pills for current message
+						mygoui.For(
+							func() []deliveryStatusCount {
+								return summarizeMessageDeliveries(ctrl.detail.Get().deliveries)
+							},
+							func(item deliveryStatusCount) string {
+								return fmt.Sprintf("%s:%d", item.Status, item.Count)
+							},
+							func(item deliveryStatusCount) {
+								pal := deliveryStatusPalette(item.Status)
+								mygoui.Text(fmt.Sprintf("%s ×%d", pal.Label, item.Count)).Style(
+									s.FontSize(12),
+									s.FontWeight(s.Medium),
+									s.FontFeatures("tnum"),
+									s.TextColor(pal.Fg),
+									s.Background(pal.Bg),
+									s.Padding(2, 8),
+									s.Radius(paperSky.RadiusControl),
+									s.NoShrink(true),
+								)
+							},
+						)
+
+						// Unresolved pending intents badge for this message
+						mygoui.Show(
+							func() bool { return len(dc.PendingForMessage(ctrl.selectedID.Get())) > 0 },
+							func() {
+								mygoui.Text(func() string {
+									return fmt.Sprintf("未决意图 ×%d", len(dc.PendingForMessage(ctrl.selectedID.Get())))
+								}).Style(
+									s.FontSize(12),
+									s.FontWeight(s.Semibold),
+									s.FontFeatures("tnum"),
+									s.TextColor(paperSky.WarningFg),
+									s.Background(paperSky.WarningBg),
+									s.Padding(2, 8),
+									s.Radius(paperSky.RadiusControl),
+									s.NoShrink(true),
+								)
+							},
+						)
+
+						mygoui.Spacer()
+
+						mygoui.Show(
+							func() bool { return len(ctrl.detail.Get().deliveries) > 0 },
+							func() {
+								mygoui.Button(func() string {
+									if dc.dispatchExpanded.Get() {
+										return "收起明细"
+									}
+									return "展开明细"
+								}).
+									Label("切换外发明细").
+									Style(subtleTinyButtonStyle()).
+									OnClick(func() {
+										dc.dispatchExpanded.Set(!dc.dispatchExpanded.Peek())
+									})
+							},
+						)
+
+						mygoui.Button("交付记录").
+							Label("跳转交付记录").
+							Style(subtleTinyButtonStyle()).
+							OnClick(func() {
+								ctrl.activeSection.Set(SectionDeliveries)
+							})
+					})
+
+				// Dispatch feedback or error strip
+				mygoui.Show(func() bool { return dc.dispatchError.Get() != "" }, func() {
+					mygoui.Text(func() string { return dc.dispatchError.Get() }).Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.TextColor(paperSky.DangerFg),
+						s.Background(paperSky.DangerBg),
+						s.Padding(4, 8),
+						s.Radius(paperSky.RadiusControl),
+					)
+				})
+				mygoui.Show(func() bool { return dc.dispatchFeedback.Get() != "" && dc.dispatchError.Get() == "" }, func() {
+					mygoui.Text(func() string { return dc.dispatchFeedback.Get() }).Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.FontFeatures("tnum"),
+						s.TextColor(paperSky.SuccessFg),
+						s.Background(paperSky.SuccessBg),
+						s.Padding(4, 8),
+						s.Radius(paperSky.RadiusControl),
+					)
+				})
+
+				// Unresolved pending dispatch intents belonging to this message (never auto-replayed!)
+				mygoui.Show(
+					func() bool { return len(dc.PendingForMessage(ctrl.selectedID.Get())) > 0 },
+					func() {
+						mygoui.Column().
+							Label("detail-pending-dispatches").
+							Style(
+								s.Width(s.Fill),
+								s.Padding(6, 10),
+								s.Gap(6),
+								s.Radius(paperSky.RadiusSurface),
+								s.Background(paperSky.WarningBg),
+								s.BorderWidth(1),
+								s.BorderColor(paperSky.BorderSubtle),
+							).
+							Children(func() {
+								mygoui.Text("以下外发意图尚未查到对应交付记录（未自动重放），请人工确认：").Style(
+									s.Width(s.Fill),
+									s.FontSize(12),
+									s.FontWeight(s.Medium),
+									s.TextColor(paperSky.WarningFg),
+								)
+								mygoui.For(
+									func() []unresolvedPendingItem { return dc.PendingForMessage(ctrl.selectedID.Get()) },
+									func(item unresolvedPendingItem) string { return item.Dispatch.RequestID },
+									func(item unresolvedPendingItem) {
+										reqID := item.Dispatch.RequestID
+										mygoui.Row().
+											Label("detail-pending-row-"+reqID).
+											Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).
+											Children(func() {
+												mygoui.Text(item.TargetName).Style(
+													s.FontSize(12),
+													s.FontWeight(s.Medium),
+													s.TextColor(paperSky.TextPrimary),
+												)
+												mygoui.Text("请求 "+formatShortID(reqID)).Style(
+													s.FontSize(12),
+													s.FontFeatures("tnum"),
+													s.TextColor(paperSky.TextMuted),
+												)
+												mygoui.Text(formatCompactTimestamp(item.Dispatch.CreatedAt)).Style(
+													s.FontSize(12),
+													s.FontFeatures("tnum"),
+													s.TextColor(paperSky.TextMuted),
+												)
+												mygoui.Spacer()
+												mygoui.Button("清理").
+													Label("详情清理未决意图-" + reqID).
+													Style(subtleTinyButtonStyle()).
+													OnClick(func() {
+														dc.DismissPendingDispatch(reqID)
+													})
+												if item.TargetActive {
+													mygoui.Button("新请求重发").
+														Label("详情重发未决意图-" + reqID).
+														Style(primaryCompactButtonStyle()).
+														OnClick(func() {
+															dc.ResendPendingDispatch(reqID)
+														})
+												}
+											})
+									},
+								)
+							})
+					},
+				)
+
+				// Optional expanded per-message delivery list
+				mygoui.Show(
+					func() bool { return dc.dispatchExpanded.Get() && len(ctrl.detail.Get().deliveries) > 0 },
+					func() {
+						mygoui.Column().
+							Label("detail-deliveries-list").
+							Style(s.Width(s.Fill), s.Gap(4)).
+							Children(func() {
+								mygoui.For(
+									func() []deliveryRowItem {
+										dels := ctrl.detail.Get().deliveries
+										out := make([]deliveryRowItem, len(dels))
+										for i, del := range dels {
+											out[i] = deliveryRowItem{
+												Delivery:   del,
+												TargetName: formatTargetDisplayName(del.TargetID, del.TargetInstanceID, dc.allTargets, dc.pluginNames),
+											}
+										}
+										return out
+									},
+									func(item deliveryRowItem) string {
+										return fmt.Sprintf("%s:%s:%d", item.Delivery.ID, item.Delivery.Status, item.Delivery.AttemptCount)
+									},
+									func(item deliveryRowItem) {
+										del := item.Delivery
+										pal := deliveryStatusPalette(del.Status)
+										mygoui.Row().
+											Style(
+												s.Width(s.Fill),
+												s.Align(s.Center),
+												s.Gap(6),
+												s.Padding(4, 8),
+												s.Radius(paperSky.RadiusControl),
+												s.Background(paperSky.SurfaceElevated),
+											).
+											Children(func() {
+												mygoui.Text(item.TargetName).Style(
+													s.FontSize(12),
+													s.FontWeight(s.Medium),
+													s.TextColor(paperSky.TextPrimary),
+												)
+												mygoui.Text(pal.Label).Style(
+													s.FontSize(12),
+													s.FontWeight(s.Medium),
+													s.TextColor(pal.Fg),
+													s.Background(pal.Bg),
+													s.Padding(0, 6),
+													s.Radius(4),
+													s.NoShrink(true),
+												)
+												mygoui.Text(fmt.Sprintf("%d/%d", del.AttemptCount, del.MaxAttempts)).Style(
+													s.FontSize(12),
+													s.FontFeatures("tnum"),
+													s.TextColor(paperSky.TextMuted),
+												)
+												mygoui.Spacer()
+												mygoui.Text(formatCompactTimestamp(del.CreatedAt)).Style(
+													s.FontSize(12),
+													s.FontFeatures("tnum"),
+													s.TextColor(paperSky.TextMuted),
+												)
+												mygoui.Button("查看").
+													Label("查看交付-" + del.ID).
+													Style(subtleTinyButtonStyle()).
+													OnClick(func() {
+														dc.SetStatusFilter(DeliveryFilterAll)
+														dc.SelectDelivery(del.ID)
+														ctrl.activeSection.Set(SectionDeliveries)
+													})
+											})
+									},
+								)
+							})
+					},
+				)
+			})
+		})
+}

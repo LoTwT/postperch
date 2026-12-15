@@ -739,3 +739,96 @@ func TestAppServiceMCPLifecycleDefaultDisabledAndGracefulClose(t *testing.T) {
 		t.Fatalf("expected MCP status transitions true -> ... -> false, got %v", statusHistory)
 	}
 }
+
+func TestAppServicePendingDispatchesAndTargetLookup(t *testing.T) {
+	ctx := context.Background()
+	svc, err := NewAppService(ctx, Options{
+		Paths:          PathOptions{DataDir: t.TempDir()},
+		SecretsOptions: secrets.Options{Keychain: &memKeychain{}},
+		Power:          &fakePower{},
+		Autostart:      &fakeAutostart{},
+		TimerScheduler: &fakeScheduler{},
+	})
+	if err != nil {
+		t.Fatalf("NewAppService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	req1 := svc.NextRequestID()
+	req2 := svc.NextRequestID()
+	if req1 == "" || req2 == "" || req1 == req2 {
+		t.Fatalf("NextRequestID must generate distinct non-empty IDs: req1=%q req2=%q", req1, req2)
+	}
+
+	targetCfg, err := svc.Store().TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+		TargetID:         "webhook-app-test",
+		PluginInstanceID: "plugin-app-test",
+		Idempotency:      domain.TargetIdempotencyDeliveryID,
+		MaxAttempts:      3,
+	})
+	if err != nil {
+		t.Fatalf("TargetConfigCreate: %v", err)
+	}
+	fetchedTarget, err := svc.GetTargetConfigByInstanceID(ctx, targetCfg.InstanceID)
+	if err != nil || fetchedTarget.TargetID != targetCfg.TargetID {
+		t.Fatalf("GetTargetConfigByInstanceID = (%+v, %v)", fetchedTarget, err)
+	}
+
+	msgOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-app",
+		ExternalID:  "app-1",
+		Kind:        "article",
+		Title:       "AppService Pending Dispatch Test",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+
+	if _, err := svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+		RequestID:        req1,
+		MessageID:        msgOut.Message.ID,
+		TargetID:         targetCfg.TargetID,
+		TargetInstanceID: targetCfg.InstanceID,
+	}); err != nil {
+		t.Fatalf("CreatePendingDispatch req1: %v", err)
+	}
+	if _, err := svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+		RequestID:        req2,
+		MessageID:        msgOut.Message.ID,
+		TargetID:         targetCfg.TargetID,
+		TargetInstanceID: targetCfg.InstanceID,
+	}); err != nil {
+		t.Fatalf("CreatePendingDispatch req2: %v", err)
+	}
+
+	listed, err := svc.ListPendingDispatches(ctx, domain.PendingDispatchListInput{MessageID: domain.Ptr(msgOut.Message.ID)})
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("ListPendingDispatches = (%+v, %v), want 2", listed, err)
+	}
+
+	if _, err := svc.CreateDelivery(ctx, domain.DeliveryCreateInput{
+		MessageID: msgOut.Message.ID,
+		TargetID:  targetCfg.TargetID,
+		RequestID: req1,
+	}); err != nil {
+		t.Fatalf("CreateDelivery req1: %v", err)
+	}
+
+	rec1, err := svc.ReconcilePendingDispatch(ctx, req1)
+	if err != nil || !rec1.Found || rec1.Delivery == nil {
+		t.Fatalf("ReconcilePendingDispatch(req1) = (%+v, %v), want found", rec1, err)
+	}
+	rec2, err := svc.ReconcilePendingDispatch(ctx, req2)
+	if err != nil || rec2.Found || rec2.Delivery != nil {
+		t.Fatalf("ReconcilePendingDispatch(req2) = (%+v, %v), want not found", rec2, err)
+	}
+
+	if err := svc.DeletePendingDispatch(ctx, req1); err != nil {
+		t.Fatalf("DeletePendingDispatch(req1): %v", err)
+	}
+	if got, err := svc.GetPendingDispatch(ctx, req2); err != nil || got.RequestID != req2 {
+		t.Fatalf("GetPendingDispatch(req2) = (%+v, %v)", got, err)
+	}
+}

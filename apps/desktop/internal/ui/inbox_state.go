@@ -100,15 +100,17 @@ type ShellContext struct {
 type MainViewOptions struct {
 	OpenURL             func(rawURL string) error
 	PageLimit           int
+	DeliveryPageLimit   int
 	DeliveriesView      func(ctx *ShellContext)
 	PluginsView         func(ctx *ShellContext)
 	MCPSettingsView     func(ctx *ShellContext)
 	GeneralSettingsView func(ctx *ShellContext)
 	DiagnosticsView     func(ctx *ShellContext)
 
-	// Internal hooks used by startup timing tests.
-	afterSubscribe   func()
-	afterInitialLoad func()
+	// Internal hooks used by startup timing and dispatch persistence ordering tests.
+	afterSubscribe       func()
+	afterInitialLoad     func()
+	beforeDeliveryCreate func(pd domain.PendingDispatch) error
 }
 
 type sourceOption struct {
@@ -262,9 +264,14 @@ type inboxController struct {
 	opts      MainViewOptions
 	pageLimit int
 
-	closed        atomic.Bool
-	pendingReload atomic.Bool
-	ready         atomic.Bool
+	closed                atomic.Bool
+	pendingReload         atomic.Bool
+	pendingDeliveryReload atomic.Bool
+	deliveryReloadQueued  atomic.Bool
+	ready                 atomic.Bool
+
+	// Outbound dispatch, cross-restart pending_dispatches recovery, and Deliveries view controller
+	deliveries *deliveriesController
 
 	// Navigation & global status
 	activeSection *mygoui.Signal[ShellSection]
@@ -338,6 +345,7 @@ func newInboxController(svc *application.AppService, uiCtx *mygoui.Context, opts
 		loadedPages: 1,
 		drafts:      make(map[string]*TriageDraft),
 	}
+	c.deliveries = newDeliveriesController(svc, c, opts)
 	return c
 }
 
@@ -358,6 +366,33 @@ func (c *inboxController) init() {
 		}
 		c.uiCtx.Post(c.refreshFromEventBus)
 	})
+	unsubDeliveryEvents := c.svc.EventBus().SubscribeEvents(func(events []domain.DomainEvent) {
+		if c.closed.Load() {
+			return
+		}
+		hasDelivery := false
+		for _, ev := range events {
+			if domain.IsDeliveryEvent(ev.Type) {
+				hasDelivery = true
+				break
+			}
+		}
+		if !hasDelivery {
+			return
+		}
+		if !c.ready.Load() {
+			c.pendingDeliveryReload.Store(true)
+			if !c.ready.Load() {
+				return
+			}
+			if !c.pendingDeliveryReload.Swap(false) {
+				return
+			}
+		}
+		if c.deliveryReloadQueued.CompareAndSwap(false, true) {
+			c.uiCtx.Post(c.handleDeliveryEventBusUpdate)
+		}
+	})
 	unsubMCP := c.svc.OnMCPStatusChange(func(next mcpserver.Status) {
 		if c.closed.Load() {
 			return
@@ -372,6 +407,7 @@ func (c *inboxController) init() {
 	mygoui.OnCleanup(func() {
 		c.closed.Store(true)
 		unsubInbox()
+		unsubDeliveryEvents()
 		unsubMCP()
 	})
 
@@ -430,9 +466,16 @@ func (c *inboxController) init() {
 	c.bodyScroll = mygoui.NewScrollState()
 	c.triageScroll = mygoui.NewScrollState()
 
+	c.deliveries.init()
+
 	c.ready.Store(true)
 	if c.pendingReload.Swap(false) {
 		c.uiCtx.Post(c.refreshFromEventBus)
+	}
+	if c.pendingDeliveryReload.Swap(false) {
+		if c.deliveryReloadQueued.CompareAndSwap(false, true) {
+			c.uiCtx.Post(c.handleDeliveryEventBusUpdate)
+		}
 	}
 }
 
@@ -810,6 +853,11 @@ func (c *inboxController) SelectMessage(messageID string) {
 	c.actionError.Set("")
 	c.labelError.Set("")
 	c.serverUpdateNotice.Set("")
+	if c.deliveries != nil {
+		c.deliveries.dispatchFeedback.Set("")
+		c.deliveries.dispatchError.Set("")
+		c.deliveries.refreshTargetCatalog()
+	}
 
 	c.serverLatest.Set(&msg)
 	c.bodyContent.Set(msg.Content)
@@ -1492,6 +1540,77 @@ func (c *inboxController) ResolveConflictOverwrite() {
 	c.executeTriage(retryInput, cs.QuickStatusOnly)
 }
 
+// handleDeliveryEventBusUpdate coalesces committed delivery.% EventBus notifications
+// onto the UI thread, updating both the Deliveries workspace and the selected inbox
+// message's delivery summary without disturbing text selection or unsaved triage drafts.
+func (c *inboxController) handleDeliveryEventBusUpdate() {
+	c.deliveryReloadQueued.Store(false)
+	if c.closed.Load() || !c.ready.Load() {
+		return
+	}
+	c.refreshSelectedMessageDeliveries()
+	if c.deliveries != nil {
+		c.deliveries.refreshDeliveriesFromEventBus()
+	}
+}
+
+// refreshSelectedMessageDeliveries refreshes only the deliveries slice of the currently
+// selected inbox message, preserving body selection and any unsaved triage draft.
+func (c *inboxController) refreshSelectedMessageDeliveries() {
+	selID := c.selectedID.Peek()
+	if selID == "" {
+		return
+	}
+	prev := c.detail.Peek()
+	if !prev.loaded || prev.message.ID != selID {
+		return
+	}
+	out, err := c.svc.GetMessage(context.Background(), selID)
+	if err != nil {
+		return
+	}
+	c.detail.Set(detailState{
+		loaded:     true,
+		message:    prev.message,
+		deliveries: out.Deliveries,
+	})
+}
+
+// NavigateToMessage jumps from the Deliveries view straight to the original message in
+// Inbox, aligning the inbox group and clearing blocking overlay filters without marking read.
+func (c *inboxController) NavigateToMessage(messageID string) {
+	if messageID == "" {
+		return
+	}
+	out, err := c.svc.GetMessage(context.Background(), messageID)
+	if err != nil {
+		c.actionError.Set("定位原消息失败：" + sanitizeUntrustedText(err.Error()))
+		return
+	}
+
+	targetGroup := GroupUntriaged
+	switch out.Message.TriageStatus {
+	case domain.TriageStatusTriaged:
+		targetGroup = GroupTriaged
+	case domain.TriageStatusArchived:
+		targetGroup = GroupArchived
+	case domain.TriageStatusDismissed:
+		targetGroup = GroupDismissed
+	default:
+		targetGroup = GroupUntriaged
+	}
+
+	c.unreadOnly.Set(false)
+	c.sourceFilter.Set("")
+	c.labelFilter.Set("")
+	c.labelFilterInput.Set("")
+	c.showLabelFilterUI.Set(false)
+	c.activeGroup.Set(targetGroup)
+	c.reloadListResetPagination()
+	c.SelectMessage(messageID)
+	c.activeSection.Set(SectionInbox)
+}
+
 // OpenExternalURL validates rawURL against http/https and invokes the host/injected opener.
 func (c *inboxController) OpenExternalURL(rawURL string) {
 	opener := c.opts.OpenURL
@@ -1650,9 +1769,7 @@ func detailStateEqual(a, b detailState) bool {
 		return false
 	}
 	for i := range a.deliveries {
-		if a.deliveries[i].ID != b.deliveries[i].ID ||
-			a.deliveries[i].Status != b.deliveries[i].Status ||
-			a.deliveries[i].UpdatedAt != b.deliveries[i].UpdatedAt {
+		if !deliveryEqual(a.deliveries[i], b.deliveries[i]) {
 			return false
 		}
 	}

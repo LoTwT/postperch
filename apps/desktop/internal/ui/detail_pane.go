@@ -136,12 +136,12 @@ func isCompactDetailLayout(winW, winH float32) bool {
 // triage editor panel across all valid window dimensions (>= 900x600) so:
 //   - The reading body retains >= 120px readable viewport without overlap or inversion.
 //   - The triage editor panel bottom edge never exceeds winH, keeping scrolled controls clickable.
-func computeTriagePanelMaxHeight(winW, winH float32, hasURL, hasBanner bool) float32 {
+func computeTriagePanelMaxHeight(winW, winH float32, hasURL, hasBanner bool, dispatchReserve float32) float32 {
 	const (
 		minBodyReserve float32 = 136
-		minTriageCap   float32 = 132
+		minTriageCap   float32 = 96
 		maxTriageCap   float32 = 316
-		dividers       float32 = 2
+		dividers       float32 = 3
 	)
 	if winH <= 0 {
 		winH = defaultWindowHeight
@@ -161,7 +161,7 @@ func computeTriagePanelMaxHeight(winW, winH float32, hasURL, hasBanner bool) flo
 		topBudget += 44
 	}
 
-	avail := winH - topBudget - minBodyReserve - dividers
+	avail := winH - topBudget - minBodyReserve - dispatchReserve - dividers
 	pctCap := winH * 0.44
 	capPx := avail
 	if capPx > pctCap {
@@ -586,7 +586,16 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 		if u := ctrl.detail.Get().message.OriginalURL; u != nil && *u != "" {
 			hasURL = true
 		}
-		return s.Px(computeTriagePanelMaxHeight(sz.Width, sz.Height, hasURL, hasBanner))
+		var dispatchReserve float32
+		if dc := ctrl.deliveries; dc != nil {
+			selID := ctrl.selectedID.Get()
+			targets := dc.activeTargets.Get()
+			dels := ctrl.detail.Get().deliveries
+			pending := dc.PendingForMessage(selID)
+			exp := dc.dispatchExpanded.Get()
+			dispatchReserve = computeDispatchStripReserve(sz.Width, sz.Height, len(targets) > 0, len(dels) > 0, len(pending) > 0, exp)
+		}
+		return s.Px(computeTriagePanelMaxHeight(sz.Width, sz.Height, hasURL, hasBanner, dispatchReserve))
 	}
 
 	mygoui.Column().
@@ -598,6 +607,9 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 			s.Overflow(s.Clip),
 		).
 		Children(func() {
+			renderDetailDispatchStrip(ctrl)
+			renderSubtleHorizontalRule()
+
 			mygoui.Show(
 				func() bool { return ctrl.editorExpanded.Get() },
 				func() {
