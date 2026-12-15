@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -915,5 +917,726 @@ func TestR2StalePreUpgradeVerificationDoesNotPolluteUpgradedInstance(t *testing.
 	}
 	if !strings.HasPrefix(msgs.Messages[0].ExternalID, "v2-") {
 		t.Fatalf("expected v2 external_id, got %q", msgs.Messages[0].ExternalID)
+	}
+}
+
+func TestR1aExternalSymlinkAliasIntoCatalogRejectedAndDarwinCanonicalPathsWork(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "postperch.sqlite")
+	catalogRoot := filepath.Join(dataDir, "plugins", "catalog")
+
+	var seq atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := seq.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"seq":%d}`, n)
+	}))
+	defer srv.Close()
+
+	srcV1 := buildOfficialSourceScript("postperch.r1a-source", "R1a Source", "1.0.0", "v1", "")
+	srcV2 := buildOfficialSourceScript("postperch.r1a-source", "R1a Source", "2.0.0", "v2", "// v2")
+
+	catV1, err := official.NewCatalogFromSources(official.SourceDef{
+		Summary:       "v1",
+		EntryFilename: "official-source.ts",
+		SourceBytes:   srcV1,
+	})
+	if err != nil {
+		t.Fatalf("catV1: %v", err)
+	}
+	catV2, err := official.NewCatalogFromSources(official.SourceDef{
+		Summary:       "v2",
+		EntryFilename: "official-source.ts",
+		SourceBytes:   srcV2,
+	})
+	if err != nil {
+		t.Fatalf("catV2: %v", err)
+	}
+
+	st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	secStore := newMemSecretsStore()
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	defer detach()
+
+	mgrV1 := NewManager(ManagerOptions{
+		Store:           st,
+		EventBus:        bus,
+		Secrets:         secStore,
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: catV1,
+	})
+	if err := mgrV1.Start(ctx); err != nil {
+		t.Fatalf("mgrV1.Start: %v", err)
+	}
+	v1Path, err := mgrV1.MaterializeOfficialPlugin("postperch.r1a-source")
+	if err != nil {
+		t.Fatalf("Materialize v1: %v", err)
+	}
+	prevV1, err := mgrV1.PreviewArtifact(v1Path, "")
+	if err != nil {
+		t.Fatalf("Preview v1: %v", err)
+	}
+	instA, err := mgrV1.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "r1a-inst-a",
+		DisplayName:            "R1a A",
+		ArtifactPath:           v1Path,
+		ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+		ExpectedManifestHash:   prevV1.ManifestHash,
+		Config:                 map[string]any{"feed_url": srv.URL + "/a"},
+		Secrets:                map[string]string{"api_token": "tok-a"},
+		Paused:                 true,
+	})
+	if err != nil {
+		t.Fatalf("Install A: %v", err)
+	}
+	mgrV1.Close(ctx)
+
+	// Reopen with catalog v2.
+	mgrV2 := NewManager(ManagerOptions{
+		Store:           st,
+		EventBus:        bus,
+		Secrets:         secStore,
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: catV2,
+	})
+	if err := mgrV2.Start(ctx); err != nil {
+		t.Fatalf("mgrV2.Start: %v", err)
+	}
+	defer mgrV2.Close(ctx)
+
+	// 1. External file symlink alias pointing into managed catalogDir MUST be rejected.
+	aliasDir := t.TempDir()
+	fileAlias := filepath.Join(aliasDir, "alias-v1.ts")
+	if err := os.Symlink(v1Path, fileAlias); err != nil {
+		t.Fatalf("symlink file alias: %v", err)
+	}
+	if _, err := mgrV2.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "r1a-alias-file",
+		ArtifactPath:           fileAlias,
+		ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+		ExpectedManifestHash:   prevV1.ManifestHash,
+		Config:                 map[string]any{"feed_url": srv.URL + "/alias"},
+	}); !errors.Is(err, ErrCatalogPathUnsafe) {
+		t.Fatalf("expected ErrCatalogPathUnsafe for external file symlink alias into catalog, got %v", err)
+	}
+
+	// 2. External directory symlink alias pointing into managed catalogDir MUST be rejected.
+	dirAlias := filepath.Join(aliasDir, "ver-link")
+	if err := os.Symlink(filepath.Dir(v1Path), dirAlias); err != nil {
+		t.Fatalf("symlink dir alias: %v", err)
+	}
+	if _, err := mgrV2.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "r1a-alias-dir",
+		ArtifactPath:           filepath.Join(dirAlias, filepath.Base(v1Path)),
+		ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+		ExpectedManifestHash:   prevV1.ManifestHash,
+		Config:                 map[string]any{"feed_url": srv.URL + "/dir-alias"},
+	}); !errors.Is(err, ErrCatalogPathUnsafe) {
+		t.Fatalf("expected ErrCatalogPathUnsafe for external dir symlink alias into catalog, got %v", err)
+	}
+
+	// 3. ReauthorizePlugin via external symlink alias into catalogDir MUST also be rejected.
+	v2Path, err := mgrV2.MaterializeOfficialPlugin("postperch.r1a-source")
+	if err != nil {
+		t.Fatalf("Materialize v2: %v", err)
+	}
+	prevV2, err := mgrV2.PreviewArtifact(v2Path, "")
+	if err != nil {
+		t.Fatalf("Preview v2: %v", err)
+	}
+	v2Alias := filepath.Join(aliasDir, "alias-v2.ts")
+	if err := os.Symlink(v2Path, v2Alias); err != nil {
+		t.Fatalf("symlink v2 alias: %v", err)
+	}
+	if _, err := mgrV2.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             instA.InstanceID,
+		NewArtifactPath:        v2Alias,
+		ExpectedArtifactSHA256: prevV2.ArtifactSHA256,
+		ExpectedManifestHash:   prevV2.ManifestHash,
+	}); !errors.Is(err, ErrCatalogPathUnsafe) {
+		t.Fatalf("expected ErrCatalogPathUnsafe for ReauthorizePlugin via external symlink alias, got %v", err)
+	}
+
+	// 4. Legitimate catalog path (including macOS /var <-> /private/var form) pins & survives concurrent A upgrade+GC.
+	catalogV1InputPath := v1Path
+	if runtime.GOOS == "darwin" && strings.HasPrefix(v1Path, "/private/var/") {
+		catalogV1InputPath = strings.TrimPrefix(v1Path, "/private")
+	}
+	bPaused := make(chan struct{})
+	resumeB := make(chan struct{})
+	var hooked atomic.Bool
+	mgrV2.beforeInstallReserve = func(artifactPath string) {
+		if hooked.CompareAndSwap(false, true) {
+			close(bPaused)
+			<-resumeB
+		}
+	}
+	type instResult struct {
+		inst domain.PluginInstance
+		err  error
+	}
+	bCh := make(chan instResult, 1)
+	go func() {
+		inst, installErr := mgrV2.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID:             "r1a-inst-b",
+			ArtifactPath:           catalogV1InputPath,
+			ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+			ExpectedManifestHash:   prevV1.ManifestHash,
+			Config:                 map[string]any{"feed_url": srv.URL + "/b"},
+			Secrets:                map[string]string{"api_token": "tok-b"},
+		})
+		bCh <- instResult{inst: inst, err: installErr}
+	}()
+	select {
+	case <-bPaused:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for B install pause")
+	}
+	if _, err := mgrV2.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             instA.InstanceID,
+		NewArtifactPath:        v2Path,
+		ExpectedArtifactSHA256: prevV2.ArtifactSHA256,
+		ExpectedManifestHash:   prevV2.ManifestHash,
+	}); err != nil {
+		t.Fatalf("upgrade A to v2: %v", err)
+	}
+	if _, err := os.Stat(v1Path); err != nil {
+		t.Fatalf("v1 deleted while B pinned via %q: %v", catalogV1InputPath, err)
+	}
+	close(resumeB)
+	resB := <-bCh
+	if resB.err != nil {
+		t.Fatalf("Install B via %q failed: %v", catalogV1InputPath, resB.err)
+	}
+	if resB.inst.ArtifactPath != v1Path {
+		t.Fatalf("expected canonicalized ArtifactPath %q, got %q", v1Path, resB.inst.ArtifactPath)
+	}
+	if sumB, err := mgrV2.SyncNow(ctx, resB.inst.InstanceID); err != nil || sumB.Committed != 1 {
+		t.Fatalf("SyncNow B failed: sum=%+v err=%v", sumB, err)
+	}
+
+	// 5. Regular non-catalog local plugin (and symlink to non-catalog local plugin) still installs cleanly.
+	localDir := t.TempDir()
+	localReal := filepath.Join(localDir, "local-source.ts")
+	localSrc := buildOfficialSourceScript("postperch.local-only", "Local Only", "1.0.0", "loc", "")
+	if err := os.WriteFile(localReal, localSrc, 0o600); err != nil {
+		t.Fatalf("write localReal: %v", err)
+	}
+	localLink := filepath.Join(localDir, "local-link.ts")
+	if err := os.Symlink(localReal, localLink); err != nil {
+		t.Fatalf("symlink localLink: %v", err)
+	}
+	prevLocal, err := mgrV2.PreviewArtifact(localLink, "")
+	if err != nil {
+		t.Fatalf("Preview localLink: %v", err)
+	}
+	if _, err := mgrV2.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "r1a-local-link",
+		ArtifactPath:           localLink,
+		ExpectedArtifactSHA256: prevLocal.ArtifactSHA256,
+		ExpectedManifestHash:   prevLocal.ManifestHash,
+		Config:                 map[string]any{"feed_url": srv.URL + "/local"},
+		Secrets:                map[string]string{"api_token": "tok-loc"},
+	}); err != nil {
+		t.Fatalf("non-catalog local symlink must not be rejected: %v", err)
+	}
+}
+
+type recordingTimerScheduler struct {
+	mu     sync.Mutex
+	delays []time.Duration
+}
+
+type noopTimerHandle struct{}
+
+func (noopTimerHandle) Stop() bool { return true }
+
+func (r *recordingTimerScheduler) AfterFunc(d time.Duration, _ func()) service.TimerHandle {
+	r.mu.Lock()
+	r.delays = append(r.delays, d)
+	r.mu.Unlock()
+	return noopTimerHandle{}
+}
+
+func (r *recordingTimerScheduler) snapshot() []time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]time.Duration, len(r.delays))
+	copy(out, r.delays)
+	return out
+}
+
+func TestR2aSourceStalePostVerifyAndPostCallDoNotOverwriteUpgradedV2(t *testing.T) {
+	ctx := context.Background()
+
+	buildSourceWithDelay := func(id, version, tag string, delayMS int) []byte {
+		return []byte(fmt.Sprintf(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": %q,
+  "name": "R2a Source",
+  "version": %q,
+  "role": "source",
+  "entry": "r2a-source.ts",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export async function sync(ctx) {
+  const feedUrl = host.config.get("feed_url");
+  const res = host.http.request({ url: feedUrl, method: "GET" });
+  const data = JSON.parse(res.body);
+  const committed = host.commitBatch([{
+    external_id: %q + "-" + data.seq,
+    kind: "article",
+    title: "Version " + %q + " item " + data.seq,
+    content: "ok",
+    content_type: "text/plain"
+  }], { seq: data.seq }, { expected_revision: ctx.revision });
+  return { committed: committed.committed, deduplicated: committed.deduplicated, revision: committed.revision, next_delay_ms: %d };
+}
+`, id, version, tag, version, delayMS))
+	}
+
+	// Scene A: v1 obtains verified sandbox, pauses BEFORE marking "running" -> upgrade to v2 ->
+	// stale v1 resumes -> MUST exit ErrRunExpired without overwriting v2 status to "running".
+	t.Run("scene_a_stale_before_mark_running", func(t *testing.T) {
+		dataDir := t.TempDir()
+		dbPath := filepath.Join(dataDir, "postperch.sqlite")
+		catalogRoot := filepath.Join(dataDir, "plugins", "catalog")
+
+		var seq atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := seq.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"seq":%d}`, n)
+		}))
+		defer srv.Close()
+
+		srcV1 := buildSourceWithDelay("postperch.r2a-scene-a", "1.0.0", "v1", 60000)
+		srcV2 := buildSourceWithDelay("postperch.r2a-scene-a", "2.0.0", "v2", 30000)
+		catV1, _ := official.NewCatalogFromSources(official.SourceDef{EntryFilename: "r2a-source.ts", SourceBytes: srcV1})
+		catV2, _ := official.NewCatalogFromSources(official.SourceDef{EntryFilename: "r2a-source.ts", SourceBytes: srcV2})
+		itemV2, _ := catV2.Get("postperch.r2a-scene-a")
+
+		st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		bus := service.NewResourceEventBus()
+		detach := bus.AttachStore(st)
+		defer detach()
+
+		mgrV1 := NewManager(ManagerOptions{
+			Store: st, EventBus: bus, Secrets: newMemSecretsStore(),
+			CatalogRootDir: catalogRoot, OfficialCatalog: catV1,
+			TimerScheduler: &recordingTimerScheduler{},
+		})
+		_ = mgrV1.Start(ctx)
+		v1Path, _ := mgrV1.MaterializeOfficialPlugin("postperch.r2a-scene-a")
+		prevV1, _ := mgrV1.PreviewArtifact(v1Path, "")
+		instA, err := mgrV1.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID: "r2a-a", ArtifactPath: v1Path,
+			ExpectedArtifactSHA256: prevV1.ArtifactSHA256, ExpectedManifestHash: prevV1.ManifestHash,
+			Config: map[string]any{"feed_url": srv.URL + "/a"},
+		})
+		if err != nil {
+			t.Fatalf("Install A: %v", err)
+		}
+		mgrV1.Close(ctx)
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		var hooked atomic.Bool
+		timers := &recordingTimerScheduler{}
+		mgrV2 := NewManager(ManagerOptions{
+			Store: st, EventBus: bus, Secrets: newMemSecretsStore(),
+			CatalogRootDir: catalogRoot, OfficialCatalog: catV2,
+			TimerScheduler: timers, DefaultPollInterval: 30 * time.Second,
+		})
+		mgrV2.SourceScheduler().beforeMarkRunning = func(inst domain.PluginInstance) {
+			if inst.InstanceID == instA.InstanceID && hooked.CompareAndSwap(false, true) {
+				close(paused)
+				<-resume
+			}
+		}
+		if err := mgrV2.Start(ctx); err != nil {
+			t.Fatalf("mgrV2.Start: %v", err)
+		}
+		defer mgrV2.Close(ctx)
+
+		staleErrCh := make(chan error, 1)
+		go func() {
+			_, syncErr := mgrV2.SyncNow(ctx, instA.InstanceID)
+			staleErrCh <- syncErr
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for beforeMarkRunning")
+		}
+
+		v2Path, _ := mgrV2.MaterializeOfficialPlugin("postperch.r2a-scene-a")
+		prevV2, _ := mgrV2.PreviewArtifact(v2Path, "")
+		if _, err := mgrV2.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+			InstanceID: instA.InstanceID, NewArtifactPath: v2Path,
+			ExpectedArtifactSHA256: prevV2.ArtifactSHA256, ExpectedManifestHash: prevV2.ManifestHash,
+		}); err != nil {
+			t.Fatalf("upgrade to v2: %v", err)
+		}
+
+		close(resume)
+		if err := <-staleErrCh; !errors.Is(err, plugins.ErrRunExpired) {
+			t.Fatalf("stale Scene A SyncNow err = %v, want ErrRunExpired", err)
+		}
+
+		got, err := mgrV2.GetPlugin(ctx, instA.InstanceID)
+		if err != nil {
+			t.Fatalf("GetPlugin: %v", err)
+		}
+		if got.Status != domain.PluginStatusIdle || got.ApprovedSHA256 != itemV2.ArtifactSHA256 {
+			t.Fatalf("Scene A polluted v2 status (must stay idle, not stuck in running): %+v", got)
+		}
+		if sum, err := mgrV2.SyncNow(ctx, instA.InstanceID); err != nil || sum.Committed != 1 {
+			t.Fatalf("v2 SyncNow failed after Scene A: sum=%+v err=%v", sum, err)
+		}
+	})
+
+	// Scene B: v1 sb.Call succeeds returning next_delay_ms=240000, pauses BEFORE writing completion
+	// & re-arming timer -> upgrade to v2 (arms 30s timer) -> stale v1 resumes -> MUST exit ErrRunExpired
+	// without overwriting v2 status or replacing v2's 30s timer with v1's 240s delay.
+	t.Run("scene_b_stale_after_call_before_commit_and_rearm", func(t *testing.T) {
+		dataDir := t.TempDir()
+		dbPath := filepath.Join(dataDir, "postperch.sqlite")
+		catalogRoot := filepath.Join(dataDir, "plugins", "catalog")
+
+		var seq atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := seq.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"seq":%d}`, n)
+		}))
+		defer srv.Close()
+
+		srcV1 := buildSourceWithDelay("postperch.r2a-scene-b", "1.0.0", "v1", 240000)
+		srcV2 := buildSourceWithDelay("postperch.r2a-scene-b", "2.0.0", "v2", 30000)
+		catV1, _ := official.NewCatalogFromSources(official.SourceDef{EntryFilename: "r2a-source.ts", SourceBytes: srcV1})
+		catV2, _ := official.NewCatalogFromSources(official.SourceDef{EntryFilename: "r2a-source.ts", SourceBytes: srcV2})
+		itemV2, _ := catV2.Get("postperch.r2a-scene-b")
+
+		st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		bus := service.NewResourceEventBus()
+		detach := bus.AttachStore(st)
+		defer detach()
+
+		mgrV1 := NewManager(ManagerOptions{
+			Store: st, EventBus: bus, Secrets: newMemSecretsStore(),
+			CatalogRootDir: catalogRoot, OfficialCatalog: catV1,
+			TimerScheduler: &recordingTimerScheduler{},
+		})
+		_ = mgrV1.Start(ctx)
+		v1Path, _ := mgrV1.MaterializeOfficialPlugin("postperch.r2a-scene-b")
+		prevV1, _ := mgrV1.PreviewArtifact(v1Path, "")
+		instB, err := mgrV1.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID: "r2a-b", ArtifactPath: v1Path,
+			ExpectedArtifactSHA256: prevV1.ArtifactSHA256, ExpectedManifestHash: prevV1.ManifestHash,
+			Config: map[string]any{"feed_url": srv.URL + "/b"},
+		})
+		if err != nil {
+			t.Fatalf("Install B: %v", err)
+		}
+		mgrV1.Close(ctx)
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		var hooked atomic.Bool
+		timers := &recordingTimerScheduler{}
+		mgrV2 := NewManager(ManagerOptions{
+			Store: st, EventBus: bus, Secrets: newMemSecretsStore(),
+			CatalogRootDir: catalogRoot, OfficialCatalog: catV2,
+			TimerScheduler: timers, DefaultPollInterval: 30 * time.Second,
+		})
+		mgrV2.SourceScheduler().beforeCommitSuccess = func(inst domain.PluginInstance, _ SourceRunSummary) {
+			if inst.InstanceID == instB.InstanceID && hooked.CompareAndSwap(false, true) {
+				close(paused)
+				<-resume
+			}
+		}
+		if err := mgrV2.Start(ctx); err != nil {
+			t.Fatalf("mgrV2.Start: %v", err)
+		}
+		defer mgrV2.Close(ctx)
+
+		staleErrCh := make(chan error, 1)
+		go func() {
+			_, syncErr := mgrV2.SyncNow(ctx, instB.InstanceID)
+			staleErrCh <- syncErr
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for beforeCommitSuccess")
+		}
+
+		v2Path, _ := mgrV2.MaterializeOfficialPlugin("postperch.r2a-scene-b")
+		prevV2, _ := mgrV2.PreviewArtifact(v2Path, "")
+		if _, err := mgrV2.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+			InstanceID: instB.InstanceID, NewArtifactPath: v2Path,
+			ExpectedArtifactSHA256: prevV2.ArtifactSHA256, ExpectedManifestHash: prevV2.ManifestHash,
+		}); err != nil {
+			t.Fatalf("upgrade to v2: %v", err)
+		}
+
+		ss := mgrV2.SourceScheduler()
+		ss.mu.Lock()
+		v2TimerGen := ss.slots[instB.InstanceID].timerGen
+		ss.mu.Unlock()
+		delaysBeforeResume := len(timers.snapshot())
+
+		close(resume)
+		if err := <-staleErrCh; !errors.Is(err, plugins.ErrRunExpired) {
+			t.Fatalf("stale Scene B SyncNow err = %v, want ErrRunExpired", err)
+		}
+
+		ss.mu.Lock()
+		afterTimerGen := ss.slots[instB.InstanceID].timerGen
+		afterScheduled := ss.slots[instB.InstanceID].scheduled
+		ss.mu.Unlock()
+		if !afterScheduled || afterTimerGen != v2TimerGen {
+			t.Fatalf("stale v1 completion replaced v2 timer: scheduled=%v timerGen %d -> %d", afterScheduled, v2TimerGen, afterTimerGen)
+		}
+		for _, d := range timers.snapshot()[delaysBeforeResume:] {
+			if d == 240*time.Second {
+				t.Fatalf("stale v1 armed 240s delay over v2 scheduler")
+			}
+		}
+
+		got, err := mgrV2.GetPlugin(ctx, instB.InstanceID)
+		if err != nil {
+			t.Fatalf("GetPlugin: %v", err)
+		}
+		if got.Status != domain.PluginStatusIdle || got.ApprovedSHA256 != itemV2.ArtifactSHA256 || got.NextRunAt != nil {
+			t.Fatalf("Scene B polluted v2 DB state: %+v", got)
+		}
+		if sum, err := mgrV2.SyncNow(ctx, instB.InstanceID); err != nil || sum.Committed != 1 {
+			t.Fatalf("v2 SyncNow failed after Scene B: sum=%+v err=%v", sum, err)
+		}
+	})
+}
+
+func TestR2bTargetUpgradeBeforeMarkSendAttemptedReleasesClaimAndV2Delivers(t *testing.T) {
+	ctx := context.Background()
+
+	buildTargetScript := func(id, version, tag string) []byte {
+		return []byte(fmt.Sprintf(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": %q,
+  "name": "R2b Target",
+  "version": %q,
+  "role": "target",
+  "entry": "r2b-target.ts",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["webhook_url"],
+      "allow_loopback_config": true
+    }
+  }
+}
+*/
+export async function deliver(delivery, message) {
+  const url = host.config.get("webhook_url");
+  const resp = host.http.request({
+    url: url + "?ver=" + %q,
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ delivery_id: delivery.delivery_id, version: %q, title: message.title })
+  });
+  if (!resp.ok) {
+    return { outcome: "failed", error: { code: "http_" + resp.status, message: "bad status" } };
+  }
+  return { outcome: "delivered", receipt: { version: %q, status: resp.status } };
+}
+`, id, version, tag, tag, tag))
+	}
+
+	cases := []struct {
+		name        string
+		idempotency domain.TargetIdempotency
+		maxAttempts int
+	}{
+		{name: "idempotent_delivery_id", idempotency: domain.TargetIdempotencyDeliveryID, maxAttempts: 3},
+		{name: "non_idempotent_unknown_max1", idempotency: domain.TargetIdempotencyUnknown, maxAttempts: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			dbPath := filepath.Join(dataDir, "postperch.sqlite")
+			catalogRoot := filepath.Join(dataDir, "plugins", "catalog")
+
+			var v1Hits, v2Hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("ver") {
+				case "v1":
+					v1Hits.Add(1)
+				case "v2":
+					v2Hits.Add(1)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			defer srv.Close()
+
+			srcV1 := buildTargetScript("postperch.r2b-target", "1.0.0", "v1")
+			srcV2 := buildTargetScript("postperch.r2b-target", "2.0.0", "v2")
+			catV1, _ := official.NewCatalogFromSources(official.SourceDef{EntryFilename: "r2b-target.ts", SourceBytes: srcV1})
+			catV2, _ := official.NewCatalogFromSources(official.SourceDef{EntryFilename: "r2b-target.ts", SourceBytes: srcV2})
+			itemV2, _ := catV2.Get("postperch.r2b-target")
+
+			st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			bus := service.NewResourceEventBus()
+			detach := bus.AttachStore(st)
+			defer detach()
+
+			// Install v1 paused so no worker claims until mgrV2 starts with BeforeMarkSendAttempted hook.
+			mgrV1 := NewManager(ManagerOptions{
+				Store: st, EventBus: bus, Secrets: newMemSecretsStore(),
+				CatalogRootDir: catalogRoot, OfficialCatalog: catV1,
+			})
+			_ = mgrV1.Start(ctx)
+			v1Path, _ := mgrV1.MaterializeOfficialPlugin("postperch.r2b-target")
+			prevV1, _ := mgrV1.PreviewArtifact(v1Path, "")
+			inst, err := mgrV1.InstallPlugin(ctx, InstallPluginInput{
+				InstanceID:             "r2b-tgt-inst",
+				ArtifactPath:           v1Path,
+				ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+				ExpectedManifestHash:   prevV1.ManifestHash,
+				Config:                 map[string]any{"webhook_url": srv.URL + "/hook"},
+				Paused:                 true,
+				TargetID:               "r2b-target",
+				TargetIdempotency:      tc.idempotency,
+				TargetMaxAttempts:      tc.maxAttempts,
+			})
+			if err != nil {
+				t.Fatalf("Install target v1: %v", err)
+			}
+			msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+				SourceID: "s1", ExternalID: "r2b-msg-1", Kind: "article",
+				Title: "R2b Delivery", Content: "Body", ContentType: domain.ContentTypePlain,
+			})
+			if err != nil {
+				t.Fatalf("MessageCreate: %v", err)
+			}
+			delOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+				MessageID: msgOut.Message.ID,
+				TargetID:  "r2b-target",
+				RequestID: "r2b-req-1",
+			})
+			if err != nil {
+				t.Fatalf("DeliveryCreate: %v", err)
+			}
+			mgrV1.Close(ctx)
+
+			paused := make(chan struct{})
+			resume := make(chan struct{})
+			var hooked atomic.Bool
+			mgrV2 := NewManager(ManagerOptions{
+				Store: st, EventBus: bus, Secrets: newMemSecretsStore(),
+				CatalogRootDir: catalogRoot, OfficialCatalog: catV2,
+				BeforeMarkSendAttempted: func(del domain.Delivery) {
+					if del.ID == delOut.Delivery.ID && hooked.CompareAndSwap(false, true) {
+						close(paused)
+						<-resume
+					}
+				},
+			})
+			if err := mgrV2.Start(ctx); err != nil {
+				t.Fatalf("mgrV2.Start: %v", err)
+			}
+			defer mgrV2.Close(ctx)
+
+			// Unpause target so v1 claims the delivery and pauses at BeforeMarkSendAttempted.
+			if _, err := mgrV2.SetPluginPaused(ctx, inst.InstanceID, false); err != nil {
+				t.Fatalf("unpause target: %v", err)
+			}
+			select {
+			case <-paused:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for v1 target claim to pause at BeforeMarkSendAttempted")
+			}
+
+			// Upgrade target to v2 while v1 is paused right before MarkDeliverySendAttempted.
+			v2Path, _ := mgrV2.MaterializeOfficialPlugin("postperch.r2b-target")
+			prevV2, _ := mgrV2.PreviewArtifact(v2Path, "")
+			if _, err := mgrV2.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+				InstanceID:             inst.InstanceID,
+				NewArtifactPath:        v2Path,
+				ExpectedArtifactSHA256: prevV2.ArtifactSHA256,
+				ExpectedManifestHash:   prevV2.ManifestHash,
+			}); err != nil {
+				t.Fatalf("upgrade target to v2: %v", err)
+			}
+
+			// Resume stale v1 runner -> must release unsent claim without MarkDeliverySendAttempted,
+			// never settle to unknown, never pollute v2 last_error, and let v2 deliver cleanly.
+			close(resume)
+
+			deadline := time.Now().Add(5 * time.Second)
+			var finalDel domain.Delivery
+			for time.Now().Before(deadline) {
+				gotDel, getErr := st.DeliveryGet(ctx, delOut.Delivery.ID)
+				if getErr == nil {
+					finalDel = gotDel
+					if gotDel.Status == domain.DeliveryStatusDelivered || gotDel.Status == domain.DeliveryStatusUnknown || gotDel.Status == domain.DeliveryStatusFailed {
+						break
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+
+			if finalDel.Status != domain.DeliveryStatusDelivered || finalDel.AttemptCount != 1 {
+				t.Fatalf("expected delivery delivered by v2 on attempt 1 (v1 never marked send_attempted), got status=%q attempts=%d send_attempted=%v err=%s",
+					finalDel.Status, finalDel.AttemptCount, finalDel.SendAttempted, string(finalDel.ErrorJSON))
+			}
+			if !strings.Contains(string(finalDel.ReceiptJSON), `"v2"`) {
+				t.Fatalf("expected delivery receipt from v2, got %s", string(finalDel.ReceiptJSON))
+			}
+			if v1Hits.Load() != 0 || v2Hits.Load() != 1 {
+				t.Fatalf("expected v1Hits=0 v2Hits=1, got v1=%d v2=%d", v1Hits.Load(), v2Hits.Load())
+			}
+
+			finalInst, err := mgrV2.GetPlugin(ctx, inst.InstanceID)
+			if err != nil {
+				t.Fatalf("GetPlugin: %v", err)
+			}
+			if finalInst.ApprovedSHA256 != itemV2.ArtifactSHA256 || finalInst.Status != domain.PluginStatusIdle || finalInst.LastErrorSummary != nil {
+				t.Fatalf("v2 target instance polluted after stale v1 abort: %+v", finalInst)
+			}
+		})
 	}
 }

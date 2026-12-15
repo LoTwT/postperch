@@ -857,6 +857,130 @@ func (s *SQLiteStore) DeliveryAbandon(
 	return result, nil
 }
 
+// DeliveryReleaseUnsentClaim releases an active claim BEFORE MarkDeliverySendAttempted was ever
+// called (for example, when a concurrent plugin upgrade supersedes the claimed runner generation, R2-b).
+//   - If the target config changed or was deleted, it settles via evaluateRetryEligibility (R5-a/b).
+//   - If the delivery has NEVER been sent (send_attempted == false) and target config still matches,
+//     it returns the delivery to pending without consuming an attempt (so even non-idempotent
+//     max_attempts=1 targets are never wrongly settled to unknown) and emits delivery.pending.
+//   - If send_attempted is already true from a prior attempt, it delegates to evaluateRetryEligibility.
+func (s *SQLiteStore) DeliveryReleaseUnsentClaim(
+	ctx context.Context,
+	deliveryID string,
+	claimID string,
+) (domain.Delivery, error) {
+	if strings.TrimSpace(deliveryID) == "" {
+		return domain.Delivery{}, domain.InvalidArgument("delivery_id must be a non-empty string")
+	}
+	if strings.TrimSpace(claimID) == "" {
+		return domain.Delivery{}, domain.InvalidArgument("claim_id must be a non-empty string")
+	}
+
+	var (
+		result     domain.Delivery
+		outcomeErr error
+	)
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		record, err := scanDelivery(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+deliverySelectColumns+" FROM deliveries WHERE id = ?",
+				deliveryID,
+			),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.NotFound(fmt.Sprintf("delivery %q not found", deliveryID))
+		}
+		if err != nil {
+			return fmt.Errorf("query delivery %q: %w", deliveryID, err)
+		}
+
+		now := s.clock.Now()
+		if record.Status == domain.DeliveryStatusClaimed && record.LeaseExpiresAt != nil {
+			settled, expired, settleErr := s.settleDeliveryIfLeaseExpiredTx(ctx, wtx, record, now)
+			if settleErr != nil {
+				return settleErr
+			}
+			if expired {
+				result = settled
+				outcomeErr = domain.ClaimNotActive(fmt.Sprintf("claim for delivery %q has expired and was settled", record.ID))
+				return nil
+			}
+		}
+
+		if record.Status != domain.DeliveryStatusClaimed || record.ClaimID == nil || *record.ClaimID != claimID {
+			return domain.ClaimNotActive(fmt.Sprintf("claim_id %q is not active for delivery %q", claimID, record.ID))
+		}
+
+		liveTarget, err := queryTargetConfigByInstanceTx(ctx, wtx.conn, record.TargetInstanceID)
+		if err != nil {
+			return err
+		}
+		nowISO := domain.FormatUTC(now)
+
+		if !domain.TargetConfigMatchesDelivery(record, liveTarget) || record.SendAttempted {
+			settlement, err := evaluateRetryEligibility(
+				record,
+				liveTarget,
+				domain.RetryTriggerAbandon,
+				nil,
+				nowISO,
+			)
+			if err != nil {
+				return err
+			}
+			if err := persistDeliveryStateTx(ctx, wtx, settlement.Delivery); err != nil {
+				return err
+			}
+			sourceID, err := lookupMessageSourceIDTx(ctx, wtx.conn, record.MessageID)
+			if err != nil {
+				return err
+			}
+			if err := emitDeliverySettledEventTx(ctx, wtx, settlement, sourceID, nowISO); err != nil {
+				return err
+			}
+			result = settlement.Delivery
+			return nil
+		}
+
+		released := record.Clone()
+		released.Status = domain.DeliveryStatusPending
+		if released.AttemptCount > 0 {
+			released.AttemptCount--
+		}
+		released.ClaimID = nil
+		released.LeaseExpiresAt = nil
+		released.FinalizedBy = nil
+		released.ReceiptJSON = nil
+		released.ErrorJSON = nil
+		released.UpdatedAt = nowISO
+
+		if err := persistDeliveryStateTx(ctx, wtx, released); err != nil {
+			return err
+		}
+		sourceID, err := lookupMessageSourceIDTx(ctx, wtx.conn, record.MessageID)
+		if err != nil {
+			return err
+		}
+		ev, err := domain.NewDeliveryPendingEvent(released, sourceID, domain.PendingReasonAbandoned, nowISO)
+		if err != nil {
+			return fmt.Errorf("build delivery.pending event: %w", err)
+		}
+		if _, err := wtx.appendEvent(ctx, ev); err != nil {
+			return err
+		}
+		result = released
+		return nil
+	})
+	if err != nil {
+		return domain.Delivery{}, err
+	}
+	if outcomeErr != nil {
+		return result, outcomeErr
+	}
+	return result, nil
+}
+
 // DeliveryClaim settles expired leases for input.TargetID, evicts any pending deliveries whose
 // bound (instance_id, config_revision) is no longer valid via evaluateRetryEligibility so stale
 // rows never jam the queue or reroute to a new destination, and claims the next valid pending

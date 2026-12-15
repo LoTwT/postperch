@@ -53,25 +53,102 @@ func NewCatalogStore(rootDir string) *CatalogStore {
 	}
 }
 
+// ValidateAndPinArtifactPath resolves the real filesystem identity of artifactPath relative to
+// this CatalogStore's canonical root and enforces R1-a path-alias protection:
+//   - If artifactPath resolves (via EvalSymlinks) into the managed catalog directory, it MUST
+//     also lexically reside inside the managed catalog directory with zero symlinks below the
+//     catalog root (allowing macOS /var <-> /private/var system root firmlinks). External symlink
+//     aliases pointing into the managed catalog directory are strictly rejected with ErrCatalogPathUnsafe.
+//   - Valid managed catalog paths are pinned in memory under their canonical <plugin_id>/<sha256>
+//     key and the canonical path is returned so pin, read, DB persistence, and GC share one identity.
+//   - Regular non-catalog local plugin files outside the catalog directory are passed through unchanged.
+func (s *CatalogStore) ValidateAndPinArtifactPath(artifactPath string) (string, func(), error) {
+	trimmed := strings.TrimSpace(artifactPath)
+	if trimmed == "" {
+		return "", func() {}, domain.InvalidArgument("artifact_path must be a non-empty string")
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", func() {}, fmt.Errorf("resolve artifact_path: %w", err)
+	}
+	if s == nil || strings.TrimSpace(s.rootDir) == "" {
+		return absPath, func() {}, nil
+	}
+
+	realRoot, err := canonicalizeExistingOrAncestor(s.rootDir)
+	if err != nil {
+		return "", func() {}, err
+	}
+	lexRoot := canonicalizeDarwinSystemPath(filepath.Clean(s.rootDir))
+	lexAbs := canonicalizeDarwinSystemPath(filepath.Clean(absPath))
+
+	realPath, evalErr := filepath.EvalSymlinks(absPath)
+	if evalErr != nil {
+		if errors.Is(evalErr, os.ErrNotExist) {
+			// File may not exist yet or was removed; if lexical path targets catalog, still check
+			// no symlink alias exists along existing ancestors, otherwise let caller report ENOENT.
+			if key, ok := catalogVersionKeyForPath(realRoot, lexAbs); ok {
+				return absPath, s.pinVersionKey(key), nil
+			}
+			if key, ok := catalogVersionKeyForPath(lexRoot, lexAbs); ok {
+				return absPath, s.pinVersionKey(key), nil
+			}
+			return absPath, func() {}, nil
+		}
+		return "", func() {}, fmt.Errorf("resolve artifact symlinks %q: %w", absPath, evalErr)
+	}
+	realPath = canonicalizeDarwinSystemPath(filepath.Clean(realPath))
+
+	realKey, realInCatalog := catalogVersionKeyForPath(realRoot, realPath)
+	if !realInCatalog {
+		// Also check whether realPath points anywhere inside realRoot (even a non-version path).
+		if isPathWithinRoot(realRoot, realPath) {
+			return "", func() {}, fmt.Errorf("%w: artifact %q resolves into managed catalog directory at non-canonical location", ErrCatalogPathUnsafe, artifactPath)
+		}
+		// Non-catalog regular local plugin file: pass through without interference.
+		return absPath, func() {}, nil
+	}
+
+	// Real target resides inside managed catalog directory -> verify lexical path is also inside
+	// catalog directory (reject external symlink aliases pointing into catalogDir).
+	lexKeyReal, okReal := catalogVersionKeyForPath(realRoot, lexAbs)
+	lexKeyRaw, okRaw := catalogVersionKeyForPath(lexRoot, lexAbs)
+	if (!okReal || lexKeyReal != realKey) && (!okRaw || lexKeyRaw != realKey) {
+		return "", func() {}, fmt.Errorf("%w: external symlink alias %q into managed catalog directory is forbidden", ErrCatalogPathUnsafe, artifactPath)
+	}
+
+	// Ensure no symlink exists below realRoot down to the artifact file itself.
+	if err := verifyNoSymlinkBelowRoot(realRoot, realPath); err != nil {
+		return "", func() {}, err
+	}
+	if okReal {
+		if err := verifyNoSymlinkBelowRoot(realRoot, lexAbs); err != nil {
+			return "", func() {}, err
+		}
+	} else {
+		if err := verifyNoSymlinkBelowRoot(lexRoot, lexAbs); err != nil {
+			return "", func() {}, err
+		}
+	}
+
+	return realPath, s.pinVersionKey(realKey), nil
+}
+
 // PinArtifactPath increments an in-memory reference pin for the catalog version directory
 // containing artifactPath (if it resides under this store's rootDir) and returns an idempotent
 // unpin function. While pinned, GC will never delete that <plugin_id>/<full_sha256> directory.
 func (s *CatalogStore) PinArtifactPath(artifactPath string) func() {
-	if s == nil || strings.TrimSpace(s.rootDir) == "" || strings.TrimSpace(artifactPath) == "" {
+	_, unpin, err := s.ValidateAndPinArtifactPath(artifactPath)
+	if err != nil {
 		return func() {}
 	}
-	absPath := strings.TrimSpace(artifactPath)
-	if !filepath.IsAbs(absPath) {
-		if resolved, err := filepath.Abs(absPath); err == nil {
-			absPath = resolved
-		}
-	}
-	canonicalRoot := canonicalizeDarwinSystemPath(filepath.Clean(s.rootDir))
-	key, ok := catalogVersionKeyForPath(canonicalRoot, absPath)
-	if !ok {
-		return func() {}
-	}
+	return unpin
+}
 
+func (s *CatalogStore) pinVersionKey(key string) func() {
+	if s == nil || key == "" {
+		return func() {}
+	}
 	s.mu.Lock()
 	if s.pins == nil {
 		s.pins = make(map[string]int)
@@ -296,6 +373,9 @@ func (s *CatalogStore) GCWithProvider(
 	if err != nil {
 		return res, err
 	}
+	if realRoot, evalErr := canonicalizeExistingOrAncestor(canonicalRoot); evalErr == nil {
+		canonicalRoot = realRoot
+	}
 	info, err := os.Lstat(canonicalRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -395,11 +475,78 @@ func buildReferencedCatalogVersions(canonicalRoot string, instances []domain.Plu
 		}
 
 		// Protection 2: reference by artifact_path residing under canonicalRoot/<plugin_id>/<sha256>/...
+		// Check both canonicalized lexical path and real EvalSymlinks path for macOS /var <-> /private/var consistency.
 		if key, ok := catalogVersionKeyForPath(canonicalRoot, inst.ArtifactPath); ok {
 			ref[key] = struct{}{}
 		}
+		if ap := strings.TrimSpace(inst.ArtifactPath); ap != "" {
+			if realAP, err := filepath.EvalSymlinks(ap); err == nil {
+				if key, ok := catalogVersionKeyForPath(canonicalRoot, realAP); ok {
+					ref[key] = struct{}{}
+				}
+			}
+		}
 	}
 	return ref
+}
+
+func isPathWithinRoot(canonicalRoot, candidate string) bool {
+	if canonicalRoot == "" || candidate == "" {
+		return false
+	}
+	rel, err := filepath.Rel(canonicalRoot, candidate)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel)
+}
+
+func canonicalizeExistingOrAncestor(raw string) (string, error) {
+	abs, err := filepath.Abs(strings.TrimSpace(raw))
+	if err != nil {
+		return "", err
+	}
+	clean := canonicalizeDarwinSystemPath(filepath.Clean(abs))
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return canonicalizeDarwinSystemPath(filepath.Clean(resolved)), nil
+	}
+	// Walk upward to the deepest existing ancestor, EvalSymlinks it, then re-append missing tail.
+	cur := clean
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			out := canonicalizeDarwinSystemPath(filepath.Clean(resolved))
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return filepath.Clean(out), nil
+		}
+	}
+}
+
+func verifyNoSymlinkBelowRoot(root, target string) error {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("%w: path %q is outside catalog root %q", ErrCatalogPathUnsafe, target, root)
+	}
+	cur := root
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, statErr := os.Lstat(cur)
+		if statErr != nil {
+			return fmt.Errorf("%w: lstat %q: %v", ErrCatalogPathUnsafe, cur, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q inside managed catalog path is forbidden", ErrCatalogPathUnsafe, cur)
+		}
+	}
+	return nil
 }
 
 func catalogVersionKeyForPath(canonicalRoot, artifactPath string) (string, bool) {

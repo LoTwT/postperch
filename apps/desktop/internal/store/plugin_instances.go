@@ -1039,6 +1039,111 @@ func (s *SQLiteStore) PluginInstanceMarkReapprovalIfMatching(
 	return marked, nil
 }
 
+// PluginInstanceRecordRunStateIfMatching atomically updates operational status, last_run_at,
+// redacted last_error_summary, and next_run_at ONLY IF the persisted row still matches expect
+// (artifact_path, approved_sha256, approval_record_json). If the instance was concurrently
+// upgraded, re-authorized, or uninstalled, returns (cur, false, nil) without mutating the row (R2-a/R2-b).
+func (s *SQLiteStore) PluginInstanceRecordRunStateIfMatching(
+	ctx context.Context,
+	instanceID string,
+	expect PluginApprovalExpectation,
+	status domain.PluginInstanceStatus,
+	lastRunAt *string,
+	lastErrorSummary *string,
+	nextRunAt *string,
+) (domain.PluginInstance, bool, error) {
+	if strings.TrimSpace(instanceID) == "" {
+		return domain.PluginInstance{}, false, domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+	if !status.IsValid() {
+		return domain.PluginInstance{}, false, domain.InvalidArgument(fmt.Sprintf("invalid plugin status %q", status))
+	}
+
+	var (
+		updated domain.PluginInstance
+		matched bool
+	)
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		cur, err := scanPluginInstance(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+pluginInstanceSelectColumns+" FROM plugin_instances WHERE instance_id = ?",
+				instanceID,
+			),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			matched = false
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("load plugin instance %q for conditional run state: %w", instanceID, err)
+		}
+
+		if cur.ArtifactPath != expect.ArtifactPath ||
+			!strings.EqualFold(cur.ApprovedSHA256, expect.ApprovedSHA256) ||
+			string(cur.ApprovalRecordJSON) != string(expect.ApprovalRecordJSON) {
+			updated = cur
+			matched = false
+			return nil
+		}
+
+		effectiveLastRunAt := cur.LastRunAt
+		if lastRunAt != nil {
+			v := *lastRunAt
+			effectiveLastRunAt = &v
+		}
+		effectiveStatus := status
+		effectiveErrorSummary := lastErrorSummary
+		effectiveNextRunAt := nextRunAt
+		if cur.Status == domain.PluginStatusReapprovalRequired &&
+			status != domain.PluginStatusReapprovalRequired {
+			effectiveStatus = domain.PluginStatusReapprovalRequired
+			effectiveErrorSummary = cur.LastErrorSummary
+			effectiveNextRunAt = nil
+		}
+		nowISO := domain.FormatUTC(s.clock.Now())
+
+		_, err = wtx.conn.ExecContext(
+			ctx,
+			`UPDATE plugin_instances
+			 SET status = ?, last_run_at = ?, last_error_summary = ?, next_run_at = ?, updated_at = ?
+			 WHERE instance_id = ?`,
+			string(effectiveStatus),
+			nullableStringArg(effectiveLastRunAt),
+			nullableStringArg(effectiveErrorSummary),
+			nullableStringArg(effectiveNextRunAt),
+			nowISO,
+			instanceID,
+		)
+		if err != nil {
+			return fmt.Errorf("update plugin instance run state %q: %w", instanceID, err)
+		}
+
+		updated = cur.Clone()
+		updated.Status = effectiveStatus
+		updated.LastRunAt = effectiveLastRunAt
+		if effectiveErrorSummary != nil {
+			v := *effectiveErrorSummary
+			updated.LastErrorSummary = &v
+		} else {
+			updated.LastErrorSummary = nil
+		}
+		if effectiveNextRunAt != nil {
+			v := *effectiveNextRunAt
+			updated.NextRunAt = &v
+		} else {
+			updated.NextRunAt = nil
+		}
+		updated.UpdatedAt = nowISO
+		matched = true
+		return nil
+	})
+	if err != nil {
+		return domain.PluginInstance{}, false, err
+	}
+	return updated, matched, nil
+}
+
 // PluginInstanceRecordRunState updates operational status, last_run_at, redacted last_error_summary,
 // and next_run_at for a plugin instance.
 func (s *SQLiteStore) PluginInstanceRecordRunState(

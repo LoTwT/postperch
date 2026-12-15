@@ -408,12 +408,16 @@ func (m *Manager) InstallPlugin(ctx context.Context, in InstallPluginInput) (dom
 		return domain.PluginInstance{}, domain.InvalidArgument("expected_manifest_hash is required (call PreviewArtifact first)")
 	}
 
-	// R1: Pin catalog artifact in memory BEFORE reading/validating so concurrent GC cannot delete
-	// it between preview/validation and DB reference persistence.
-	unpinArtifact := m.pinCatalogArtifact(in.ArtifactPath)
+	// R1 + R1-a: Validate canonical path identity (rejecting external symlink aliases into
+	// managed catalogDir) and pin catalog version in memory BEFORE reading/validating so
+	// concurrent GC cannot delete it between preview/validation and DB reference persistence.
+	resolvedArtifactPath, unpinArtifact, err := m.validateAndPinCatalogArtifact(in.ArtifactPath)
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
 	defer unpinArtifact()
 
-	absArtifact, artifactBytes, manifest, err := loadArtifactAndManifestStatic(in.ArtifactPath, in.ManifestPath)
+	absArtifact, artifactBytes, manifest, err := loadArtifactAndManifestStatic(resolvedArtifactPath, in.ManifestPath)
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
@@ -618,10 +622,13 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 			targetArtifactPath = trimmedNew
 			switchingArtifact = true
 		}
-		unpinTarget := m.pinCatalogArtifact(targetArtifactPath)
+		resolvedTargetPath, unpinTarget, pinErr := m.validateAndPinCatalogArtifact(targetArtifactPath)
+		if pinErr != nil {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, pinErr)
+		}
 		defer unpinTarget()
 
-		absArtifact, artifactBytes, manifest, err := loadArtifactAndManifestStatic(targetArtifactPath, in.ManifestPath)
+		absArtifact, artifactBytes, manifest, err := loadArtifactAndManifestStatic(resolvedTargetPath, in.ManifestPath)
 		if err != nil {
 			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, err)
 		}
@@ -692,6 +699,9 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 			return domain.PluginInstance{}, err
 		}
 		m.invalidateSandbox(inst.InstanceID)
+		if saved.Kind == domain.PluginKindSource && saved.Enabled && !saved.Paused {
+			m.sourceScheduler.ScheduleInstance(saved.InstanceID)
+		}
 		return saved, nil
 	}()
 	if err != nil {
@@ -700,9 +710,6 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 
 	_, _ = m.GCCatalogArtifacts(ctx)
 
-	if updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused {
-		m.sourceScheduler.ScheduleInstance(updated.InstanceID)
-	}
 	if updated.Kind == domain.PluginKindTarget && updated.Enabled && !updated.Paused {
 		m.targetRunner.WakeAll()
 	}
@@ -1107,11 +1114,19 @@ func (m *Manager) GCCatalogArtifacts(ctx context.Context) (CatalogGCResult, erro
 	}, m.officialCatalog)
 }
 
-func (m *Manager) pinCatalogArtifact(artifactPath string) func() {
+func (m *Manager) validateAndPinCatalogArtifact(artifactPath string) (string, func(), error) {
 	if m == nil || m.catalogStore == nil {
-		return func() {}
+		trimmed := strings.TrimSpace(artifactPath)
+		if trimmed == "" {
+			return "", func() {}, domain.InvalidArgument("artifact_path must be a non-empty string")
+		}
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			return "", func() {}, fmt.Errorf("resolve artifact_path: %w", err)
+		}
+		return abs, func() {}, nil
 	}
-	return m.catalogStore.PinArtifactPath(artifactPath)
+	return m.catalogStore.ValidateAndPinArtifactPath(artifactPath)
 }
 
 // ListPlugins lists installed plugin instances, optionally filtered by kind.
@@ -1449,6 +1464,18 @@ func (m *Manager) isInstanceGenCurrent(instanceID string, expectedGen uint64) bo
 	return m.instanceGen[instanceID] == expectedGen
 }
 
+// isInstanceGenUnchanged reports whether instanceID has not been superseded by an upgrade,
+// re-authorization, config mutation, or uninstall (even while Manager is gracefully closing
+// in-flight deliveries, R9 + R2-b).
+func (m *Manager) isInstanceGenUnchanged(instanceID string, expectedGen uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mutating[instanceID] > 0 {
+		return false
+	}
+	return m.instanceGen[instanceID] == expectedGen
+}
+
 func (m *Manager) currentInstanceGen(instanceID string) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1471,44 +1498,57 @@ func (m *Manager) loadVerifiedSandbox(
 	instanceID string,
 	runTimeoutOverride time.Duration,
 ) (domain.PluginInstance, *plugins.Sandbox, error) {
+	inst, sb, _, _, err := m.loadVerifiedSandboxWithMeta(ctx, instanceID, runTimeoutOverride)
+	return inst, sb, err
+}
+
+// loadVerifiedSandboxWithMeta returns the verified sandbox together with the exact startGen
+// and persisted approval expectation bound to that verification so downstream Source/Target
+// status writes and timer updates cannot pollute a concurrently upgraded instance (R2-a, R2-b).
+func (m *Manager) loadVerifiedSandboxWithMeta(
+	ctx context.Context,
+	instanceID string,
+	runTimeoutOverride time.Duration,
+) (domain.PluginInstance, *plugins.Sandbox, uint64, store.PluginApprovalExpectation, error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return domain.PluginInstance{}, nil, plugins.ErrInstanceClosed
+		return domain.PluginInstance{}, nil, 0, store.PluginApprovalExpectation{}, plugins.ErrInstanceClosed
 	}
 	if m.mutating[instanceID] > 0 {
 		m.mu.Unlock()
-		return domain.PluginInstance{}, nil, plugins.ErrRunExpired
+		return domain.PluginInstance{}, nil, 0, store.PluginApprovalExpectation{}, plugins.ErrRunExpired
 	}
 	startGen := m.instanceGen[instanceID]
 	m.mu.Unlock()
 
 	inst, manifest, artifactBytes, approval, cfg, redactor, err := m.verifyInstanceArtifactForGen(ctx, instanceID, startGen)
 	if err != nil {
-		return inst, nil, err
+		return inst, nil, startGen, store.PluginApprovalExpectation{}, err
 	}
+	expect := approvalExpectationFromInstance(inst)
 	actualHash := plugins.ComputeArtifactHash(artifactBytes)
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return inst, nil, plugins.ErrInstanceClosed
+		return inst, nil, startGen, expect, plugins.ErrInstanceClosed
 	}
 	if m.mutating[inst.InstanceID] > 0 || m.instanceGen[inst.InstanceID] != startGen {
 		m.mu.Unlock()
-		return inst, nil, plugins.ErrRunExpired
+		return inst, nil, startGen, expect, plugins.ErrRunExpired
 	}
 	sGen := m.secretGen[inst.InstanceID]
 	cacheKey := fmt.Sprintf("%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), sGen, runTimeoutOverride.Nanoseconds())
 	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == cacheKey {
 		m.mu.Unlock()
-		return inst, existing, nil
+		return inst, existing, startGen, expect, nil
 	}
 	m.mu.Unlock()
 
 	sb, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, runTimeoutOverride, redactor, true)
 	if err != nil {
-		return inst, nil, safeRedactError(redactor, nil, err)
+		return inst, nil, startGen, expect, safeRedactError(redactor, nil, err)
 	}
 
 	var prevToClose *plugins.Sandbox
@@ -1516,17 +1556,17 @@ func (m *Manager) loadVerifiedSandbox(
 	if m.closed {
 		m.mu.Unlock()
 		sb.Close()
-		return inst, nil, plugins.ErrInstanceClosed
+		return inst, nil, startGen, expect, plugins.ErrInstanceClosed
 	}
 	if m.mutating[inst.InstanceID] > 0 || m.instanceGen[inst.InstanceID] != startGen {
 		m.mu.Unlock()
 		sb.Close()
-		return inst, nil, plugins.ErrRunExpired
+		return inst, nil, startGen, expect, plugins.ErrRunExpired
 	}
 	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == cacheKey {
 		m.mu.Unlock()
 		sb.Close()
-		return inst, existing, nil
+		return inst, existing, startGen, expect, nil
 	}
 	prevToClose = m.sandboxes[inst.InstanceID]
 	m.sandboxes[inst.InstanceID] = sb
@@ -1536,7 +1576,7 @@ func (m *Manager) loadVerifiedSandbox(
 	if prevToClose != nil {
 		prevToClose.Close()
 	}
-	return inst, sb, nil
+	return inst, sb, startGen, expect, nil
 }
 
 func (m *Manager) buildSandbox(

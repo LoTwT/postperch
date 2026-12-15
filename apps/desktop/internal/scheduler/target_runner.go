@@ -12,6 +12,7 @@ import (
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
+	"github.com/LoTwT/postperch/apps/desktop/internal/store"
 )
 
 const (
@@ -354,8 +355,15 @@ func (r *TargetRunner) processClaimedDelivery(
 	claimID := *del.ClaimID
 
 	// Re-verify artifact SHA-256 & build sandbox BEFORE MarkDeliverySendAttempted (zero outbound I/O).
-	inst, sb, gateErr := r.manager.loadVerifiedSandbox(r.inflightCtx, pluginInstanceID, deliverTimeout)
+	inst, sb, runGen, expect, gateErr := r.manager.loadVerifiedSandboxWithMeta(r.inflightCtx, pluginInstanceID, deliverTimeout)
 	if gateErr != nil {
+		// R2-b: If a concurrent plugin upgrade/re-authorization invalidated this pre-send run,
+		// release the unsent claim back to pending for the upgraded version without marking unknown
+		// or polluting the upgraded instance's error state.
+		if errors.Is(gateErr, plugins.ErrRunExpired) {
+			r.releaseUnsentClaimForSupersededRun(del, claimID)
+			return 0
+		}
 		redactor, redactorErr := r.manager.buildInstanceRedactor(context.Background(), inst)
 		redactedSummary := safeRedactSummary(redactor, redactorErr, gateErr, maxErrorSummaryBytes)
 		errJSON := mustMarshalDeliveryError("plugin_unavailable", redactedSummary)
@@ -371,29 +379,48 @@ func (r *TargetRunner) processClaimedDelivery(
 		return 0
 	}
 
-	// Optional deterministic test hook for injecting target config updates/deletions
+	// Optional deterministic test hook for injecting target config updates/deletions/upgrades
 	// in the exact window between DeliveryClaim and MarkDeliverySendAttempted.
 	if r.beforeMarkSendAttempted != nil {
 		r.beforeMarkSendAttempted(del)
 	}
 
-	// R5-a / R5-b gate: atomically verify active claim + matching (target_instance_id, config_revision,
-	// not deleted) and monotonically persist send_attempted = true BEFORE ANY outbound network I/O.
-	markCtx, cancelMark := context.WithTimeout(context.Background(), reportCommitTimeout)
-	markedDel, markErr := r.manager.store.MarkDeliverySendAttempted(markCtx, del.ID, claimID)
-	cancelMark()
+	// R5-a / R5-b + R2-b gate: serialize generation re-check and MarkDeliverySendAttempted under
+	// lifecycleMu so an upgrade closing the v1 sandbox can never slip between the generation check
+	// and setting send_attempted=true. If superseded before send, release the unsent claim without
+	// calling MarkDeliverySendAttempted, without settling to unknown, and without polluting v2.
+	unlockLifecycle := r.manager.lockInstanceLifecycle(inst.InstanceID)
+	supersededBeforeSend := !r.manager.isInstanceGenCurrent(inst.InstanceID, runGen)
+	var (
+		markedDel domain.Delivery
+		markErr   error
+	)
+	if !supersededBeforeSend {
+		markCtx, cancelMark := context.WithTimeout(context.Background(), reportCommitTimeout)
+		markedDel, markErr = r.manager.store.MarkDeliverySendAttempted(markCtx, del.ID, claimID)
+		cancelMark()
+	}
+	unlockLifecycle()
+
+	if supersededBeforeSend {
+		r.releaseUnsentClaimForSupersededRun(del, claimID)
+		return 0
+	}
+
 	if markErr != nil {
 		// Config changed/deleted or lease expired -> store ALREADY committed EvaluateRetryEligibility
 		// settlement (!send_attempted -> failed; historical send_attempted -> unknown).
 		// NEVER invoke plugin deliver() -> destBHits == 0!
-		r.manager.recordRun(inst.InstanceID, RunRecord{
-			Timestamp:    r.manager.clock.Now().UTC(),
-			Hook:         "deliver",
-			Success:      false,
-			DeliveryID:   del.ID,
-			Outcome:      string(markedDel.Status),
-			ErrorSummary: redactAndTruncateError(sb.Redactor(), markErr, maxErrorSummaryBytes),
-		})
+		if r.manager.isInstanceGenCurrent(inst.InstanceID, runGen) {
+			r.manager.recordRun(inst.InstanceID, RunRecord{
+				Timestamp:    r.manager.clock.Now().UTC(),
+				Hook:         "deliver",
+				Success:      false,
+				DeliveryID:   del.ID,
+				Outcome:      string(markedDel.Status),
+				ErrorSummary: redactAndTruncateError(sb.Redactor(), markErr, maxErrorSummaryBytes),
+			})
+		}
 		return 0
 	}
 	del = markedDel
@@ -413,13 +440,24 @@ func (r *TargetRunner) processClaimedDelivery(
 	redactor := sb.Redactor()
 
 	if callErr != nil {
-		return r.handleDeliverError(inst, del, claimID, callErr, redactor, duration, nowISO)
+		return r.handleDeliverError(inst, runGen, expect, del, claimID, callErr, redactor, duration, nowISO)
 	}
-	return r.handleDeliverResult(inst, del, claimID, rawResult, redactor, duration, nowISO)
+	return r.handleDeliverResult(inst, runGen, expect, del, claimID, rawResult, redactor, duration, nowISO)
+}
+
+func (r *TargetRunner) releaseUnsentClaimForSupersededRun(del domain.Delivery, claimID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), reportCommitTimeout)
+	released, err := r.manager.store.DeliveryReleaseUnsentClaim(ctx, del.ID, claimID)
+	cancel()
+	if err == nil && released.Status == domain.DeliveryStatusPending {
+		r.WakeTarget(del.TargetID)
+	}
 }
 
 func (r *TargetRunner) handleDeliverResult(
 	inst domain.PluginInstance,
+	runGen uint64,
+	expect store.PluginApprovalExpectation,
 	del domain.Delivery,
 	claimID string,
 	rawResult any,
@@ -431,7 +469,7 @@ func (r *TargetRunner) handleDeliverResult(
 	if !ok || resMap == nil {
 		errJSON := mustMarshalDeliveryError("invalid_plugin_result", "target deliver() returned non-object result")
 		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, "invalid_plugin_result", redactor, nowISO)
+		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, "invalid_plugin_result", redactor, nowISO)
 		return 0
 	}
 
@@ -442,13 +480,13 @@ func (r *TargetRunner) handleDeliverResult(
 	case "delivered":
 		receiptJSON := marshalRedactedReceipt(resMap["receipt"], del.ID, redactor)
 		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusDelivered, receiptJSON, nil)
-		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusDelivered, reported, reportErr, true, duration, "", redactor, nowISO)
+		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusDelivered, reported, reportErr, true, duration, "", redactor, nowISO)
 		return 0
 
 	case "failed":
 		errJSON := marshalRedactedErrorField(resMap["error"], "delivery_failed", "target plugin reported delivery failure", redactor)
 		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusFailed, nil, errJSON)
-		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
+		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
 		return 0
 
 	case "unknown":
@@ -457,7 +495,7 @@ func (r *TargetRunner) handleDeliverResult(
 			errJSON = marshalRedactedErrorField(resMap["error"], "delivery_unknown", "target plugin reported unknown outcome", redactor)
 		}
 		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
+		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
 		return 0
 
 	case "abandon":
@@ -466,7 +504,7 @@ func (r *TargetRunner) handleDeliverResult(
 			errJSON = marshalRedactedErrorField(resMap["error"], "delivery_abandoned", "target plugin requested retry", redactor)
 		}
 		settled, abandonErr := r.submitAbandon(del, claimID, errJSON)
-		r.recordAbandonOutcome(inst.InstanceID, del.ID, settled, abandonErr, duration, string(errJSON), redactor, nowISO)
+		r.recordAbandonOutcome(inst.InstanceID, runGen, expect, del.ID, settled, abandonErr, duration, string(errJSON), redactor, nowISO)
 		if abandonErr == nil && settled.Status == domain.DeliveryStatusPending {
 			if retryMs := extractNumber(resMap["retry_after_ms"]); retryMs > 0 {
 				return clampDelay(time.Duration(retryMs)*time.Millisecond, 10*time.Millisecond, maxTargetRetryDelay)
@@ -478,13 +516,15 @@ func (r *TargetRunner) handleDeliverResult(
 	default:
 		errJSON := mustMarshalDeliveryError("invalid_plugin_outcome", fmt.Sprintf("unsupported deliver() outcome %q", outcomeStr))
 		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
+		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
 		return 0
 	}
 }
 
 func (r *TargetRunner) handleDeliverError(
 	inst domain.PluginInstance,
+	runGen uint64,
+	expect store.PluginApprovalExpectation,
 	del domain.Delivery,
 	claimID string,
 	callErr error,
@@ -516,27 +556,27 @@ func (r *TargetRunner) handleDeliverError(
 		case plugins.PhaseSSRFBlocked, plugins.PhaseDomainDenied, plugins.PhaseRedirectBlocked, plugins.PhaseTLSError:
 			// Pre-send policy/TLS rejection (provably never sent application payload).
 			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusFailed, nil, errJSON)
-			r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, msg, redactor, nowISO)
+			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 
 		case plugins.PhaseDNS, plugins.PhaseConnectRefused:
 			// Pre-send transient error: retry when delivery_id has remaining attempts; else failed.
 			if del.TargetIdempotency == domain.TargetIdempotencyDeliveryID && del.AttemptCount < del.MaxAttempts {
 				settled, abandonErr := r.submitAbandon(del, claimID, errJSON)
-				r.recordAbandonOutcome(inst.InstanceID, del.ID, settled, abandonErr, duration, msg, redactor, nowISO)
+				r.recordAbandonOutcome(inst.InstanceID, runGen, expect, del.ID, settled, abandonErr, duration, msg, redactor, nowISO)
 				if abandonErr == nil && settled.Status == domain.DeliveryStatusPending {
 					return r.defaultRetryDelay
 				}
 				return 0
 			}
 			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusFailed, nil, errJSON)
-			r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, msg, redactor, nowISO)
+			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 
 		case plugins.PhaseResponseTooLarge, plugins.PhaseUnsupportedEncoding:
 			// Post-send rejection (upstream already received request; 0 bytes exposed to JS).
 			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-			r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
+			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 
 		case plugins.PhaseTimeout, plugins.PhaseReadInterrupted, plugins.PhaseNetworkError:
@@ -544,14 +584,14 @@ func (r *TargetRunner) handleDeliverError(
 			// re-evaluates R5-a/b and settles to unknown if config changed or max_attempts reached).
 			if del.TargetIdempotency == domain.TargetIdempotencyDeliveryID && del.AttemptCount < del.MaxAttempts {
 				settled, abandonErr := r.submitAbandon(del, claimID, errJSON)
-				r.recordAbandonOutcome(inst.InstanceID, del.ID, settled, abandonErr, duration, msg, redactor, nowISO)
+				r.recordAbandonOutcome(inst.InstanceID, runGen, expect, del.ID, settled, abandonErr, duration, msg, redactor, nowISO)
 				if abandonErr == nil && settled.Status == domain.DeliveryStatusPending {
 					return r.defaultRetryDelay
 				}
 				return 0
 			}
 			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-			r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
+			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 		}
 	}
@@ -559,7 +599,7 @@ func (r *TargetRunner) handleDeliverError(
 	// Non-network runtime error after send_attempted=true -> conservatively report unknown.
 	_ = mayHaveSent
 	reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-	r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
+	r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
 	return 0
 }
 
@@ -643,7 +683,10 @@ func (r *TargetRunner) recordGateFailureReportOutcome(
 // recordReportOutcome records diagnostics strictly reflecting the persisted core outcome (R9):
 // never records delivered/success when DeliveryReport fails (claim_not_active or DB error).
 func (r *TargetRunner) recordReportOutcome(
-	instanceID, deliveryID string,
+	instanceID string,
+	runGen uint64,
+	expect store.PluginApprovalExpectation,
+	deliveryID string,
 	requestedOutcome domain.DeliveryStatus,
 	persisted domain.Delivery,
 	reportErr error,
@@ -663,7 +706,7 @@ func (r *TargetRunner) recordReportOutcome(
 				outcomeLabel = "claim_not_active"
 			}
 		}
-		r.recordTargetRun(instanceID, deliveryID, outcomeLabel, false, duration, redactedErr, nowISO, domain.PluginStatusError)
+		r.recordTargetRun(instanceID, runGen, expect, deliveryID, outcomeLabel, false, duration, redactedErr, nowISO, domain.PluginStatusError)
 		return
 	}
 
@@ -672,11 +715,14 @@ func (r *TargetRunner) recordReportOutcome(
 		finalOutcome = string(requestedOutcome)
 	}
 	isSuccess := wantSuccess && persisted.Status == domain.DeliveryStatusDelivered
-	r.recordTargetRun(instanceID, deliveryID, finalOutcome, isSuccess, duration, deliverErrSummary, nowISO, domain.PluginStatusIdle)
+	r.recordTargetRun(instanceID, runGen, expect, deliveryID, finalOutcome, isSuccess, duration, deliverErrSummary, nowISO, domain.PluginStatusIdle)
 }
 
 func (r *TargetRunner) recordAbandonOutcome(
-	instanceID, deliveryID string,
+	instanceID string,
+	runGen uint64,
+	expect store.PluginApprovalExpectation,
+	deliveryID string,
 	persisted domain.Delivery,
 	abandonErr error,
 	duration time.Duration,
@@ -694,40 +740,65 @@ func (r *TargetRunner) recordAbandonOutcome(
 				outcomeLabel = "claim_not_active"
 			}
 		}
-		r.recordTargetRun(instanceID, deliveryID, outcomeLabel, false, duration, redactedErr, nowISO, domain.PluginStatusError)
+		r.recordTargetRun(instanceID, runGen, expect, deliveryID, outcomeLabel, false, duration, redactedErr, nowISO, domain.PluginStatusError)
 		return
 	}
-	r.recordTargetRun(instanceID, deliveryID, string(persisted.Status), false, duration, deliverErrSummary, nowISO, domain.PluginStatusIdle)
+	r.recordTargetRun(instanceID, runGen, expect, deliveryID, string(persisted.Status), false, duration, deliverErrSummary, nowISO, domain.PluginStatusIdle)
 }
 
+// recordTargetRun persists run state and diagnostics ONLY IF the instance's generation and
+// approval snapshot still match (runGen, expect), preventing any stale pre-upgrade target run
+// from writing last_error_summary or overwriting an upgraded instance's status (R2-b).
 func (r *TargetRunner) recordTargetRun(
-	instanceID, deliveryID, outcome string,
+	instanceID string,
+	runGen uint64,
+	expect store.PluginApprovalExpectation,
+	deliveryID, outcome string,
 	success bool,
 	duration time.Duration,
 	errSummary string,
 	nowISO string,
 	pluginStatus domain.PluginInstanceStatus,
 ) {
+	if instanceID == "" {
+		return
+	}
 	var errPtr *string
 	if !success && errSummary != "" {
 		s := errSummary
 		errPtr = &s
 	}
-	if instanceID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = r.manager.store.PluginInstanceRecordRunState(ctx, instanceID, pluginStatus, &nowISO, errPtr, nil)
-		cancel()
 
-		r.manager.recordRun(instanceID, RunRecord{
-			Timestamp:    r.manager.clock.Now().UTC(),
-			Hook:         "deliver",
-			Success:      success,
-			Duration:     duration,
-			DeliveryID:   deliveryID,
-			Outcome:      outcome,
-			ErrorSummary: errSummary,
-		})
+	unlockLifecycle := r.manager.lockInstanceLifecycle(instanceID)
+	if !r.manager.isInstanceGenUnchanged(instanceID, runGen) {
+		unlockLifecycle()
+		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, matched, err := r.manager.store.PluginInstanceRecordRunStateIfMatching(
+		ctx,
+		instanceID,
+		expect,
+		pluginStatus,
+		&nowISO,
+		errPtr,
+		nil,
+	)
+	cancel()
+	unlockLifecycle()
+	if err == nil && !matched {
+		return
+	}
+
+	r.manager.recordRun(instanceID, RunRecord{
+		Timestamp:    r.manager.clock.Now().UTC(),
+		Hook:         "deliver",
+		Success:      success,
+		Duration:     duration,
+		DeliveryID:   deliveryID,
+		Outcome:      outcome,
+		ErrorSummary: errSummary,
+	})
 }
 
 // buildDeliveryPayload constructs the strict snake_case delivery payload passed to deliver() (F19).
