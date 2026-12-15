@@ -1972,3 +1972,165 @@ func TestPR4cR7MCPLiveSessionAndSubscriptionCountsInUI(t *testing.T) {
 
 	assertReactiveHygiene(t, tt)
 }
+
+// TestPR4cR7MCPConcurrentOutOfOrderNotificationsNeverRegress verifies R7 Round 2:
+// When two MCP clients concurrently connect/subscribe and Client A's earlier status
+// notification (1 session · 0 subscriptions) is delayed so it reaches the UI listener
+// AFTER Client B's newer notification (2 sessions · 1 subscription), the UI reads the
+// authoritative latest svc.MCPStatus() on the UI thread and never regresses the counts.
+func TestPR4cR7MCPConcurrentOutOfOrderNotificationsNeverRegress(t *testing.T) {
+	ctx := context.Background()
+	svc := newPR4cTestAppService(t, nil)
+
+	// Register a probe listener BEFORE mounting MainView so notifyStatus invokes it
+	// ahead of the UI listener, letting us deterministically hold Client A's stale
+	// (1 session, 0 subs) notification until after Client B reaches (2 sessions, 1 sub).
+	var heldOnce atomic.Bool
+	staleNotifyEntered := make(chan struct{})
+	releaseStaleNotify := make(chan struct{})
+	staleNotifyFinished := make(chan struct{})
+
+	unsubProbe := svc.OnMCPStatusChange(func(st mcpserver.Status) {
+		if st.Enabled && st.ActiveSessions == 1 && st.ActiveSubscriptions == 0 && heldOnce.CompareAndSwap(false, true) {
+			close(staleNotifyEntered)
+			<-releaseStaleNotify
+		}
+	})
+	defer unsubProbe()
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+
+	// Register a trailing listener AFTER MainView so we know for certain when the UI
+	// listener has finished posting the delayed stale notification!
+	var trailingOnce atomic.Bool
+	unsubTrailing := svc.OnMCPStatusChange(func(st mcpserver.Status) {
+		if st.Enabled && st.ActiveSessions == 1 && st.ActiveSubscriptions == 0 && trailingOnce.CompareAndSwap(false, true) {
+			close(staleNotifyFinished)
+		}
+	})
+	defer unsubTrailing()
+
+	if err := tt.Click("nav-MCP 接入"); err != nil {
+		t.Fatalf("click nav-MCP 接入: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("开启外部 MCP"); err != nil {
+		t.Fatalf("click 开启外部 MCP: %v", err)
+	}
+	if !waitForUIText(tt, "0 个会话 · 0 项订阅", 2*time.Second) {
+		t.Fatalf("expected initial 0 个会话 · 0 项订阅, texts=%v", tt.Texts())
+	}
+
+	status := svc.MCPStatus()
+	token, err := svc.MCP().Token()
+	if err != nil || token == "" {
+		t.Fatalf("MCP Token: %v", err)
+	}
+
+	newClient := func(name string) (*mcp.Client, *mcp.StreamableClientTransport, *http.Client) {
+		hc := &http.Client{Transport: &r7AuthRoundTripper{token: token}}
+		cl := mcp.NewClient(&mcp.Implementation{Name: name, Version: "1.0.0"}, &mcp.ClientOptions{
+			ResourceUpdatedHandler: func(context.Context, *mcp.ResourceUpdatedNotificationRequest) {},
+		})
+		tr := &mcp.StreamableClientTransport{
+			Endpoint:   status.Endpoint,
+			HTTPClient: hc,
+			MaxRetries: -1,
+		}
+		return cl, tr, hc
+	}
+
+	// 1. Start Client A connection in background; its notifyStatus(1 session, 0 subs)
+	// will pause in unsubProbe BEFORE reaching MainView's UI listener.
+	clientA, trA, hcA := newClient("r7-client-a")
+	defer hcA.CloseIdleConnections()
+	sessACh := make(chan *mcp.ClientSession, 1)
+	errACh := make(chan error, 1)
+	go func() {
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		s, err := clientA.Connect(cctx, trA, nil)
+		if err != nil {
+			errACh <- err
+			return
+		}
+		sessACh <- s
+	}()
+
+	select {
+	case <-staleNotifyEntered:
+	case err := <-errACh:
+		t.Fatalf("clientA.Connect failed before notification: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Client A stale notification to enter probe")
+	}
+
+	// Ensure releaseStaleNotify is always unblocked even if an assertion fails early.
+	released := false
+	releaseOnce := func() {
+		if !released {
+			released = true
+			close(releaseStaleNotify)
+		}
+	}
+	defer releaseOnce()
+
+	// 2. While Client A's stale notification is held, connect Client B and subscribe to postperch://inbox!
+	clientB, trB, hcB := newClient("r7-client-b")
+	defer hcB.CloseIdleConnections()
+	connCtxB, cancelB := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelB()
+	sessB, err := clientB.Connect(connCtxB, trB, nil)
+	if err != nil {
+		t.Fatalf("clientB.Connect: %v", err)
+	}
+	defer func() { _ = sessB.Close() }()
+
+	if err := sessB.Subscribe(connCtxB, &mcp.SubscribeParams{URI: "postperch://inbox"}); err != nil {
+		t.Fatalf("clientB.Subscribe: %v", err)
+	}
+
+	// UI MUST reach 2 sessions · 1 subscription from Client B's newer notifications!
+	if !waitForUIText(tt, "2 个会话 · 1 项订阅", 3*time.Second) {
+		t.Fatalf("expected 2 个会话 · 1 项订阅 after Client B subscribe, texts=%v", tt.Texts())
+	}
+
+	// 3. NOW release Client A's stale (1 session, 0 subs) notification so it arrives OUT-OF-ORDER!
+	releaseOnce()
+
+	select {
+	case <-staleNotifyFinished:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for delayed Client A notification to finish dispatching")
+	}
+
+	var sessA *mcp.ClientSession
+	select {
+	case sessA = <-sessACh:
+		defer func() { _ = sessA.Close() }()
+	case err := <-errACh:
+		t.Fatalf("clientA.Connect failed: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Client A session completion")
+	}
+
+	// Pump UI frames to execute the posted delayed notification callback!
+	for i := 0; i < 5; i++ {
+		tt.Frame()
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// UI MUST strictly retain 2 个会话 · 1 项订阅 and NEVER regress to 1 个会话 · 0 项订阅!
+	if !tt.HasText("2 个会话 · 1 项订阅") || tt.HasText("1 个会话 · 0 项订阅") {
+		t.Fatalf("R7 out-of-order regression: stale notification overwrote live counts! texts=%v", tt.Texts())
+	}
+
+	// Cleanly close both sessions and confirm UI returns to 0 个会话 · 0 项订阅.
+	_ = sessB.Close()
+	_ = sessA.Close()
+	if !waitForUIText(tt, "0 个会话 · 0 项订阅", 3*time.Second) {
+		t.Fatalf("expected 0 个会话 · 0 项订阅 after closing both sessions, texts=%v", tt.Texts())
+	}
+
+	assertReactiveHygiene(t, tt)
+}

@@ -489,7 +489,7 @@ func (c *inboxController) init() {
 			c.uiCtx.Post(c.handleDeliveryEventBusUpdate)
 		}
 	})
-	unsubMCP := c.svc.OnMCPStatusChange(func(next mcpserver.Status) {
+	unsubMCP := c.svc.OnMCPStatusChange(func(_ mcpserver.Status) {
 		if c.closed.Load() {
 			return
 		}
@@ -497,7 +497,10 @@ func (c *inboxController) init() {
 			if c.closed.Load() || !c.ready.Load() {
 				return
 			}
-			c.mcpStatus.Set(next)
+			// R7: Read authoritative latest MCPStatus on the UI thread rather than writing
+			// an asynchronously captured snapshot that may arrive out-of-order under concurrency.
+			latest := c.svc.MCPStatus()
+			c.mcpStatus.Set(latest)
 		})
 	})
 	mygoui.OnCleanup(func() {
