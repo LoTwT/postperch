@@ -32,6 +32,7 @@ type diagnosticRunEntry struct {
 type diagnosticsSnapshot struct {
 	ProductVersion string
 	SchemaVersion  int
+	StartupSummary string
 	ActiveSources  int
 	TotalSources   int
 	ActiveTargets  int
@@ -110,6 +111,7 @@ func (d *diagnosticsController) collectSnapshot() diagnosticsSnapshot {
 	snap := diagnosticsSnapshot{
 		ProductVersion: d.svc.BuildInfo().ProductVersion,
 		SchemaVersion:  d.svc.SchemaVersion(),
+		StartupSummary: d.parent.opts.Startup.Snapshot().FormatSummary(),
 		MCPStatus:      d.svc.MCPStatus(),
 		EventBusSubs:   d.svc.EventBus().SubscriptionCount(),
 		RefreshedAt:    formatCompactTimestamp(domain.FormatUTC(time.Now().UTC())),
@@ -358,6 +360,9 @@ func renderDiagnosticsSnapshotBody(snap diagnosticsSnapshot) {
 				renderDiagMetricTile("活跃目标实例", fmt.Sprintf("%d / %d", snap.ActiveTargets, snap.TotalTargets))
 				renderDiagMetricTile("外部 MCP 状态", mcpText)
 				renderDiagMetricTile("事件总线订阅", fmt.Sprintf("运行中（%d 个监听器）", snap.EventBusSubs))
+				if snap.StartupSummary != "" {
+					renderDiagMetricTile("启动里程碑", snap.StartupSummary)
+				}
 			})
 		})
 

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
@@ -15,6 +17,7 @@ import (
 )
 
 func main() {
+	bootStart := time.Now()
 	info := buildinfo.Current()
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
 		fmt.Printf("PostPerch %s (%s)\n", info.ProductVersion, info.CommitSHA)
@@ -43,8 +46,13 @@ func main() {
 		svc   *application.AppService
 	)
 
+	startup := ui.NewStartupTracker(bootStart, log.Printf)
+	dataDirOverride := strings.TrimSpace(os.Getenv("POSTPERCH_DATA_DIR"))
+
 	mygo.App.WhenReady(func() {
-		paths, err := application.ResolveDataPaths(application.PathOptions{})
+		paths, err := application.ResolveDataPaths(application.PathOptions{
+			DataDir: dataDirOverride,
+		})
 		if err != nil {
 			log.Printf("postperch: resolve data paths: %v", err)
 			mygo.App.Exit(1)
@@ -68,11 +76,15 @@ func main() {
 			return
 		}
 
+		startup.MarkCoreReady(time.Now())
+
 		svcMu.Lock()
 		svc = appSvc
 		svcMu.Unlock()
 
-		if _, err := ui.StartHost(appSvc); err != nil {
+		if _, err := ui.StartHostWithOptions(appSvc, ui.HostOptions{
+			Startup: startup,
+		}); err != nil {
 			log.Printf("postperch: start native UI host: %v", err)
 			_ = appSvc.Close()
 			mygo.App.Exit(1)

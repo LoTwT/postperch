@@ -182,6 +182,8 @@ type MainViewOptions struct {
 	PickPluginFile      func() (string, error)
 	WriteClipboard      func(text string) error
 	Navigator           *ShellNavigator
+	Startup             *StartupTracker
+	OnInitialInboxReady func(loadedMessages int)
 	PageLimit           int
 	DeliveryPageLimit   int
 	DeliveriesView      func(ctx *ShellContext)
@@ -602,6 +604,16 @@ func (c *inboxController) init() {
 	}
 
 	c.ready.Store(true)
+	if c.opts.OnInitialInboxReady != nil {
+		loadedCount := len(initialList.messages)
+		cb := c.opts.OnInitialInboxReady
+		c.uiCtx.Post(func() {
+			if c.closed.Load() {
+				return
+			}
+			cb(loadedCount)
+		})
+	}
 	if c.pendingReload.Swap(false) {
 		c.uiCtx.Post(c.refreshFromEventBus)
 	}
