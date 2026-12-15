@@ -1,0 +1,254 @@
+package plugins
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseEmbeddedManifestZeroExecution(t *testing.T) {
+	// Body intentionally contains invalid JS syntax AND side-effect/infinite-loop code.
+	// Static parsing MUST succeed without compiling or executing any JS.
+	src := []byte(`#!/usr/bin/env postperch
+// leading comment
+/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.static-probe",
+  "name": "Static Probe",
+  "version": "1.2.3",
+  "kind": "source",
+  "entry_lang": "ts",
+  "exports": ["sync"],
+  "permissions": {
+    "network": {
+      "hosts": ["API.Example.com"],
+      "derive_hosts_from_config": ["feed_urls"],
+      "allow_public_redirects": true,
+      "max_redirects": 3,
+      "allow_loopback_config": false
+    },
+    "secrets": ["api_token"],
+    "auth_bindings": [
+      {
+        "secret_ref": "api_token",
+        "scheme": "https",
+        "host": "api.example.com",
+        "methods": ["get"],
+        "exact_paths": ["/v1/meta"],
+        "path_prefix": "/v1/items",
+        "header_name": "Authorization",
+        "header_template": "Bearer {{secret}}"
+      }
+    ],
+    "crypto_hmac_secrets": ["api_token"]
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "feed_urls": { "type": "array", "items": { "type": "string" } }
+    }
+  }
+}
+*/
+while (true) { throw new Error("MUST NEVER EXECUTE"); }
+export const broken = ((( syntax error !!! ;
+`)
+
+	m, err := ParseEmbeddedManifest(src)
+	if err != nil {
+		t.Fatalf("ParseEmbeddedManifest failed: %v", err)
+	}
+	if m.ID != "postperch.static-probe" {
+		t.Fatalf("unexpected ID: %q", m.ID)
+	}
+	if m.Role != RoleSource {
+		t.Fatalf("expected role %q, got %q", RoleSource, m.Role)
+	}
+	if m.EntryLang != EntryLangTS {
+		t.Fatalf("expected entry_lang %q, got %q", EntryLangTS, m.EntryLang)
+	}
+	if len(m.Permissions.Network.Hosts) != 1 || m.Permissions.Network.Hosts[0] != "api.example.com" {
+		t.Fatalf("expected normalized host api.example.com, got %v", m.Permissions.Network.Hosts)
+	}
+	if len(m.Permissions.AuthBindings) != 1 || m.Permissions.AuthBindings[0].Port != "443" {
+		t.Fatalf("expected default port 443, got %+v", m.Permissions.AuthBindings)
+	}
+}
+
+func TestParseManifestRejectsInvalidDeclarations(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "missing header comment",
+			raw:  `export function sync() { return 1; }`,
+		},
+		{
+			name: "target with allow_public_redirects",
+			raw: `/* @postperch-manifest
+{"schema_version":1,"id":"t1","name":"T1","version":"1.0.0","role":"target","permissions":{"network":{"allow_public_redirects":true}}}
+*/`,
+		},
+		{
+			name: "undeclared auth secret_ref",
+			raw: `/* @postperch-manifest
+{"schema_version":1,"id":"s1","name":"S1","version":"1.0.0","role":"source","permissions":{"network":{"hosts":["a.com"]},"auth_bindings":[{"secret_ref":"missing","scheme":"https","host":"a.com","methods":["GET"],"exact_paths":["/x"],"header_name":"Authorization","header_template":"Bearer {{secret}}"}]}}
+*/`,
+		},
+		{
+			name: "path traversal in auth binding",
+			raw: `/* @postperch-manifest
+{"schema_version":1,"id":"s2","name":"S2","version":"1.0.0","role":"source","permissions":{"network":{"hosts":["a.com"]},"secrets":["k"],"auth_bindings":[{"secret_ref":"k","scheme":"https","host":"a.com","methods":["GET"],"exact_paths":["/a/../b"],"header_name":"Authorization","header_template":"Bearer {{secret}}"}]}}
+*/`,
+		},
+		{
+			name: "wildcard star host disallowed",
+			raw: `/* @postperch-manifest
+{"schema_version":1,"id":"s3","name":"S3","version":"1.0.0","role":"source","permissions":{"network":{"hosts":["*"]}}}
+*/`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseEmbeddedManifest([]byte(tc.raw))
+			if !errors.Is(err, ErrManifestInvalid) {
+				t.Fatalf("expected ErrManifestInvalid, got %v", err)
+			}
+		})
+	}
+}
+
+func TestVerifyApprovalArtifactHashAndPermissionExpansion(t *testing.T) {
+	src := []byte(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.rss-test",
+  "name": "RSS Test",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "hosts": ["feeds.example.com"],
+      "derive_hosts_from_config": ["feed_urls"],
+      "allow_public_redirects": false,
+      "max_redirects": 0,
+      "allow_loopback_config": false
+    },
+    "secrets": ["tok"]
+  }
+}
+*/
+export function sync() { return { ok: true }; }
+`)
+
+	m, err := ParseEmbeddedManifest(src)
+	if err != nil {
+		t.Fatalf("ParseEmbeddedManifest: %v", err)
+	}
+	cfg := map[string]any{
+		"feed_urls": []string{"https://blog.example.org/rss.xml"},
+	}
+	approval, err := NewApprovalRecord(m, src, cfg, time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("NewApprovalRecord: %v", err)
+	}
+
+	// 1. Exact match passes.
+	if err := VerifyApproval(m, src, cfg, approval); err != nil {
+		t.Fatalf("VerifyApproval valid case failed: %v", err)
+	}
+
+	// 2. Single-byte tampering fails with ErrArtifactHashMismatch.
+	tampered := append([]byte(nil), src...)
+	tampered = append(tampered, ' ')
+	err = VerifyApproval(m, tampered, cfg, approval)
+	if !errors.Is(err, ErrArtifactHashMismatch) || !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("expected ErrArtifactHashMismatch + ErrApprovalRequired, got %v", err)
+	}
+
+	// 3. Expanding static host fails with ErrPermissionExpanded.
+	expandedHost := *m
+	expandedHost.Permissions = cloneManifestPermissions(m.Permissions)
+	expandedHost.Permissions.Network.Hosts = append(expandedHost.Permissions.Network.Hosts, "evil.example.com")
+	if err := VerifyApproval(&expandedHost, src, cfg, approval); !errors.Is(err, ErrPermissionExpanded) {
+		t.Fatalf("expected ErrPermissionExpanded for added host, got %v", err)
+	}
+
+	// 4. Enabling public redirects fails with ErrPermissionExpanded.
+	expandedRedir := *m
+	expandedRedir.Permissions = cloneManifestPermissions(m.Permissions)
+	expandedRedir.Permissions.Network.AllowPublicRedirects = true
+	if err := VerifyApproval(&expandedRedir, src, cfg, approval); !errors.Is(err, ErrPermissionExpanded) {
+		t.Fatalf("expected ErrPermissionExpanded for public redirects, got %v", err)
+	}
+
+	// 5. Enabling loopback config fails with ErrPermissionExpanded.
+	expandedLoop := *m
+	expandedLoop.Permissions = cloneManifestPermissions(m.Permissions)
+	expandedLoop.Permissions.Network.AllowLoopbackConfig = true
+	if err := VerifyApproval(&expandedLoop, src, cfg, approval); !errors.Is(err, ErrPermissionExpanded) {
+		t.Fatalf("expected ErrPermissionExpanded for loopback config, got %v", err)
+	}
+
+	// 6. Adding a secret fails with ErrPermissionExpanded.
+	expandedSecret := *m
+	expandedSecret.Permissions = cloneManifestPermissions(m.Permissions)
+	expandedSecret.Permissions.Secrets = append(expandedSecret.Permissions.Secrets, "extra_secret")
+	if err := VerifyApproval(&expandedSecret, src, cfg, approval); !errors.Is(err, ErrPermissionExpanded) {
+		t.Fatalf("expected ErrPermissionExpanded for added secret, got %v", err)
+	}
+
+	// 6b. Adding crypto_hmac_secrets or auth_bindings or changing role fails with ErrPermissionExpanded.
+	expandedHMAC := *m
+	expandedHMAC.Permissions = cloneManifestPermissions(m.Permissions)
+	expandedHMAC.Permissions.CryptoHMACSecrets = []string{"tok"}
+	if err := VerifyApproval(&expandedHMAC, src, cfg, approval); !errors.Is(err, ErrPermissionExpanded) {
+		t.Fatalf("expected ErrPermissionExpanded for added crypto_hmac_secrets, got %v", err)
+	}
+
+	changedRole := *m
+	changedRole.Role = RoleTarget
+	if err := VerifyApproval(&changedRole, src, cfg, approval); !errors.Is(err, ErrPermissionExpanded) {
+		t.Fatalf("expected ErrPermissionExpanded for role change, got %v", err)
+	}
+
+	// 7. Adding a new config-derived domain fails with ErrDerivedHostNotAuthorized.
+	newCfg := map[string]any{
+		"feed_urls": []string{
+			"https://blog.example.org/rss.xml",
+			"https://unapproved.example.net/atom.xml",
+		},
+	}
+	if err := VerifyApproval(m, src, newCfg, approval); !errors.Is(err, ErrDerivedHostNotAuthorized) {
+		t.Fatalf("expected ErrDerivedHostNotAuthorized, got %v", err)
+	}
+
+	// 8. Adding a loopback URL when allow_loopback_config is false fails with ErrDerivedHostNotAuthorized.
+	loopCfg := map[string]any{
+		"feed_urls": []string{"http://127.0.0.1:9999/feed"},
+	}
+	if err := VerifyApproval(m, src, loopCfg, approval); !errors.Is(err, ErrDerivedHostNotAuthorized) {
+		t.Fatalf("expected ErrDerivedHostNotAuthorized for loopback URL, got %v", err)
+	}
+
+	// 9. NewSandbox rejects tampered artifact before executing JS.
+	_, err = NewSandbox(SandboxOptions{
+		Manifest: m,
+		Source:   tampered,
+		Approval: approval,
+		Config:   cfg,
+	})
+	if !errors.Is(err, ErrArtifactHashMismatch) {
+		t.Fatalf("expected NewSandbox to reject tampered source with ErrArtifactHashMismatch, got %v", err)
+	}
+
+	// 10. Verify SHA-256 hash format is 64 lowercase hex characters.
+	if len(approval.ArtifactHash) != 64 || strings.ToLower(approval.ArtifactHash) != approval.ArtifactHash {
+		t.Fatalf("unexpected artifact hash format: %q", approval.ArtifactHash)
+	}
+}

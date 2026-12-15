@@ -1,0 +1,616 @@
+package plugins
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/MoeForge/moejs"
+	"github.com/MoeForge/moejs/engine"
+	"github.com/MoeForge/moejs/eventloop"
+	"github.com/MoeForge/moejs/webapi"
+)
+
+// SandboxOptions configures a single isolated plugin instance sandbox.
+type SandboxOptions struct {
+	InstanceID         string
+	Manifest           *Manifest
+	Source             []byte
+	Approval           *ApprovalRecord
+	Config             map[string]any
+	KVStore            KVStore
+	BatchCommitter     BatchCommitter
+	SecretProvider     SecretProvider
+	Resolver           IPResolver
+	LogSink            func(LogEntry)
+	DiagnosticHook     func(NetworkDiagnostic)
+	DiagnosticCapacity int
+	LogCapacity        int
+	MaxLogBytes        int
+
+	// Optional host ceiling overrides (strictly clamped to safe host ceilings).
+	RunTimeout         time.Duration
+	MemoryLimitBytes   int64
+	MaxCompressedBytes int64
+	MaxResponseBytes   int64
+	MaxReturnBytes     int
+	MaxDecodeBytes     int
+}
+
+// Sandbox runs one approved single-file JS/TS plugin inside an isolated moejs interpreter
+// with TryLock concurrency control, monotonic runGen fencing, SSRF-guarded networking,
+// controlled R2-a decompression, 5-tuple credential injection, and full-exit redaction.
+type Sandbox struct {
+	instanceID       string
+	manifest         Manifest
+	module           *moejs.Module
+	config           map[string]any
+	kv               KVStore
+	committer        BatchCommitter
+	secrets          SecretProvider
+	redactor         *Redactor
+	netGuard         *NetworkGuard
+	logs             *RingBuffer[LogEntry]
+	logSink          func(LogEntry)
+	maxLogBytes      int
+	runTimeout       time.Duration
+	memoryLimitBytes int64
+	maxReturnBytes   int
+	maxDecodeBytes   int
+
+	callMu   sync.Mutex
+	disabled atomic.Bool
+	closed   atomic.Bool
+
+	stateMu      sync.Mutex
+	runGen       uint64
+	activeGen    uint64
+	activeCancel context.CancelFunc
+}
+
+// NewSandbox verifies the static manifest and user approval snapshot (including artifact SHA-256
+// and config-derived hosts), asserts pure Go interpreter mode (JIT disabled), compiles the
+// single-file JS/TS module, and prepares the isolated network guard and redactor.
+func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
+	if moejs.JITEnabled() {
+		return nil, ErrJITEnabled
+	}
+	if opts.Manifest == nil {
+		return nil, fmt.Errorf("%w: manifest is required", ErrManifestInvalid)
+	}
+	manifestCopy := *opts.Manifest
+	manifestCopy.normalize()
+	if err := manifestCopy.Validate(); err != nil {
+		return nil, err
+	}
+	if err := VerifyApproval(&manifestCopy, opts.Source, opts.Config, opts.Approval); err != nil {
+		return nil, err
+	}
+
+	instanceID := strings.TrimSpace(opts.InstanceID)
+	if instanceID == "" {
+		instanceID = manifestCopy.ID
+	}
+
+	entryName := manifestCopy.Entry
+	if entryName == "" {
+		if manifestCopy.EntryLang == EntryLangTS {
+			entryName = manifestCopy.ID + ".ts"
+		} else {
+			entryName = manifestCopy.ID + ".js"
+		}
+	}
+
+	var (
+		mod *moejs.Module
+		err error
+	)
+	switch manifestCopy.EntryLang {
+	case EntryLangTS:
+		mod, err = moejs.CompileTS(entryName, string(opts.Source))
+	default:
+		mod, err = moejs.Compile(entryName, string(opts.Source))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if reqs := mod.Requests(); len(reqs) > 0 {
+		return nil, fmt.Errorf("%w: module imports %v", ErrDynamicImportDisallowed, reqs)
+	}
+
+	redactor := NewRedactor()
+	if opts.SecretProvider != nil {
+		preRegisterSecrets(context.Background(), instanceID, &manifestCopy, opts.SecretProvider, redactor)
+	}
+
+	derivedHosts, derivedLoopbacks, err := DeriveNetworkTargetsFromConfig(&manifestCopy, opts.Config)
+	if err != nil {
+		return nil, err
+	}
+	allAllowedHosts := mergeUniqueSorted(manifestCopy.Permissions.Network.Hosts, derivedHosts)
+
+	runTimeout := resolveDurationLimit(opts.RunTimeout, time.Duration(manifestCopy.Limits.RunTimeoutMS)*time.Millisecond, DefaultRunTimeout, MaxRunTimeout)
+	memLimit := resolveInt64Limit(opts.MemoryLimitBytes, manifestCopy.Limits.MemoryLimitBytes, DefaultMemoryLimitBytes, MaxMemoryLimitBytes)
+	maxRespBytes := resolveInt64Limit(opts.MaxResponseBytes, manifestCopy.Limits.MaxResponseBytes, DefaultMaxResponseBytes, MaxResponseBytesCeiling)
+	maxCompBytes := opts.MaxCompressedBytes
+	if maxCompBytes <= 0 || maxCompBytes > maxRespBytes {
+		maxCompBytes = maxRespBytes
+	}
+	maxReturnBytes := resolveIntLimit(opts.MaxReturnBytes, manifestCopy.Limits.MaxReturnBytes, DefaultMaxReturnBytes, MaxReturnBytesCeiling)
+	maxDecodeBytes := opts.MaxDecodeBytes
+	if maxDecodeBytes <= 0 {
+		maxDecodeBytes = DefaultMaxDecodeBytes
+	}
+	maxLogBytes := opts.MaxLogBytes
+	if maxLogBytes <= 0 {
+		maxLogBytes = DefaultMaxLogBytes
+	}
+
+	diagCap := opts.DiagnosticCapacity
+	if diagCap <= 0 {
+		diagCap = DefaultDiagnosticCap
+	}
+	logCap := opts.LogCapacity
+	if logCap <= 0 {
+		logCap = DefaultDiagnosticCap
+	}
+
+	netGuard, err := NewNetworkGuard(NetworkPolicy{
+		InstanceID:           instanceID,
+		AllowedHosts:         allAllowedHosts,
+		AllowPublicRedirects: manifestCopy.Permissions.Network.AllowPublicRedirects,
+		MaxRedirects:         effectiveMaxRedirects(manifestCopy.Permissions.Network),
+		AllowLoopbackConfig:  manifestCopy.Permissions.Network.AllowLoopbackConfig,
+		AllowedLoopbackAddrs: derivedLoopbacks,
+		DeclaredSecrets:      slices.Clone(manifestCopy.Permissions.Secrets),
+		AuthBindings:         manifestCopy.Permissions.AuthBindings,
+		MaxCompressedBytes:   maxCompBytes,
+		MaxResponseBytes:     maxRespBytes,
+		Resolver:             opts.Resolver,
+		SecretProvider:       opts.SecretProvider,
+		Redactor:             redactor,
+		Diagnostics:          NewRingBuffer[NetworkDiagnostic](diagCap),
+		DiagnosticHook:       opts.DiagnosticHook,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	cfgCopy := make(map[string]any, len(opts.Config))
+	maps.Copy(cfgCopy, opts.Config)
+
+	return &Sandbox{
+		instanceID:       instanceID,
+		manifest:         manifestCopy,
+		module:           mod,
+		config:           cfgCopy,
+		kv:               opts.KVStore,
+		committer:        opts.BatchCommitter,
+		secrets:          opts.SecretProvider,
+		redactor:         redactor,
+		netGuard:         netGuard,
+		logs:             NewRingBuffer[LogEntry](logCap),
+		logSink:          opts.LogSink,
+		maxLogBytes:      maxLogBytes,
+		runTimeout:       runTimeout,
+		memoryLimitBytes: memLimit,
+		maxReturnBytes:   maxReturnBytes,
+		maxDecodeBytes:   maxDecodeBytes,
+	}, nil
+}
+
+// NetworkGuard returns the instance's NetworkGuard so host orchestration can register
+// verified derived credential paths or inspect bounded network diagnostics.
+func (s *Sandbox) NetworkGuard() *NetworkGuard {
+	return s.netGuard
+}
+
+// Logs returns the bounded ring buffer of redacted plugin log entries (F17).
+func (s *Sandbox) Logs() *RingBuffer[LogEntry] {
+	return s.logs
+}
+
+// Redactor returns the instance's secret redactor.
+func (s *Sandbox) Redactor() *Redactor {
+	return s.redactor
+}
+
+// RegisterVerifiedRepoDerivedPaths verifies repository metadata against an approved
+// /repos/<owner>/<repo> binding and registers host-generated /repositories/<repo_id>/<stream> paths.
+func (s *Sandbox) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerification) (int64, error) {
+	return s.netGuard.RegisterVerifiedRepoDerivedPaths(v)
+}
+
+// Disable immediately disables this plugin instance, invalidating any active runGen and
+// canceling any in-flight Call().
+func (s *Sandbox) Disable() {
+	s.disabled.Store(true)
+	s.cancelActiveRun()
+}
+
+// Enable re-enables a previously disabled (non-closed) plugin instance.
+func (s *Sandbox) Enable() error {
+	if s.closed.Load() {
+		return ErrInstanceClosed
+	}
+	s.disabled.Store(false)
+	return nil
+}
+
+// Close permanently shuts down this plugin instance, canceling any active run and closing idle connections.
+func (s *Sandbox) Close() {
+	s.closed.Store(true)
+	s.disabled.Store(true)
+	s.cancelActiveRun()
+	s.netGuard.CloseIdleConnections()
+}
+
+// Call executes an exported hook function on this plugin instance.
+// Concurrency on the same instance is rejected immediately via callMu.TryLock() with ErrConcurrentCall.
+func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, error) {
+	if !s.callMu.TryLock() {
+		return nil, ErrConcurrentCall
+	}
+	defer s.callMu.Unlock()
+
+	if s.closed.Load() {
+		return nil, ErrInstanceClosed
+	}
+	if s.disabled.Load() {
+		return nil, ErrInstanceDisabled
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Refresh secret registrations before each run in case secrets were populated/rotated.
+	if s.secrets != nil {
+		preRegisterSecrets(ctx, s.instanceID, &s.manifest, s.secrets, s.redactor)
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, s.runTimeout)
+	gen := s.beginRun(runCtx, cancel)
+
+	// Re-check disabled/closed after registering activeCancel so Disable()/Close() cannot race past us.
+	if s.closed.Load() {
+		s.invalidateRun(gen)
+		cancel()
+		return nil, ErrInstanceClosed
+	}
+	if s.disabled.Load() {
+		s.invalidateRun(gen)
+		cancel()
+		return nil, ErrInstanceDisabled
+	}
+
+	rt := moejs.NewRuntime(moejs.Options{
+		DisableDynamicCode: true,
+		MemoryLimit:        s.memoryLimitBytes,
+		Importer:           nil,
+	})
+	loop, err := eventloop.New(rt, eventloop.Options{})
+	if err != nil {
+		s.invalidateRun(gen)
+		cancel()
+		return nil, s.redactor.RedactError(err)
+	}
+	guardedRunCtx := withRunValidator(runCtx, func() error {
+		return s.checkRunActive(runCtx, gen)
+	})
+
+	api, err := webapi.Install(loop, webapi.Options{
+		Client: s.netGuard.Client(),
+		Allow: func(req *http.Request) error {
+			if err := s.checkRunActive(runCtx, gen); err != nil {
+				return s.netGuard.recordAndWrapError(req, err)
+			}
+			return s.netGuard.AllowRequest(req)
+		},
+		Context: guardedRunCtx,
+	})
+	if err != nil {
+		s.invalidateRun(gen)
+		cancel()
+		loop.Terminate()
+		return nil, s.redactor.RedactError(err)
+	}
+	api.SetContext(guardedRunCtx)
+
+	rs := newRunState(guardedRunCtx, gen, isReadOnlyHook(hookName))
+	if err := installHostAPI(rt, s, rs); err != nil {
+		s.invalidateRun(gen)
+		cancel()
+		api.Close()
+		loop.Terminate()
+		return nil, s.redactor.RedactError(err)
+	}
+
+	stopWatch := make(chan struct{})
+	watchExited := make(chan struct{})
+	go func() {
+		defer close(watchExited)
+		select {
+		case <-runCtx.Done():
+			s.invalidateRun(gen)
+			loop.Interrupt(runCtx.Err())
+		case <-stopWatch:
+		}
+	}()
+
+	// Strict teardown order: invalidate runGen, stop watchdog, wait for watchdog exit,
+	// cancel runCtx, close webapi (aborts in-flight fetch/bodies/timers), terminate loop.
+	defer func() {
+		s.invalidateRun(gen)
+		close(stopWatch)
+		<-watchExited
+		cancel()
+		api.Close()
+		loop.Terminate()
+	}()
+
+	var (
+		resVal    moejs.Value
+		isPromise bool
+	)
+
+	runErr := loop.Run(func(rt *moejs.Runtime) error {
+		if err := rt.Load(s.module); err != nil {
+			return err
+		}
+		hook, err := s.module.Hook(hookName)
+		if err != nil {
+			return err
+		}
+		jsArgs := make([]moejs.Value, len(args))
+		for i, a := range args {
+			v, err := rt.FromGo(a)
+			if err != nil {
+				return err
+			}
+			jsArgs[i] = v
+		}
+		v, err := rt.Call(hook, jsArgs...)
+		if err != nil {
+			return err
+		}
+		resVal = v
+		_, _, isPromise = moejs.PromiseResult(v)
+		return nil
+	})
+
+	if runErr != nil {
+		return nil, s.finalizeCallError(rt, rs, runCtx, runErr)
+	}
+
+	finalVal := resVal
+	if isPromise {
+		state, settled, _ := moejs.PromiseResult(resVal)
+		switch state {
+		case moejs.PromiseFulfilled:
+			finalVal = settled
+		case moejs.PromiseRejected:
+			return nil, s.finalizeRejectedPromise(rt, rs, runCtx, settled)
+		default:
+			if runCtx.Err() != nil {
+				return nil, s.finalizeContextErrorWithRunState(rs, runCtx.Err())
+			}
+			return nil, s.redactor.RedactError(ErrPromiseUnsettled)
+		}
+	}
+
+	if finalVal.IsUndefined() {
+		return nil, nil
+	}
+	goVal, err := rt.ToGoWith(finalVal, moejs.DecodeOptions{MaxBytes: s.maxReturnBytes})
+	if err != nil {
+		if errors.Is(err, moejs.ErrTooLarge) {
+			return nil, s.redactor.RedactError(fmt.Errorf("%w: %w", ErrReturnTooLarge, err))
+		}
+		return nil, s.redactor.RedactError(err)
+	}
+	return s.redactor.RedactValue(goVal), nil
+}
+
+func (s *Sandbox) finalizeCallError(rt *moejs.Runtime, rs *runState, runCtx context.Context, err error) error {
+	// Preserve *moejs.MemoryLimitError / moejs.ErrMemoryLimit directly inside RedactedError.
+	if errors.Is(err, moejs.ErrMemoryLimit) {
+		return s.redactor.RedactError(err)
+	}
+	// If a host function threw an error carrying a Go sentinel (e.g., ErrRunExpired, *NetworkError), preserve it.
+	if thrown, ok := rt.ThrownValue(err); ok {
+		if hostErr, found := rs.lookupHostError(thrown); found {
+			return s.redactor.RedactError(hostErr)
+		}
+	}
+	// If the run was canceled due to Disable/Close or context timeout/cancel, preserve any
+	// ErrRunExpired write-boundary error (wrapping both ErrRunExpired and context error) when present.
+	if runCtx.Err() != nil {
+		var intr *moejs.InterruptedError
+		if errors.As(err, &intr) {
+			return s.finalizeContextErrorWithRunState(rs, runCtx.Err())
+		}
+	}
+	return s.redactor.RedactError(err)
+}
+
+func (s *Sandbox) finalizeRejectedPromise(rt *moejs.Runtime, rs *runState, runCtx context.Context, reason moejs.Value) error {
+	if hostErr, found := rs.lookupHostError(reason); found {
+		return s.redactor.RedactError(hostErr)
+	}
+	if runCtx != nil && runCtx.Err() != nil {
+		return s.finalizeContextErrorWithRunState(rs, runCtx.Err())
+	}
+	// If webapi.fetch rejected with TypeError("fetch failed", { cause }), link the matching
+	// NetworkDiagnostic sentinel error so Go callers can match errors.Is(err, ErrSSRFBlocked) etc.
+	if reason.IsObject() {
+		if causeVal, err := reason.AsObject().GetProp(rt.Realm(), engine.InternKey("cause")); err == nil && causeVal.IsObject() {
+			if msgVal, err := causeVal.AsObject().GetProp(rt.Realm(), engine.InternKey("message")); err == nil && !msgVal.IsUndefined() {
+				if msgStr, err := rt.Realm().ToString(msgVal); err == nil {
+					causeMsg := msgStr.String()
+					diags := s.netGuard.Diagnostics().Snapshot()
+					for i := len(diags) - 1; i >= 0; i-- {
+						if diags[i].Err != nil && strings.Contains(causeMsg, diags[i].Err.Error()) {
+							return s.redactor.RedactError(diags[i].Err)
+						}
+					}
+				}
+			}
+		}
+	}
+	exc := &engine.Exception{Value: reason}
+	msg := exc.Error()
+	if sVal, err := rt.Realm().ToString(reason); err == nil {
+		txt := sVal.String()
+		if txt != "" && !strings.Contains(msg, txt) {
+			msg = txt
+		}
+	}
+	return WrapRedactedError(fmt.Errorf("%w: %s", exc, msg), s.redactor)
+}
+
+func (s *Sandbox) finalizeContextErrorWithRunState(rs *runState, ctxErr error) error {
+	if expErr := rs.lastExpiredError(); expErr != nil {
+		return s.redactor.RedactError(expErr)
+	}
+	return s.finalizeContextError(ctxErr)
+}
+
+func (s *Sandbox) finalizeContextError(ctxErr error) error {
+	if s.closed.Load() {
+		return s.redactor.RedactError(fmt.Errorf("%w: %w", ErrInstanceClosed, ctxErr))
+	}
+	if s.disabled.Load() {
+		return s.redactor.RedactError(fmt.Errorf("%w: %w", ErrInstanceDisabled, ctxErr))
+	}
+	return s.redactor.RedactError(ctxErr)
+}
+
+func (s *Sandbox) beginRun(_ context.Context, cancel context.CancelFunc) uint64 {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.runGen++
+	gen := s.runGen
+	s.activeGen = gen
+	s.activeCancel = cancel
+	return gen
+}
+
+func (s *Sandbox) invalidateRun(gen uint64) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.activeGen == gen {
+		s.activeGen = 0
+		s.activeCancel = nil
+	}
+	if s.runGen == gen {
+		s.runGen++
+	}
+}
+
+func (s *Sandbox) cancelActiveRun() {
+	s.stateMu.Lock()
+	s.runGen++
+	s.activeGen = 0
+	cancel := s.activeCancel
+	s.activeCancel = nil
+	s.stateMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// bumpRunGenOnly advances runGen without canceling runCtx or interrupting JS.
+// Used in package tests to verify non-interrupted runGen drift rejection at write points (R1-b).
+func (s *Sandbox) bumpRunGenOnly() {
+	s.stateMu.Lock()
+	s.runGen++
+	s.activeGen = 0
+	s.stateMu.Unlock()
+}
+
+func (s *Sandbox) checkRunActive(runCtx context.Context, gen uint64) error {
+	if s.closed.Load() {
+		return fmt.Errorf("%w: %w", ErrRunExpired, ErrInstanceClosed)
+	}
+	if s.disabled.Load() {
+		return fmt.Errorf("%w: %w", ErrRunExpired, ErrInstanceDisabled)
+	}
+	if runCtx != nil && runCtx.Err() != nil {
+		return fmt.Errorf("%w: %w", ErrRunExpired, runCtx.Err())
+	}
+	s.stateMu.Lock()
+	active := s.activeGen
+	current := s.runGen
+	s.stateMu.Unlock()
+	if active != gen || current != gen {
+		return ErrRunExpired
+	}
+	return nil
+}
+
+func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, provider SecretProvider, redactor *Redactor) {
+	if provider == nil || m == nil || redactor == nil {
+		return
+	}
+	for _, ref := range m.Permissions.Secrets {
+		val, err := provider.GetSecret(ctx, instanceID, ref)
+		if err != nil || val == "" {
+			continue
+		}
+		redactor.AddSecret(val)
+		for _, b := range m.Permissions.AuthBindings {
+			if b.SecretRef == ref && b.HeaderTemplate != "" {
+				redactor.AddSecret(strings.ReplaceAll(b.HeaderTemplate, "{{secret}}", val))
+			}
+		}
+	}
+}
+
+func resolveDurationLimit(hostOverride, manifestReq, def, ceil time.Duration) time.Duration {
+	limit := def
+	if hostOverride > 0 {
+		limit = hostOverride
+	}
+	if limit > ceil {
+		limit = ceil
+	}
+	if manifestReq > 0 && manifestReq < limit {
+		limit = manifestReq
+	}
+	return limit
+}
+
+func resolveInt64Limit(hostOverride, manifestReq, def, ceil int64) int64 {
+	limit := def
+	if hostOverride > 0 {
+		limit = hostOverride
+	}
+	if limit > ceil {
+		limit = ceil
+	}
+	if manifestReq > 0 && manifestReq < limit {
+		limit = manifestReq
+	}
+	return limit
+}
+
+func resolveIntLimit(hostOverride, manifestReq, def, ceil int) int {
+	limit := def
+	if hostOverride > 0 {
+		limit = hostOverride
+	}
+	if limit > ceil {
+		limit = ceil
+	}
+	if manifestReq > 0 && manifestReq < limit {
+		limit = manifestReq
+	}
+	return limit
+}

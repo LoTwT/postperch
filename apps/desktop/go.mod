@@ -3,12 +3,15 @@ module github.com/LoTwT/postperch/apps/desktop
 go 1.27.3
 
 require (
+	github.com/MoeForge/moejs v0.2.0-alpha.3
 	github.com/egoist/mygo v1.0.0-beta.2
 	github.com/modelcontextprotocol/go-sdk v1.9.1
+	golang.org/x/text v0.45.0
 	modernc.org/sqlite v1.64.0
 )
 
 require (
+	github.com/MoeForge/moego v0.1.0-alpha.3 // indirect
 	github.com/ProtonMail/go-crypto v1.4.1 // indirect
 	github.com/cloudflare/circl v1.6.2 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
@@ -29,9 +32,8 @@ require (
 	golang.org/x/image v0.46.0 // indirect
 	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/oauth2 v0.35.0 // indirect
-	golang.org/x/sync v0.24.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
