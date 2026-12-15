@@ -72,17 +72,19 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 
 	selectedLongTargetName := func() string {
 		selID := dc.selectedDispatchTarget.Get()
+		selInst := dc.selectedDispatchTargetInstance.Get()
 		if selID == "" {
 			return ""
 		}
 		for _, opt := range dc.activeTargets.Get() {
-			if opt.TargetID == selID && utf8.RuneCountInString(opt.DisplayName) > 16 {
+			if opt.TargetID == selID && (selInst == "" || opt.InstanceID == selInst) && utf8.RuneCountInString(opt.DisplayName) > 16 {
 				return opt.DisplayName
 			}
 		}
 		return ""
 	}
 
+	// R5: Never apply s.Overflow(s.Clip) on ScrollView itself so vertical scrolling works cleanly at 900x600.
 	mygoui.ScrollView().
 		Label("detail-dispatch-section").
 		Style(
@@ -91,7 +93,6 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 			s.NoShrink(true),
 			s.Background(paperSky.SurfaceCanvas),
 			s.Padding(6, 20),
-			s.Overflow(s.Clip),
 			s.When(isCompact, s.Padding(4, 16)),
 		).
 		Children(func() {
@@ -124,10 +125,14 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 							func() {
 								mygoui.For(
 									func() []targetOption { return dc.activeTargets.Get() },
-									func(opt targetOption) string { return opt.TargetID + ":" + opt.DisplayName },
+									func(opt targetOption) string { return opt.InstanceID + ":" + opt.TargetID + ":" + opt.DisplayName },
 									func(opt targetOption) {
 										tid := opt.TargetID
-										isSelected := func() bool { return dc.selectedDispatchTarget.Get() == tid }
+										instID := opt.InstanceID
+										isSelected := func() bool {
+											return dc.selectedDispatchTarget.Get() == tid &&
+												dc.selectedDispatchTargetInstance.Get() == instID
+										}
 										// R5: Width-clamped pill with single-line ellipsis so 50-char names never overflow 900x600.
 										mygoui.Row().
 											Label("target-pick-"+tid).
@@ -148,7 +153,7 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 												),
 											).
 											OnClick(func() {
-												dc.SelectDispatchTarget(tid)
+												dc.SelectDispatchTarget(tid, instID)
 											}).
 											Children(func() {
 												mygoui.Text(opt.DisplayName).Style(

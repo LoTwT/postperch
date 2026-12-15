@@ -394,9 +394,22 @@ type MessageGetOutput struct {
 }
 
 type DeliveryCreateInput struct {
-	MessageID string `json:"message_id"`
-	TargetID  string `json:"target_id"`
-	RequestID string `json:"request_id"`
+	MessageID              string `json:"message_id"`
+	TargetID               string `json:"target_id"`
+	RequestID              string `json:"request_id"`
+	ExpectedConfigRevision int64  `json:"expected_config_revision,omitempty"`
+}
+
+// DeliveryCreateReplacingPendingDispatchInput atomically verifies that an unresolved
+// pending_dispatches row still has no materialized delivery and still matches the active
+// target instance, creates the replacement delivery under NewRequestID, and deletes
+// OldRequestID (and any NewRequestID placeholder) inside one BEGIN IMMEDIATE transaction.
+type DeliveryCreateReplacingPendingDispatchInput struct {
+	OldRequestID           string `json:"old_request_id"`
+	NewRequestID           string `json:"new_request_id"`
+	MessageID              string `json:"message_id"`
+	TargetID               string `json:"target_id"`
+	ExpectedTargetInstance string `json:"expected_target_instance"`
 }
 
 type DeliveryCreateOutput struct {

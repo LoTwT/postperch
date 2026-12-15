@@ -132,19 +132,17 @@ type deliveriesController struct {
 	allTargets    []domain.TargetConfig
 	pluginNames   map[string]string
 
-	// Inbox detail dispatch controls
-	selectedDispatchTarget *mygoui.Signal[string]
-	dispatchExpanded       *mygoui.Signal[bool]
-	dispatchFeedback       *mygoui.Signal[string]
-	dispatchError          *mygoui.Signal[string]
+	// Inbox detail dispatch controls (R2-A: bind both target_id and immutable instance_id)
+	selectedDispatchTarget         *mygoui.Signal[string]
+	selectedDispatchTargetInstance *mygoui.Signal[string]
+	selectionInvalidated           bool
+	dispatchExpanded               *mygoui.Signal[bool]
+	dispatchFeedback               *mygoui.Signal[string]
+	dispatchError                  *mygoui.Signal[string]
 
 	// Cross-restart pending_dispatches reconciliation state
 	unresolvedPending    *mygoui.Signal[[]unresolvedPendingItem]
 	autoReconciledNotice *mygoui.Signal[string]
-
-	// Tracks old request_ids whose manual resend already created a replacement delivery
-	// but failed to delete the old pending_dispatches row, locking them out of re-dispatch (R3).
-	manualResendReplaced map[string]string
 
 	// Deliveries view list & keyset pagination
 	statusFilter *mygoui.Signal[DeliveryFilterStatus]
@@ -172,21 +170,22 @@ func newDeliveriesController(svc *application.AppService, inbox *inboxController
 		limit = defaultDeliveryPageLimit
 	}
 	return &deliveriesController{
-		svc:                  svc,
-		inbox:                inbox,
-		pageLimit:            limit,
-		loadedPages:          1,
-		pluginNames:          make(map[string]string),
-		messageTitleCache:    make(map[string]string),
-		manualResendReplaced: make(map[string]string),
+		svc:               svc,
+		inbox:             inbox,
+		pageLimit:         limit,
+		loadedPages:       1,
+		pluginNames:       make(map[string]string),
+		messageTitleCache: make(map[string]string),
 	}
 }
 
 func (d *deliveriesController) init() {
 	activeOpts := d.loadTargetCatalog()
 	initialSelectedTarget := ""
+	initialSelectedInstance := ""
 	if len(activeOpts) > 0 {
 		initialSelectedTarget = activeOpts[0].TargetID
+		initialSelectedInstance = activeOpts[0].InstanceID
 	}
 
 	// Cross-restart reconciliation: check all persisted pending_dispatches by request_id.
@@ -207,6 +206,7 @@ func (d *deliveriesController) init() {
 
 	d.activeTargets = mygoui.NewSignalFunc(activeOpts, targetOptionsEqual)
 	d.selectedDispatchTarget = mygoui.NewSignal(initialSelectedTarget)
+	d.selectedDispatchTargetInstance = mygoui.NewSignal(initialSelectedInstance)
 	d.dispatchExpanded = mygoui.NewSignal(false)
 	d.dispatchFeedback = mygoui.NewSignal("")
 	d.dispatchError = mygoui.NewSignal("")
@@ -277,20 +277,35 @@ func (d *deliveriesController) loadTargetCatalog() []targetOption {
 func (d *deliveriesController) refreshTargetCatalog() {
 	active := d.loadTargetCatalog()
 	d.activeTargets.Set(active)
-	cur := d.selectedDispatchTarget.Peek()
-	valid := false
-	for _, opt := range active {
-		if opt.TargetID == cur {
-			valid = true
-			break
+	curTarget := d.selectedDispatchTarget.Peek()
+	curInst := d.selectedDispatchTargetInstance.Peek()
+
+	if curTarget != "" {
+		// R2-A: Selected target remains valid ONLY if the exact (TargetID, InstanceID) pair is still active.
+		// If A was deleted or deleted-and-recreated as same-name B, clear selection rather than hijacking B!
+		valid := false
+		for _, opt := range active {
+			if opt.TargetID == curTarget && (curInst == "" || opt.InstanceID == curInst) {
+				if curInst == "" {
+					d.selectedDispatchTargetInstance.Set(opt.InstanceID)
+				}
+				valid = true
+				break
+			}
 		}
-	}
-	if !valid {
-		if len(active) > 0 {
-			d.selectedDispatchTarget.Set(active[0].TargetID)
-		} else {
+		if !valid {
 			d.selectedDispatchTarget.Set("")
+			d.selectedDispatchTargetInstance.Set("")
+			d.selectionInvalidated = true
 		}
+		return
+	}
+
+	// When no target was previously selected (and selection was not invalidated by deletion/recreation),
+	// auto-select the first newly added active target for convenience.
+	if !d.selectionInvalidated && len(active) > 0 {
+		d.selectedDispatchTarget.Set(active[0].TargetID)
+		d.selectedDispatchTargetInstance.Set(active[0].InstanceID)
 	}
 }
 
@@ -349,27 +364,7 @@ func (d *deliveriesController) reconcilePendingDispatchesRaw() ([]unresolvedPend
 		msgTitle, _ := d.resolveMessageTitle(pd.MessageID)
 		targetName := formatTargetDisplayName(pd.TargetID, pd.TargetInstanceID, d.allTargets, d.pluginNames)
 
-		// Case 1 (R3): Previous manual resend already created a new delivery, only old-row cleanup failed.
-		if replacedDelID, replaced := d.manualResendReplaced[pd.RequestID]; replaced {
-			if delErr := d.deletePendingDispatch(ctx, pd.RequestID); delErr == nil {
-				delete(d.manualResendReplaced, pd.RequestID)
-				settledCount++
-				continue
-			} else {
-				unresolved = append(unresolved, unresolvedPendingItem{
-					Dispatch:          pd,
-					State:             PendingIntentReconciledCleanupFailed,
-					TargetName:        targetName,
-					MessageTitle:      msgTitle,
-					MatchedDeliveryID: replacedDelID,
-					StatusHint:        "已创建新交付，但清理旧未决记录失败：" + sanitizeUntrustedText(delErr.Error()),
-					CanResend:         false,
-				})
-				continue
-			}
-		}
-
-		// Case 2: Reconcile against deliveries by request_id (read + lazy lease settle, zero auto-replay).
+		// Reconcile against deliveries by request_id (read + lazy lease settle, zero auto-replay).
 		rec, recErr := d.svc.ReconcilePendingDispatch(ctx, pd.RequestID)
 		if recErr != nil {
 			// R3: Reconcile failed -> strictly forbid resend; only offer "重新核对".
@@ -679,23 +674,28 @@ func (d *deliveriesController) refreshDeliveriesFromEventBus() {
 	}
 }
 
-// SelectDispatchTarget picks the active target for outbound dispatch in the Inbox detail pane.
-func (d *deliveriesController) SelectDispatchTarget(targetID string) {
+// SelectDispatchTarget picks the active target (binding both target_id and immutable
+// instance_id per R2-A) for outbound dispatch in the Inbox detail pane.
+func (d *deliveriesController) SelectDispatchTarget(targetID, instanceID string) {
 	d.dispatchError.Set("")
 	d.dispatchFeedback.Set("")
+	d.selectionInvalidated = false
 	d.selectedDispatchTarget.Set(targetID)
+	d.selectedDispatchTargetInstance.Set(instanceID)
 }
 
 // DispatchSelectedMessage initiates an outbound dispatch for the currently selected inbox message.
-// R1: Before dispatching, it checks SQLite for any existing terminal "unknown" delivery for the
-// active (message_id, target_instance_id); if found, it MUST open the shared unknown secondary
-// checkbox confirmation modal rather than creating a delivery directly.
+// R2-A: Verifies the selected (target_id, instance_id) is still active; if deleted or replaced by a
+// recreated same-name target B, aborts immediately, clears selection, and prompts explicit re-selection.
+// R1: Before dispatching, checks SQLite for any existing terminal "unknown" delivery for the active
+// (message_id, target_instance_id); if found, opens the shared unknown secondary confirmation modal.
 func (d *deliveriesController) DispatchSelectedMessage() {
 	det := d.inbox.detail.Peek()
 	if !det.loaded {
 		return
 	}
 	targetID := d.selectedDispatchTarget.Peek()
+	expectedInstanceID := d.selectedDispatchTargetInstance.Peek()
 	if targetID == "" {
 		d.dispatchError.Set("请先选择一个活跃外发目标")
 		return
@@ -703,9 +703,12 @@ func (d *deliveriesController) DispatchSelectedMessage() {
 
 	d.refreshTargetCatalog()
 	activeTarget := d.findActiveTarget(targetID)
-	if activeTarget == nil {
+	if activeTarget == nil || (expectedInstanceID != "" && activeTarget.InstanceID != expectedInstanceID) {
+		d.selectedDispatchTarget.Set("")
+		d.selectedDispatchTargetInstance.Set("")
+		d.selectionInvalidated = true
 		d.dispatchFeedback.Set("")
-		d.dispatchError.Set("所选目标不存在或已删除，请重新选择活跃目标")
+		d.dispatchError.Set("所选目标已删除或已重建为新实例，为防止误投已中止外发；请重新显式选择活跃目标")
 		return
 	}
 
@@ -724,7 +727,7 @@ func (d *deliveriesController) DispatchSelectedMessage() {
 		return
 	}
 
-	del, dispatchErr, cleanupErr := d.executeDispatchForInstance(det.message.ID, activeTarget.TargetID, activeTarget.InstanceID)
+	del, dispatchErr, cleanupErr := d.executeDispatchForInstance(det.message.ID, activeTarget.TargetID, activeTarget.InstanceID, 0)
 	if dispatchErr != nil {
 		d.dispatchFeedback.Set("")
 		d.dispatchError.Set("发起外发失败：" + sanitizeUntrustedText(dispatchErr.Error()))
@@ -771,16 +774,18 @@ func (d *deliveriesController) findLatestUnknownDeliveryForInstance(
 }
 
 // executeDispatchForInstance implements the strict PR-4b two-step outbound intent protocol
-// with strict R2 target instance binding:
+// with strict R2 target instance binding and optional R2-B atomic ExpectedConfigRevision CAS:
 //  1. Verify active target exists and matches expectedInstanceID (preventing reroute after delete+recreate).
 //  2. Generate a brand-new unique request_id and persist a pending_dispatches row bound to that instance FIRST.
-//  3. Invoke CreateDelivery with that exact request_id.
-//  4. Only after CreateDelivery commits cleanly, delete that specific request_id from pending_dispatches
-//     and surface any cleanup error honestly without swallowing it (R3).
+//  3. Invoke CreateDelivery with that exact request_id and ExpectedConfigRevision inside BEGIN IMMEDIATE.
+//  4. If CreateDelivery is rejected due to ExpectedConfigRevision conflict (zero writes), clean up the unused
+//     temporary intent; otherwise, after CreateDelivery commits, delete that specific request_id from
+//     pending_dispatches and surface any cleanup error honestly (R3).
 func (d *deliveriesController) executeDispatchForInstance(
 	messageID string,
 	targetID string,
 	expectedInstanceID string,
+	expectedConfigRevision int64,
 ) (domain.Delivery, error, error) {
 	ctx := context.Background()
 	d.refreshTargetCatalog()
@@ -814,11 +819,17 @@ func (d *deliveriesController) executeDispatchForInstance(
 	}
 
 	out, err := d.svc.CreateDelivery(ctx, domain.DeliveryCreateInput{
-		MessageID: messageID,
-		TargetID:  activeTarget.TargetID,
-		RequestID: reqID,
+		MessageID:              messageID,
+		TargetID:               activeTarget.TargetID,
+		RequestID:              reqID,
+		ExpectedConfigRevision: expectedConfigRevision,
 	})
 	if err != nil {
+		if expectedConfigRevision > 0 && domain.IsErrorCode(err, domain.ErrCodeConflict) {
+			// R2-B: Atomic BEGIN IMMEDIATE CAS rejected the write with zero deliveries created;
+			// discard the unused temporary intent so no stale row lingers while user re-confirms.
+			_ = d.deletePendingDispatch(ctx, reqID)
+		}
 		d.refreshUnresolvedPendingState()
 		return domain.Delivery{}, err, nil
 	}
@@ -845,7 +856,6 @@ func (d *deliveriesController) DismissPendingDispatch(requestID string) {
 		d.refreshUnresolvedPendingState()
 		return
 	}
-	delete(d.manualResendReplaced, requestID)
 	d.deliveryError.Set("")
 	d.dispatchError.Set("")
 	fb := fmt.Sprintf("已清理未决意图（请求编号 %s）", formatShortID(requestID))
@@ -854,28 +864,21 @@ func (d *deliveriesController) DismissPendingDispatch(requestID string) {
 	d.refreshUnresolvedPendingState()
 }
 
-// ResendPendingDispatch manually creates a brand-new delivery with a fresh request_id for an
-// unmaterialized pending dispatch intent bound strictly to the original TargetInstanceID (R2).
-// Before creating anything, it re-reconciles by request_id to prevent duplicate dispatch if
-// the delivery already materialized (R3), and never swallows cleanup failure of the old row.
+// ResendPendingDispatch atomically replaces an unmaterialized pending_dispatches intent
+// with a brand-new delivery inside a single BEGIN IMMEDIATE transaction (R2 + R3):
+//  1. Pre-check ReconcilePendingDispatch so already-materialized intents settle or enter
+//     reconciled_cleanup_failed without ever attempting a duplicate delivery.
+//  2. Inside CreateDeliveryReplacingPendingDispatch (one BEGIN IMMEDIATE tx), SQLite
+//     re-verifies OldRequestID has no delivery, verifies active target matches
+//     pd.TargetInstanceID, inserts the new delivery under NewRequestID, and deletes
+//     OldRequestID atomically — eliminating cross-restart split-state duplication.
 func (d *deliveriesController) ResendPendingDispatch(oldRequestID string) {
 	if oldRequestID == "" {
 		return
 	}
 	ctx := context.Background()
 
-	// R3: If this old intent already produced a replacement delivery whose cleanup failed, forbid resend!
-	if _, alreadyReplaced := d.manualResendReplaced[oldRequestID]; alreadyReplaced {
-		msg := "该未决意图已创建过替代交付，仅需重试清理旧记录，严禁重复发送"
-		d.deliveryFeedback.Set("")
-		d.dispatchFeedback.Set("")
-		d.deliveryError.Set(msg)
-		d.dispatchError.Set(msg)
-		d.refreshUnresolvedPendingState()
-		return
-	}
-
-	// R3: Re-verify right before dispatch that no delivery has materialized for oldRequestID!
+	// Pre-reconcile so already-materialized rows transition to settled or reconciled_cleanup_failed cleanly.
 	rec, recErr := d.svc.ReconcilePendingDispatch(ctx, oldRequestID)
 	if recErr != nil {
 		msg := "重发前核对失败，已中止重发：" + sanitizeUntrustedText(recErr.Error())
@@ -887,7 +890,6 @@ func (d *deliveriesController) ResendPendingDispatch(oldRequestID string) {
 		return
 	}
 	if rec.Found && rec.Delivery != nil {
-		// Materialized delivery exists! Abort resend immediately and try to clean up the old intent.
 		if delErr := d.deletePendingDispatch(ctx, oldRequestID); delErr != nil {
 			msg := fmt.Sprintf("核对发现对应交付 %s 已存在（已阻止重复建单），但清理旧未决记录失败：%s", formatShortID(rec.Delivery.ID), sanitizeUntrustedText(delErr.Error()))
 			d.deliveryFeedback.Set("")
@@ -922,10 +924,20 @@ func (d *deliveriesController) ResendPendingDispatch(oldRequestID string) {
 		}
 	}
 
-	// R2: Strictly bind to pd.TargetInstanceID so a deleted & recreated target B is never hijacked.
-	del, dispatchErr, newCleanupErr := d.executeDispatchForInstance(pd.MessageID, pd.TargetID, pd.TargetInstanceID)
-	if dispatchErr != nil {
-		msg := "手动重新发送失败：" + sanitizeUntrustedText(dispatchErr.Error())
+	// R2: Pre-check original target instance before entering write transaction for crisp localized messaging.
+	d.refreshTargetCatalog()
+	activeTarget := d.findActiveTarget(pd.TargetID)
+	if activeTarget == nil {
+		msg := "手动重新发送失败：原目标已删除，无法发送；请清理该意图并返回收件箱重新选择活跃目标"
+		d.deliveryFeedback.Set("")
+		d.dispatchFeedback.Set("")
+		d.deliveryError.Set(msg)
+		d.dispatchError.Set(msg)
+		d.refreshUnresolvedPendingState()
+		return
+	}
+	if activeTarget.InstanceID != pd.TargetInstanceID {
+		msg := "手动重新发送失败：原目标已被删除并重建为新实例，为防止误投新目标已禁止直接重发；请清理该意图并返回收件箱重新显式选择目标"
 		d.deliveryFeedback.Set("")
 		d.dispatchFeedback.Set("")
 		d.deliveryError.Set(msg)
@@ -934,31 +946,50 @@ func (d *deliveriesController) ResendPendingDispatch(oldRequestID string) {
 		return
 	}
 
-	// R3: Never swallow DeletePendingDispatch(oldRequestID) errors!
-	if oldCleanupErr := d.deletePendingDispatch(ctx, oldRequestID); oldCleanupErr != nil {
-		d.manualResendReplaced[oldRequestID] = del.ID
-		msg := fmt.Sprintf("已创建新交付 %s，但旧未决记录清理失败：%s（请重试清理，切勿重复发送）", formatShortID(del.ID), sanitizeUntrustedText(oldCleanupErr.Error()))
-		d.deliveryFeedback.Set("")
-		d.dispatchFeedback.Set("")
-		d.deliveryError.Set(msg)
-		d.dispatchError.Set(msg)
-		d.refreshUnresolvedPendingState()
-		return
+	newReqID := d.svc.NextRequestID()
+	if d.inbox != nil && d.inbox.opts.beforeDeliveryCreate != nil {
+		if hookErr := d.inbox.opts.beforeDeliveryCreate(domain.PendingDispatch{
+			RequestID:        newReqID,
+			MessageID:        pd.MessageID,
+			TargetID:         pd.TargetID,
+			TargetInstanceID: pd.TargetInstanceID,
+			Status:           domain.PendingDispatchStatusPending,
+		}); hookErr != nil {
+			msg := "手动重新发送失败：" + sanitizeUntrustedText(hookErr.Error())
+			d.deliveryFeedback.Set("")
+			d.dispatchFeedback.Set("")
+			d.deliveryError.Set(msg)
+			d.dispatchError.Set(msg)
+			d.refreshUnresolvedPendingState()
+			return
+		}
 	}
-	if newCleanupErr != nil {
-		msg := fmt.Sprintf("已创建新交付 %s，但新请求的临时未决记录清理失败：%s（请重试清理）", formatShortID(del.ID), sanitizeUntrustedText(newCleanupErr.Error()))
+
+	// R3: Single BEGIN IMMEDIATE transaction atomically creates the replacement delivery and deletes oldRequestID.
+	out, err := d.svc.CreateDeliveryReplacingPendingDispatch(ctx, domain.DeliveryCreateReplacingPendingDispatchInput{
+		OldRequestID:           oldRequestID,
+		NewRequestID:           newReqID,
+		MessageID:              pd.MessageID,
+		TargetID:               pd.TargetID,
+		ExpectedTargetInstance: pd.TargetInstanceID,
+	})
+	if err != nil {
+		msg := "手动重新发送失败：" + sanitizeUntrustedText(err.Error())
 		d.deliveryFeedback.Set("")
 		d.dispatchFeedback.Set("")
 		d.deliveryError.Set(msg)
 		d.dispatchError.Set(msg)
 		d.refreshUnresolvedPendingState()
+		d.refreshDeliveriesFromEventBus()
 		return
 	}
 
 	d.refreshUnresolvedPendingState()
+	d.inbox.refreshSelectedMessageDeliveries()
+	d.refreshDeliveriesFromEventBus()
 	d.deliveryError.Set("")
 	d.dispatchError.Set("")
-	fb := fmt.Sprintf("已以新请求创建交付 %s（原未决意图已结清）", formatShortID(del.ID))
+	fb := fmt.Sprintf("已以新请求创建交付 %s（原未决意图已原子结清）", formatShortID(out.Delivery.ID))
 	d.deliveryFeedback.Set(fb)
 	d.dispatchFeedback.Set(fb)
 }
@@ -1060,12 +1091,38 @@ func (d *deliveriesController) ConfirmUnknownResend() {
 		return
 	}
 
-	d.unknownConfirmOpen.Set(false)
-	d.unknownConfirmChecked.Set(false)
-	d.unknownConfirmTarget.Set(nil)
-
-	del, dispatchErr, cleanupErr := d.executeDispatchForInstance(target.Delivery.MessageID, target.Delivery.TargetID, target.ExpectedInstanceID)
+	// R2-B: Pass ExpectedConfigRevision into SQLite's BEGIN IMMEDIATE transaction so any
+	// concurrent revision bump between confirmation and write is rejected atomically with zero writes.
+	del, dispatchErr, cleanupErr := d.executeDispatchForInstance(
+		target.Delivery.MessageID,
+		target.Delivery.TargetID,
+		target.ExpectedInstanceID,
+		target.ExpectedConfigRevision,
+	)
 	if dispatchErr != nil {
+		if domain.IsErrorCode(dispatchErr, domain.ErrCodeConflict) {
+			d.refreshTargetCatalog()
+			liveNow := d.findActiveTarget(target.Delivery.TargetID)
+			if liveNow != nil && liveNow.InstanceID == target.ExpectedInstanceID && liveNow.ConfigRevision != target.ExpectedConfigRevision {
+				// Atomic CAS caught concurrent config_revision drift -> keep modal open, refresh version, reset checkbox!
+				prevRev := target.ExpectedConfigRevision
+				updated := *target
+				updated.ExpectedConfigRevision = liveNow.ConfigRevision
+				updated.TargetName = formatTargetDisplayName(liveNow.TargetID, liveNow.InstanceID, d.allTargets, d.pluginNames)
+				updated.RevisionCheckCount++
+				updated.RevisionDriftNotice = fmt.Sprintf(
+					"提交期间该目标配置已由 v%d 更新至 v%d，写事务已原子拦截建单。请重新核对最新配置版本并再次勾选确认。",
+					prevRev,
+					liveNow.ConfigRevision,
+				)
+				d.unknownConfirmChecked.Set(false)
+				d.unknownConfirmTarget.Set(&updated)
+				d.unknownConfirmOpen.Set(true)
+				return
+			}
+		}
+
+		d.CancelUnknownResend()
 		msg := "再次外发失败：" + sanitizeUntrustedText(dispatchErr.Error())
 		if target.FromInbox {
 			d.dispatchFeedback.Set("")
@@ -1073,9 +1130,12 @@ func (d *deliveriesController) ConfirmUnknownResend() {
 		} else {
 			d.deliveryFeedback.Set("")
 			d.deliveryError.Set(msg)
+			d.reloadSelectedDelivery(target.Delivery.ID)
 		}
 		return
 	}
+
+	d.CancelUnknownResend()
 	if cleanupErr != nil {
 		msg := fmt.Sprintf("已确认再次外发并创建交付 %s，但清理临时未决记录失败：%s（请稍后重试清理）", formatShortID(del.ID), sanitizeUntrustedText(cleanupErr.Error()))
 		if target.FromInbox {
@@ -1106,7 +1166,7 @@ func (d *deliveriesController) ResendFailedDelivery(del domain.Delivery) {
 	if del.Status != domain.DeliveryStatusFailed {
 		return
 	}
-	newDel, dispatchErr, cleanupErr := d.executeDispatchForInstance(del.MessageID, del.TargetID, del.TargetInstanceID)
+	newDel, dispatchErr, cleanupErr := d.executeDispatchForInstance(del.MessageID, del.TargetID, del.TargetInstanceID, 0)
 	if dispatchErr != nil {
 		d.deliveryFeedback.Set("")
 		d.deliveryError.Set("重新发送失败：" + sanitizeUntrustedText(dispatchErr.Error()))

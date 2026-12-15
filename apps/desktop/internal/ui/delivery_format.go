@@ -16,10 +16,10 @@ const maxSanitizedPayloadRunes = 12000
 
 var (
 	reInternalProtocolURI = regexp.MustCompile(`(?i)postperch://[^\s"'<>\]\)]+`)
-	reAuthSchemeSecret    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}`)
+	reAuthSchemeSecret    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9._~+/=-]{4,})`)
 	reURLUserInfo         = regexp.MustCompile(`(?i)(https?://)([^/\s@:]+):([^/\s@]+)@`)
-	reHeaderLineSecret    = regexp.MustCompile(`(?i)\b(set-cookie|cookie|authorization|proxy-authorization)\s*:\s*([^\r\n"'\}\]]+)`)
-	reInlineKeySecret     = regexp.MustCompile(`(?i)\b(x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|webhook[-_]?secret|signing[-_]?secret|private[-_]?key|set[-_]?cookie|cookie|authorization|secret|password|passwd|token)\s*([=:])\s*([^\s,"';\)\}\]]+)`)
+	reHeaderLineSecret    = regexp.MustCompile(`(?i)\b(set-cookie|cookie|authorization|proxy-authorization|x-api-key|api[-_]?key)\s*:\s*([^\r\n]+)`)
+	reInlineKeySecret     = regexp.MustCompile(`(?i)\b(x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|webhook[-_]?secret|signing[-_]?secret|private[-_]?key|set[-_]?cookie|cookie|authorization|secret|password|passwd|token)\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,"';\)\}\]]+)`)
 )
 
 type deliveryBadgePalette struct {

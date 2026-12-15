@@ -438,6 +438,31 @@ func ValidateDeliveryCreateInput(in DeliveryCreateInput) error {
 	if err := requireNonEmptyString("request_id", in.RequestID); err != nil {
 		return err
 	}
+	if in.ExpectedConfigRevision < 0 {
+		return InvalidArgument("expected_config_revision must be non-negative")
+	}
+	return nil
+}
+
+func ValidateDeliveryCreateReplacingPendingDispatchInput(in DeliveryCreateReplacingPendingDispatchInput) error {
+	if err := requireNonEmptyString("old_request_id", in.OldRequestID); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("new_request_id", in.NewRequestID); err != nil {
+		return err
+	}
+	if in.OldRequestID == in.NewRequestID {
+		return InvalidArgument("new_request_id must differ from old_request_id")
+	}
+	if err := requireNonEmptyString("message_id", in.MessageID); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("target_id", in.TargetID); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("expected_target_instance", in.ExpectedTargetInstance); err != nil {
+		return err
+	}
 	return nil
 }
 

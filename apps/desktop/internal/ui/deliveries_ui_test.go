@@ -1368,76 +1368,87 @@ func TestR3CleanupFailurePreventsDuplicateDispatchAndSurfacesErrorHonestly(t *te
 		assertReactiveHygiene(t, tt)
 	})
 
-	// Case B: Unmaterialized intent -> manual resend creates new delivery, then DeletePendingDispatch(oldRequestID) fails ->
-	// MUST surface error honestly (NEVER say "原未决意图已结清") AND lock out further resend of oldRequestID!
-	t.Run("manual-resend-old-cleanup-failure-honest-error-and-locks-resend", func(t *testing.T) {
-		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
-		cfg := seedTargetConfig(t, svc, "webhook-r3b", "重发后清理故障目标", domain.TargetIdempotencyDeliveryID, 3)
-		msg, _ := svc.CreateMessage(ctx, domain.MessageCreateInput{
+	// Case B (Round 2 R3): Single-transaction atomic replacement across real AppService close & reopen
+	// against the SAME SQLite file:
+	//   - If replacement fails/aborts -> entire tx rolls back (zero delivery, old intent intact).
+	//   - When replacement succeeds -> new delivery & old pending_dispatch deletion commit atomically,
+	//     so restarting AppService on the same SQLite DB NEVER resurfaces the old intent for duplicate resend!
+	t.Run("atomic-replace-pending-dispatch-consistent-across-restart", func(t *testing.T) {
+		dataDir := t.TempDir()
+		clk := newStepClock()
+		svc1 := newTestAppServiceAtDir(t, dataDir, clk)
+		cfg := seedTargetConfig(t, svc1, "webhook-r3b", "原子替换跨重启目标", domain.TargetIdempotencyDeliveryID, 3)
+		msg, _ := svc1.CreateMessage(ctx, domain.MessageCreateInput{
 			SourceID: "rss-r3", ExternalID: "r3-b", Kind: "alert",
-			Title: "R3 手动重发后旧意图清理失败", Content: "Body", ContentType: domain.ContentTypePlain,
+			Title: "R3 原子替换跨重启一致性验证", Content: "Body", ContentType: domain.ContentTypePlain,
 		})
-		if _, err := svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
-			RequestID: "req-old-fail-clean", MessageID: msg.Message.ID,
+		if _, err := svc1.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+			RequestID: "req-atomic-old", MessageID: msg.Message.ID,
 			TargetID: cfg.TargetID, TargetInstanceID: cfg.InstanceID,
 		}); err != nil {
 			t.Fatalf("CreatePendingDispatch: %v", err)
 		}
 
-		failOldDelete := true
-		tt := mygoui.NewTester(NewMainViewWithOptions(svc, MainViewOptions{
-			deletePendingDispatch: func(ctx context.Context, reqID string) error {
-				if failOldDelete && reqID == "req-old-fail-clean" {
-					return errors.New("simulated old-intent delete error")
+		// Step 1: Simulate failure before atomic tx -> zero deliveries created and old intent intact.
+		failHook := true
+		tt1 := mygoui.NewTester(NewMainViewWithOptions(svc1, MainViewOptions{
+			beforeDeliveryCreate: func(_ domain.PendingDispatch) error {
+				if failHook {
+					return errors.New("simulated pre-commit failure")
 				}
-				return svc.DeletePendingDispatch(ctx, reqID)
+				return nil
 			},
 		}), 1280, 800)
-
-		if err := tt.Click("nav-交付记录"); err != nil {
+		if err := tt1.Click("nav-交付记录"); err != nil {
 			t.Fatalf("click nav-交付记录: %v", err)
 		}
-		tt.Frame()
-
-		if err := tt.Click("重发未决意图-req-old-fail-clean"); err != nil {
-			t.Fatalf("click manual resend: %v", err)
+		if err := tt1.Click("重发未决意图-req-atomic-old"); err != nil {
+			t.Fatalf("click resend while failing: %v", err)
 		}
-		tt.Frame()
-
-		// New delivery was created, but old intent deletion failed -> MUST report error honestly!
-		dels, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
-		if len(dels.Deliveries) != 1 {
-			t.Fatalf("R3 case B: expected 1 new delivery created, got %d", len(dels.Deliveries))
-		}
-		if tt.HasText("原未决意图已结清") {
-			t.Fatalf("R3 case B failed: UI falsely claimed old intent was settled despite delete error")
-		}
-		if !tt.HasText("清理旧未决记录失败") && !tt.HasText("旧未决记录清理失败") {
-			t.Fatalf("R3 case B failed: expected honest cleanup failure notice, got texts: %v", tt.Texts())
-		}
-		// Must NOT allow resending req-old-fail-clean a second time!
-		if _, hasResend := tt.Find("重发未决意图-req-old-fail-clean"); hasResend {
-			t.Fatalf("R3 case B failed: resend button remained active after replacement delivery was already created")
-		}
-		if _, hasRetryCleanup := tt.Find("重试清理未决意图-req-old-fail-clean"); !hasRetryCleanup {
-			t.Fatalf("R3 case B failed: expected retry-cleanup button after old-intent cleanup error")
+		tt1.Frame()
+		delsMid, _ := svc1.ListDeliveries(ctx, domain.DeliveryListInput{})
+		remMid, _ := svc1.ListPendingDispatches(ctx, domain.PendingDispatchListInput{})
+		if len(delsMid.Deliveries) != 0 || len(remMid) != 1 {
+			t.Fatalf("R3 rollback invariant violated: dels=%d pending=%d", len(delsMid.Deliveries), len(remMid))
 		}
 
-		// Allow cleanup to succeed now -> retry cleanup removes old row cleanly without creating another delivery!
-		failOldDelete = false
-		if err := tt.Click("重试清理未决意图-req-old-fail-clean"); err != nil {
-			t.Fatalf("click retry cleanup: %v", err)
+		// Step 2: Allow atomic replacement to run -> commits replacement delivery AND deletes req-atomic-old in one tx!
+		failHook = false
+		if err := tt1.Click("重发未决意图-req-atomic-old"); err != nil {
+			t.Fatalf("click atomic resend: %v", err)
 		}
-		tt.Frame()
-		rem, _ := svc.ListPendingDispatches(ctx, domain.PendingDispatchListInput{})
-		if len(rem) != 0 {
-			t.Fatalf("R3 case B: expected 0 pending dispatches after retry cleanup, got %+v", rem)
+		tt1.Frame()
+		assertReactiveHygiene(t, tt1)
+
+		if err := svc1.Close(); err != nil {
+			t.Fatalf("svc1.Close: %v", err)
 		}
-		delsFinal, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
-		if len(delsFinal.Deliveries) != 1 {
-			t.Fatalf("R3 case B: retry cleanup must not create additional deliveries, got %d", len(delsFinal.Deliveries))
+
+		// Step 3: Reopen brand-new AppService & UI against the exact same SQLite file!
+		svc2 := newTestAppServiceAtDir(t, dataDir, clk)
+		t.Cleanup(func() {
+			if err := svc2.Close(); err != nil {
+				t.Errorf("svc2.Close: %v", err)
+			}
+		})
+		tt2 := mygoui.NewTester(NewMainView(svc2), 1280, 800)
+		if err := tt2.Click("nav-交付记录"); err != nil {
+			t.Fatalf("click nav-交付记录 after restart: %v", err)
 		}
-		assertReactiveHygiene(t, tt)
+		tt2.Frame()
+
+		delsAfter, _ := svc2.ListDeliveries(ctx, domain.DeliveryListInput{})
+		remAfter, _ := svc2.ListPendingDispatches(ctx, domain.PendingDispatchListInput{})
+		if len(delsAfter.Deliveries) != 1 {
+			t.Fatalf("R3 across restart: expected exactly 1 replacement delivery, got %d", len(delsAfter.Deliveries))
+		}
+		if len(remAfter) != 0 {
+			t.Fatalf("R3 across restart: old pending_dispatch must be gone after atomic replace, got %+v", remAfter)
+		}
+		if _, found := tt2.Find("重发未决意图-req-atomic-old"); found {
+			t.Fatalf("R3 across restart: old intent resurfaced for duplicate resend!")
+		}
+		assertReactiveHygiene(t, tt2)
 	})
 }
 
@@ -1685,5 +1696,299 @@ func TestR6CompleteRedactionAndNoRawInternalFieldNamesInUI(t *testing.T) {
 	}
 	tt.Frame()
 	assertNoRawFieldNames("unknown-modal")
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR2AInboxSelectedTargetRecreatedBlocksDispatchAndClearsSelection(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	cfgA := seedTargetConfig(t, svc, "webhook-inbox-swap", "收件箱旧目标 A", domain.TargetIdempotencyDeliveryID, 3)
+
+	msgOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-r2a",
+		ExternalID:  "r2a-1",
+		Kind:        "article",
+		Title:       "R2-A 收件箱选中旧目标重建拦截验证",
+		Content:     "验证选中目标 A 后后台删除 A 并同名重建 B 时，点击发起外发绝不误投 B。",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	if err := tt.Click("msg-row-" + msgOut.Message.ID); err != nil {
+		t.Fatalf("select message: %v", err)
+	}
+	if err := tt.Click("target-pick-webhook-inbox-swap"); err != nil {
+		t.Fatalf("select target A: %v", err)
+	}
+	tt.Frame()
+
+	// Background delete A & recreate same target_id as brand-new instance B!
+	if _, err := svc.Store().TargetConfigDelete(ctx, cfgA.TargetID); err != nil {
+		t.Fatalf("TargetConfigDelete A: %v", err)
+	}
+	cfgB := seedTargetConfig(t, svc, "webhook-inbox-swap", "收件箱新目标 B", domain.TargetIdempotencyDeliveryID, 3)
+	if cfgB.InstanceID == cfgA.InstanceID {
+		t.Fatalf("expected distinct instance_id for recreated target B")
+	}
+
+	// Click "发起外发" -> MUST abort, create ZERO deliveries for B, and clear the invalidated selection!
+	if err := tt.Click("发起外发"); err != nil {
+		t.Fatalf("click 发起外发 after target A->B swap: %v", err)
+	}
+	tt.Frame()
+
+	dels, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+	if len(dels.Deliveries) != 0 {
+		t.Fatalf("R2-A failed: Inbox dispatch rerouted to recreated target B: %+v", dels.Deliveries)
+	}
+	if !tt.HasText("重建为新实例") {
+		t.Fatalf("R2-A failed: expected clear instance-replaced warning, got texts: %v", tt.Texts())
+	}
+
+	// Because selection was cleared, clicking "发起外发" again while unselected must STILL create zero deliveries!
+	_ = tt.Click("发起外发")
+	tt.Frame()
+	delsStill, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+	if len(delsStill.Deliveries) != 0 {
+		t.Fatalf("R2-A failed: invalidated selection was not cleared, created %d deliveries", len(delsStill.Deliveries))
+	}
+
+	// Explicitly clicking the new target B pill now binds to B and dispatches cleanly!
+	if err := tt.Click("target-pick-webhook-inbox-swap"); err != nil {
+		t.Fatalf("explicitly re-select target B: %v", err)
+	}
+	if err := tt.Click("发起外发"); err != nil {
+		t.Fatalf("dispatch to explicitly selected target B: %v", err)
+	}
+	tt.Frame()
+	delsFinal, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+	if len(delsFinal.Deliveries) != 1 || delsFinal.Deliveries[0].TargetInstanceID != cfgB.InstanceID {
+		t.Fatalf("R2-A failed: expected 1 delivery to explicitly re-selected B, got %+v", delsFinal.Deliveries)
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR2BUnknownModalAtomicRevisionDriftInWriteWindow(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	cfgA := seedTargetConfig(t, svc, "webhook-r2b", "原子版本竞态目标", domain.TargetIdempotencyUnknown, 1)
+
+	msgOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-r2b",
+		ExternalID:  "r2b-1",
+		Kind:        "alert",
+		Title:       "R2-B 确认后写事务前版本竞态拦截验证",
+		Content:     "验证 beforeDeliveryCreate 期间同实例升至 v2 时，SQLite 写事务原子拒单且弹窗更新为 v2 并重置勾选框。",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	unkDel := seedDeliveryWithOutcome(t, svc, msgOut.Message.ID, cfgA.TargetID, "req-r2b-unk", domain.DeliveryStatusUnknown, nil, json.RawMessage(`{"code":"lease_expired","message":"超时"}`))
+
+	bumpOnce := true
+	tt := mygoui.NewTester(NewMainViewWithOptions(svc, MainViewOptions{
+		beforeDeliveryCreate: func(_ domain.PendingDispatch) error {
+			if bumpOnce {
+				bumpOnce = false
+				if _, err := svc.Store().TargetConfigUpdate(ctx, domain.TargetConfigUpdateInput{
+					TargetID:         cfgA.TargetID,
+					ExpectedRevision: 1,
+				}); err != nil {
+					t.Errorf("concurrent TargetConfigUpdate v1->v2 in write window: %v", err)
+				}
+			}
+			return nil
+		},
+	}), 1280, 800)
+
+	if err := tt.Click("nav-交付记录"); err != nil {
+		t.Fatalf("click nav-交付记录: %v", err)
+	}
+	if err := tt.Click("delivery-row-" + unkDel.ID); err != nil {
+		t.Fatalf("select unkDel: %v", err)
+	}
+	if err := tt.Click("再次外发"); err != nil {
+		t.Fatalf("open unknown modal at v1: %v", err)
+	}
+	tt.Frame()
+
+	// Check box and confirm at v1 -> hook bumps target v1->v2 RIGHT BEFORE DeliveryCreate!
+	// SQLite BEGIN IMMEDIATE CAS MUST reject creating v2 delivery, keep modal open at v2, and reset checkbox!
+	if err := tt.Click("确认再次外发勾选框"); err != nil {
+		t.Fatalf("check at v1: %v", err)
+	}
+	if err := tt.Click("确认再次外发"); err != nil {
+		t.Fatalf("confirm at v1: %v", err)
+	}
+	tt.Frame()
+
+	delsMid, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+	if len(delsMid.Deliveries) != 1 {
+		t.Fatalf("R2-B failed: atomic CAS should have blocked v2 delivery creation, got %d deliveries", len(delsMid.Deliveries))
+	}
+	pendingMid, _ := svc.ListPendingDispatches(ctx, domain.PendingDispatchListInput{})
+	if len(pendingMid) != 0 {
+		t.Fatalf("R2-B failed: rejected revision-drift temporary intent should be cleaned up, got %+v", pendingMid)
+	}
+	if _, ok := tt.Find("unknown-resend-dialog"); !ok {
+		t.Fatalf("R2-B failed: unknown modal must remain open for v2 re-confirmation")
+	}
+	if _, ok := tt.Find("unknown-revision-drift-banner"); !ok {
+		t.Fatalf("R2-B failed: expected revision drift banner inside modal")
+	}
+	if !tt.HasExactText("v2") {
+		t.Fatalf("R2-B failed: expected modal to display updated version v2, got texts: %v", tt.Texts())
+	}
+
+	// Checkbox was reset -> clicking confirm without re-checking MUST do nothing.
+	_ = tt.Click("确认再次外发")
+	tt.Frame()
+	delsStill, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+	if len(delsStill.Deliveries) != 1 {
+		t.Fatalf("R2-B failed: confirm succeeded without re-checking after atomic CAS drift")
+	}
+
+	// Re-check for v2 and confirm -> succeeds and creates v2 delivery!
+	if err := tt.Click("确认再次外发勾选框"); err != nil {
+		t.Fatalf("re-check at v2: %v", err)
+	}
+	if err := tt.Click("确认再次外发"); err != nil {
+		t.Fatalf("confirm at v2: %v", err)
+	}
+	tt.Frame()
+	delsFinal, _ := svc.ListDeliveries(ctx, domain.DeliveryListInput{})
+	if len(delsFinal.Deliveries) != 2 {
+		t.Fatalf("R2-B failed: expected 2 deliveries after v2 re-confirmation, got %d", len(delsFinal.Deliveries))
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR5InboxDispatchScrollViewScrollsToPendingActionsAt900x600(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	longTargetName := strings.Repeat("超长目标显示名称测试", 5) // 50 Chinese characters
+	cfg := seedTargetConfig(t, svc, "webhook-scroll50", longTargetName, domain.TargetIdempotencyDeliveryID, 3)
+
+	msgOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-r5-scroll",
+		ExternalID:  "r5-scroll-1",
+		Kind:        "article",
+		Title:       "R5 900x600 外发区可滚动与 50 汉字目标零溢出验证",
+		Content:     "正文内容",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	msgID := msgOut.Message.ID
+	if _, err := svc.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+		RequestID:        "req-r5-scroll-1",
+		MessageID:        msgID,
+		TargetID:         cfg.TargetID,
+		TargetInstanceID: cfg.InstanceID,
+	}); err != nil {
+		t.Fatalf("CreatePendingDispatch: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 900, 600)
+	tt.SetTitleBar(mygoui.TitleBar{Height: 38, Left: 76, Bottom: 32})
+	if err := tt.Click("msg-row-" + msgID); err != nil {
+		t.Fatalf("select msg: %v", err)
+	}
+	tt.Frame()
+
+	detailPane, okDetail := tt.Find("detail-pane")
+	scrollRect, okScroll := tt.Find("detail-dispatch-section")
+	pillRect, okPill := tt.Find("target-pick-webhook-scroll50")
+	btnBefore, okBefore := tt.Find("详情清理未决意图-req-r5-scroll-1")
+	if !okDetail || !okScroll || !okPill || !okBefore {
+		t.Fatalf("R5 scroll missing elements: detail=%v scroll=%v pill=%v btnBefore=%v", okDetail, okScroll, okPill, okBefore)
+	}
+	// Verify 50-char target pill still has zero horizontal overflow!
+	if pillRect.X+pillRect.W > detailPane.X+detailPane.W+0.5 || pillRect.X+pillRect.W > 900.5 {
+		t.Fatalf("R5 scroll: 50-char target pill overflowed detail pane: pill=%+v detail=%+v", pillRect, detailPane)
+	}
+
+	// Wheel-scroll the dispatch ScrollView down so the pending-intent action buttons move upward into view!
+	mid := mygoui.Point{X: scrollRect.X + scrollRect.W/2, Y: scrollRect.Y + scrollRect.H/2}
+	tt.Scroll(mid, 0, 260)
+	tt.Frame()
+
+	btnAfter, okAfter := tt.Find("详情清理未决意图-req-r5-scroll-1")
+	if !okAfter {
+		t.Fatalf("R5 scroll: pending dismiss button not found after scrolling")
+	}
+	if btnAfter.Y >= btnBefore.Y-1 {
+		t.Fatalf("R5 scroll failed: dispatch ScrollView did not scroll vertically (before.Y=%v after.Y=%v scroll=%+v)", btnBefore.Y, btnAfter.Y, scrollRect)
+	}
+	if btnAfter.Y < scrollRect.Y-0.5 || btnAfter.Y+btnAfter.H > scrollRect.Y+scrollRect.H+0.5 {
+		t.Fatalf("R5 scroll failed: button outside dispatch ScrollView viewport after scroll (btn=%+v scroll=%+v)", btnAfter, scrollRect)
+	}
+	// Real click on the scrolled button MUST succeed and delete the pending dispatch!
+	if err := tt.Click("详情清理未决意图-req-r5-scroll-1"); err != nil {
+		t.Fatalf("R5 scroll: clicking scrolled pending dismiss button failed: %v", err)
+	}
+	tt.Frame()
+	rem, _ := svc.ListPendingDispatches(ctx, domain.PendingDispatchListInput{MessageID: domain.Ptr(msgID)})
+	if len(rem) != 0 {
+		t.Fatalf("R5 scroll: expected pending dispatch deleted by scrolled click, got %+v", rem)
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR6QuotedCookieAndHeaderRedactionInSummaryAndPayload(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	cfg := seedTargetConfig(t, svc, "webhook-r6-cookie", "Cookie 脱敏验证目标", domain.TargetIdempotencyUnknown, 1)
+
+	msgOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-r6c",
+		ExternalID:  "r6c-1",
+		Kind:        "security",
+		Title:       "R6 带引号 Cookie 请求头完整脱敏验证",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+
+	errRaw := json.RawMessage(`{
+		"code": "http_401",
+		"message": "request rejected\nCookie: sid=\"DEMO_VAL\"\nCookie: a=1; sid=\"SECRET_2\"\nX-Api-Key: \"API_SECRET_3\""
+	}`)
+	unkDel := seedDeliveryWithOutcome(t, svc, msgOut.Message.ID, cfg.TargetID, "req-r6c", domain.DeliveryStatusUnknown, nil, errRaw)
+
+	// Direct formatter check on summary AND full JSON payload.
+	summary := summarizeDeliveryError(errRaw)
+	pretty := formatSafeDeliveryJSON(errRaw)
+	for _, secret := range []string{"DEMO_VAL", "SECRET_2", "API_SECRET_3"} {
+		if strings.Contains(summary, secret) {
+			t.Fatalf("R6 summary leaked quoted header secret %q: %s", secret, summary)
+		}
+		if strings.Contains(pretty, secret) {
+			t.Fatalf("R6 payload leaked quoted header secret %q: %s", secret, pretty)
+		}
+	}
+
+	// End-to-end rendered Deliveries UI check.
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	if err := tt.Click("nav-交付记录"); err != nil {
+		t.Fatalf("click nav-交付记录: %v", err)
+	}
+	if err := tt.Click("delivery-row-" + unkDel.ID); err != nil {
+		t.Fatalf("select unkDel: %v", err)
+	}
+	tt.Frame()
+	rendered := strings.Join(tt.Texts(), "\n")
+	for _, secret := range []string{"DEMO_VAL", "SECRET_2", "API_SECRET_3"} {
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("R6 UI rendered leaked quoted header secret %q:\n%s", secret, rendered)
+		}
+	}
 	assertReactiveHygiene(t, tt)
 }

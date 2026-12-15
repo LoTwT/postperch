@@ -406,6 +406,16 @@ func (a *AppService) CreateDelivery(ctx context.Context, in domain.DeliveryCreat
 	return a.store.DeliveryCreate(ctx, in)
 }
 
+// CreateDeliveryReplacingPendingDispatch atomically checks that an unresolved pending_dispatches
+// row still has no materialized delivery and still binds to the active target instance, creates
+// the replacement delivery under NewRequestID, and deletes OldRequestID in one SQLite transaction.
+func (a *AppService) CreateDeliveryReplacingPendingDispatch(
+	ctx context.Context,
+	in domain.DeliveryCreateReplacingPendingDispatchInput,
+) (domain.DeliveryCreateOutput, error) {
+	return a.store.DeliveryCreateReplacingPendingDispatch(ctx, in)
+}
+
 // GetDelivery fetches a single delivery record by ID (lazily settling expired leases).
 func (a *AppService) GetDelivery(ctx context.Context, deliveryID string) (domain.Delivery, error) {
 	return a.store.DeliveryGet(ctx, deliveryID)
