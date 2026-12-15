@@ -1,0 +1,660 @@
+package ui
+
+import (
+	"fmt"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	s "github.com/egoist/mygo/style"
+	mygoui "github.com/egoist/mygo/ui"
+)
+
+func renderDetailPane(ctrl *inboxController) {
+	mygoui.Column().
+		Label("detail-pane").
+		Style(
+			s.Grow(1),
+			s.Width(0),
+			s.MinWidth(350),
+			s.Height(s.Fill),
+			s.Background(paperSky.SurfaceElevated),
+			s.Overflow(s.Clip),
+		).
+		Children(func() {
+			// Fused titlebar drag band aligned with sidebar & list headers.
+			mygoui.Row().
+				DragWindow().
+				Style(
+					s.Width(s.Fill),
+					s.Height(func() s.Length { return s.Px(titleBarBandHeight(ctrl.uiCtx)) }),
+					s.NoShrink(true),
+				)
+
+			mygoui.Show(
+				func() bool { return ctrl.selectedID.Get() == "" },
+				func() {
+					renderDetailEmptyState(ctrl)
+				},
+				func() {
+					mygoui.Show(
+						func() bool { return ctrl.detail.Get().errMsg != "" },
+						func() {
+							renderDetailErrorState(ctrl)
+						},
+						func() {
+							renderSelectedMessageDetail(ctrl)
+						},
+					)
+				},
+			)
+		})
+}
+
+func renderDetailEmptyState(ctrl *inboxController) {
+	mygoui.Column().
+		Style(
+			s.Grow(1),
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(24),
+			s.Gap(12),
+		).
+		Children(func() {
+			mygoui.Show(
+				func() bool { return ctrl.pluginCount.Get() == 0 && len(ctrl.listState.Get().messages) == 0 },
+				func() {
+					mygoui.Text("准备就绪，等待接入来源").Style(
+						s.FontSize(18),
+						s.FontWeight(s.Semibold),
+						s.TextColor(paperSky.TextPrimary),
+					)
+					mygoui.Text("当前尚未安装任何来源插件。前往「插件管理」导入并授权本地来源插件后，消息将自动汇入收件箱。").Style(
+						s.FontSize(13),
+						s.TextColor(paperSky.TextSecondary),
+						s.MaxWidth(420),
+						s.TextAlign(s.Center),
+					)
+					mygoui.Button("前往插件管理").
+						Style(
+							s.FontSize(13),
+							s.FontWeight(s.Medium),
+							s.Padding(8, 16),
+							s.Radius(paperSky.RadiusControl),
+							s.Background(paperSky.AccentPrimary),
+							s.TextColor(paperSky.AccentContrast),
+							s.Hover(s.Background(paperSky.AccentHover)),
+						).
+						OnClick(func() {
+							ctrl.activeSection.Set(SectionPlugins)
+						})
+				},
+				func() {
+					mygoui.Text("选择一条消息开始阅读").Style(
+						s.FontSize(16),
+						s.FontWeight(s.Semibold),
+						s.TextColor(paperSky.TextPrimary),
+					)
+					mygoui.Text("打开消息不会自动标为已读；按 j / k 切换条目，按 e 快速聚焦分拣，按 m 切换已读。").Style(
+						s.FontSize(13),
+						s.TextColor(paperSky.TextMuted),
+						s.MaxWidth(400),
+						s.TextAlign(s.Center),
+					)
+				},
+			)
+		})
+}
+
+func renderDetailErrorState(ctrl *inboxController) {
+	mygoui.Column().
+		Style(
+			s.Grow(1),
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(24),
+			s.Gap(12),
+		).
+		Children(func() {
+			mygoui.Text(func() string { return ctrl.detail.Get().errMsg }).Style(
+				s.FontSize(13),
+				s.TextColor(paperSky.DangerFg),
+			)
+			mygoui.Button("重试加载").
+				Style(secondaryCompactButtonStyle()).
+				OnClick(func() {
+					ctrl.SelectMessage(ctrl.selectedID.Peek())
+				})
+		})
+}
+
+func renderSelectedMessageDetail(ctrl *inboxController) {
+	// 1. Pinned Top Header + Quick Triage Bar (F4): stays fixed above the body ScrollView
+	// so long messages (>=50 KB) can be triaged or returned to untriaged without scrolling.
+	mygoui.Column().
+		Style(
+			s.Width(s.Fill),
+			s.Padding(4, 20, 12, 20),
+			s.Gap(8),
+			s.NoShrink(true),
+		).
+		Children(func() {
+			// Title
+			mygoui.Text(func() string { return ctrl.detail.Get().message.Title }).
+				Label("detail-message-title").
+				Style(
+					s.Width(s.Fill),
+					s.FontSize(20),
+					s.FontWeight(s.Semibold),
+					s.TextColor(paperSky.TextPrimary),
+					s.MaxLines(2),
+					s.Ellipsis("…"),
+				)
+
+			// Metadata & Explicit Read Toggle Row
+			mygoui.Row().
+				Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).
+				Children(func() {
+					mygoui.Text(func() string { return ctrl.detail.Get().message.SourceID }).Style(
+						s.FontSize(12),
+						s.FontWeight(s.Medium),
+						s.TextColor(paperSky.TextSecondary),
+						s.Background(paperSky.SurfaceSubtle),
+						s.Padding(2, 8),
+						s.Radius(paperSky.RadiusControl),
+					)
+					mygoui.Text(func() string { return ctrl.detail.Get().message.Kind }).Style(
+						s.FontSize(12),
+						s.TextColor(paperSky.TextMuted),
+					)
+					mygoui.Text(func() string { return formatContentTypeBadge(ctrl.detail.Get().message.ContentType) }).Style(
+						s.FontSize(12),
+						s.TextColor(paperSky.TextMuted),
+						s.Background(paperSky.SurfaceSubtle),
+						s.Padding(2, 8),
+						s.Radius(paperSky.RadiusControl),
+					)
+					mygoui.Text(func() string { return ctrl.detail.Get().message.ReceivedAt }).Style(
+						s.FontSize(12),
+						s.FontFeatures("tnum"),
+						s.TextColor(paperSky.TextMuted),
+					)
+					mygoui.Text(func() string {
+						return fmt.Sprintf("版本 #%d", ctrl.detail.Get().message.TriageRevision)
+					}).Style(
+						s.FontSize(12),
+						s.FontFeatures("tnum"),
+						s.TextColor(paperSky.TextMuted),
+					)
+
+					mygoui.Spacer()
+
+					// Explicit Read / Unread Toggle (opening a message never auto-marks read)
+					mygoui.Button(func() string {
+						if ctrl.detail.Get().message.ReadStatus == domain.ReadStatusRead {
+							return "标为未读"
+						}
+						return "标为已读"
+					}).
+						Label("切换已读状态").
+						Style(
+							s.NoShrink(true),
+							s.FontSize(12),
+							s.FontWeight(s.Medium),
+							s.Padding(4, 10),
+							s.Radius(paperSky.RadiusControl),
+							s.Background(paperSky.SurfaceElevated),
+							s.TextColor(paperSky.TextPrimary),
+							s.BorderWidth(1),
+							s.BorderColor(paperSky.BorderDefault),
+							s.Hover(s.Background(paperSky.SurfaceSubtle)),
+						).
+						OnClick(ctrl.ToggleSelectedRead)
+				})
+
+			// Safe External URL Row (http:/https: only; dangerous schemes explicitly blocked)
+			mygoui.Show(
+				func() bool {
+					u := ctrl.detail.Get().message.OriginalURL
+					return u != nil && *u != ""
+				},
+				func() {
+					mygoui.Row().
+						Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).
+						Children(func() {
+							mygoui.Show(
+								func() bool {
+									u := ctrl.detail.Get().message.OriginalURL
+									if u == nil {
+										return false
+									}
+									_, ok := ValidateSafeExternalURL(*u)
+									return ok
+								},
+								func() {
+									mygoui.Button("打开原文").
+										Label("打开原文链接").
+										Style(
+											s.NoShrink(true),
+											s.FontSize(12),
+											s.FontWeight(s.Medium),
+											s.Padding(4, 10),
+											s.Radius(paperSky.RadiusControl),
+											s.Background(paperSky.AccentSoft),
+											s.TextColor(paperSky.TextAccent),
+											s.Hover(s.Background(paperSky.AccentPrimary), s.TextColor(paperSky.AccentContrast)),
+										).
+										OnClick(func() {
+											if u := ctrl.detail.Peek().message.OriginalURL; u != nil {
+												ctrl.OpenExternalURL(*u)
+											}
+										})
+									mygoui.Text(func() string {
+										if u := ctrl.detail.Get().message.OriginalURL; u != nil {
+											return *u
+										}
+										return ""
+									}).Style(
+										s.Grow(1),
+										s.Width(0),
+										s.FontSize(12),
+										s.TextColor(paperSky.TextMuted),
+										s.MaxLines(1),
+										s.Ellipsis("…"),
+									)
+								},
+								func() {
+									mygoui.Text("原文链接协议不受支持，已阻止打开").Style(
+										s.FontSize(12),
+										s.TextColor(paperSky.WarningFg),
+										s.Background(paperSky.WarningBg),
+										s.Padding(2, 8),
+										s.Radius(paperSky.RadiusControl),
+									)
+								},
+							)
+						})
+				},
+			)
+
+			// Quick Triage Action Bar (F4)
+			mygoui.Row().
+				Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8), s.PaddingTop(4)).
+				Children(func() {
+					// Current triage status + actor badge
+					mygoui.Text(func() string {
+						return formatTriageStatusLabel(ctrl.detail.Get().message.TriageStatus)
+					}).Style(
+						s.FontSize(12),
+						s.FontWeight(s.Semibold),
+						s.TextColor(paperSky.TextPrimary),
+						s.Background(paperSky.SurfaceSubtle),
+						s.Padding(4, 8),
+						s.Radius(paperSky.RadiusControl),
+					)
+					mygoui.DynamicOn(
+						func() string {
+							a := ctrl.detail.Get().message.TriagedBy
+							if a == nil {
+								return ""
+							}
+							return string(*a)
+						},
+						func(actorStr string) {
+							if actorStr == "" {
+								renderActorBadge(nil)
+								return
+							}
+							a := domain.TriageActor(actorStr)
+							renderActorBadge(&a)
+						},
+					)
+
+					renderQuickTriageButton(ctrl, "跟进中", domain.TriageStatusTriaged)
+					renderQuickTriageButton(ctrl, "已归档", domain.TriageStatusArchived)
+					renderQuickTriageButton(ctrl, "已忽略", domain.TriageStatusDismissed)
+					mygoui.Show(
+						func() bool {
+							return ctrl.detail.Get().message.TriageStatus != domain.TriageStatusUntriaged
+						},
+						func() {
+							renderQuickTriageButton(ctrl, "退回待分拣", domain.TriageStatusUntriaged)
+						},
+					)
+
+					mygoui.Spacer()
+
+					mygoui.Button("快速分拣").
+						Label("快速聚焦分拣编辑区").
+						Style(
+							s.NoShrink(true),
+							s.FontSize(12),
+							s.FontWeight(s.Medium),
+							s.Padding(4, 10),
+							s.Radius(paperSky.RadiusControl),
+							s.Background(paperSky.AccentSoft),
+							s.TextColor(paperSky.TextAccent),
+							s.Hover(s.Background(paperSky.AccentPrimary), s.TextColor(paperSky.AccentContrast)),
+						).
+						OnClick(ctrl.FocusTriageEditor)
+
+					mygoui.Button(func() string {
+						if ctrl.editorExpanded.Get() {
+							return "收起分拣"
+						}
+						return "展开分拣"
+					}).
+						Style(subtleTinyButtonStyle()).
+						OnClick(func() {
+							ctrl.editorExpanded.Set(!ctrl.editorExpanded.Peek())
+						})
+				})
+
+			// Non-destructive background server update banner
+			mygoui.Show(func() bool { return ctrl.serverUpdateNotice.Get() != "" }, func() {
+				mygoui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Gap(8),
+					s.Padding(8, 12),
+					s.Radius(paperSky.RadiusSurface),
+					s.Background(paperSky.WarningBg),
+				).Children(func() {
+					mygoui.Text(func() string { return ctrl.serverUpdateNotice.Get() }).Style(
+						s.Grow(1),
+						s.Width(0),
+						s.FontSize(12),
+						s.TextColor(paperSky.WarningFg),
+					)
+					mygoui.Button("加载最新").
+						Style(subtleTinyButtonStyle()).
+						OnClick(ctrl.DiscardDraftAndReloadLatest)
+				})
+			})
+
+			// Action error or feedback line
+			mygoui.Show(func() bool { return ctrl.actionError.Get() != "" }, func() {
+				mygoui.Text(func() string { return ctrl.actionError.Get() }).Style(
+					s.Width(s.Fill),
+					s.FontSize(12),
+					s.TextColor(paperSky.DangerFg),
+					s.Background(paperSky.DangerBg),
+					s.Padding(6, 10),
+					s.Radius(paperSky.RadiusSurface),
+				)
+			})
+			mygoui.Show(func() bool { return ctrl.actionFeedback.Get() != "" && ctrl.actionError.Get() == "" }, func() {
+				mygoui.Text(func() string { return ctrl.actionFeedback.Get() }).Style(
+					s.FontSize(12),
+					s.TextColor(paperSky.SuccessFg),
+					s.Background(paperSky.SuccessBg),
+					s.Padding(4, 10),
+					s.Radius(paperSky.RadiusSurface),
+				)
+			})
+		})
+
+	renderSubtleHorizontalRule()
+
+	// 2. Single Continuous Scrollable Selectable Body (F1):
+	// Keyed strictly by selectedID so:
+	//   - Background EventBus updates for the same message NEVER remount the ScrollView
+	//     and NEVER disturb active text selection or scroll offset.
+	//   - Switching to another message remounts cleanly, clearing old selection and resetting scroll.
+	//   - No virtualization or paragraph splitting, guaranteeing continuous cross-viewport selection.
+	mygoui.Column().
+		Style(
+			s.Grow(1),
+			s.Height(0),
+			s.Width(s.Fill),
+			s.Overflow(s.Clip),
+		).
+		Children(func() {
+			mygoui.DynamicOn(
+				func() string { return ctrl.selectedID.Get() },
+				func(selID string) {
+					if selID == "" {
+						return
+					}
+					ctrl.bodyScroll = mygoui.NewScrollState()
+					mygoui.ScrollView().
+						Label("message-body-scroll").
+						TrackScroll(ctrl.bodyScroll).
+						Style(
+							s.Grow(1),
+							s.Height(0),
+							s.Width(s.Fill),
+							s.Padding(16, 20),
+						).
+						Children(func() {
+							mygoui.Text(func() string { return ctrl.bodyContent.Get() }).
+								Label("message-body-text").
+								Selectable().
+								PreserveSpaces().
+								Style(
+									s.Width(s.Fill),
+									s.FontSize(paperSky.FontSizeBody),
+									s.FixedLineHeight(paperSky.LineHeight),
+									s.TextColor(paperSky.TextPrimary),
+								)
+						})
+				},
+			)
+		})
+
+	renderSubtleHorizontalRule()
+
+	// 3. Docked Triage & Lossless Labels Panel (always reachable without scrolling long body)
+	renderDockedTriagePanel(ctrl)
+}
+
+func renderQuickTriageButton(ctrl *inboxController, label string, target domain.TriageStatus) {
+	isCurrent := func() bool { return ctrl.detail.Get().message.TriageStatus == target }
+	mygoui.Button(label).
+		Label("快捷分拣-"+label).
+		Style(
+			s.NoShrink(true),
+			s.FontSize(12),
+			s.FontWeight(s.Medium),
+			s.Padding(4, 10),
+			s.Radius(paperSky.RadiusControl),
+			s.Background(paperSky.SurfaceElevated),
+			s.TextColor(paperSky.TextSecondary),
+			s.BorderWidth(1),
+			s.BorderColor(paperSky.BorderDefault),
+			s.Hover(s.Background(paperSky.SurfaceSubtle), s.TextColor(paperSky.TextPrimary)),
+			s.When(isCurrent,
+				s.Background(paperSky.AccentSoft),
+				s.TextColor(paperSky.TextAccent),
+				s.BorderColor(paperSky.AccentPrimary),
+			),
+		).
+		OnClick(func() {
+			ctrl.QuickTriage(target)
+		})
+}
+
+func renderDockedTriagePanel(ctrl *inboxController) {
+	mygoui.Column().
+		Label("triage-editor-panel").
+		Style(
+			s.Width(s.Fill),
+			s.Background(paperSky.SurfaceElevated),
+			s.NoShrink(true),
+		).
+		Children(func() {
+			mygoui.Show(
+				func() bool { return ctrl.editorExpanded.Get() },
+				func() {
+					mygoui.ScrollView().
+						Label("triage-editor-scroll").
+						Style(
+							s.Width(s.Fill),
+							s.MaxHeight(func() s.Length {
+								if ctrl.uiCtx.Size().Get().Height < 700 {
+									return s.Px(248)
+								}
+								return s.Px(320)
+							}),
+							s.Padding(12, 20, 12, 20),
+						).
+						Children(func() {
+							mygoui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+								// Status selector + Save / Reset controls
+								mygoui.Row().
+									Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).
+									Children(func() {
+										mygoui.Text("分拣与标签").Style(
+											s.FontSize(13),
+											s.FontWeight(s.Semibold),
+											s.TextColor(paperSky.TextPrimary),
+										)
+										mygoui.Show(func() bool { return ctrl.editorDirty.Get() }, func() {
+											mygoui.Text("未保存草稿").Style(
+												s.FontSize(12),
+												s.TextColor(paperSky.WarningFg),
+												s.Background(paperSky.WarningBg),
+												s.Padding(2, 8),
+												s.Radius(paperSky.RadiusControl),
+											)
+										})
+										mygoui.Spacer()
+
+										mygoui.Show(func() bool { return ctrl.editorDirty.Get() }, func() {
+											mygoui.Button("放弃草稿").
+												Style(secondaryCompactButtonStyle()).
+												OnClick(ctrl.DiscardDraftAndReloadLatest)
+										})
+										mygoui.Button("保存分拣").
+											Label("保存分拣").
+											Style(primaryCompactButtonStyle()).
+											OnClick(ctrl.SubmitDraft)
+									})
+
+								// Draft target status segmented row
+								mygoui.Row().
+									Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(4)).
+									Children(func() {
+										mygoui.Text("状态：").Style(s.FontSize(12), s.TextColor(paperSky.TextMuted))
+										renderDraftStatusPill(ctrl, "待分拣", domain.TriageStatusUntriaged)
+										renderDraftStatusPill(ctrl, "跟进中", domain.TriageStatusTriaged)
+										renderDraftStatusPill(ctrl, "已归档", domain.TriageStatusArchived)
+										renderDraftStatusPill(ctrl, "已忽略", domain.TriageStatusDismissed)
+									})
+
+								// Summary TextArea
+								mygoui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+									mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+										mygoui.Text("摘要").Style(
+											s.FontSize(12),
+											s.FontWeight(s.Semibold),
+											s.TextColor(paperSky.TextSecondary),
+										)
+										mygoui.Show(func() bool { return ctrl.editorSummaryDirty.Get() }, func() {
+											mygoui.Text("已修改").Style(
+												s.FontSize(12),
+												s.TextColor(paperSky.TextAccent),
+												s.Background(paperSky.AccentSoft),
+												s.Padding(2, 8),
+												s.Radius(paperSky.RadiusControl),
+											)
+										})
+									})
+									summaryArea := mygoui.TextArea(ctrl.editorSummary).
+										Placeholder("输入人工摘要或处理备注（留空保存将清空摘要）").
+										Lines(2, 3).
+										OnChange(ctrl.OnSummaryInputChanged).
+										OnSubmit(ctrl.SubmitDraft)
+									summaryArea.
+										Label("分拣摘要输入").
+										Ref(&ctrl.summaryFieldRef).
+										Style(
+											s.Width(s.Fill),
+											s.MinHeight(52),
+											s.Height(52),
+											s.FontSize(13),
+											s.Padding(6, 10),
+											s.Radius(paperSky.RadiusControl),
+											s.Background(paperSky.SurfaceElevated),
+											s.BorderWidth(1),
+											s.BorderColor(paperSky.BorderDefault),
+											s.TextColor(paperSky.TextPrimary),
+										)
+								})
+
+								// Lossless Label Editor (F3)
+								renderLosslessLabelEditor(ctrl)
+							})
+						})
+				},
+				func() {
+					// Collapsed compact strip
+					mygoui.Row().
+						Style(
+							s.Width(s.Fill),
+							s.Align(s.Center),
+							s.Padding(10, 20),
+							s.Gap(8),
+						).
+						Children(func() {
+							mygoui.Text(func() string {
+								labels := ctrl.editorLabels.Get()
+								if len(labels) == 0 {
+									return "分拣面板已收起 · 暂无标签"
+								}
+								return fmt.Sprintf("分拣面板已收起 · %d 个标签", len(labels))
+							}).Style(
+								s.FontSize(12),
+								s.FontFeatures("tnum"),
+								s.TextColor(paperSky.TextMuted),
+							)
+							mygoui.Show(func() bool { return ctrl.editorDirty.Get() }, func() {
+								mygoui.Text("有未保存草稿").Style(
+									s.FontSize(12),
+									s.TextColor(paperSky.WarningFg),
+									s.Background(paperSky.WarningBg),
+									s.Padding(2, 8),
+									s.Radius(paperSky.RadiusControl),
+								)
+							})
+							mygoui.Spacer()
+							mygoui.Button("展开分拣").
+								Style(secondaryCompactButtonStyle()).
+								OnClick(ctrl.FocusTriageEditor)
+						})
+				},
+			)
+		})
+}
+
+func renderDraftStatusPill(ctrl *inboxController, label string, st domain.TriageStatus) {
+	selected := func() bool { return ctrl.editorStatus.Get() == st }
+	mygoui.Button(label).
+		Label("草稿状态-"+label).
+		Style(
+			s.NoShrink(true),
+			s.FontSize(12),
+			s.Padding(4, 10),
+			s.Radius(paperSky.RadiusControl),
+			s.Background(paperSky.SurfaceSubtle),
+			s.TextColor(paperSky.TextSecondary),
+			s.Hover(s.Background(paperSky.SurfaceHover), s.TextColor(paperSky.TextPrimary)),
+			s.When(selected,
+				s.Background(paperSky.AccentSoft),
+				s.TextColor(paperSky.TextAccent),
+				s.FontWeight(s.Semibold),
+			),
+		).
+		OnClick(func() {
+			ctrl.SetDraftStatus(st)
+		})
+}
+
+func renderSubtleHorizontalRule() {
+	mygoui.Box().Style(
+		s.Width(s.Fill),
+		s.Height(1),
+		s.Background(paperSky.BorderSubtle),
+		s.NoShrink(true),
+	)
+}

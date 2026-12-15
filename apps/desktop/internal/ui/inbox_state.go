@@ -1,0 +1,1487 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync/atomic"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/application"
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
+	mygoui "github.com/egoist/mygo/ui"
+)
+
+const defaultInboxPageLimit = 50
+
+// ShellSection identifies the active top-level workspace section in the left rail.
+// PR-4a owns SectionInbox; SectionDeliveries (PR-4b) and Settings sections (PR-4c)
+// expose clean extension slots on MainViewOptions so subsequent PRs integrate cleanly.
+type ShellSection string
+
+const (
+	SectionInbox       ShellSection = "inbox"
+	SectionDeliveries  ShellSection = "deliveries"
+	SectionPlugins     ShellSection = "plugins"
+	SectionMCP         ShellSection = "mcp"
+	SectionGeneral     ShellSection = "general"
+	SectionDiagnostics ShellSection = "diagnostics"
+)
+
+// InboxGroup maps the 5 inbox navigation groups defined in docs/specs/desktop.md §6.2.
+type InboxGroup string
+
+const (
+	GroupUntriaged      InboxGroup = "untriaged"
+	GroupTriaged        InboxGroup = "triaged"
+	GroupArchived       InboxGroup = "archived"
+	GroupDismissed      InboxGroup = "dismissed"
+	GroupAgentDismissed InboxGroup = "agent_dismissed"
+)
+
+type inboxGroupSpec struct {
+	ID           InboxGroup
+	Title        string
+	TriageStatus domain.TriageStatus
+	TriagedBy    *domain.TriageActor
+}
+
+var inboxGroupSpecs = []inboxGroupSpec{
+	{
+		ID:           GroupUntriaged,
+		Title:        "待分拣",
+		TriageStatus: domain.TriageStatusUntriaged,
+	},
+	{
+		ID:           GroupTriaged,
+		Title:        "跟进中",
+		TriageStatus: domain.TriageStatusTriaged,
+	},
+	{
+		ID:           GroupArchived,
+		Title:        "已归档",
+		TriageStatus: domain.TriageStatusArchived,
+	},
+	{
+		ID:           GroupDismissed,
+		Title:        "已忽略",
+		TriageStatus: domain.TriageStatusDismissed,
+	},
+	{
+		ID:           GroupAgentDismissed,
+		Title:        "Agent 忽略",
+		TriageStatus: domain.TriageStatusDismissed,
+		TriagedBy:    domain.Ptr(domain.TriageActorAgent),
+	},
+}
+
+func groupSpecByID(id InboxGroup) inboxGroupSpec {
+	for _, g := range inboxGroupSpecs {
+		if g.ID == id {
+			return g
+		}
+	}
+	return inboxGroupSpecs[0]
+}
+
+// ShellContext exposes shell-level services to extension views plugged in by PR-4b / PR-4c.
+type ShellContext struct {
+	AppService    *application.AppService
+	ActiveSection *mygoui.Signal[ShellSection]
+	MCPStatus     *mygoui.Signal[mcpserver.Status]
+	Navigate      func(ShellSection)
+}
+
+// MainViewOptions configures NewMainViewWithOptions, including injectable external URL
+// opening, custom page size for testing pagination, and extension slots for PR-4b / PR-4c.
+type MainViewOptions struct {
+	OpenURL             func(rawURL string) error
+	PageLimit           int
+	DeliveriesView      func(ctx *ShellContext)
+	PluginsView         func(ctx *ShellContext)
+	MCPSettingsView     func(ctx *ShellContext)
+	GeneralSettingsView func(ctx *ShellContext)
+	DiagnosticsView     func(ctx *ShellContext)
+
+	// Internal hooks used by startup timing tests.
+	afterSubscribe   func()
+	afterInitialLoad func()
+}
+
+type sourceOption struct {
+	ID          string
+	DisplayName string
+	FromPlugin  bool
+}
+
+type inboxListState struct {
+	messages   []domain.Message
+	nextCursor *string
+	errMsg     string
+}
+
+// TriageDraft holds unsaved per-message edits, isolated by message ID so switching
+// messages or receiving background refreshes never loses or cross-contaminates drafts.
+type TriageDraft struct {
+	MessageID    string
+	BaseRevision int64
+	BaseStatus   domain.TriageStatus
+	BaseSummary  *string
+	BaseLabels   []string
+
+	Status       domain.TriageStatus
+	StatusDirty  bool
+	SummaryText  string
+	SummaryDirty bool
+	Labels       []string
+	LabelsDirty  bool
+}
+
+func (d *TriageDraft) IsDirty() bool {
+	if d == nil {
+		return false
+	}
+	return d.StatusDirty || d.SummaryDirty || d.LabelsDirty
+}
+
+func (d *TriageDraft) Clone() *TriageDraft {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	if d.BaseSummary != nil {
+		v := *d.BaseSummary
+		cp.BaseSummary = &v
+	}
+	cp.BaseLabels = cloneStringSlice(d.BaseLabels)
+	cp.Labels = cloneStringSlice(d.Labels)
+	return &cp
+}
+
+// TriageConflictState captures an atomic CAS triage_conflict response so the user can
+// compare server-latest state against their local draft and either discard or retry
+// using the displayed server revision (never unconditional overwrite).
+type TriageConflictState struct {
+	MessageID           string
+	MessageTitle        string
+	AttemptedInput      domain.MessageTriageInput
+	QuickStatusOnly     bool
+	ServerLatest        domain.Message
+	LocalStatus         domain.TriageStatus
+	LocalSummary        string
+	LocalSummaryChanged bool
+	LocalLabels         []string
+	LocalLabelsChanged  bool
+	ConflictCount       int
+	ErrorHint           string
+}
+
+type detailState struct {
+	loaded     bool
+	message    domain.Message
+	deliveries []domain.Delivery
+	errMsg     string
+}
+
+// inboxController manages all reactive state and AppService interactions for the desktop shell.
+// All mutations happen on the MyGo UI main thread (or are marshaled via uiCtx.Post).
+type inboxController struct {
+	svc       *application.AppService
+	uiCtx     *mygoui.Context
+	opts      MainViewOptions
+	pageLimit int
+
+	closed        atomic.Bool
+	pendingReload atomic.Bool
+	ready         atomic.Bool
+
+	// Navigation & global status
+	activeSection *mygoui.Signal[ShellSection]
+	mcpStatus     *mygoui.Signal[mcpserver.Status]
+	pluginCount   *mygoui.Signal[int]
+	sourceOptions *mygoui.Signal[[]sourceOption]
+	knownLabels   *mygoui.Signal[[]string]
+
+	// Inbox filters
+	activeGroup       *mygoui.Signal[InboxGroup]
+	unreadOnly        *mygoui.Signal[bool]
+	sourceFilter      *mygoui.Signal[string]
+	labelFilter       *mygoui.Signal[string]
+	labelFilterInput  *mygoui.Signal[string]
+	showLabelFilterUI *mygoui.Signal[bool]
+
+	// List & keyset pagination
+	listState   *mygoui.Signal[inboxListState]
+	loadedPages int
+
+	// Selected message & reader (bodyContent is kept in a dedicated string signal
+	// so background metadata refreshes never disturb text selection or scroll position)
+	selectedID   *mygoui.Signal[string]
+	detail       *mygoui.Signal[detailState]
+	bodyContent  *mygoui.Signal[string]
+	serverLatest *mygoui.Signal[*domain.Message]
+
+	// Per-message unsaved drafts (keyed by message ID)
+	drafts map[string]*TriageDraft
+
+	// Active editor signals for the currently selected message
+	editorExpanded     *mygoui.Signal[bool]
+	editorStatus       *mygoui.Signal[domain.TriageStatus]
+	editorSummary      *mygoui.Signal[string]
+	editorLabels       *mygoui.Signal[[]string]
+	editorDirty        *mygoui.Signal[bool]
+	editorSummaryDirty *mygoui.Signal[bool]
+	editorLabelsDirty  *mygoui.Signal[bool]
+	newLabelInput      *mygoui.Signal[string]
+	labelError         *mygoui.Signal[string]
+	editingLabelIndex  *mygoui.Signal[int]
+	editingLabelText   *mygoui.Signal[string]
+	actionFeedback     *mygoui.Signal[string]
+	actionError        *mygoui.Signal[string]
+	serverUpdateNotice *mygoui.Signal[string]
+
+	// Atomic CAS conflict modal
+	conflictOpen  *mygoui.Signal[bool]
+	conflictState *mygoui.Signal[*TriageConflictState]
+
+	// Element references & scroll tracking (F1 / F4)
+	summaryFieldRef mygoui.Element
+	bodyScroll      *mygoui.ScrollState
+}
+
+func newInboxController(svc *application.AppService, uiCtx *mygoui.Context, opts MainViewOptions) *inboxController {
+	limit := opts.PageLimit
+	if limit < domain.MinListLimit || limit > domain.MaxListLimit {
+		limit = defaultInboxPageLimit
+	}
+	c := &inboxController{
+		svc:         svc,
+		uiCtx:       uiCtx,
+		opts:        opts,
+		pageLimit:   limit,
+		loadedPages: 1,
+		drafts:      make(map[string]*TriageDraft),
+	}
+	return c
+}
+
+func (c *inboxController) init() {
+	// Subscribe BEFORE initial SQLite query so no post-commit event in the gap is lost.
+	unsubInbox := c.svc.EventBus().Subscribe(domain.ResourceURIInbox, func(_ string) {
+		if c.closed.Load() {
+			return
+		}
+		if !c.ready.Load() {
+			c.pendingReload.Store(true)
+			if !c.ready.Load() {
+				return
+			}
+			if !c.pendingReload.Swap(false) {
+				return
+			}
+		}
+		c.uiCtx.Post(c.refreshFromEventBus)
+	})
+	unsubMCP := c.svc.OnMCPStatusChange(func(next mcpserver.Status) {
+		if c.closed.Load() {
+			return
+		}
+		c.uiCtx.Post(func() {
+			if c.closed.Load() || !c.ready.Load() {
+				return
+			}
+			c.mcpStatus.Set(next)
+		})
+	})
+	mygoui.OnCleanup(func() {
+		c.closed.Store(true)
+		unsubInbox()
+		unsubMCP()
+	})
+
+	if c.opts.afterSubscribe != nil {
+		c.opts.afterSubscribe()
+	}
+
+	initialList := c.queryListPages(GroupUntriaged, false, "", "", 1)
+	initialSources, initialPluginCount := c.loadSourcesAndPluginCount(initialList.messages)
+	initialLabels := collectKnownLabels(initialList.messages, nil)
+
+	if c.opts.afterInitialLoad != nil {
+		c.opts.afterInitialLoad()
+	}
+
+	c.activeSection = mygoui.NewSignal(SectionInbox)
+	c.mcpStatus = mygoui.NewSignalFunc(c.svc.MCPStatus(), mcpStatusEqual)
+	c.pluginCount = mygoui.NewSignal(initialPluginCount)
+	c.sourceOptions = mygoui.NewSignalFunc(initialSources, sourceOptionsEqual)
+	c.knownLabels = mygoui.NewSignalFunc(initialLabels, slices.Equal[[]string])
+
+	c.activeGroup = mygoui.NewSignal(GroupUntriaged)
+	c.unreadOnly = mygoui.NewSignal(false)
+	c.sourceFilter = mygoui.NewSignal("")
+	c.labelFilter = mygoui.NewSignal("")
+	c.labelFilterInput = mygoui.NewSignal("")
+	c.showLabelFilterUI = mygoui.NewSignal(false)
+
+	c.listState = mygoui.NewSignalFunc(initialList, inboxListStateEqual)
+
+	c.selectedID = mygoui.NewSignal("")
+	c.detail = mygoui.NewSignalFunc(detailState{}, detailStateEqual)
+	c.bodyContent = mygoui.NewSignal("")
+	c.serverLatest = mygoui.NewSignalFunc[*domain.Message](nil, messagePtrEqual)
+
+	c.editorExpanded = mygoui.NewSignal(true)
+	c.editorStatus = mygoui.NewSignal(domain.TriageStatusUntriaged)
+	c.editorSummary = mygoui.NewSignal("")
+	c.editorLabels = mygoui.NewSignalFunc([]string{}, slices.Equal[[]string])
+	c.editorDirty = mygoui.NewSignal(false)
+	c.editorSummaryDirty = mygoui.NewSignal(false)
+	c.editorLabelsDirty = mygoui.NewSignal(false)
+	c.newLabelInput = mygoui.NewSignal("")
+	c.labelError = mygoui.NewSignal("")
+	c.editingLabelIndex = mygoui.NewSignal(-1)
+	c.editingLabelText = mygoui.NewSignal("")
+	c.actionFeedback = mygoui.NewSignal("")
+	c.actionError = mygoui.NewSignal("")
+	c.serverUpdateNotice = mygoui.NewSignal("")
+
+	c.conflictOpen = mygoui.NewSignal(false)
+	c.conflictState = mygoui.NewSignalFunc[*TriageConflictState](nil, conflictStateEqual)
+	c.bodyScroll = mygoui.NewScrollState()
+
+	c.ready.Store(true)
+	if c.pendingReload.Swap(false) {
+		c.uiCtx.Post(c.refreshFromEventBus)
+	}
+}
+
+func (c *inboxController) shellContext() *ShellContext {
+	return &ShellContext{
+		AppService:    c.svc,
+		ActiveSection: c.activeSection,
+		MCPStatus:     c.mcpStatus,
+		Navigate: func(sec ShellSection) {
+			c.activeSection.Set(sec)
+		},
+	}
+}
+
+func (c *inboxController) buildListInput(group InboxGroup, unreadOnly bool, sourceID, label string, cursor *string) domain.MessageListInput {
+	spec := groupSpecByID(group)
+	in := domain.MessageListInput{
+		TriageStatus: domain.Ptr(spec.TriageStatus),
+		TriagedBy:    spec.TriagedBy,
+		Limit:        domain.Ptr(c.pageLimit),
+		Cursor:       cursor,
+	}
+	if unreadOnly {
+		in.ReadStatus = domain.Ptr(domain.ReadStatusUnread)
+	}
+	if sourceID != "" {
+		in.SourceID = domain.Ptr(sourceID)
+	}
+	if label != "" {
+		// Exact lossless label filter — never trim.
+		in.Label = domain.Ptr(label)
+	}
+	return in
+}
+
+func (c *inboxController) queryListPages(group InboxGroup, unreadOnly bool, sourceID, label string, pages int) inboxListState {
+	if pages < 1 {
+		pages = 1
+	}
+	var (
+		all        []domain.Message
+		seen       = make(map[string]struct{})
+		cursor     *string
+		nextCursor *string
+	)
+	for page := 0; page < pages; page++ {
+		out, err := c.svc.ListMessages(context.Background(), c.buildListInput(group, unreadOnly, sourceID, label, cursor))
+		if err != nil {
+			return inboxListState{
+				errMsg: "读取收件箱失败：" + err.Error(),
+			}
+		}
+		for _, m := range out.Messages {
+			if _, ok := seen[m.ID]; !ok {
+				seen[m.ID] = struct{}{}
+				all = append(all, m)
+			}
+		}
+		nextCursor = out.NextCursor
+		if nextCursor == nil {
+			break
+		}
+		cursor = nextCursor
+	}
+	return inboxListState{
+		messages:   all,
+		nextCursor: nextCursor,
+	}
+}
+
+func (c *inboxController) loadSourcesAndPluginCount(msgs []domain.Message) ([]sourceOption, int) {
+	seen := make(map[string]sourceOption)
+	var pluginCount int
+	if allPlugins, err := c.svc.ListPlugins(context.Background(), nil); err == nil {
+		pluginCount = len(allPlugins)
+		for _, inst := range allPlugins {
+			if inst.Kind == domain.PluginKindSource && inst.Enabled {
+				name := inst.DisplayName
+				if strings.TrimSpace(name) == "" {
+					name = inst.InstanceID
+				}
+				seen[inst.InstanceID] = sourceOption{
+					ID:          inst.InstanceID,
+					DisplayName: name,
+					FromPlugin:  true,
+				}
+			}
+		}
+	}
+	for _, m := range msgs {
+		if m.SourceID == "" {
+			continue
+		}
+		if _, ok := seen[m.SourceID]; !ok {
+			seen[m.SourceID] = sourceOption{
+				ID:          m.SourceID,
+				DisplayName: m.SourceID,
+				FromPlugin:  false,
+			}
+		}
+	}
+	if cur := c.sourceFilter; cur != nil {
+		if active := cur.Peek(); active != "" {
+			if _, ok := seen[active]; !ok {
+				seen[active] = sourceOption{
+					ID:          active,
+					DisplayName: active,
+				}
+			}
+		}
+	}
+	out := make([]sourceOption, 0, len(seen))
+	for _, opt := range seen {
+		out = append(out, opt)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].FromPlugin != out[j].FromPlugin {
+			return out[i].FromPlugin
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, pluginCount
+}
+
+func (c *inboxController) reloadListResetPagination() {
+	c.loadedPages = 1
+	next := c.queryListPages(
+		c.activeGroup.Peek(),
+		c.unreadOnly.Peek(),
+		c.sourceFilter.Peek(),
+		c.labelFilter.Peek(),
+		1,
+	)
+	c.listState.Set(next)
+	c.syncDerivedCatalogs(next.messages)
+}
+
+func (c *inboxController) syncDerivedCatalogs(msgs []domain.Message) {
+	sources, pCount := c.loadSourcesAndPluginCount(msgs)
+	c.pluginCount.Set(pCount)
+	c.sourceOptions.Set(sources)
+
+	var detailMsg *domain.Message
+	if det := c.detail.Peek(); det.loaded {
+		m := det.message
+		detailMsg = &m
+	}
+	c.knownLabels.Set(collectKnownLabels(msgs, detailMsg))
+}
+
+// refreshFromEventBus refreshes the list and active message metadata without disturbing
+// unsaved drafts, text selection, or scroll position.
+func (c *inboxController) refreshFromEventBus() {
+	if c.closed.Load() || !c.ready.Load() {
+		return
+	}
+	next := c.queryListPages(
+		c.activeGroup.Peek(),
+		c.unreadOnly.Peek(),
+		c.sourceFilter.Peek(),
+		c.labelFilter.Peek(),
+		c.loadedPages,
+	)
+	c.listState.Set(next)
+	c.syncDerivedCatalogs(next.messages)
+
+	selID := c.selectedID.Peek()
+	if selID == "" {
+		return
+	}
+	out, err := c.svc.GetMessage(context.Background(), selID)
+	if err != nil {
+		// Preserve existing detail and draft if background refresh encounters an error.
+		return
+	}
+	fresh := out.Message.Clone()
+	c.serverLatest.Set(&fresh)
+	c.bodyContent.Set(fresh.Content) // No-op when content is unchanged; keeps selection intact!
+
+	draft := c.drafts[selID]
+	if draft != nil && draft.IsDirty() {
+		// Never overwrite unsaved draft! Only refresh non-draft display metadata (read status, deliveries).
+		prevDetail := c.detail.Peek()
+		merged := prevDetail.message.Clone()
+		if !prevDetail.loaded {
+			merged = fresh.Clone()
+		} else {
+			merged.ReadStatus = fresh.ReadStatus
+			merged.ReadAt = cloneStringPtr(fresh.ReadAt)
+		}
+		c.detail.Set(detailState{
+			loaded:     true,
+			message:    merged,
+			deliveries: out.Deliveries,
+		})
+		if fresh.TriageRevision != draft.BaseRevision {
+			c.serverUpdateNotice.Set(fmt.Sprintf(
+				"此消息在后台已更新至版本 #%d（%s · %s），本地草稿已保留。",
+				fresh.TriageRevision,
+				formatTriageActorLabel(fresh.TriagedBy),
+				formatTriageStatusLabel(fresh.TriageStatus),
+			))
+		}
+		// If the conflict modal is already open for this message, keep it in sync with the latest server snapshot.
+		if c.conflictOpen.Peek() {
+			if cs := c.conflictState.Peek(); cs != nil && cs.MessageID == selID && fresh.TriageRevision > cs.ServerLatest.TriageRevision {
+				updatedCS := *cs
+				updatedCS.ServerLatest = fresh.Clone()
+				updatedCS.ErrorHint = fmt.Sprintf(
+					"服务端已更新至版本 #%d，请重新核对后再确认覆盖。",
+					fresh.TriageRevision,
+				)
+				c.conflictState.Set(&updatedCS)
+			}
+		}
+		return
+	}
+
+	// Clean state (no unsaved draft): safely sync detail and editor to fresh snapshot.
+	c.detail.Set(detailState{
+		loaded:     true,
+		message:    fresh,
+		deliveries: out.Deliveries,
+	})
+	c.syncEditorFromMessage(fresh)
+	c.serverUpdateNotice.Set("")
+}
+
+// LoadMore appends the next keyset page without altering selection, drafts, or scroll position.
+func (c *inboxController) LoadMore() {
+	cur := c.listState.Peek()
+	if cur.nextCursor == nil || cur.errMsg != "" {
+		return
+	}
+	out, err := c.svc.ListMessages(context.Background(), c.buildListInput(
+		c.activeGroup.Peek(),
+		c.unreadOnly.Peek(),
+		c.sourceFilter.Peek(),
+		c.labelFilter.Peek(),
+		cur.nextCursor,
+	))
+	if err != nil {
+		c.actionError.Set("加载更多消息失败：" + err.Error())
+		return
+	}
+	seen := make(map[string]struct{}, len(cur.messages)+len(out.Messages))
+	merged := make([]domain.Message, 0, len(cur.messages)+len(out.Messages))
+	for _, m := range cur.messages {
+		seen[m.ID] = struct{}{}
+		merged = append(merged, m)
+	}
+	for _, m := range out.Messages {
+		if _, exists := seen[m.ID]; !exists {
+			seen[m.ID] = struct{}{}
+			merged = append(merged, m)
+		}
+	}
+	c.loadedPages++
+	c.listState.Set(inboxListState{
+		messages:   merged,
+		nextCursor: out.NextCursor,
+	})
+	c.syncDerivedCatalogs(merged)
+}
+
+// SelectGroup switches the active inbox group and resets pagination.
+func (c *inboxController) SelectGroup(group InboxGroup) {
+	c.activeSection.Set(SectionInbox)
+	if c.activeGroup.Peek() == group {
+		return
+	}
+	c.activeGroup.Set(group)
+	c.reloadListResetPagination()
+}
+
+// ToggleUnreadOnly overlays or clears read_status=unread on the active group.
+func (c *inboxController) ToggleUnreadOnly() {
+	c.unreadOnly.Set(!c.unreadOnly.Peek())
+	c.reloadListResetPagination()
+}
+
+// SetSourceFilter sets or clears the source_id overlay filter.
+func (c *inboxController) SetSourceFilter(sourceID string) {
+	c.activeSection.Set(SectionInbox)
+	if c.sourceFilter.Peek() == sourceID {
+		return
+	}
+	c.sourceFilter.Set(sourceID)
+	c.reloadListResetPagination()
+}
+
+// ApplyLabelFilter applies an exact (untrimmed) label filter.
+func (c *inboxController) ApplyLabelFilter(label string) {
+	if label == "" {
+		c.ClearLabelFilter()
+		return
+	}
+	if strings.TrimSpace(label) == "" {
+		c.actionError.Set("标签筛选条件不能全为空白字符")
+		return
+	}
+	c.actionError.Set("")
+	c.labelFilter.Set(label)
+	c.labelFilterInput.Set(label)
+	c.reloadListResetPagination()
+}
+
+// ClearLabelFilter removes any active label filter.
+func (c *inboxController) ClearLabelFilter() {
+	c.labelFilter.Set("")
+	c.labelFilterInput.Set("")
+	c.showLabelFilterUI.Set(false)
+	c.reloadListResetPagination()
+}
+
+// ClearAllOverlayFilters resets unread, source, and label filters.
+func (c *inboxController) ClearAllOverlayFilters() {
+	c.unreadOnly.Set(false)
+	c.sourceFilter.Set("")
+	c.labelFilter.Set("")
+	c.labelFilterInput.Set("")
+	c.showLabelFilterUI.Set(false)
+	c.reloadListResetPagination()
+}
+
+// SelectMessage loads the full detail for messageID WITHOUT automatically marking it read.
+// Switching messages preserves any unsaved draft for the previous message and restores
+// any existing unsaved draft for messageID.
+func (c *inboxController) SelectMessage(messageID string) {
+	if messageID == "" {
+		return
+	}
+	if c.selectedID.Peek() == messageID {
+		det := c.detail.Peek()
+		if det.loaded && det.errMsg == "" {
+			return
+		}
+	}
+
+	out, err := c.svc.GetMessage(context.Background(), messageID)
+	if err != nil {
+		c.selectedID.Set(messageID)
+		c.detail.Set(detailState{
+			loaded: false,
+			errMsg: "加载消息详情失败：" + err.Error(),
+		})
+		c.bodyContent.Set("")
+		return
+	}
+
+	msg := out.Message.Clone()
+	c.actionFeedback.Set("")
+	c.actionError.Set("")
+	c.labelError.Set("")
+	c.newLabelInput.Set("")
+	c.editingLabelIndex.Set(-1)
+	c.editingLabelText.Set("")
+	c.serverUpdateNotice.Set("")
+
+	c.serverLatest.Set(&msg)
+	c.bodyContent.Set(msg.Content)
+	c.detail.Set(detailState{
+		loaded:     true,
+		message:    msg,
+		deliveries: out.Deliveries,
+	})
+	c.selectedID.Set(messageID)
+
+	if draft, exists := c.drafts[messageID]; exists && draft.IsDirty() {
+		c.applyDraftToEditor(draft)
+		if msg.TriageRevision != draft.BaseRevision {
+			c.serverUpdateNotice.Set(fmt.Sprintf(
+				"此消息在服务端已更新至版本 #%d（%s · %s），已恢复你未保存的本地草稿。",
+				msg.TriageRevision,
+				formatTriageActorLabel(msg.TriagedBy),
+				formatTriageStatusLabel(msg.TriageStatus),
+			))
+		}
+	} else {
+		delete(c.drafts, messageID)
+		c.syncEditorFromMessage(msg)
+	}
+	c.syncDerivedCatalogs(c.listState.Peek().messages)
+}
+
+// SelectAdjacentMessage moves selection down (+1) or up (-1) in the current list.
+func (c *inboxController) SelectAdjacentMessage(delta int) {
+	msgs := c.listState.Peek().messages
+	if len(msgs) == 0 {
+		return
+	}
+	curID := c.selectedID.Peek()
+	if curID == "" {
+		if delta >= 0 {
+			c.SelectMessage(msgs[0].ID)
+		} else {
+			c.SelectMessage(msgs[len(msgs)-1].ID)
+		}
+		return
+	}
+	idx := -1
+	for i, m := range msgs {
+		if m.ID == curID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		c.SelectMessage(msgs[0].ID)
+		return
+	}
+	next := idx + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(msgs) {
+		next = len(msgs) - 1
+	}
+	if next != idx {
+		c.SelectMessage(msgs[next].ID)
+	}
+}
+
+// ToggleSelectedRead explicitly toggles read/unread status for the selected message.
+func (c *inboxController) ToggleSelectedRead() {
+	det := c.detail.Peek()
+	if !det.loaded {
+		return
+	}
+	wantRead := det.message.ReadStatus != domain.ReadStatusRead
+	updated, err := c.svc.SetMessageRead(context.Background(), domain.MessageSetReadInput{
+		MessageID: det.message.ID,
+		Read:      wantRead,
+	})
+	if err != nil {
+		c.actionError.Set("更新已读状态失败：" + err.Error())
+		return
+	}
+	c.actionError.Set("")
+	if wantRead {
+		c.actionFeedback.Set("已标为已读")
+	} else {
+		c.actionFeedback.Set("已标为未读")
+	}
+	// Preserve any active triage draft while reflecting the new read status.
+	curDet := c.detail.Peek()
+	merged := curDet.message.Clone()
+	merged.ReadStatus = updated.ReadStatus
+	merged.ReadAt = cloneStringPtr(updated.ReadAt)
+	c.detail.Set(detailState{
+		loaded:     true,
+		message:    merged,
+		deliveries: curDet.deliveries,
+	})
+	c.refreshFromEventBus()
+}
+
+// FocusTriageEditor expands the triage editor panel and moves focus to the summary input (F4).
+func (c *inboxController) FocusTriageEditor() {
+	if !c.detail.Peek().loaded {
+		return
+	}
+	c.editorExpanded.Set(true)
+	if c.summaryFieldRef.Valid() {
+		c.summaryFieldRef.Focus()
+	}
+}
+
+func (c *inboxController) ensureDraftForSelected() *TriageDraft {
+	det := c.detail.Peek()
+	if !det.loaded {
+		return nil
+	}
+	id := det.message.ID
+	if d, ok := c.drafts[id]; ok {
+		return d
+	}
+	base := det.message
+	d := &TriageDraft{
+		MessageID:    id,
+		BaseRevision: base.TriageRevision,
+		BaseStatus:   base.TriageStatus,
+		BaseSummary:  cloneStringPtr(base.Summary),
+		BaseLabels:   cloneStringSlice(base.Labels),
+		Status:       base.TriageStatus,
+		SummaryText:  stringPtrValue(base.Summary),
+		Labels:       cloneStringSlice(base.Labels),
+	}
+	c.drafts[id] = d
+	return d
+}
+
+func (c *inboxController) syncEditorFromMessage(msg domain.Message) {
+	c.editorStatus.Set(msg.TriageStatus)
+	c.editorSummary.Set(stringPtrValue(msg.Summary))
+	c.editorLabels.Set(cloneStringSlice(msg.Labels))
+	c.editorDirty.Set(false)
+	c.editorSummaryDirty.Set(false)
+	c.editorLabelsDirty.Set(false)
+	c.editingLabelIndex.Set(-1)
+	c.editingLabelText.Set("")
+	c.labelError.Set("")
+}
+
+func (c *inboxController) applyDraftToEditor(d *TriageDraft) {
+	c.editorStatus.Set(d.Status)
+	c.editorSummary.Set(d.SummaryText)
+	c.editorLabels.Set(cloneStringSlice(d.Labels))
+	c.editorDirty.Set(d.IsDirty())
+	c.editorSummaryDirty.Set(d.SummaryDirty)
+	c.editorLabelsDirty.Set(d.LabelsDirty)
+}
+
+func (c *inboxController) commitDraftDirtyState(d *TriageDraft) {
+	dirty := d.IsDirty()
+	c.editorDirty.Set(dirty)
+	c.editorSummaryDirty.Set(d.SummaryDirty)
+	c.editorLabelsDirty.Set(d.LabelsDirty)
+	if !dirty {
+		if latest := c.serverLatest.Peek(); latest == nil || latest.TriageRevision == d.BaseRevision {
+			delete(c.drafts, d.MessageID)
+		}
+	}
+}
+
+// SetDraftStatus updates the selected message's draft triage_status without altering summary or labels.
+func (c *inboxController) SetDraftStatus(st domain.TriageStatus) {
+	d := c.ensureDraftForSelected()
+	if d == nil {
+		return
+	}
+	d.Status = st
+	d.StatusDirty = (st != d.BaseStatus)
+	c.editorStatus.Set(st)
+	c.commitDraftDirtyState(d)
+}
+
+// OnSummaryInputChanged records summary text edits without touching LabelsDirty.
+func (c *inboxController) OnSummaryInputChanged() {
+	d := c.ensureDraftForSelected()
+	if d == nil {
+		return
+	}
+	val := c.editorSummary.Peek()
+	d.SummaryText = val
+	d.SummaryDirty = (val != stringPtrValue(d.BaseSummary))
+	c.commitDraftDirtyState(d)
+}
+
+// AddDraftLabel appends an exact lossless label (preserving commas, newlines, leading/trailing spaces).
+func (c *inboxController) AddDraftLabel(raw string) bool {
+	d := c.ensureDraftForSelected()
+	if d == nil {
+		return false
+	}
+	if strings.TrimSpace(raw) == "" {
+		c.labelError.Set("标签不能全为空白字符")
+		return false
+	}
+	if slices.Contains(d.Labels, raw) {
+		c.labelError.Set("已存在完全相同的标签")
+		return false
+	}
+	c.labelError.Set("")
+	d.Labels = append(cloneStringSlice(d.Labels), raw)
+	d.LabelsDirty = !slices.Equal(d.Labels, d.BaseLabels)
+	c.editorLabels.Set(cloneStringSlice(d.Labels))
+	c.newLabelInput.Set("")
+	c.commitDraftDirtyState(d)
+	return true
+}
+
+// StartEditLabel opens inline raw-value editing for label at idx.
+func (c *inboxController) StartEditLabel(idx int) {
+	labels := c.editorLabels.Peek()
+	if idx < 0 || idx >= len(labels) {
+		return
+	}
+	c.labelError.Set("")
+	c.editingLabelIndex.Set(idx)
+	c.editingLabelText.Set(labels[idx])
+}
+
+// CancelEditLabel closes inline raw-value label editing without changing the label.
+func (c *inboxController) CancelEditLabel() {
+	c.editingLabelIndex.Set(-1)
+	c.editingLabelText.Set("")
+	c.labelError.Set("")
+}
+
+// SaveEditLabel replaces label at idx with the exact raw text (never trimmed or split).
+func (c *inboxController) SaveEditLabel(idx int, raw string) bool {
+	d := c.ensureDraftForSelected()
+	if d == nil || idx < 0 || idx >= len(d.Labels) {
+		return false
+	}
+	if strings.TrimSpace(raw) == "" {
+		c.labelError.Set("标签不能全为空白字符")
+		return false
+	}
+	for i, existing := range d.Labels {
+		if i != idx && existing == raw {
+			c.labelError.Set("与其他标签完全重复")
+			return false
+		}
+	}
+	c.labelError.Set("")
+	next := cloneStringSlice(d.Labels)
+	next[idx] = raw
+	d.Labels = next
+	d.LabelsDirty = !slices.Equal(d.Labels, d.BaseLabels)
+	c.editorLabels.Set(cloneStringSlice(d.Labels))
+	c.editingLabelIndex.Set(-1)
+	c.editingLabelText.Set("")
+	c.commitDraftDirtyState(d)
+	return true
+}
+
+// RemoveDraftLabel deletes the label at idx losslessly.
+func (c *inboxController) RemoveDraftLabel(idx int) {
+	d := c.ensureDraftForSelected()
+	if d == nil || idx < 0 || idx >= len(d.Labels) {
+		return
+	}
+	next := make([]string, 0, len(d.Labels)-1)
+	next = append(next, d.Labels[:idx]...)
+	next = append(next, d.Labels[idx+1:]...)
+	d.Labels = next
+	d.LabelsDirty = !slices.Equal(d.Labels, d.BaseLabels)
+	c.editorLabels.Set(cloneStringSlice(d.Labels))
+	if c.editingLabelIndex.Peek() == idx {
+		c.editingLabelIndex.Set(-1)
+		c.editingLabelText.Set("")
+	} else if c.editingLabelIndex.Peek() > idx {
+		c.editingLabelIndex.Set(c.editingLabelIndex.Peek() - 1)
+	}
+	c.labelError.Set("")
+	c.commitDraftDirtyState(d)
+}
+
+// DiscardDraftAndReloadLatest discards unsaved edits for the selected message and loads
+// the freshest server snapshot.
+func (c *inboxController) DiscardDraftAndReloadLatest() {
+	selID := c.selectedID.Peek()
+	if selID == "" {
+		return
+	}
+	delete(c.drafts, selID)
+	c.serverUpdateNotice.Set("")
+	c.actionError.Set("")
+	c.actionFeedback.Set("已加载最新状态")
+
+	out, err := c.svc.GetMessage(context.Background(), selID)
+	if err != nil {
+		c.actionError.Set("加载最新消息失败：" + err.Error())
+		return
+	}
+	fresh := out.Message.Clone()
+	c.serverLatest.Set(&fresh)
+	c.bodyContent.Set(fresh.Content)
+	c.detail.Set(detailState{
+		loaded:     true,
+		message:    fresh,
+		deliveries: out.Deliveries,
+	})
+	c.syncEditorFromMessage(fresh)
+	c.refreshFromEventBus()
+}
+
+// QuickTriage submits an atomic human status transition (including "退回待分拣" -> untriaged)
+// using PatchPreserve for summary and labels so unsaved text/label drafts are never clobbered.
+func (c *inboxController) QuickTriage(targetStatus domain.TriageStatus) {
+	det := c.detail.Peek()
+	if !det.loaded {
+		return
+	}
+	id := det.message.ID
+	expectedRev := det.message.TriageRevision
+	if d := c.drafts[id]; d != nil {
+		expectedRev = d.BaseRevision
+	}
+
+	input := domain.MessageTriageInput{
+		MessageID:        id,
+		TriageStatus:     targetStatus,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: expectedRev,
+		Summary:          domain.Preserve[string](),
+		Labels:           domain.Preserve[[]string](),
+	}
+	c.executeTriage(input, true)
+}
+
+// SubmitDraft saves the user's draft triage edits with strict tri-state FieldPatch and CAS.
+// Editing summary alone sends Labels=PatchPreserve; editing labels alone sends Summary=PatchPreserve.
+func (c *inboxController) SubmitDraft() {
+	det := c.detail.Peek()
+	if !det.loaded {
+		return
+	}
+	id := det.message.ID
+	d := c.drafts[id]
+
+	expectedRev := det.message.TriageRevision
+	targetStatus := c.editorStatus.Peek()
+	summaryPatch := domain.Preserve[string]()
+	labelsPatch := domain.Preserve[[]string]()
+
+	if d != nil {
+		expectedRev = d.BaseRevision
+		targetStatus = d.Status
+		if d.SummaryDirty {
+			if strings.TrimSpace(d.SummaryText) == "" {
+				summaryPatch = domain.Clear[string]()
+			} else {
+				summaryPatch = domain.Set(d.SummaryText)
+			}
+		}
+		if d.LabelsDirty {
+			if len(d.Labels) == 0 {
+				labelsPatch = domain.Clear[[]string]()
+			} else {
+				labelsPatch = domain.Set(cloneStringSlice(d.Labels))
+			}
+		}
+	}
+
+	input := domain.MessageTriageInput{
+		MessageID:        id,
+		TriageStatus:     targetStatus,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: expectedRev,
+		Summary:          summaryPatch,
+		Labels:           labelsPatch,
+	}
+	c.executeTriage(input, false)
+}
+
+func (c *inboxController) executeTriage(input domain.MessageTriageInput, quickStatusOnly bool) {
+	updated, err := c.svc.TriageMessage(context.Background(), input)
+	if err != nil {
+		var domErr *domain.Error
+		if errors.As(err, &domErr) && domErr.Code == domain.ErrCodeTriageConflict {
+			c.openOrUpdateConflictDialog(input, quickStatusOnly, domErr)
+			return
+		}
+		c.actionError.Set("保存分拣失败：" + err.Error())
+		return
+	}
+
+	c.applySuccessfulTriage(updated, quickStatusOnly)
+}
+
+func (c *inboxController) applySuccessfulTriage(updated domain.Message, quickStatusOnly bool) {
+	c.conflictOpen.Set(false)
+	c.conflictState.Set(nil)
+	c.actionError.Set("")
+	c.serverUpdateNotice.Set("")
+
+	id := updated.ID
+	fresh := updated.Clone()
+	c.serverLatest.Set(&fresh)
+
+	curDet := c.detail.Peek()
+	c.detail.Set(detailState{
+		loaded:     true,
+		message:    fresh,
+		deliveries: curDet.deliveries,
+	})
+
+	if quickStatusOnly {
+		if d := c.drafts[id]; d != nil && (d.SummaryDirty || d.LabelsDirty) {
+			// Keep unsaved summary/label draft intact while advancing baseline revision & status.
+			d.BaseRevision = fresh.TriageRevision
+			d.BaseStatus = fresh.TriageStatus
+			d.Status = fresh.TriageStatus
+			d.StatusDirty = false
+			c.editorStatus.Set(fresh.TriageStatus)
+			c.commitDraftDirtyState(d)
+		} else {
+			delete(c.drafts, id)
+			c.syncEditorFromMessage(fresh)
+		}
+		if fresh.TriageStatus == domain.TriageStatusUntriaged {
+			c.actionFeedback.Set("已退回待分拣")
+		} else {
+			c.actionFeedback.Set("已更新状态：" + formatTriageStatusLabel(fresh.TriageStatus))
+		}
+	} else {
+		delete(c.drafts, id)
+		c.syncEditorFromMessage(fresh)
+		c.actionFeedback.Set("已保存分拣")
+	}
+
+	c.refreshFromEventBus()
+}
+
+func (c *inboxController) openOrUpdateConflictDialog(
+	input domain.MessageTriageInput,
+	quickStatusOnly bool,
+	domErr *domain.Error,
+) {
+	var serverSnap domain.Message
+	if domErr.Current != nil {
+		serverSnap = domErr.Current.Clone()
+	} else if out, err := c.svc.GetMessage(context.Background(), input.MessageID); err == nil {
+		serverSnap = out.Message.Clone()
+	} else {
+		c.actionError.Set("检测到并发更新，但无法读取最新消息：" + err.Error())
+		return
+	}
+
+	c.serverLatest.Set(&serverSnap)
+
+	localSummary := c.editorSummary.Peek()
+	localLabels := cloneStringSlice(c.editorLabels.Peek())
+	localSummaryChanged := input.Summary.Op != domain.PatchPreserve
+	localLabelsChanged := input.Labels.Op != domain.PatchPreserve
+
+	prev := c.conflictState.Peek()
+	conflictCount := 1
+	hint := "你编辑期间该消息已被其他操作更新。请对比服务端最新状态与本地草稿后决定。"
+	if prev != nil && prev.MessageID == input.MessageID && c.conflictOpen.Peek() {
+		conflictCount = prev.ConflictCount + 1
+		hint = fmt.Sprintf(
+			"确认覆盖期间服务端再次发生更新（最新版本 #%d），已阻止无条件覆盖，请重新核对。",
+			serverSnap.TriageRevision,
+		)
+	}
+
+	cs := &TriageConflictState{
+		MessageID:           input.MessageID,
+		MessageTitle:        serverSnap.Title,
+		AttemptedInput:      input,
+		QuickStatusOnly:     quickStatusOnly,
+		ServerLatest:        serverSnap,
+		LocalStatus:         input.TriageStatus,
+		LocalSummary:        localSummary,
+		LocalSummaryChanged: localSummaryChanged,
+		LocalLabels:         localLabels,
+		LocalLabelsChanged:  localLabelsChanged,
+		ConflictCount:       conflictCount,
+		ErrorHint:           hint,
+	}
+	c.conflictState.Set(cs)
+	c.conflictOpen.Set(true)
+}
+
+// ResolveConflictDiscard closes the conflict modal, discards local draft, and loads server latest.
+func (c *inboxController) ResolveConflictDiscard() {
+	cs := c.conflictState.Peek()
+	c.conflictOpen.Set(false)
+	c.conflictState.Set(nil)
+	if cs == nil {
+		return
+	}
+	delete(c.drafts, cs.MessageID)
+	c.serverUpdateNotice.Set("")
+	c.actionError.Set("")
+	c.actionFeedback.Set("已放弃本地草稿并加载服务端最新状态")
+
+	out, err := c.svc.GetMessage(context.Background(), cs.MessageID)
+	if err == nil {
+		fresh := out.Message.Clone()
+		c.serverLatest.Set(&fresh)
+		c.detail.Set(detailState{
+			loaded:     true,
+			message:    fresh,
+			deliveries: out.Deliveries,
+		})
+		c.syncEditorFromMessage(fresh)
+	} else {
+		fresh := cs.ServerLatest.Clone()
+		c.detail.Set(detailState{
+			loaded:  true,
+			message: fresh,
+		})
+		c.syncEditorFromMessage(fresh)
+	}
+	c.refreshFromEventBus()
+}
+
+// ResolveConflictOverwrite retries the human triage mutation using CAS against the exact
+// ServerLatest.TriageRevision shown in the modal. If a 3rd concurrent update occurs while
+// the modal is open, CAS rejects it again and refreshes the modal without losing the draft.
+func (c *inboxController) ResolveConflictOverwrite() {
+	cs := c.conflictState.Peek()
+	if cs == nil {
+		return
+	}
+	retryInput := cs.AttemptedInput
+	retryInput.Actor = domain.TriageActorHuman
+	retryInput.ExpectedRevision = cs.ServerLatest.TriageRevision
+	c.executeTriage(retryInput, cs.QuickStatusOnly)
+}
+
+// OpenExternalURL validates rawURL against http/https and invokes the host/injected opener.
+func (c *inboxController) OpenExternalURL(rawURL string) {
+	opener := c.opts.OpenURL
+	if opener == nil {
+		opener = func(u string) error {
+			c.uiCtx.OpenURL(u)
+			return nil
+		}
+	}
+	if err := OpenSafeExternalURL(rawURL, opener); err != nil {
+		c.actionError.Set("已阻止打开不受支持的外部链接")
+		return
+	}
+	c.actionError.Set("")
+}
+
+func collectKnownLabels(msgs []domain.Message, extra *domain.Message) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(labels []string) {
+		for _, l := range labels {
+			if _, ok := seen[l]; !ok {
+				seen[l] = struct{}{}
+				out = append(out, l)
+			}
+		}
+	}
+	for _, m := range msgs {
+		add(m.Labels)
+	}
+	if extra != nil {
+		add(extra.Labels)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func cloneStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func stringPtrValue(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func formatTriageStatusLabel(st domain.TriageStatus) string {
+	switch st {
+	case domain.TriageStatusUntriaged:
+		return "待分拣"
+	case domain.TriageStatusTriaged:
+		return "跟进中"
+	case domain.TriageStatusArchived:
+		return "已归档"
+	case domain.TriageStatusDismissed:
+		return "已忽略"
+	default:
+		return string(st)
+	}
+}
+
+func formatTriageActorLabel(actor *domain.TriageActor) string {
+	if actor == nil {
+		return "未分拣"
+	}
+	switch *actor {
+	case domain.TriageActorAgent:
+		return "Agent"
+	case domain.TriageActorHuman:
+		return "人工"
+	default:
+		return string(*actor)
+	}
+}
+
+func formatContentTypeBadge(ct domain.ContentType) string {
+	switch ct {
+	case domain.ContentTypeMarkdown:
+		return "Markdown（纯文本安全视图）"
+	case domain.ContentTypeHTML:
+		return "HTML 原文（纯文本安全视图）"
+	default:
+		return "纯文本"
+	}
+}
+
+func formatLoadedStatus(st inboxListState) string {
+	if st.errMsg != "" {
+		return "读取失败"
+	}
+	if st.nextCursor != nil {
+		return fmt.Sprintf("已载入最近 %d+ 条", len(st.messages))
+	}
+	return fmt.Sprintf("已载入 %d 条", len(st.messages))
+}
+
+func formatMCPStatusBadge(status mcpserver.Status) string {
+	if status.Enabled {
+		return "外部 MCP：已开启"
+	}
+	return "外部 MCP：已关闭"
+}
+
+func mcpStatusEqual(a, b mcpserver.Status) bool {
+	return a.Enabled == b.Enabled && a.Endpoint == b.Endpoint
+}
+
+func sourceOptionsEqual(a, b []sourceOption) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func inboxListStateEqual(a, b inboxListState) bool {
+	if a.errMsg != b.errMsg {
+		return false
+	}
+	if (a.nextCursor == nil) != (b.nextCursor == nil) {
+		return false
+	}
+	if a.nextCursor != nil && b.nextCursor != nil && *a.nextCursor != *b.nextCursor {
+		return false
+	}
+	return messageSlicesEqual(a.messages, b.messages)
+}
+
+func detailStateEqual(a, b detailState) bool {
+	if a.loaded != b.loaded || a.errMsg != b.errMsg {
+		return false
+	}
+	if !messageEqual(a.message, b.message) {
+		return false
+	}
+	if len(a.deliveries) != len(b.deliveries) {
+		return false
+	}
+	for i := range a.deliveries {
+		if a.deliveries[i].ID != b.deliveries[i].ID ||
+			a.deliveries[i].Status != b.deliveries[i].Status ||
+			a.deliveries[i].UpdatedAt != b.deliveries[i].UpdatedAt {
+			return false
+		}
+	}
+	return true
+}
+
+func messagePtrEqual(a, b *domain.Message) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return messageEqual(*a, *b)
+}
+
+func messageEqual(a, b domain.Message) bool {
+	return a.ID == b.ID &&
+		a.SourceID == b.SourceID &&
+		a.ExternalID == b.ExternalID &&
+		a.Kind == b.Kind &&
+		a.Title == b.Title &&
+		a.Content == b.Content &&
+		a.ContentType == b.ContentType &&
+		a.ReceivedAt == b.ReceivedAt &&
+		equalOptString(a.OccurredAt, b.OccurredAt) &&
+		equalOptString(a.OriginalURL, b.OriginalURL) &&
+		a.ReadStatus == b.ReadStatus &&
+		equalOptString(a.ReadAt, b.ReadAt) &&
+		a.TriageStatus == b.TriageStatus &&
+		equalOptString(a.Summary, b.Summary) &&
+		equalOptActor(a.TriagedBy, b.TriagedBy) &&
+		equalOptString(a.TriagedAt, b.TriagedAt) &&
+		a.TriageRevision == b.TriageRevision &&
+		slices.Equal(a.Labels, b.Labels)
+}
+
+func messageSlicesEqual(a, b []domain.Message) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !messageEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func conflictStateEqual(a, b *TriageConflictState) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.MessageID == b.MessageID &&
+		a.ConflictCount == b.ConflictCount &&
+		a.ErrorHint == b.ErrorHint &&
+		a.LocalStatus == b.LocalStatus &&
+		a.LocalSummary == b.LocalSummary &&
+		slices.Equal(a.LocalLabels, b.LocalLabels) &&
+		messageEqual(a.ServerLatest, b.ServerLatest)
+}
+
+func equalOptString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func equalOptActor(a, b *domain.TriageActor) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
