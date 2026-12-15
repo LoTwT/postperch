@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
+	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
 	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
 )
@@ -26,13 +27,34 @@ const (
 // Host owns the thin native main window, macOS menu bar tray, close-to-tray interception,
 // and graceful shutdown bridge to AppService.
 type Host struct {
-	svc      *application.AppService
-	win      *mygo.Window
-	tray     *mygo.Tray
-	quitting atomic.Bool
+	svc           *application.AppService
+	win           *mygo.Window
+	tray          *mygo.Tray
+	mcpStatusItem *mygo.MenuItem
+	quitting      atomic.Bool
 
 	mu         sync.Mutex
 	unsubHooks []func()
+}
+
+// FormatTrayMCPStatus formats the menu bar status line for the external MCP server
+// without ever exposing credentials.
+func FormatTrayMCPStatus(status mcpserver.Status) string {
+	if status.Enabled {
+		if status.Endpoint != "" {
+			return fmt.Sprintf("外部 MCP：已开启（%s）", status.Endpoint)
+		}
+		return "外部 MCP：已开启"
+	}
+	return "外部 MCP：已关闭"
+}
+
+// FormatTrayToolTip formats the menu bar tray tooltip reflecting current external MCP state.
+func FormatTrayToolTip(status mcpserver.Status) string {
+	if status.Enabled {
+		return "PostPerch · 外部 MCP 已开启"
+	}
+	return "PostPerch · 外部 MCP 已关闭"
 }
 
 // StartHost creates the main window and menu bar tray. Must be called from mygo.App.WhenReady.
@@ -42,8 +64,16 @@ func StartHost(svc *application.AppService) (*Host, error) {
 	}
 
 	h := &Host{svc: svc}
+	initialMCPStatus := svc.MCPStatus()
+	h.mcpStatusItem = &mygo.MenuItem{
+		ID:       "mcp-status",
+		Label:    FormatTrayMCPStatus(initialMCPStatus),
+		Disabled: true,
+	}
 
 	menu := mygo.NewMenu([]*mygo.MenuItem{
+		h.mcpStatusItem,
+		mygo.Separator(),
 		{
 			Label: "打开 PostPerch 收件箱",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
@@ -63,13 +93,25 @@ func StartHost(svc *application.AppService) (*Host, error) {
 		ID:             "postperch-tray",
 		Icon:           trayIconPNG(),
 		IconIsTemplate: true,
-		ToolTip:        "PostPerch",
+		ToolTip:        FormatTrayToolTip(initialMCPStatus),
 		Menu:           menu,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("ui: create menu bar tray: %w", err)
 	}
 	h.tray = tray
+
+	h.addUnsub(svc.OnMCPStatusChange(func(status mcpserver.Status) {
+		if h.quitting.Load() {
+			return
+		}
+		if h.mcpStatusItem != nil {
+			h.mcpStatusItem.SetLabel(FormatTrayMCPStatus(status))
+		}
+		if h.tray != nil {
+			h.tray.SetToolTip(FormatTrayToolTip(status))
+		}
+	}))
 
 	startHidden := svc.Autostart() != nil && svc.Autostart().WasOpenedAtLogin()
 	h.win = mygo.NewWindow(mygo.WindowOptions{

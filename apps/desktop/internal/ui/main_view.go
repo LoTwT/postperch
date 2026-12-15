@@ -7,6 +7,7 @@ import (
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
 	s "github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 )
@@ -47,6 +48,13 @@ var (
 	statusTextStyle = s.Of(
 		s.FontSize(12),
 		s.TextColor(s.Hex("#646361")),
+	)
+	mcpBadgeStyle = s.Of(
+		s.FontSize(12),
+		s.TextColor(s.Hex("#303642")),
+		s.Background(s.Hex("#e9ecef")),
+		s.Padding(4, 8),
+		s.Radius(8),
 	)
 	errorBoxStyle = s.Of(
 		s.Grow(1),
@@ -111,6 +119,7 @@ func newMainViewWithHooks(svc *application.AppService, afterSubscribe, afterInit
 			closed        atomic.Bool
 			pendingReload atomic.Bool
 			snapshotPtr   atomic.Pointer[mygoui.Signal[inboxSnapshot]]
+			mcpStatusPtr  atomic.Pointer[mygoui.Signal[mcpserver.Status]]
 		)
 
 		refresh := func() {
@@ -141,9 +150,23 @@ func newMainViewWithHooks(svc *application.AppService, afterSubscribe, afterInit
 			}
 			uiCtx.Post(refresh)
 		})
+		unsubMCP := svc.OnMCPStatusChange(func(next mcpserver.Status) {
+			if closed.Load() {
+				return
+			}
+			uiCtx.Post(func() {
+				if closed.Load() {
+					return
+				}
+				if sig := mcpStatusPtr.Load(); sig != nil {
+					sig.Set(next)
+				}
+			})
+		})
 		mygoui.OnCleanup(func() {
 			closed.Store(true)
 			unsub()
+			unsubMCP()
 		})
 
 		if afterSubscribe != nil {
@@ -156,6 +179,8 @@ func newMainViewWithHooks(svc *application.AppService, afterSubscribe, afterInit
 
 		snapshot := mygoui.NewSignalFunc(initialSnap, inboxSnapshotEqual)
 		snapshotPtr.Store(snapshot)
+		mcpStatus := mygoui.NewSignalFunc(svc.MCPStatus(), mcpStatusEqual)
+		mcpStatusPtr.Store(mcpStatus)
 		if pendingReload.Swap(false) {
 			uiCtx.Post(refresh)
 		}
@@ -165,6 +190,9 @@ func newMainViewWithHooks(svc *application.AppService, afterSubscribe, afterInit
 				mygoui.Text("PostPerch").Style(appTitleStyle)
 				mygoui.Text("v" + version).Style(versionBadgeStyle)
 				mygoui.Spacer()
+				mygoui.Text(func() string {
+					return formatMCPStatusBadge(mcpStatus.Get())
+				}).Style(mcpBadgeStyle)
 				mygoui.Text(func() string {
 					return formatInboxStatus(snapshot.Get())
 				}).Style(statusTextStyle)
@@ -232,6 +260,17 @@ func formatInboxStatus(snap inboxSnapshot) string {
 		return fmt.Sprintf("已载入最近 %d+ 条", len(snap.messages))
 	}
 	return fmt.Sprintf("已载入 %d 条", len(snap.messages))
+}
+
+func formatMCPStatusBadge(status mcpserver.Status) string {
+	if status.Enabled {
+		return "外部 MCP：已开启"
+	}
+	return "外部 MCP：已关闭"
+}
+
+func mcpStatusEqual(a, b mcpserver.Status) bool {
+	return a.Enabled == b.Enabled && a.Endpoint == b.Endpoint
 }
 
 func formatMessageMeta(m domain.Message) string {
