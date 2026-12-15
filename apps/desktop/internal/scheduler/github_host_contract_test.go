@@ -184,12 +184,14 @@ export function testConnection() {
 }
 
 export function sync(ctx) {
-  const skipPreflight = Boolean(host.config.get("skip_preflight"));
-  if (!skipPreflight) {
-    const metaResp = host.http.request({ url: "https://api.github.com/repos/LoTwT/PostPerch" });
-    if (metaResp.status !== 200) {
-      throw new Error("meta failed: " + metaResp.status);
-    }
+  const skipTarget = host.kv.get("skip_preflight_target");
+  if (skipTarget) {
+    host.http.request({ url: skipTarget });
+    return { committed: 0, deduplicated: 0, revision: ctx.revision };
+  }
+  const metaResp = host.http.request({ url: "https://api.github.com/repos/LoTwT/PostPerch" });
+  if (metaResp.status !== 200) {
+    throw new Error("meta failed: " + metaResp.status);
   }
   const issuesResp = host.http.request({ url: "https://api.github.com/repositories/8888/issues?state=all&per_page=10" });
   const items = JSON.parse(issuesResp.body);
@@ -294,22 +296,48 @@ export function sync(ctx) {
 		}
 	}
 
-	// 3. Skipping preflight on next SyncNow MUST be blocked pre-send with ErrRepoNotVerifiedPublic (0 hits),
-	// proving prior SyncNow/TestPluginConnection verification did not leak across calls!
-	if _, err := h.mgr.UpdatePluginConfig(context.Background(), UpdatePluginConfigInput{
-		InstanceID: inst.InstanceID,
-		Config:     map[string]any{"repos": []string{"LoTwT/PostPerch"}, "run_tag": "skip", "skip_preflight": true},
-	}); err != nil {
-		t.Fatalf("UpdatePluginConfig(skip_preflight): %v", err)
+	// 3. Without touching config or secrets (so the exact same cached *plugins.Sandbox is reused),
+	// skipping metadata preflight on subsequent SyncNow rounds MUST fail pre-send with
+	// ErrRepoNotVerifiedPublic (MayHaveSent=false, 0 upstream hits) for both repo-name and numeric-ID paths.
+	h.mgr.mu.Lock()
+	cachedBefore := h.mgr.sandboxes[inst.InstanceID]
+	h.mgr.mu.Unlock()
+	if cachedBefore == nil {
+		t.Fatalf("expected cached *plugins.Sandbox after SyncNow(authed)")
 	}
-	if _, err := h.mgr.SyncNow(context.Background(), inst.InstanceID); !errors.Is(err, plugins.ErrRepoNotVerifiedPublic) {
-		t.Fatalf("expected ErrRepoNotVerifiedPublic when skipping metadata preflight, got %v", err)
+
+	skipTargets := []string{
+		"https://api.github.com/repos/LoTwT/PostPerch/issues?state=all&per_page=10",
+		"https://api.github.com/repositories/8888/issues?state=all&per_page=10",
 	}
-	mu.Lock()
-	if len(seenPaths) != 0 {
-		t.Fatalf("expected 0 upstream hits when skipping preflight, got %v", seenPaths)
+	for _, target := range skipTargets {
+		if err := h.store.PluginKVSet(context.Background(), inst.InstanceID, "skip_preflight_target", target); err != nil {
+			t.Fatalf("PluginKVSet(skip_preflight_target=%s): %v", target, err)
+		}
+		_, err := h.mgr.SyncNow(context.Background(), inst.InstanceID)
+		if !errors.Is(err, plugins.ErrRepoNotVerifiedPublic) {
+			t.Fatalf("cached sandbox skip preflight (%s): expected ErrRepoNotVerifiedPublic, got %v", target, err)
+		}
+		phase, mayHaveSent := plugins.ClassifyNetworkError(err)
+		if phase != plugins.PhaseDomainDenied || mayHaveSent {
+			t.Fatalf("cached sandbox skip preflight (%s): expected phase=%s mayHaveSent=false, got phase=%s mayHaveSent=%v", target, plugins.PhaseDomainDenied, phase, mayHaveSent)
+		}
+		mu.Lock()
+		if len(seenPaths) != 0 {
+			t.Fatalf("cached sandbox skip preflight (%s): expected 0 upstream hits, got %v", target, seenPaths)
+		}
+		mu.Unlock()
+
+		h.mgr.mu.Lock()
+		cachedAfter := h.mgr.sandboxes[inst.InstanceID]
+		h.mgr.mu.Unlock()
+		if cachedAfter != cachedBefore {
+			t.Fatalf("expected SyncNow to reuse the exact same cached *plugins.Sandbox (%p vs %p)", cachedBefore, cachedAfter)
+		}
 	}
-	mu.Unlock()
+	if err := h.store.PluginKVDelete(context.Background(), inst.InstanceID, "skip_preflight_target"); err != nil {
+		t.Fatalf("PluginKVDelete(skip_preflight_target): %v", err)
+	}
 
 	// 4. Adding a new repo without ApproveDerivedHosts fails with ErrDerivedHostNotAuthorized;
 	// approving it succeeds; removing it revokes it.

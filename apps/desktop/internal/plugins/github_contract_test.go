@@ -737,34 +737,48 @@ export function verifyThenRevokeThenStream(metaURL1, metaURL2, streamURL) {
 		"https://api.github.com/repos/lotwt/postperch/releases?per_page=10",
 		"https://api.github.com/repositories/4242/issues?state=all",
 		"https://api.github.com/repositories/4242/pulls",
+		"https://api.github.com/repositories/4242/releases?per_page=5",
 		"https://api.github.com/repos/LoTwT/PostPerch?foo=bar",
 		"https://api.github.com/repos/other/repo/issues",
 		"https://api.github.com/repos/lotwt/postperch/../other/issues",
 		"https://api.github.com/repos/lotwt/postperch/%2e%2e/other/issues",
 		"https://api.github.com/repos/lotwt/postperch//issues",
 	}
-	for _, u := range unverifiedBlocked {
+	assertUnverifiedBlocked := func(hook string, u string) {
+		t.Helper()
 		resetHits()
-		_, err := sb.Call(context.Background(), "httpReq", u, "GET")
+		var err error
+		if hook == "httpReq" {
+			_, err = sb.Call(context.Background(), "httpReq", u, "GET")
+		} else {
+			_, err = sb.Call(context.Background(), "fetchReq", u)
+		}
 		if !errors.Is(err, ErrRepoNotVerifiedPublic) {
-			t.Fatalf("unverified %s: expected ErrRepoNotVerifiedPublic, got %v", u, err)
+			t.Fatalf("unverified %s(%s): expected ErrRepoNotVerifiedPublic, got %v", hook, u, err)
 		}
 		phase, mayHaveSent := ClassifyNetworkError(err)
 		if phase != PhaseDomainDenied || mayHaveSent {
-			t.Fatalf("unverified %s: expected phase=%s mayHaveSent=false, got phase=%s mayHaveSent=%v", u, PhaseDomainDenied, phase, mayHaveSent)
+			t.Fatalf("unverified %s(%s): expected phase=%s mayHaveSent=false, got phase=%s mayHaveSent=%v", hook, u, PhaseDomainDenied, phase, mayHaveSent)
 		}
 		if hits, _ := getHits(); hits != 0 {
-			t.Fatalf("unverified %s: expected 0 upstream hits, got %d", u, hits)
+			t.Fatalf("unverified %s(%s): expected 0 upstream hits, got %d", hook, u, hits)
 		}
 	}
-
-	// Same pre-send block through async fetch().
-	resetHits()
-	if _, err := sb.Call(context.Background(), "fetchReq", "https://api.github.com/repos/LoTwT/PostPerch/issues"); !errors.Is(err, ErrRepoNotVerifiedPublic) {
-		t.Fatalf("unverified fetch(): expected ErrRepoNotVerifiedPublic, got %v", err)
+	for _, u := range unverifiedBlocked {
+		assertUnverifiedBlocked("httpReq", u)
 	}
-	if hits, _ := getHits(); hits != 0 {
-		t.Fatalf("unverified fetch(): expected 0 upstream hits, got %d", hits)
+
+	// Same pre-send block through async fetch() for both repo-name and numeric-ID stream paths.
+	unverifiedFetchPaths := []string{
+		"https://api.github.com/repos/LoTwT/PostPerch/issues?state=all",
+		"https://api.github.com/repos/lotwt/postperch/pulls?page=1",
+		"https://api.github.com/repos/lotwt/postperch/releases?per_page=10",
+		"https://api.github.com/repositories/4242/issues?state=all",
+		"https://api.github.com/repositories/4242/pulls",
+		"https://api.github.com/repositories/4242/releases?per_page=5",
+	}
+	for _, u := range unverifiedFetchPaths {
+		assertUnverifiedBlocked("fetchReq", u)
 	}
 
 	// 2. Successful 200 OK (gzip-compressed!) with mixed-case full_name & private:false
