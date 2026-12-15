@@ -331,6 +331,82 @@ func TestSchemaBoundsTrimSpaceAndDerivedFingerprintNoCollision(t *testing.T) {
 	}
 }
 
+func TestOptionalStringArrayMinMaxItemsSemanticsR4(t *testing.T) {
+	rawSchema := json.RawMessage(`{
+		"type": "object",
+		"required": ["req_list"],
+		"properties": {
+			"req_list": {
+				"type": "array",
+				"title": "必填列表",
+				"minItems": 1,
+				"items": { "type": "string" }
+			},
+			"opt_list": {
+				"type": "array",
+				"title": "可选列表",
+				"minItems": 2,
+				"maxItems": 4,
+				"items": { "type": "string" }
+			}
+		}
+	}`)
+	specs := parseConfigSchema(rawSchema, nil)
+
+	// 1. Optional string_array left empty (or blank lines only) MUST be allowed and omitted.
+	for _, blank := range []string{"", "   \n\t\r\n  "} {
+		cfg, err := parseDraftToConfigMap(specs, map[string]string{
+			"req_list": "item-1",
+			"opt_list": blank,
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("optional string_array with %q must pass, got err: %v", blank, err)
+		}
+		if _, exists := cfg["opt_list"]; exists {
+			t.Fatalf("optional empty string_array should be omitted from config map, got %#v", cfg["opt_list"])
+		}
+	}
+
+	// 2. Clearing a previously populated optional string_array back to empty MUST pass and delete the key.
+	cfgCleared, err := parseDraftToConfigMap(specs, map[string]string{
+		"req_list": "item-1",
+		"opt_list": "  \n ",
+	}, nil, map[string]any{
+		"req_list": []string{"item-1"},
+		"opt_list": []string{"old-a", "old-b"},
+	})
+	if err != nil {
+		t.Fatalf("clearing optional string_array must pass, got err: %v", err)
+	}
+	if _, exists := cfgCleared["opt_list"]; exists {
+		t.Fatalf("cleared optional string_array must delete key from base config, got %#v", cfgCleared["opt_list"])
+	}
+
+	// 3. Optional string_array with non-empty input below minItems (1 < 2) MUST error.
+	if _, err := parseDraftToConfigMap(specs, map[string]string{
+		"req_list": "item-1",
+		"opt_list": "only-one",
+	}, nil, nil); err == nil || !strings.Contains(err.Error(), "至少需要填写 2 项") {
+		t.Fatalf("expected minItems=2 error for non-empty optional array with 1 item, got %v", err)
+	}
+
+	// 4. Optional string_array exceeding maxItems (5 > 4) MUST error.
+	if _, err := parseDraftToConfigMap(specs, map[string]string{
+		"req_list": "item-1",
+		"opt_list": "a\nb\nc\nd\ne",
+	}, nil, nil); err == nil || !strings.Contains(err.Error(), "最多允许填写 4 项") {
+		t.Fatalf("expected maxItems=4 error for optional array with 5 items, got %v", err)
+	}
+
+	// 5. Required string_array left empty MUST error.
+	if _, err := parseDraftToConfigMap(specs, map[string]string{
+		"req_list": "  \n  ",
+		"opt_list": "",
+	}, nil, nil); err == nil || !strings.Contains(err.Error(), "至少需要填写 1 项") {
+		t.Fatalf("expected minItems=1 error for required empty array, got %v", err)
+	}
+}
+
 func TestOfficialCatalogUIImportLiveDerivedPreviewAndUpgradeFlow(t *testing.T) {
 	ctx := context.Background()
 	scratchDir := strings.TrimSpace(os.Getenv("POSTPERCH_RENDER_SCRATCH_DIR"))
@@ -479,6 +555,14 @@ func TestOfficialCatalogUIImportLiveDerivedPreviewAndUpgradeFlow(t *testing.T) {
 		t.Fatalf("persisted repos not trimmed properly: %#v", cfgV1["repos"])
 	}
 
+	// R3: Instance detail summary MUST display non-default runtime limits for installed v1.
+	detailV1Texts := strings.Join(tt1.Texts(), "\n")
+	for _, want := range []string{"非默认运行预算", "30 秒（默认 15 秒）", "5 MiB（默认 4 MiB）"} {
+		if !strings.Contains(detailV1Texts, want) {
+			t.Fatalf("installed v1 instance detail missing non-default budget %q; texts:\n%s", want, detailV1Texts)
+		}
+	}
+
 	// Pause the instance before upgrading to verify paused state is preserved across upgrade.
 	if _, err := svcV1.SetPluginPaused(ctx, instV1.InstanceID, true); err != nil {
 		t.Fatalf("SetPluginPaused: %v", err)
@@ -557,6 +641,19 @@ func TestOfficialCatalogUIImportLiveDerivedPreviewAndUpgradeFlow(t *testing.T) {
 	}
 	if tt2.HasText("官方目录有更新版本") {
 		t.Fatalf("upgrade banner should disappear after upgrading to latest catalog version")
+	}
+
+	// R3: Instance detail summary MUST refresh to v2 non-default runtime limits (45s, 8 MiB).
+	detailV2Texts := strings.Join(tt2.Texts(), "\n")
+	for _, want := range []string{"非默认运行预算", "45 秒（默认 15 秒）", "8 MiB（默认 4 MiB）"} {
+		if !strings.Contains(detailV2Texts, want) {
+			t.Fatalf("upgraded v2 instance detail missing updated budget %q; texts:\n%s", want, detailV2Texts)
+		}
+	}
+	for _, stale := range []string{"30 秒（默认 15 秒）", "5 MiB（默认 4 MiB）"} {
+		if strings.Contains(detailV2Texts, stale) {
+			t.Fatalf("upgraded v2 instance detail still shows stale v1 budget %q; texts:\n%s", stale, detailV2Texts)
+		}
 	}
 
 	// GC must have reclaimed obsolete unreferenced v1 version directory.

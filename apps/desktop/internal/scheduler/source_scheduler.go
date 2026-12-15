@@ -352,20 +352,23 @@ func (s *SourceScheduler) executeLocked(
 
 	inst, sb, err := s.manager.loadVerifiedSandbox(ctx, instanceID, 0)
 	if err != nil {
-		// Do not reschedule if approval/hash check failed or instance disabled/deleted.
-		if errors.Is(err, plugins.ErrApprovalRequired) ||
-			errors.Is(err, plugins.ErrArtifactHashMismatch) ||
-			errors.Is(err, plugins.ErrInstanceDisabled) ||
+		if errors.Is(err, plugins.ErrRunExpired) {
+			// N3 / R2: Generation was invalidated by a live upgrade/config/secret update (or stale
+			// pre-upgrade verification failed after upgrade+GC); restore automatic polling if still active
+			// without clobbering any newer timer.
+			s.rearmAfterRunExpired(instanceID, slot)
+			return SourceRunSummary{InstanceID: instanceID}, err
+		}
+		// Approval/hash verification failures already atomically unscheduled under lifecycleMu
+		// when still current (R2). Only unschedule here for disabled/closed/deleted instances.
+		if errors.Is(err, plugins.ErrInstanceDisabled) ||
 			errors.Is(err, plugins.ErrInstanceClosed) ||
 			domain.IsErrorCode(err, domain.ErrCodeNotFound) {
 			s.UnscheduleInstance(instanceID)
-		} else if errors.Is(err, plugins.ErrRunExpired) {
-			// N3: If generation was invalidated by a live config/secret update (not disable/pause/
-			// uninstall/reapproval_required), restore automatic polling without clobbering any newer timer.
-			s.rearmAfterRunExpired(instanceID, slot)
 		}
 		return SourceRunSummary{InstanceID: instanceID}, err
 	}
+	runGen := s.manager.currentInstanceGen(inst.InstanceID)
 	if inst.Kind != domain.PluginKindSource {
 		return SourceRunSummary{InstanceID: instanceID}, fmt.Errorf("%w: instance %q is not a source plugin", plugins.ErrUnsupportedRoleCapability, instanceID)
 	}
@@ -409,11 +412,11 @@ func (s *SourceScheduler) executeLocked(
 
 	if callErr != nil {
 		callErr = safeRedactError(sb.Redactor(), nil, callErr)
-		if errors.Is(callErr, plugins.ErrRunExpired) || errors.Is(callErr, plugins.ErrInstanceClosed) {
-			// N3: Host-initiated cancellation (reconfigure/secret update vs disable/pause/uninstall).
+		if errors.Is(callErr, plugins.ErrRunExpired) || errors.Is(callErr, plugins.ErrInstanceClosed) || !s.manager.isInstanceGenCurrent(inst.InstanceID, runGen) {
+			// N3 / R2: Host-initiated cancellation (upgrade/reconfigure/secret update vs disable/pause/uninstall).
 			// Re-verify persisted state before deciding whether to restore polling or unschedule.
 			s.rearmAfterRunExpired(inst.InstanceID, slot)
-			return SourceRunSummary{InstanceID: inst.InstanceID}, callErr
+			return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
 		}
 
 		s.mu.Lock()

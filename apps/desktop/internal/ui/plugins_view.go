@@ -693,6 +693,15 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 							if es.TargetConfig != nil {
 								renderPluginMetaRow("当前目标配置版本", fmt.Sprintf("v%d", es.TargetConfig.ConfigRevision), true)
 							}
+							if es.Manifest != nil {
+								if nonDefaultLimits := formatNonDefaultRuntimeLimits(es.Manifest.Limits); len(nonDefaultLimits) > 0 {
+									parts := make([]string, 0, len(nonDefaultLimits))
+									for _, item := range nonDefaultLimits {
+										parts = append(parts, item.Label+" "+item.Value)
+									}
+									renderPluginMetaRow("非默认运行预算", strings.Join(parts, " · "), true)
+								}
+							}
 							if inst.LastErrorSummary != nil && strings.TrimSpace(*inst.LastErrorSummary) != "" && inst.Status != domain.PluginStatusReapprovalRequired {
 								mygoui.Column().
 									Style(

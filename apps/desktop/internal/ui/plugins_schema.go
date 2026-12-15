@@ -387,14 +387,14 @@ func parseDraftToConfigMap(
 				items = append(items, trimmed)
 			}
 			if len(items) == 0 {
+				if !sp.Required {
+					delete(out, sp.Key)
+					continue
+				}
 				if sp.MinItems != nil && *sp.MinItems > 0 {
 					return nil, fmt.Errorf("「%s」至少需要填写 %d 项", sp.Label, *sp.MinItems)
 				}
-				if sp.Required {
-					return nil, fmt.Errorf("请至少填写一项「%s」", sp.Label)
-				}
-				delete(out, sp.Key)
-				continue
+				return nil, fmt.Errorf("请至少填写一项「%s」", sp.Label)
 			}
 			if sp.MinItems != nil && len(items) < *sp.MinItems {
 				return nil, fmt.Errorf("「%s」至少需要填写 %d 项", sp.Label, *sp.MinItems)

@@ -961,6 +961,84 @@ func (s *SQLiteStore) PluginInstanceSetEnabledPaused(
 	return updated, nil
 }
 
+// PluginApprovalExpectation identifies the exact approved artifact & approval snapshot that a
+// verification run inspected, preventing stale pre-upgrade runs from marking an upgraded instance
+// reapproval_required (R2).
+type PluginApprovalExpectation struct {
+	ArtifactPath       string
+	ApprovedSHA256     string
+	ApprovalRecordJSON json.RawMessage
+}
+
+// PluginInstanceMarkReapprovalIfMatching atomically marks an instance reapproval_required inside
+// a single BEGIN IMMEDIATE transaction ONLY IF the persisted row still matches expect
+// (artifact_path, approved_sha256, and approval_record_json). If the instance was concurrently
+// upgraded, re-authorized, or uninstalled, returns (false, nil) without modifying the row.
+func (s *SQLiteStore) PluginInstanceMarkReapprovalIfMatching(
+	ctx context.Context,
+	instanceID string,
+	expect PluginApprovalExpectation,
+	lastRunAt *string,
+	lastErrorSummary *string,
+) (bool, error) {
+	if strings.TrimSpace(instanceID) == "" {
+		return false, domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+
+	var marked bool
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		cur, err := scanPluginInstance(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+pluginInstanceSelectColumns+" FROM plugin_instances WHERE instance_id = ?",
+				instanceID,
+			),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			marked = false
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("load plugin instance %q for conditional reapproval: %w", instanceID, err)
+		}
+
+		if cur.ArtifactPath != expect.ArtifactPath ||
+			!strings.EqualFold(cur.ApprovedSHA256, expect.ApprovedSHA256) ||
+			string(cur.ApprovalRecordJSON) != string(expect.ApprovalRecordJSON) {
+			marked = false
+			return nil
+		}
+
+		effectiveLastRunAt := cur.LastRunAt
+		if lastRunAt != nil {
+			v := *lastRunAt
+			effectiveLastRunAt = &v
+		}
+		nowISO := domain.FormatUTC(s.clock.Now())
+
+		_, err = wtx.conn.ExecContext(
+			ctx,
+			`UPDATE plugin_instances
+			 SET status = ?, last_run_at = ?, last_error_summary = ?, next_run_at = NULL, updated_at = ?
+			 WHERE instance_id = ?`,
+			string(domain.PluginStatusReapprovalRequired),
+			nullableStringArg(effectiveLastRunAt),
+			nullableStringArg(lastErrorSummary),
+			nowISO,
+			instanceID,
+		)
+		if err != nil {
+			return fmt.Errorf("mark plugin instance %q reapproval_required: %w", instanceID, err)
+		}
+		marked = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return marked, nil
+}
+
 // PluginInstanceRecordRunState updates operational status, last_run_at, redacted last_error_summary,
 // and next_run_at for a plugin instance.
 func (s *SQLiteStore) PluginInstanceRecordRunState(

@@ -543,3 +543,377 @@ export async function deliver() { return { outcome: "delivered" }; }
 		t.Fatalf("failed upgrade affected stored secrets: status=%v err=%v", secStatus, err)
 	}
 }
+
+func TestR1ConcurrentInstallPinnedAgainstUpgradeGC(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "postperch.sqlite")
+	catalogRoot := filepath.Join(dataDir, "plugins", "catalog")
+
+	var seq atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := seq.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"seq":%d}`, n)
+	}))
+	defer srv.Close()
+
+	srcV1 := buildOfficialSourceScript("postperch.r1-source", "R1 Source", "1.0.0", "v1", "")
+	srcV2 := buildOfficialSourceScript("postperch.r1-source", "R1 Source", "2.0.0", "v2", "// v2")
+
+	catV1, err := official.NewCatalogFromSources(official.SourceDef{
+		Summary:       "v1",
+		EntryFilename: "official-source.ts",
+		SourceBytes:   srcV1,
+	})
+	if err != nil {
+		t.Fatalf("catV1: %v", err)
+	}
+	catV2, err := official.NewCatalogFromSources(official.SourceDef{
+		Summary:       "v2",
+		EntryFilename: "official-source.ts",
+		SourceBytes:   srcV2,
+	})
+	if err != nil {
+		t.Fatalf("catV2: %v", err)
+	}
+
+	st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	secStore := newMemSecretsStore()
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	defer detach()
+
+	// Seed instance A on v1 using catalog v1.
+	mgrV1 := NewManager(ManagerOptions{
+		Store:           st,
+		EventBus:        bus,
+		Secrets:         secStore,
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: catV1,
+	})
+	if err := mgrV1.Start(ctx); err != nil {
+		t.Fatalf("mgrV1.Start: %v", err)
+	}
+	v1Path, err := mgrV1.MaterializeOfficialPlugin("postperch.r1-source")
+	if err != nil {
+		t.Fatalf("Materialize v1: %v", err)
+	}
+	prevV1, err := mgrV1.PreviewArtifact(v1Path, "")
+	if err != nil {
+		t.Fatalf("Preview v1: %v", err)
+	}
+	instA, err := mgrV1.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "r1-inst-a",
+		DisplayName:            "R1 Instance A",
+		ArtifactPath:           v1Path,
+		ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+		ExpectedManifestHash:   prevV1.ManifestHash,
+		Config:                 map[string]any{"feed_url": srv.URL + "/a"},
+		Secrets:                map[string]string{"api_token": "tok-a"},
+		Paused:                 true,
+	})
+	if err != nil {
+		t.Fatalf("Install A: %v", err)
+	}
+	mgrV1.Close(ctx)
+
+	// Reopen Manager with catalog v2. Pause B after read+validation, before DB reservation.
+	bPaused := make(chan struct{})
+	resumeB := make(chan struct{})
+	var hooked atomic.Bool
+
+	mgrV2 := NewManager(ManagerOptions{
+		Store:           st,
+		EventBus:        bus,
+		Secrets:         secStore,
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: catV2,
+	})
+	mgrV2.beforeInstallReserve = func(artifactPath string) {
+		if artifactPath == v1Path && hooked.CompareAndSwap(false, true) {
+			close(bPaused)
+			<-resumeB
+		}
+	}
+	if err := mgrV2.Start(ctx); err != nil {
+		t.Fatalf("mgrV2.Start: %v", err)
+	}
+	defer mgrV2.Close(ctx)
+
+	type installRes struct {
+		inst domain.PluginInstance
+		err  error
+	}
+	bDone := make(chan installRes, 1)
+	go func() {
+		inst, installErr := mgrV2.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID:             "r1-inst-b",
+			DisplayName:            "R1 Instance B",
+			ArtifactPath:           v1Path,
+			ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+			ExpectedManifestHash:   prevV1.ManifestHash,
+			Config:                 map[string]any{"feed_url": srv.URL + "/b"},
+			Secrets:                map[string]string{"api_token": "tok-b"},
+		})
+		bDone <- installRes{inst: inst, err: installErr}
+	}()
+
+	select {
+	case <-bPaused:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for B to pause before DB reservation")
+	}
+
+	// While B is paused after validating v1 and before writing DB row, upgrade A to v2 and run GC.
+	v2Path, err := mgrV2.MaterializeOfficialPlugin("postperch.r1-source")
+	if err != nil {
+		t.Fatalf("Materialize v2: %v", err)
+	}
+	prevV2, err := mgrV2.PreviewArtifact(v2Path, "")
+	if err != nil {
+		t.Fatalf("Preview v2: %v", err)
+	}
+	if _, err := mgrV2.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             instA.InstanceID,
+		NewArtifactPath:        v2Path,
+		ExpectedArtifactSHA256: prevV2.ArtifactSHA256,
+		ExpectedManifestHash:   prevV2.ManifestHash,
+	}); err != nil {
+		t.Fatalf("upgrade A to v2: %v", err)
+	}
+	if _, err := mgrV2.GCCatalogArtifacts(ctx); err != nil {
+		t.Fatalf("explicit GC while B pinned: %v", err)
+	}
+
+	// v1 MUST still exist on disk because B holds an active pin.
+	if _, err := os.Stat(v1Path); err != nil {
+		t.Fatalf("GC deleted pinned v1 artifact %q while B install was in flight: %v", v1Path, err)
+	}
+
+	// Resume B -> completes install and runs SyncNow cleanly against v1.
+	close(resumeB)
+	resB := <-bDone
+	if resB.err != nil {
+		t.Fatalf("B InstallPlugin failed: %v", resB.err)
+	}
+	if resB.inst.Status != domain.PluginStatusIdle || resB.inst.ArtifactPath != v1Path {
+		t.Fatalf("unexpected B state: %+v", resB.inst)
+	}
+	if _, err := os.Stat(v1Path); err != nil {
+		t.Fatalf("v1 artifact missing after B completed install: %v", err)
+	}
+	if sumB, err := mgrV2.SyncNow(ctx, resB.inst.InstanceID); err != nil || sumB.Committed != 1 {
+		t.Fatalf("SyncNow B after concurrent upgrade+GC failed: sum=%+v err=%v", sumB, err)
+	}
+
+	// Uninstall A -> v1 still referenced by B.
+	if err := mgrV2.UninstallPlugin(ctx, instA.InstanceID); err != nil {
+		t.Fatalf("Uninstall A: %v", err)
+	}
+	if _, err := os.Stat(v1Path); err != nil {
+		t.Fatalf("v1 deleted while B still installed: %v", err)
+	}
+
+	// Uninstall B -> all DB refs and pins released -> GC MUST reclaim v1 version dir.
+	v1Dir := filepath.Dir(v1Path)
+	if err := mgrV2.UninstallPlugin(ctx, resB.inst.InstanceID); err != nil {
+		t.Fatalf("Uninstall B: %v", err)
+	}
+	if _, err := os.Stat(v1Dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected GC to reclaim unreferenced v1 dir %q after B uninstall, stat err=%v", v1Dir, err)
+	}
+	if _, err := os.Stat(v2Path); err != nil {
+		t.Fatalf("latest catalog v2 artifact must remain: %v", err)
+	}
+}
+
+func TestR2StalePreUpgradeVerificationDoesNotPolluteUpgradedInstance(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "postperch.sqlite")
+	catalogRoot := filepath.Join(dataDir, "plugins", "catalog")
+
+	var seq atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := seq.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"seq":%d}`, n)
+	}))
+	defer srv.Close()
+
+	srcV1 := buildOfficialSourceScript("postperch.r2-source", "R2 Source", "1.0.0", "v1", "")
+	srcV2 := buildOfficialSourceScript("postperch.r2-source", "R2 Source", "2.0.0", "v2", "// v2")
+
+	catV1, err := official.NewCatalogFromSources(official.SourceDef{
+		Summary:       "v1",
+		EntryFilename: "official-source.ts",
+		SourceBytes:   srcV1,
+	})
+	if err != nil {
+		t.Fatalf("catV1: %v", err)
+	}
+	catV2, err := official.NewCatalogFromSources(official.SourceDef{
+		Summary:       "v2",
+		EntryFilename: "official-source.ts",
+		SourceBytes:   srcV2,
+	})
+	if err != nil {
+		t.Fatalf("catV2: %v", err)
+	}
+	itemV2, _ := catV2.Get("postperch.r2-source")
+
+	st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	secStore := newMemSecretsStore()
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	defer detach()
+
+	// Seed instance A on v1.
+	mgrV1 := NewManager(ManagerOptions{
+		Store:           st,
+		EventBus:        bus,
+		Secrets:         secStore,
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: catV1,
+	})
+	if err := mgrV1.Start(ctx); err != nil {
+		t.Fatalf("mgrV1.Start: %v", err)
+	}
+	v1Path, err := mgrV1.MaterializeOfficialPlugin("postperch.r2-source")
+	if err != nil {
+		t.Fatalf("Materialize v1: %v", err)
+	}
+	prevV1, err := mgrV1.PreviewArtifact(v1Path, "")
+	if err != nil {
+		t.Fatalf("Preview v1: %v", err)
+	}
+	instA, err := mgrV1.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "r2-inst-a",
+		DisplayName:            "R2 Instance A",
+		ArtifactPath:           v1Path,
+		ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+		ExpectedManifestHash:   prevV1.ManifestHash,
+		Config:                 map[string]any{"feed_url": srv.URL + "/a"},
+		Secrets:                map[string]string{"api_token": "tok-r2"},
+	})
+	if err != nil {
+		t.Fatalf("Install A: %v", err)
+	}
+	mgrV1.Close(ctx)
+
+	// Reopen with catalog v2 and long poll interval so manual SyncNow deterministically hits the hook.
+	stalePaused := make(chan struct{})
+	resumeStale := make(chan struct{})
+	var hooked atomic.Bool
+
+	mgrV2 := NewManager(ManagerOptions{
+		Store:               st,
+		EventBus:            bus,
+		Secrets:             secStore,
+		CatalogRootDir:      catalogRoot,
+		OfficialCatalog:     catV2,
+		DefaultPollInterval: time.Hour,
+		MinPollDelay:        time.Second,
+	})
+	mgrV2.beforeVerifyReadArtifact = func(inst domain.PluginInstance) {
+		if inst.InstanceID == instA.InstanceID && inst.ArtifactPath == v1Path && hooked.CompareAndSwap(false, true) {
+			close(stalePaused)
+			<-resumeStale
+		}
+	}
+	if err := mgrV2.Start(ctx); err != nil {
+		t.Fatalf("mgrV2.Start: %v", err)
+	}
+	defer mgrV2.Close(ctx)
+
+	// Launch stale v1 SyncNow; it pauses after loading v1 snapshot and BEFORE os.ReadFile(v1Path).
+	staleDone := make(chan error, 1)
+	go func() {
+		_, syncErr := mgrV2.SyncNow(ctx, instA.InstanceID)
+		staleDone <- syncErr
+	}()
+
+	select {
+	case <-stalePaused:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for stale SyncNow to pause before os.ReadFile")
+	}
+
+	// Concurrently upgrade A to v2 -> automatic GC deletes now-unreferenced v1 artifact.
+	v2Path, err := mgrV2.MaterializeOfficialPlugin("postperch.r2-source")
+	if err != nil {
+		t.Fatalf("Materialize v2: %v", err)
+	}
+	prevV2, err := mgrV2.PreviewArtifact(v2Path, "")
+	if err != nil {
+		t.Fatalf("Preview v2: %v", err)
+	}
+	if _, err := mgrV2.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             instA.InstanceID,
+		NewArtifactPath:        v2Path,
+		ExpectedArtifactSHA256: prevV2.ArtifactSHA256,
+		ExpectedManifestHash:   prevV2.ManifestHash,
+	}); err != nil {
+		t.Fatalf("upgrade A to v2: %v", err)
+	}
+
+	// Confirm GC actually removed v1 so the resumed stale SyncNow definitely hits ENOENT on v1Path.
+	if _, err := os.Stat(v1Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected GC to have removed obsolete v1 artifact %q, stat err=%v", v1Path, err)
+	}
+
+	// Resume stale v1 SyncNow -> must exit as ErrRunExpired without polluting v2 state or schedule.
+	close(resumeStale)
+	staleErr := <-staleDone
+	if !errors.Is(staleErr, plugins.ErrRunExpired) {
+		t.Fatalf("stale pre-upgrade SyncNow error = %v, want plugins.ErrRunExpired", staleErr)
+	}
+
+	afterInst, err := mgrV2.GetPlugin(ctx, instA.InstanceID)
+	if err != nil {
+		t.Fatalf("GetPlugin after stale SyncNow: %v", err)
+	}
+	if afterInst.Status == domain.PluginStatusReapprovalRequired {
+		t.Fatalf("stale v1 verification polluted upgraded v2 instance into reapproval_required: %+v", afterInst)
+	}
+	if afterInst.ApprovedSHA256 != itemV2.ArtifactSHA256 || afterInst.ArtifactPath != v2Path {
+		t.Fatalf("upgraded v2 instance metadata altered: %+v", afterInst)
+	}
+	if afterInst.LastErrorSummary != nil {
+		t.Fatalf("stale v1 verification polluted last_error_summary: %q", *afterInst.LastErrorSummary)
+	}
+
+	// Confirm SourceScheduler kept instance A scheduled for automatic polling.
+	ss := mgrV2.SourceScheduler()
+	ss.mu.Lock()
+	slot := ss.slots[instA.InstanceID]
+	scheduled := slot != nil && slot.scheduled
+	ss.mu.Unlock()
+	if !scheduled {
+		t.Fatalf("stale v1 verification unscheduled upgraded v2 instance")
+	}
+
+	// Verify v2 SyncNow executes cleanly and commits a v2 message.
+	sumV2, err := mgrV2.SyncNow(ctx, instA.InstanceID)
+	if err != nil || sumV2.Committed != 1 {
+		t.Fatalf("v2 SyncNow after stale run failed: sum=%+v err=%v", sumV2, err)
+	}
+	msgs, err := st.MessageList(ctx, domain.MessageListInput{})
+	if err != nil || len(msgs.Messages) == 0 {
+		t.Fatalf("expected committed v2 message, got len=%d err=%v", len(msgs.Messages), err)
+	}
+	if !strings.HasPrefix(msgs.Messages[0].ExternalID, "v2-") {
+		t.Fatalf("expected v2 external_id, got %q", msgs.Messages[0].ExternalID)
+	}
+}

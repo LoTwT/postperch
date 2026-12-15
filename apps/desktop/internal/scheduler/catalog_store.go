@@ -37,15 +37,59 @@ type CatalogGCResult struct {
 //
 // Directories are created with 0700 and artifact files with 0600. Existing published artifacts
 // are never overwritten in place; unreferenced obsolete versions are reclaimed by GC.
+// Active in-flight installs/reauthorizations hold in-memory version pins so GC never deletes
+// a catalog artifact between read/validation and DB reference commit.
 type CatalogStore struct {
 	rootDir string
 	mu      sync.Mutex
+	pins    map[string]int
 }
 
 // NewCatalogStore constructs a CatalogStore rooted at rootDir (typically <data_dir>/plugins/catalog).
 func NewCatalogStore(rootDir string) *CatalogStore {
 	return &CatalogStore{
 		rootDir: strings.TrimSpace(rootDir),
+		pins:    make(map[string]int),
+	}
+}
+
+// PinArtifactPath increments an in-memory reference pin for the catalog version directory
+// containing artifactPath (if it resides under this store's rootDir) and returns an idempotent
+// unpin function. While pinned, GC will never delete that <plugin_id>/<full_sha256> directory.
+func (s *CatalogStore) PinArtifactPath(artifactPath string) func() {
+	if s == nil || strings.TrimSpace(s.rootDir) == "" || strings.TrimSpace(artifactPath) == "" {
+		return func() {}
+	}
+	absPath := strings.TrimSpace(artifactPath)
+	if !filepath.IsAbs(absPath) {
+		if resolved, err := filepath.Abs(absPath); err == nil {
+			absPath = resolved
+		}
+	}
+	canonicalRoot := canonicalizeDarwinSystemPath(filepath.Clean(s.rootDir))
+	key, ok := catalogVersionKeyForPath(canonicalRoot, absPath)
+	if !ok {
+		return func() {}
+	}
+
+	s.mu.Lock()
+	if s.pins == nil {
+		s.pins = make(map[string]int)
+	}
+	s.pins[key]++
+	s.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if cur := s.pins[key]; cur <= 1 {
+				delete(s.pins, key)
+			} else {
+				s.pins[key] = cur - 1
+			}
+			s.mu.Unlock()
+		})
 	}
 }
 
@@ -219,11 +263,24 @@ func (s *CatalogStore) Materialize(item official.CatalogItem) (string, error) {
 
 // GC scans <catalog_root>/<plugin_id>/<full_sha256> and removes a version directory ONLY when:
 //  1. NO row in instances references that <full_sha256> version directory (neither via artifact_path
-//     nor via (plugin_id, approved_sha256)), AND
-//  2. <full_sha256> is NOT the latest SHA-256 currently published in catalog for <plugin_id>.
+//     nor via (plugin_id, approved_sha256)),
+//  2. NO active in-memory pin holds that version directory (in-flight install/reauthorize), AND
+//  3. <full_sha256> is NOT the latest SHA-256 currently published in catalog for <plugin_id>.
 //
 // Symlinks are strictly skipped and never followed.
 func (s *CatalogStore) GC(instances []domain.PluginInstance, catalog *official.Catalog) (CatalogGCResult, error) {
+	return s.GCWithProvider(func() ([]domain.PluginInstance, error) {
+		return instances, nil
+	}, catalog)
+}
+
+// GCWithProvider atomically acquires the catalog lock BEFORE reading DB references via
+// listInstances, merges active in-memory pins, and deletes unreferenced obsolete versions under
+// the same lock so concurrent installs/upgrades cannot lose an artifact between validation and DB commit.
+func (s *CatalogStore) GCWithProvider(
+	listInstances func() ([]domain.PluginInstance, error),
+	catalog *official.Catalog,
+) (CatalogGCResult, error) {
 	var res CatalogGCResult
 	if s == nil || strings.TrimSpace(s.rootDir) == "" {
 		return res, nil
@@ -250,7 +307,20 @@ func (s *CatalogStore) GC(instances []domain.PluginInstance, catalog *official.C
 		return res, fmt.Errorf("%w: catalog root %q is not a real directory", ErrCatalogPathUnsafe, canonicalRoot)
 	}
 
+	var instances []domain.PluginInstance
+	if listInstances != nil {
+		instances, err = listInstances()
+		if err != nil {
+			return res, err
+		}
+	}
+
 	referenced := buildReferencedCatalogVersions(canonicalRoot, instances)
+	for key, count := range s.pins {
+		if count > 0 {
+			referenced[key] = struct{}{}
+		}
+	}
 
 	pluginEntries, err := os.ReadDir(canonicalRoot)
 	if err != nil {
@@ -325,18 +395,33 @@ func buildReferencedCatalogVersions(canonicalRoot string, instances []domain.Plu
 		}
 
 		// Protection 2: reference by artifact_path residing under canonicalRoot/<plugin_id>/<sha256>/...
-		if ap := strings.TrimSpace(inst.ArtifactPath); ap != "" {
-			canonAP := canonicalizeDarwinSystemPath(filepath.Clean(ap))
-			rel, err := filepath.Rel(canonicalRoot, canonAP)
-			if err == nil && rel != "." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && rel != ".." {
-				parts := strings.Split(rel, string(os.PathSeparator))
-				if len(parts) >= 2 && official.ValidatePluginID(parts[0]) == nil && official.ValidateSHA256Hex(strings.ToLower(parts[1])) == nil {
-					ref[parts[0]+"/"+strings.ToLower(parts[1])] = struct{}{}
-				}
-			}
+		if key, ok := catalogVersionKeyForPath(canonicalRoot, inst.ArtifactPath); ok {
+			ref[key] = struct{}{}
 		}
 	}
 	return ref
+}
+
+func catalogVersionKeyForPath(canonicalRoot, artifactPath string) (string, bool) {
+	ap := strings.TrimSpace(artifactPath)
+	if ap == "" || canonicalRoot == "" {
+		return "", false
+	}
+	canonAP := canonicalizeDarwinSystemPath(filepath.Clean(ap))
+	rel, err := filepath.Rel(canonicalRoot, canonAP)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	parts := strings.Split(rel, string(os.PathSeparator))
+	if len(parts) < 2 {
+		return "", false
+	}
+	pluginID := parts[0]
+	sha := strings.ToLower(parts[1])
+	if official.ValidatePluginID(pluginID) != nil || official.ValidateSHA256Hex(sha) != nil {
+		return "", false
+	}
+	return pluginID + "/" + sha, true
 }
 
 func safeRemoveVersionDir(canonicalRoot, versionDir string) error {

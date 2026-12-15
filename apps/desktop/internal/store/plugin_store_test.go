@@ -110,6 +110,47 @@ func TestPluginInstanceCRUDAndCleanup(t *testing.T) {
 		t.Fatalf("expected config preserved on nil configJSON, got %s vs %s", upgraded.ConfigJSON, reapproved.ConfigJSON)
 	}
 
+	// R2: Conditional reapproval must reject stale pre-upgrade expectation and accept matching expectation.
+	staleSummary := "stale v1 read failed"
+	markedStale, err := st.PluginInstanceMarkReapprovalIfMatching(
+		ctx,
+		created.InstanceID,
+		PluginApprovalExpectation{
+			ArtifactPath:       reapproved.ArtifactPath,
+			ApprovedSHA256:     reapproved.ApprovedSHA256,
+			ApprovalRecordJSON: reapproved.ApprovalRecordJSON,
+		},
+		&runAt,
+		&staleSummary,
+	)
+	if err != nil || markedStale {
+		t.Fatalf("stale expectation must not mark upgraded instance reapproval_required: marked=%v err=%v", markedStale, err)
+	}
+	stillUpgraded, err := st.PluginInstanceGet(ctx, created.InstanceID)
+	if err != nil || stillUpgraded.Status != domain.PluginStatusIdle || stillUpgraded.LastErrorSummary != nil {
+		t.Fatalf("upgraded instance must remain idle after stale conditional mark, got %+v (err=%v)", stillUpgraded, err)
+	}
+
+	matchSummary := "real v2 hash mismatch"
+	markedCurrent, err := st.PluginInstanceMarkReapprovalIfMatching(
+		ctx,
+		created.InstanceID,
+		PluginApprovalExpectation{
+			ArtifactPath:       upgraded.ArtifactPath,
+			ApprovedSHA256:     upgraded.ApprovedSHA256,
+			ApprovalRecordJSON: upgraded.ApprovalRecordJSON,
+		},
+		&runAt,
+		&matchSummary,
+	)
+	if err != nil || !markedCurrent {
+		t.Fatalf("matching expectation must mark instance reapproval_required: marked=%v err=%v", markedCurrent, err)
+	}
+	markedRow, err := st.PluginInstanceGet(ctx, created.InstanceID)
+	if err != nil || markedRow.Status != domain.PluginStatusReapprovalRequired || markedRow.LastErrorSummary == nil || *markedRow.LastErrorSummary != matchSummary {
+		t.Fatalf("expected reapproval_required after matching conditional mark, got %+v (err=%v)", markedRow, err)
+	}
+
 	// Seed KV and checkpoint, then delete instance and verify cascade cleanup.
 	if err := st.PluginKVSet(ctx, created.InstanceID, "etag", `"v1"`); err != nil {
 		t.Fatalf("PluginKVSet: %v", err)
