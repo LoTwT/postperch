@@ -27,6 +27,7 @@ type TargetRunnerOptions struct {
 	LeaseTTL                time.Duration
 	DefaultRetryDelay       time.Duration
 	BeforeMarkSendAttempted func(del domain.Delivery)
+	BeforeSubmitReport      func(del domain.Delivery)
 }
 
 type targetWorker struct {
@@ -49,6 +50,7 @@ type TargetRunner struct {
 	leaseTTL                time.Duration
 	defaultRetryDelay       time.Duration
 	beforeMarkSendAttempted func(del domain.Delivery)
+	beforeSubmitReport      func(del domain.Delivery)
 
 	stopCh         chan struct{}
 	stopping       atomic.Bool
@@ -74,6 +76,7 @@ func newTargetRunner(mgr *Manager, opts TargetRunnerOptions) *TargetRunner {
 		leaseTTL:                leaseTTL,
 		defaultRetryDelay:       opts.DefaultRetryDelay,
 		beforeMarkSendAttempted: opts.BeforeMarkSendAttempted,
+		beforeSubmitReport:      opts.BeforeSubmitReport,
 		stopCh:                  make(chan struct{}),
 		inflightCtx:             inflightCtx,
 		inflightCancel:          inflightCancel,
@@ -340,12 +343,15 @@ func (r *TargetRunner) processClaimedDelivery(
 	// Re-verify artifact SHA-256 & build sandbox BEFORE MarkDeliverySendAttempted (zero outbound I/O).
 	inst, sb, gateErr := r.manager.loadVerifiedSandbox(r.inflightCtx, pluginInstanceID, deliverTimeout)
 	if gateErr != nil {
-		errJSON := mustMarshalDeliveryError("plugin_unavailable", redactAndTruncateError(nil, gateErr, maxErrorSummaryBytes))
+		redactor := r.manager.buildInstanceRedactor(context.Background(), inst)
+		redactedSummary := redactAndTruncateError(redactor, gateErr, maxErrorSummaryBytes)
+		errJSON := mustMarshalDeliveryError("plugin_unavailable", redactedSummary)
 		outcome := domain.DeliveryStatusFailed
 		if del.SendAttempted {
 			outcome = domain.DeliveryStatusUnknown
 		}
-		r.submitReport(del.ID, claimID, outcome, nil, errJSON)
+		reported, reportErr := r.submitReport(del, claimID, outcome, nil, errJSON)
+		r.recordReportOutcome(inst.InstanceID, del.ID, outcome, reported, reportErr, false, 0, redactedSummary, redactor, domain.FormatUTC(r.manager.clock.Now()))
 		return 0
 	}
 
@@ -408,8 +414,8 @@ func (r *TargetRunner) handleDeliverResult(
 	resMap, ok := rawResult.(map[string]any)
 	if !ok || resMap == nil {
 		errJSON := mustMarshalDeliveryError("invalid_plugin_result", "target deliver() returned non-object result")
-		r.submitReport(del.ID, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-		r.recordTargetRun(inst.InstanceID, del.ID, "unknown", false, duration, "invalid_plugin_result", nowISO)
+		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
+		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, "invalid_plugin_result", redactor, nowISO)
 		return 0
 	}
 
@@ -419,14 +425,14 @@ func (r *TargetRunner) handleDeliverResult(
 	switch outcomeStr {
 	case "delivered":
 		receiptJSON := marshalRedactedReceipt(resMap["receipt"], del.ID, redactor)
-		r.submitReport(del.ID, claimID, domain.DeliveryStatusDelivered, receiptJSON, nil)
-		r.recordTargetRun(inst.InstanceID, del.ID, "delivered", true, duration, "", nowISO)
+		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusDelivered, receiptJSON, nil)
+		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusDelivered, reported, reportErr, true, duration, "", redactor, nowISO)
 		return 0
 
 	case "failed":
 		errJSON := marshalRedactedErrorField(resMap["error"], "delivery_failed", "target plugin reported delivery failure", redactor)
-		r.submitReport(del.ID, claimID, domain.DeliveryStatusFailed, nil, errJSON)
-		r.recordTargetRun(inst.InstanceID, del.ID, "failed", false, duration, string(errJSON), nowISO)
+		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusFailed, nil, errJSON)
+		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
 		return 0
 
 	case "unknown":
@@ -434,8 +440,8 @@ func (r *TargetRunner) handleDeliverResult(
 		if _, hasErr := resMap["error"]; hasErr && resMap["error"] != nil {
 			errJSON = marshalRedactedErrorField(resMap["error"], "delivery_unknown", "target plugin reported unknown outcome", redactor)
 		}
-		r.submitReport(del.ID, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-		r.recordTargetRun(inst.InstanceID, del.ID, "unknown", false, duration, string(errJSON), nowISO)
+		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
+		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
 		return 0
 
 	case "abandon":
@@ -443,9 +449,9 @@ func (r *TargetRunner) handleDeliverResult(
 		if _, hasErr := resMap["error"]; hasErr && resMap["error"] != nil {
 			errJSON = marshalRedactedErrorField(resMap["error"], "delivery_abandoned", "target plugin requested retry", redactor)
 		}
-		settled := r.submitAbandon(del.ID, claimID, errJSON)
-		r.recordTargetRun(inst.InstanceID, del.ID, string(settled.Status), false, duration, string(errJSON), nowISO)
-		if settled.Status == domain.DeliveryStatusPending {
+		settled, abandonErr := r.submitAbandon(del, claimID, errJSON)
+		r.recordAbandonOutcome(inst.InstanceID, del.ID, settled, abandonErr, duration, string(errJSON), redactor, nowISO)
+		if abandonErr == nil && settled.Status == domain.DeliveryStatusPending {
 			if retryMs := extractNumber(resMap["retry_after_ms"]); retryMs > 0 {
 				return clampDelay(time.Duration(retryMs)*time.Millisecond, 10*time.Millisecond, maxTargetRetryDelay)
 			}
@@ -455,8 +461,8 @@ func (r *TargetRunner) handleDeliverResult(
 
 	default:
 		errJSON := mustMarshalDeliveryError("invalid_plugin_outcome", fmt.Sprintf("unsupported deliver() outcome %q", outcomeStr))
-		r.submitReport(del.ID, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-		r.recordTargetRun(inst.InstanceID, del.ID, "unknown", false, duration, string(errJSON), nowISO)
+		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
+		r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
 		return 0
 	}
 }
@@ -493,63 +499,67 @@ func (r *TargetRunner) handleDeliverError(
 		switch phase {
 		case plugins.PhaseSSRFBlocked, plugins.PhaseDomainDenied, plugins.PhaseRedirectBlocked, plugins.PhaseTLSError:
 			// Pre-send policy/TLS rejection (provably never sent application payload).
-			r.submitReport(del.ID, claimID, domain.DeliveryStatusFailed, nil, errJSON)
-			r.recordTargetRun(inst.InstanceID, del.ID, "failed", false, duration, msg, nowISO)
+			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusFailed, nil, errJSON)
+			r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 
 		case plugins.PhaseDNS, plugins.PhaseConnectRefused:
 			// Pre-send transient error: retry when delivery_id has remaining attempts; else failed.
 			if del.TargetIdempotency == domain.TargetIdempotencyDeliveryID && del.AttemptCount < del.MaxAttempts {
-				settled := r.submitAbandon(del.ID, claimID, errJSON)
-				r.recordTargetRun(inst.InstanceID, del.ID, string(settled.Status), false, duration, msg, nowISO)
-				if settled.Status == domain.DeliveryStatusPending {
+				settled, abandonErr := r.submitAbandon(del, claimID, errJSON)
+				r.recordAbandonOutcome(inst.InstanceID, del.ID, settled, abandonErr, duration, msg, redactor, nowISO)
+				if abandonErr == nil && settled.Status == domain.DeliveryStatusPending {
 					return r.defaultRetryDelay
 				}
 				return 0
 			}
-			r.submitReport(del.ID, claimID, domain.DeliveryStatusFailed, nil, errJSON)
-			r.recordTargetRun(inst.InstanceID, del.ID, "failed", false, duration, msg, nowISO)
+			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusFailed, nil, errJSON)
+			r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 
 		case plugins.PhaseResponseTooLarge, plugins.PhaseUnsupportedEncoding:
 			// Post-send rejection (upstream already received request; 0 bytes exposed to JS).
-			r.submitReport(del.ID, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-			r.recordTargetRun(inst.InstanceID, del.ID, "unknown", false, duration, msg, nowISO)
+			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
+			r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 
 		case plugins.PhaseTimeout, plugins.PhaseReadInterrupted, plugins.PhaseNetworkError:
 			// Uncertain post-send / timeout: retry via Abandon for delivery_id targets (which
 			// re-evaluates R5-a/b and settles to unknown if config changed or max_attempts reached).
 			if del.TargetIdempotency == domain.TargetIdempotencyDeliveryID && del.AttemptCount < del.MaxAttempts {
-				settled := r.submitAbandon(del.ID, claimID, errJSON)
-				r.recordTargetRun(inst.InstanceID, del.ID, string(settled.Status), false, duration, msg, nowISO)
-				if settled.Status == domain.DeliveryStatusPending {
+				settled, abandonErr := r.submitAbandon(del, claimID, errJSON)
+				r.recordAbandonOutcome(inst.InstanceID, del.ID, settled, abandonErr, duration, msg, redactor, nowISO)
+				if abandonErr == nil && settled.Status == domain.DeliveryStatusPending {
 					return r.defaultRetryDelay
 				}
 				return 0
 			}
-			r.submitReport(del.ID, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-			r.recordTargetRun(inst.InstanceID, del.ID, "unknown", false, duration, msg, nowISO)
+			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
+			r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 		}
 	}
 
 	// Non-network runtime error after send_attempted=true -> conservatively report unknown.
 	_ = mayHaveSent
-	r.submitReport(del.ID, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-	r.recordTargetRun(inst.InstanceID, del.ID, "unknown", false, duration, msg, nowISO)
+	reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
+	r.recordReportOutcome(inst.InstanceID, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
 	return 0
 }
 
 func (r *TargetRunner) submitReport(
-	deliveryID, claimID string,
+	del domain.Delivery,
+	claimID string,
 	outcome domain.DeliveryStatus,
 	receiptJSON, errorJSON json.RawMessage,
-) {
+) (domain.Delivery, error) {
+	if r.beforeSubmitReport != nil {
+		r.beforeSubmitReport(del)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), reportCommitTimeout)
 	defer cancel()
-	_, _ = r.manager.store.DeliveryReport(ctx, domain.DeliveryReportInput{
-		DeliveryID:  deliveryID,
+	return r.manager.store.DeliveryReport(ctx, domain.DeliveryReportInput{
+		DeliveryID:  del.ID,
 		ClaimID:     claimID,
 		Outcome:     outcome,
 		ReceiptJSON: receiptJSON,
@@ -558,17 +568,80 @@ func (r *TargetRunner) submitReport(
 }
 
 func (r *TargetRunner) submitAbandon(
-	deliveryID, claimID string,
+	del domain.Delivery,
+	claimID string,
 	errorJSON json.RawMessage,
-) domain.Delivery {
+) (domain.Delivery, error) {
+	if r.beforeSubmitReport != nil {
+		r.beforeSubmitReport(del)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), reportCommitTimeout)
 	defer cancel()
-	settled, _ := r.manager.store.DeliveryAbandon(ctx, domain.DeliveryAbandonInput{
-		DeliveryID: deliveryID,
+	return r.manager.store.DeliveryAbandon(ctx, domain.DeliveryAbandonInput{
+		DeliveryID: del.ID,
 		ClaimID:    claimID,
 		ErrorJSON:  errorJSON,
 	})
-	return settled
+}
+
+// recordReportOutcome records diagnostics strictly reflecting the persisted core outcome (R9):
+// never records delivered/success when DeliveryReport fails (claim_not_active or DB error).
+func (r *TargetRunner) recordReportOutcome(
+	instanceID, deliveryID string,
+	requestedOutcome domain.DeliveryStatus,
+	persisted domain.Delivery,
+	reportErr error,
+	wantSuccess bool,
+	duration time.Duration,
+	deliverErrSummary string,
+	redactor *plugins.Redactor,
+	nowISO string,
+) {
+	if reportErr != nil {
+		redactedErr := redactAndTruncateError(redactor, reportErr, maxErrorSummaryBytes)
+		outcomeLabel := "report_error"
+		if domain.IsErrorCode(reportErr, domain.ErrCodeClaimNotActive) {
+			if persisted.Status != "" {
+				outcomeLabel = "claim_not_active:" + string(persisted.Status)
+			} else {
+				outcomeLabel = "claim_not_active"
+			}
+		}
+		r.recordTargetRun(instanceID, deliveryID, outcomeLabel, false, duration, redactedErr, nowISO, domain.PluginStatusError)
+		return
+	}
+
+	finalOutcome := string(persisted.Status)
+	if finalOutcome == "" {
+		finalOutcome = string(requestedOutcome)
+	}
+	isSuccess := wantSuccess && persisted.Status == domain.DeliveryStatusDelivered
+	r.recordTargetRun(instanceID, deliveryID, finalOutcome, isSuccess, duration, deliverErrSummary, nowISO, domain.PluginStatusIdle)
+}
+
+func (r *TargetRunner) recordAbandonOutcome(
+	instanceID, deliveryID string,
+	persisted domain.Delivery,
+	abandonErr error,
+	duration time.Duration,
+	deliverErrSummary string,
+	redactor *plugins.Redactor,
+	nowISO string,
+) {
+	if abandonErr != nil {
+		redactedErr := redactAndTruncateError(redactor, abandonErr, maxErrorSummaryBytes)
+		outcomeLabel := "abandon_error"
+		if domain.IsErrorCode(abandonErr, domain.ErrCodeClaimNotActive) {
+			if persisted.Status != "" {
+				outcomeLabel = "claim_not_active:" + string(persisted.Status)
+			} else {
+				outcomeLabel = "claim_not_active"
+			}
+		}
+		r.recordTargetRun(instanceID, deliveryID, outcomeLabel, false, duration, redactedErr, nowISO, domain.PluginStatusError)
+		return
+	}
+	r.recordTargetRun(instanceID, deliveryID, string(persisted.Status), false, duration, deliverErrSummary, nowISO, domain.PluginStatusIdle)
 }
 
 func (r *TargetRunner) recordTargetRun(
@@ -577,26 +650,28 @@ func (r *TargetRunner) recordTargetRun(
 	duration time.Duration,
 	errSummary string,
 	nowISO string,
+	pluginStatus domain.PluginInstanceStatus,
 ) {
 	var errPtr *string
-	status := domain.PluginStatusIdle
 	if !success && errSummary != "" {
 		s := errSummary
 		errPtr = &s
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	_, _ = r.manager.store.PluginInstanceRecordRunState(ctx, instanceID, status, &nowISO, errPtr, nil)
-	cancel()
+	if instanceID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = r.manager.store.PluginInstanceRecordRunState(ctx, instanceID, pluginStatus, &nowISO, errPtr, nil)
+		cancel()
 
-	r.manager.recordRun(instanceID, RunRecord{
-		Timestamp:    r.manager.clock.Now().UTC(),
-		Hook:         "deliver",
-		Success:      success,
-		Duration:     duration,
-		DeliveryID:   deliveryID,
-		Outcome:      outcome,
-		ErrorSummary: errSummary,
-	})
+		r.manager.recordRun(instanceID, RunRecord{
+			Timestamp:    r.manager.clock.Now().UTC(),
+			Hook:         "deliver",
+			Success:      success,
+			Duration:     duration,
+			DeliveryID:   deliveryID,
+			Outcome:      outcome,
+			ErrorSummary: errSummary,
+		})
+	}
 }
 
 // buildDeliveryPayload constructs the strict snake_case delivery payload passed to deliver() (F19).

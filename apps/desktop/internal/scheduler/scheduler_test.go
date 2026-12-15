@@ -139,6 +139,25 @@ func canaryPath(t *testing.T, name string) string {
 	return p
 }
 
+func mustPreviewAndInstall(t *testing.T, mgr *Manager, in InstallPluginInput) domain.PluginInstance {
+	t.Helper()
+	preview, err := mgr.PreviewArtifact(in.ArtifactPath, in.ManifestPath)
+	if err != nil {
+		t.Fatalf("PreviewArtifact(%q): %v", in.ArtifactPath, err)
+	}
+	if in.ExpectedArtifactSHA256 == "" {
+		in.ExpectedArtifactSHA256 = preview.ArtifactSHA256
+	}
+	if in.ExpectedManifestHash == "" {
+		in.ExpectedManifestHash = preview.ManifestHash
+	}
+	inst, err := mgr.InstallPlugin(context.Background(), in)
+	if err != nil {
+		t.Fatalf("InstallPlugin(%q): %v", in.InstanceID, err)
+	}
+	return inst
+}
+
 func randomSecret(t *testing.T) string {
 	t.Helper()
 	var buf [16]byte
@@ -245,14 +264,11 @@ func TestArtifactTamperGateRejectsAndReauthorizationRestores(t *testing.T) {
 	h := newTestHarness(t, nil)
 	ctx := context.Background()
 
-	inst, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+	inst := mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 		InstanceID:   "src-tamper",
 		ArtifactPath: pluginFile,
 		Config:       map[string]any{"feed_url": srv.URL + "/feed"},
 	})
-	if err != nil {
-		t.Fatalf("InstallPlugin: %v", err)
-	}
 
 	// Initial sync succeeds.
 	sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
@@ -295,8 +311,16 @@ func TestArtifactTamperGateRejectsAndReauthorizationRestores(t *testing.T) {
 		t.Fatalf("tampered testConnection must not issue HTTP requests; hits=%d", hits.Load())
 	}
 
-	// Explicit ReauthorizePlugin restores execution.
-	reapproved, err := h.mgr.ReauthorizePlugin(ctx, inst.InstanceID)
+	// Explicit ReauthorizePlugin (with previewed hashes per R7) restores execution.
+	rePreview, err := h.mgr.PreviewArtifact(pluginFile, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact(tampered): %v", err)
+	}
+	reapproved, err := h.mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             inst.InstanceID,
+		ExpectedArtifactSHA256: rePreview.ArtifactSHA256,
+		ExpectedManifestHash:   rePreview.ManifestHash,
+	})
 	if err != nil {
 		t.Fatalf("ReauthorizePlugin: %v", err)
 	}
@@ -362,14 +386,11 @@ export async function sync(ctx: any) {
 	h := newTestHarness(t, nil)
 	ctx := context.Background()
 
-	inst, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+	inst := mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 		InstanceID:   "src-honest",
 		ArtifactPath: pluginFile,
 		Config:       map[string]any{"mode": "cas_mismatch", "test_mode": "ok"},
 	})
-	if err != nil {
-		t.Fatalf("InstallPlugin: %v", err)
-	}
 
 	// 1. testConnection is strictly read-only: host.commitBatch is not exposed, host.kv.set is rejected.
 	res, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
@@ -487,14 +508,11 @@ func TestSourceSchedulerAntiOverlapBackoffDynamicDelayResumeAndF17RingBuffer(t *
 	})
 	ctx := context.Background()
 
-	inst, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+	inst := mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 		InstanceID:   "src-sched",
 		ArtifactPath: canaryPath(t, "canary-source.ts"),
 		Config:       map[string]any{"feed_url": srv.URL + "/feed"},
 	})
-	if err != nil {
-		t.Fatalf("InstallPlugin: %v", err)
-	}
 
 	// 1. Overlapping SyncNow must return ErrSyncInProgress (F18: buffered channel + timeout in main goroutine).
 	type syncRes struct {
@@ -670,7 +688,7 @@ func TestTargetRunnerFourStatesRedactionAndStructuredErrorPhases(t *testing.T) {
 	}
 
 	// Install Canary Target with idempotency=delivery_id, max_attempts=3.
-	instIDem, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+	instIDem := mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 		InstanceID:        "tgt-idem",
 		ArtifactPath:      canaryPath(t, "canary-target.ts"),
 		Config:            map[string]any{"webhook_url": srv.URL + "/hook"},
@@ -679,12 +697,9 @@ func TestTargetRunnerFourStatesRedactionAndStructuredErrorPhases(t *testing.T) {
 		TargetIdempotency: domain.TargetIdempotencyDeliveryID,
 		TargetMaxAttempts: 3,
 	})
-	if err != nil {
-		t.Fatalf("InstallPlugin(tgt-idem): %v", err)
-	}
 
 	// Install second Canary Target with idempotency=unknown, max_attempts=1.
-	_, err = h.mgr.InstallPlugin(ctx, InstallPluginInput{
+	mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 		InstanceID:        "tgt-unk",
 		ArtifactPath:      canaryPath(t, "canary-target.ts"),
 		Config:            map[string]any{"webhook_url": srv.URL + "/hook"},
@@ -693,9 +708,6 @@ func TestTargetRunnerFourStatesRedactionAndStructuredErrorPhases(t *testing.T) {
 		TargetIdempotency: domain.TargetIdempotencyUnknown,
 		TargetMaxAttempts: 1,
 	})
-	if err != nil {
-		t.Fatalf("InstallPlugin(tgt-unk): %v", err)
-	}
 
 	// Verify deliver timeout strictly < lease_ttl * 0.5.
 	if got := h.mgr.TargetRunner().DeliverTimeout(); got >= 2*time.Second {
@@ -897,7 +909,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MessageCreate: %v", err)
 		}
-		if _, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+		mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 			InstanceID:        "tgt-pre-change",
 			ArtifactPath:      canaryPath(t, "canary-target.ts"),
 			Config:            map[string]any{"webhook_url": destA.URL + "/hook"},
@@ -905,9 +917,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 			TargetID:          "target-pre-change",
 			TargetIdempotency: domain.TargetIdempotencyDeliveryID,
 			TargetMaxAttempts: 3,
-		}); err != nil {
-			t.Fatalf("InstallPlugin: %v", err)
-		}
+		})
 
 		delOut, err := h.store.DeliveryCreate(ctx, domain.DeliveryCreateInput{
 			MessageID: msgOut.Message.ID,
@@ -957,7 +967,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MessageCreate: %v", err)
 		}
-		if _, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+		mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 			InstanceID:        "tgt-cross-retry",
 			ArtifactPath:      canaryPath(t, "canary-target.ts"),
 			Config:            map[string]any{"webhook_url": destA.URL + "/hook"},
@@ -965,9 +975,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 			TargetID:          "target-cross-retry",
 			TargetIdempotency: domain.TargetIdempotencyDeliveryID,
 			TargetMaxAttempts: 3,
-		}); err != nil {
-			t.Fatalf("InstallPlugin: %v", err)
-		}
+		})
 
 		delOut, err := h.store.DeliveryCreate(ctx, domain.DeliveryCreateInput{
 			MessageID: msgOut.Message.ID,
@@ -1009,7 +1017,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 		}
 
 		// Install paused so the delivery stays pending while we delete & recreate target_id.
-		if _, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+		mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 			InstanceID:        "tgt-old",
 			ArtifactPath:      canaryPath(t, "canary-target.ts"),
 			Config:            map[string]any{"webhook_url": destA.URL + "/hook"},
@@ -1018,9 +1026,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 			TargetID:          "shared-target",
 			TargetIdempotency: domain.TargetIdempotencyDeliveryID,
 			TargetMaxAttempts: 3,
-		}); err != nil {
-			t.Fatalf("InstallPlugin(tgt-old): %v", err)
-		}
+		})
 
 		oldDel, err := h.store.DeliveryCreate(ctx, domain.DeliveryCreateInput{
 			MessageID: msgOut.Message.ID,
@@ -1035,7 +1041,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 		if err := h.mgr.UninstallPlugin(ctx, "tgt-old"); err != nil {
 			t.Fatalf("UninstallPlugin(tgt-old): %v", err)
 		}
-		if _, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+		mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 			InstanceID:        "tgt-new",
 			ArtifactPath:      canaryPath(t, "canary-target.ts"),
 			Config:            map[string]any{"webhook_url": destB.URL + "/hook"},
@@ -1043,9 +1049,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 			TargetID:          "shared-target",
 			TargetIdempotency: domain.TargetIdempotencyDeliveryID,
 			TargetMaxAttempts: 3,
-		}); err != nil {
-			t.Fatalf("InstallPlugin(tgt-new): %v", err)
-		}
+		})
 
 		settled := waitForDeliveryStatus(t, h.store, oldDel.Delivery.ID, domain.DeliveryStatusFailed, domain.DeliveryStatusDelivered)
 		if settled.Status != domain.DeliveryStatusFailed {
@@ -1095,7 +1099,7 @@ func TestTargetRunnerStartupExpiredLeaseRecoveryAndGracefulShutdown(t *testing.T
 			Clock:    fixedClock{t: clk},
 			LeaseTTL: 5 * time.Second,
 		})
-		if _, err := mgr1.InstallPlugin(ctx, InstallPluginInput{
+		mustPreviewAndInstall(t, mgr1, InstallPluginInput{
 			InstanceID:        "tgt-rec",
 			ArtifactPath:      canaryPath(t, "canary-target.ts"),
 			Config:            map[string]any{"webhook_url": srv.URL + "/hook"},
@@ -1103,9 +1107,7 @@ func TestTargetRunnerStartupExpiredLeaseRecoveryAndGracefulShutdown(t *testing.T
 			TargetID:          "target-rec",
 			TargetIdempotency: domain.TargetIdempotencyDeliveryID,
 			TargetMaxAttempts: 3,
-		}); err != nil {
-			t.Fatalf("InstallPlugin: %v", err)
-		}
+		})
 		msgOut, err := st1.MessageCreate(ctx, domain.MessageCreateInput{
 			SourceID: "s1", ExternalID: "rec-1", Kind: "article", Title: "Recover Me", Content: "Body", ContentType: domain.ContentTypePlain,
 		})
@@ -1194,7 +1196,7 @@ func TestTargetRunnerStartupExpiredLeaseRecoveryAndGracefulShutdown(t *testing.T
 		h := newTestHarness(t, nil)
 		ctx := context.Background()
 
-		if _, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+		mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
 			InstanceID:        "tgt-graceful",
 			ArtifactPath:      canaryPath(t, "canary-target.ts"),
 			Config:            map[string]any{"webhook_url": srv.URL + "/hook"},
@@ -1202,9 +1204,7 @@ func TestTargetRunnerStartupExpiredLeaseRecoveryAndGracefulShutdown(t *testing.T
 			TargetID:          "target-graceful",
 			TargetIdempotency: domain.TargetIdempotencyDeliveryID,
 			TargetMaxAttempts: 3,
-		}); err != nil {
-			t.Fatalf("InstallPlugin: %v", err)
-		}
+		})
 
 		msgOut, err := h.store.MessageCreate(ctx, domain.MessageCreateInput{
 			SourceID: "s1", ExternalID: "g-1", Kind: "article", Title: "Graceful", Content: "Body", ContentType: domain.ContentTypePlain,

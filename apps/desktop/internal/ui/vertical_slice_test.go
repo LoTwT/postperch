@@ -221,9 +221,11 @@ func TestCanaryVerticalSliceImportSyncNativeViewAndTargetDelivery(t *testing.T) 
 	}
 
 	srcInst, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
-		InstanceID:   "canary-src-1",
-		ArtifactPath: canarySourcePath,
-		Config:       map[string]any{"feed_url": feedSrv.URL + "/feed"},
+		InstanceID:             "canary-src-1",
+		ArtifactPath:           canarySourcePath,
+		ExpectedArtifactSHA256: srcPreview.ArtifactSHA256,
+		ExpectedManifestHash:   srcPreview.ManifestHash,
+		Config:                 map[string]any{"feed_url": feedSrv.URL + "/feed"},
 	})
 	if err != nil {
 		t.Fatalf("InstallPlugin(canary-source): %v", err)
@@ -275,13 +277,15 @@ func TestCanaryVerticalSliceImportSyncNativeViewAndTargetDelivery(t *testing.T) 
 	}
 
 	tgtInst, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
-		InstanceID:        "canary-tgt-1",
-		ArtifactPath:      canaryTargetPath,
-		Config:            map[string]any{"webhook_url": webhookSrv.URL + "/hook"},
-		Secrets:           map[string]string{"webhook_token": webhookToken, "hmac_secret": hmacSecret},
-		TargetID:          "canary-webhook",
-		TargetIdempotency: domain.TargetIdempotencyDeliveryID,
-		TargetMaxAttempts: 3,
+		InstanceID:             "canary-tgt-1",
+		ArtifactPath:           canaryTargetPath,
+		ExpectedArtifactSHA256: tgtPreview.ArtifactSHA256,
+		ExpectedManifestHash:   tgtPreview.ManifestHash,
+		Config:                 map[string]any{"webhook_url": webhookSrv.URL + "/hook"},
+		Secrets:                map[string]string{"webhook_token": webhookToken, "hmac_secret": hmacSecret},
+		TargetID:               "canary-webhook",
+		TargetIdempotency:      domain.TargetIdempotencyDeliveryID,
+		TargetMaxAttempts:      3,
 	})
 	if err != nil {
 		t.Fatalf("InstallPlugin(canary-target): %v", err)

@@ -184,8 +184,10 @@ func NewSecretsStoreProvider(sec secrets.SecretsStore) *SecretsStoreProvider {
 	return &SecretsStoreProvider{secrets: sec}
 }
 
+// pluginSecretKey builds an injective, unambiguous length-prefixed storage key for
+// (instanceID, secretRef) so values containing ':' or delimiter characters can never collide (R5).
 func pluginSecretKey(instanceID, secretRef string) string {
-	return "plugin:" + instanceID + ":" + secretRef
+	return fmt.Sprintf("plugin:%d:%s:%d:%s", len(instanceID), instanceID, len(secretRef), secretRef)
 }
 
 func (p *SecretsStoreProvider) GetSecret(_ context.Context, instanceID, secretRef string) (string, error) {

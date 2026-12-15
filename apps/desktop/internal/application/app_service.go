@@ -221,6 +221,9 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 		if override.BeforeMarkSendAttempted != nil {
 			mgrOpts.BeforeMarkSendAttempted = override.BeforeMarkSendAttempted
 		}
+		if override.BeforeSubmitReport != nil {
+			mgrOpts.BeforeSubmitReport = override.BeforeSubmitReport
+		}
 		if override.Resolver != nil {
 			mgrOpts.Resolver = override.Resolver
 		}
@@ -280,9 +283,9 @@ func (a *AppService) InstallPlugin(ctx context.Context, in scheduler.InstallPlug
 	return a.pluginManager.InstallPlugin(ctx, in)
 }
 
-// ReauthorizePlugin re-approves an installed plugin instance after artifact or permission changes.
-func (a *AppService) ReauthorizePlugin(ctx context.Context, instanceID string) (domain.PluginInstance, error) {
-	return a.pluginManager.ReauthorizePlugin(ctx, instanceID)
+// ReauthorizePlugin re-approves an installed plugin instance against previewed hashes (R7).
+func (a *AppService) ReauthorizePlugin(ctx context.Context, in scheduler.ReauthorizePluginInput) (domain.PluginInstance, error) {
+	return a.pluginManager.ReauthorizePlugin(ctx, in)
 }
 
 // UpdatePluginConfig updates non-secret plugin configuration and bumps target config_revision if applicable.

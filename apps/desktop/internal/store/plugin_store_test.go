@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -381,5 +384,124 @@ func TestCommitSourceBatchAtomicRollbackCASAndSourceIsolation(t *testing.T) {
 	}
 	if count := mustCountRows(t, st.db, "events"); count != 3 {
 		t.Fatalf("expected 3 total events (dedup emits no event), got %d", count)
+	}
+}
+
+func TestR4BaselineDesktopV1UpgradesSmoothlyToV2PreservingAllData(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "baseline-desktop-v1.sqlite")
+
+	// Construct an exact baseline Desktop v1 database (user_version=1, DesktopApplicationID,
+	// all v1 tables WITHOUT plugin_instances) populated with messages, targets, deliveries,
+	// events, resource_watermarks, source_checkpoints, and plugin_kv.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open raw baseline v1: %v", err)
+	}
+	seedSQL := desktopSchemaV1SQL + fmt.Sprintf(`
+INSERT INTO messages (
+  id, source_id, external_id, kind, title, content, content_type,
+  received_at, read_status, triage_status, labels_json, triage_revision
+) VALUES (
+  'msg-v1-1', 'src-v1', 'ext-v1-1', 'article', 'Baseline V1 Message', 'Preserved body', 'text/plain',
+  '2026-05-01T10:00:00.000Z', 'unread', 'untriaged', '["v1-tag"]', 2
+);
+INSERT INTO target_configs (
+  instance_id, target_id, plugin_instance_id, destination_meta_json,
+  idempotency, max_attempts, config_revision, deleted_at, updated_at
+) VALUES (
+  'tinst-v1-1', 'tgt-v1', 'pinst-v1', '{}',
+  'delivery_id', 3, 1, NULL, '2026-05-01T10:00:00.000Z'
+);
+INSERT INTO deliveries (
+  id, message_id, target_id, target_instance_id, config_revision,
+  target_idempotency, request_id, status, attempt_count, max_attempts,
+  send_attempted, created_at, updated_at
+) VALUES (
+  'del-v1-1', 'msg-v1-1', 'tgt-v1', 'tinst-v1-1', 1,
+  'delivery_id', 'req-v1-1', 'pending', 0, 3,
+  0, '2026-05-01T10:00:00.000Z', '2026-05-01T10:00:00.000Z'
+);
+INSERT INTO events (
+  seq, type, recorded_at, entity_id, source_id, target_id, payload_json
+) VALUES (
+  7, 'message.received', '2026-05-01T10:00:00.000Z', 'msg-v1-1', 'src-v1', NULL, '{"message_id":"msg-v1-1"}'
+);
+INSERT INTO resource_watermarks (resource_key, latest_seq, updated_at) VALUES
+  ('postperch://events', 7, '2026-05-01T10:00:00.000Z'),
+  ('postperch://inbox', 7, '2026-05-01T10:00:00.000Z');
+INSERT INTO source_checkpoints (instance_id, revision, checkpoint_json, updated_at) VALUES
+  ('src-v1', 4, '{"cursor":"v1-cursor"}', '2026-05-01T10:00:00.000Z');
+INSERT INTO plugin_kv (instance_id, key, value, updated_at) VALUES
+  ('src-v1', 'etag', '"v1-etag"', '2026-05-01T10:00:00.000Z');
+PRAGMA application_id = %d;
+PRAGMA user_version = 1;
+`, DesktopApplicationID)
+	if _, err := rawDB.ExecContext(ctx, seedSQL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed baseline v1 DB: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw baseline v1 DB: %v", err)
+	}
+
+	// Open with current Desktop store: must smoothly upgrade v1 -> v2 in BEGIN IMMEDIATE.
+	st, err := Open(ctx, Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open(baseline v1 DB) failed: %v", err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("st.Close: %v", closeErr)
+		}
+	}()
+
+	var ver int
+	if err := st.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver); err != nil {
+		t.Fatalf("read upgraded user_version: %v", err)
+	}
+	if ver != SupportedSchemaVersion {
+		t.Fatalf("upgraded user_version = %d, want %d", ver, SupportedSchemaVersion)
+	}
+
+	// Verify all pre-existing v1 data survived intact.
+	msgOut, err := st.MessageGet(ctx, "msg-v1-1")
+	if err != nil {
+		t.Fatalf("MessageGet(msg-v1-1): %v", err)
+	}
+	if msgOut.Message.Title != "Baseline V1 Message" || msgOut.Message.TriageRevision != 2 || len(msgOut.Deliveries) != 1 || msgOut.Deliveries[0].ID != "del-v1-1" {
+		t.Fatalf("preserved message/delivery mismatch: %+v", msgOut)
+	}
+	cp, foundCP, err := st.SourceCheckpointGet(ctx, "src-v1")
+	if err != nil || !foundCP || cp.Revision != 4 || string(cp.CheckpointJSON) != `{"cursor":"v1-cursor"}` {
+		t.Fatalf("preserved checkpoint mismatch: cp=%+v found=%v err=%v", cp, foundCP, err)
+	}
+	kvVal, foundKV, err := st.PluginKVGet(ctx, "src-v1", "etag")
+	if err != nil || !foundKV || kvVal != `"v1-etag"` {
+		t.Fatalf("preserved plugin_kv mismatch: val=%q found=%v err=%v", kvVal, foundKV, err)
+	}
+	evWM, err := st.GetResourceWatermark(ctx, domain.ResourceURIEvents)
+	if err != nil || evWM != 7 {
+		t.Fatalf("preserved events watermark = (%d, %v), want (7, nil)", evWM, err)
+	}
+	inboxWM, err := st.GetResourceWatermark(ctx, domain.ResourceURIInbox)
+	if err != nil || inboxWM != 7 {
+		t.Fatalf("preserved inbox watermark = (%d, %v), want (7, nil)", inboxWM, err)
+	}
+
+	// Verify plugin_instances table is now active and writable.
+	if _, err := st.PluginInstanceCreate(ctx, domain.PluginInstance{
+		InstanceID:           "post-upgrade-inst",
+		PluginID:             "postperch.canary-source",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Upgraded Source",
+		ArtifactPath:         "/tmp/canary-source.ts",
+		ApprovedSHA256:       strings.Repeat("a", 64),
+		ApprovedManifestJSON: json.RawMessage(`{"id":"postperch.canary-source"}`),
+		ApprovalRecordJSON:   json.RawMessage(`{"plugin_id":"postperch.canary-source"}`),
+		ConfigJSON:           json.RawMessage(`{}`),
+		Enabled:              true,
+	}); err != nil {
+		t.Fatalf("PluginInstanceCreate after v1->v2 upgrade: %v", err)
 	}
 }

@@ -320,14 +320,14 @@ func normalizeAuthBinding(b AuthBinding) AuthBinding {
 	slices.Sort(methods)
 	b.Methods = methods
 
-	b.ExactPaths = normalizeStringList(b.ExactPaths, false)
+	// R2: Preserve URL path bytes losslessly (NEVER TrimSpace on exact_paths or path_prefixes).
+	b.ExactPaths = normalizePathList(b.ExactPaths)
 
 	prefixes := make([]string, 0, len(b.PathPrefixes)+1)
-	if p := strings.TrimSpace(b.PathPrefix); p != "" {
-		prefixes = append(prefixes, p)
+	if b.PathPrefix != "" {
+		prefixes = append(prefixes, b.PathPrefix)
 	}
 	for _, p := range b.PathPrefixes {
-		p = strings.TrimSpace(p)
 		if p != "" && !slices.Contains(prefixes, p) {
 			prefixes = append(prefixes, p)
 		}
@@ -524,9 +524,11 @@ func DeriveNetworkTargetsFromConfig(m *Manifest, config map[string]any) (hosts [
 			return nil, nil, fmt.Errorf("%w: config key %q: %v", ErrManifestInvalid, key, err)
 		}
 		for _, rawURL := range urls {
-			rawURL = strings.TrimSpace(rawURL)
 			if rawURL == "" {
 				continue
+			}
+			if rawURL != strings.TrimSpace(rawURL) {
+				return nil, nil, fmt.Errorf("%w: config key %q URL %q must not have leading/trailing whitespace", ErrManifestInvalid, key, rawURL)
 			}
 			u, err := url.Parse(rawURL)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
@@ -589,9 +591,11 @@ func ResolveAuthBindings(m *Manifest, config map[string]any) (staticBindings []A
 			return nil, nil, fmt.Errorf("%w: auth_binding from_config_key %q: %v", ErrManifestInvalid, nb.FromConfigKey, err)
 		}
 		for _, rawURL := range urls {
-			rawURL = strings.TrimSpace(rawURL)
 			if rawURL == "" {
 				continue
+			}
+			if rawURL != strings.TrimSpace(rawURL) {
+				return nil, nil, fmt.Errorf("%w: auth_binding from_config_key %q URL %q must not have leading/trailing whitespace", ErrManifestInvalid, nb.FromConfigKey, rawURL)
 			}
 			u, err := url.Parse(rawURL)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
@@ -661,6 +665,82 @@ func NewApprovalRecord(m *Manifest, artifactBytes []byte, config map[string]any,
 		ArtifactHash:               ComputeArtifactHash(artifactBytes),
 		ManifestHash:               manifestHash,
 		ApprovedPermissions:        cloneManifestPermissions(cp.Permissions),
+		ApprovedHosts:              allHosts,
+		ApprovedLoopbackAddrs:      derivedLoopbacks,
+		ApprovedDerivedAuthBinding: derivedAuthBindings,
+		ApprovedAt:                 now.UTC(),
+	}, nil
+}
+
+// UpdateApprovalDerivedTargets incrementally updates ONLY the config-derived hosts, loopback
+// addresses, and derived auth bindings on an existing ApprovalRecord (R3).
+// It strictly requires the artifact SHA-256, plugin ID, role, and normalized static manifest hash
+// to match the previously approved snapshot; any static manifest modification or permission
+// expansion is rejected so the user must perform a full re-authorization flow.
+func UpdateApprovalDerivedTargets(
+	m *Manifest,
+	artifactBytes []byte,
+	config map[string]any,
+	current *ApprovalRecord,
+	now time.Time,
+) (*ApprovalRecord, error) {
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	if current == nil {
+		return nil, ErrApprovalRequired
+	}
+	cp := *m
+	cp.normalize()
+
+	if current.PluginID != cp.ID {
+		return nil, fmt.Errorf("%w: %w: approval plugin_id %q does not match manifest id %q", ErrApprovalRequired, ErrPermissionExpanded, current.PluginID, cp.ID)
+	}
+	if current.ApprovedRole != "" && current.ApprovedRole != cp.Role {
+		return nil, fmt.Errorf("%w: %w: role changed from %q to %q", ErrApprovalRequired, ErrPermissionExpanded, current.ApprovedRole, cp.Role)
+	}
+	actualArtifactHash := ComputeArtifactHash(artifactBytes)
+	if !strings.EqualFold(actualArtifactHash, current.ArtifactHash) {
+		return nil, fmt.Errorf("%w: %w: expected %s, got %s", ErrApprovalRequired, ErrArtifactHashMismatch, current.ArtifactHash, actualArtifactHash)
+	}
+	actualManifestHash, err := ComputeManifestHash(&cp)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(actualManifestHash, current.ManifestHash) {
+		return nil, fmt.Errorf("%w: %w: static manifest changed (expected hash %s, got %s); full re-authorization required", ErrApprovalRequired, ErrPermissionExpanded, current.ManifestHash, actualManifestHash)
+	}
+
+	approvedPerms := cloneManifestPermissions(current.ApprovedPermissions)
+	approvedPerms.Network.Hosts = normalizeHostList(approvedPerms.Network.Hosts)
+	approvedPerms.Network.DeriveHostsFromConfig = normalizeStringList(approvedPerms.Network.DeriveHostsFromConfig, false)
+	approvedPerms.Secrets = normalizeStringList(approvedPerms.Secrets, false)
+	approvedPerms.CryptoHMACSecrets = normalizeStringList(approvedPerms.CryptoHMACSecrets, false)
+	for i := range approvedPerms.AuthBindings {
+		approvedPerms.AuthBindings[i] = normalizeAuthBinding(approvedPerms.AuthBindings[i])
+	}
+	if reason, expanded := checkPermissionsExpanded(approvedPerms, cp.Permissions); expanded {
+		return nil, fmt.Errorf("%w: %w: %s", ErrApprovalRequired, ErrPermissionExpanded, reason)
+	}
+
+	derivedHosts, derivedLoopbacks, err := DeriveNetworkTargetsFromConfig(&cp, config)
+	if err != nil {
+		return nil, err
+	}
+	_, derivedAuthBindings, err := ResolveAuthBindings(&cp, config)
+	if err != nil {
+		return nil, err
+	}
+	allHosts := mergeUniqueSorted(approvedPerms.Network.Hosts, derivedHosts)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return &ApprovalRecord{
+		PluginID:                   current.PluginID,
+		ApprovedRole:               current.ApprovedRole,
+		ArtifactHash:               current.ArtifactHash,
+		ManifestHash:               current.ManifestHash,
+		ApprovedPermissions:        cloneManifestPermissions(current.ApprovedPermissions),
 		ApprovedHosts:              allHosts,
 		ApprovedLoopbackAddrs:      derivedLoopbacks,
 		ApprovedDerivedAuthBinding: derivedAuthBindings,
@@ -877,6 +957,20 @@ func isSubset(sub, super []string) bool {
 
 func normalizeHostList(items []string) []string {
 	return normalizeStringList(items, true)
+}
+
+func normalizePathList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		if s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func normalizeStringList(items []string, lower bool) []string {
