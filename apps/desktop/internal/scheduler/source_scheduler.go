@@ -75,6 +75,7 @@ type SourceScheduler struct {
 	runCancel context.CancelFunc
 
 	mu      sync.Mutex
+	started bool
 	stopped bool
 	slots   map[string]*sourceSlot
 
@@ -147,6 +148,14 @@ func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceSchedu
 
 // Start loads all persisted enabled, unpaused Source instances and arms their independent timers.
 func (s *SourceScheduler) Start(ctx context.Context) error {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
+	s.started = true
+	s.mu.Unlock()
+
 	kind := domain.PluginKindSource
 	instances, err := s.manager.store.PluginInstanceList(ctx, &kind)
 	if err != nil {
@@ -161,10 +170,11 @@ func (s *SourceScheduler) Start(ctx context.Context) error {
 }
 
 // ScheduleInstance ensures an independent timer is armed for instanceID.
+// No-op before Start() or after Stop() (N1).
 func (s *SourceScheduler) ScheduleInstance(instanceID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if !s.started || s.stopped {
 		return
 	}
 	slot := s.getOrCreateSlotLocked(instanceID)
@@ -173,10 +183,11 @@ func (s *SourceScheduler) ScheduleInstance(instanceID string) {
 }
 
 // ScheduleInstanceAfter arms instanceID to run after the specified delay (clamped to host bounds).
+// No-op before Start() or after Stop() (N1).
 func (s *SourceScheduler) ScheduleInstanceAfter(instanceID string, delay time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if !s.started || s.stopped {
 		return
 	}
 	slot := s.getOrCreateSlotLocked(instanceID)
@@ -198,7 +209,7 @@ func (s *SourceScheduler) UnscheduleInstance(instanceID string) {
 // with bounded random jitter so the network stack can settle after wake-from-sleep.
 func (s *SourceScheduler) OnResume() {
 	s.mu.Lock()
-	if s.stopped {
+	if !s.started || s.stopped {
 		s.mu.Unlock()
 		return
 	}
@@ -214,7 +225,7 @@ func (s *SourceScheduler) OnResume() {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if !s.started || s.stopped {
 		return
 	}
 	for _, inst := range instances {
@@ -385,7 +396,7 @@ func (s *SourceScheduler) executeLocked(
 		redactedErr := redactAndTruncateError(sb.Redactor(), callErr, maxErrorSummaryBytes)
 
 		var nextRunPtr *string
-		if inst.Enabled && !inst.Paused && !s.isStopped() {
+		if inst.Enabled && !inst.Paused && s.isActive() {
 			nextISO := domain.FormatUTC(finishedAt.Add(backoff))
 			nextRunPtr = &nextISO
 			s.rearmIfActive(inst.InstanceID, slot, backoff)
@@ -436,7 +447,7 @@ func (s *SourceScheduler) executeLocked(
 			status = domain.PluginStatusPaused
 		} else if latest.Status == domain.PluginStatusReapprovalRequired {
 			status = domain.PluginStatusReapprovalRequired
-		} else if !s.isStopped() {
+		} else if s.isActive() {
 			nextISO := domain.FormatUTC(finishedAt.Add(summary.NextDelay))
 			nextRunPtr = &nextISO
 			s.rearmIfActive(inst.InstanceID, slot, summary.NextDelay)
@@ -469,7 +480,7 @@ func (s *SourceScheduler) executeLocked(
 func (s *SourceScheduler) rearmIfActive(instanceID string, slot *sourceSlot, delay time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped || !slot.scheduled {
+	if !s.started || s.stopped || !slot.scheduled {
 		return
 	}
 	s.armSlotLocked(instanceID, slot, delay, "scheduled")
@@ -511,10 +522,10 @@ func (s *SourceScheduler) stopSlotTimerLocked(slot *sourceSlot) {
 	}
 }
 
-func (s *SourceScheduler) isStopped() bool {
+func (s *SourceScheduler) isActive() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.stopped
+	return s.started && !s.stopped
 }
 
 func (s *SourceScheduler) computeResumeJitter() time.Duration {

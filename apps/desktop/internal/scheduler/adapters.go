@@ -197,7 +197,7 @@ func (p *SecretsStoreProvider) GetSecret(_ context.Context, instanceID, secretRe
 	raw, err := p.secrets.Get(pluginSecretKey(instanceID, secretRef))
 	if err != nil {
 		if errors.Is(err, secrets.ErrSecretNotFound) {
-			return "", fmt.Errorf("%w: secret %q not configured", plugins.ErrSecretNotAuthorized, secretRef)
+			return "", fmt.Errorf("%w: %w: secret %q not configured", plugins.ErrSecretNotAuthorized, secrets.ErrSecretNotFound, secretRef)
 		}
 		return "", err
 	}

@@ -68,6 +68,219 @@ func scanPluginInstance(scanner rowScanner) (domain.PluginInstance, error) {
 	return inst, nil
 }
 
+// PluginInstanceReserveInstall executes Phase 1 of two-phase plugin installation (R5):
+// atomically reserves instance_id as an unpublished disabled placeholder row in plugin_instances
+// WITHOUT creating any active target_configs row, so concurrent callers cannot enqueue deliveries
+// against an unfinished install while secrets are still being written.
+func (s *SQLiteStore) PluginInstanceReserveInstall(
+	ctx context.Context,
+	inst domain.PluginInstance,
+	targetIn *domain.TargetConfigCreateInput,
+) (domain.PluginInstance, error) {
+	if inst.InstanceID == "" {
+		inst.InstanceID = s.idGen.NextID()
+	}
+	if len(inst.ConfigJSON) == 0 {
+		inst.ConfigJSON = json.RawMessage(`{}`)
+	}
+	placeholder := inst.Clone()
+	placeholder.Enabled = false
+	placeholder.Paused = false
+	placeholder.Status = domain.PluginStatusDisabled
+	if err := domain.ValidatePluginInstance(placeholder); err != nil {
+		return domain.PluginInstance{}, err
+	}
+
+	var validatedTarget *domain.ValidatedTargetConfigCreateInput
+	if targetIn != nil {
+		cp := *targetIn
+		cp.PluginInstanceID = placeholder.InstanceID
+		vt, err := domain.ValidateTargetConfigCreateInput(cp)
+		if err != nil {
+			return domain.PluginInstance{}, err
+		}
+		validatedTarget = &vt
+	}
+
+	var reserved domain.PluginInstance
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		var existingID string
+		err := wtx.conn.QueryRowContext(
+			ctx,
+			"SELECT instance_id FROM plugin_instances WHERE instance_id = ?",
+			placeholder.InstanceID,
+		).Scan(&existingID)
+		if err == nil {
+			return domain.Conflict(fmt.Sprintf("plugin instance %q already exists", placeholder.InstanceID))
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check existing plugin instance %q: %w", placeholder.InstanceID, err)
+		}
+		if validatedTarget != nil {
+			if existing, found, err := queryActiveTargetConfigTx(ctx, wtx.conn, validatedTarget.TargetID); err != nil {
+				return err
+			} else if found {
+				return domain.Conflict(fmt.Sprintf("active target_id %q already exists (instance %q)", existing.TargetID, existing.InstanceID))
+			}
+		}
+
+		nowISO := domain.FormatUTC(s.clock.Now())
+		_, err = wtx.conn.ExecContext(
+			ctx,
+			`INSERT INTO plugin_instances (
+				instance_id, plugin_id, kind, display_name, artifact_path,
+				approved_sha256, approved_manifest_json, approval_record_json,
+				config_json, enabled, paused, status,
+				last_run_at, last_error_summary, next_run_at,
+				created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, NULL, NULL, ?, ?)`,
+			placeholder.InstanceID,
+			placeholder.PluginID,
+			string(placeholder.Kind),
+			placeholder.DisplayName,
+			placeholder.ArtifactPath,
+			placeholder.ApprovedSHA256,
+			string(placeholder.ApprovedManifestJSON),
+			string(placeholder.ApprovalRecordJSON),
+			string(placeholder.ConfigJSON),
+			string(domain.PluginStatusDisabled),
+			nowISO,
+			nowISO,
+		)
+		if err != nil {
+			return fmt.Errorf("reserve plugin instance %q: %w", placeholder.InstanceID, err)
+		}
+
+		reserved = placeholder.Clone()
+		reserved.CreatedAt = nowISO
+		reserved.UpdatedAt = nowISO
+		return nil
+	})
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+	return reserved, nil
+}
+
+// PluginInstanceActivateWithTarget executes Phase 2 of two-phase plugin installation (R5):
+// after all secrets are persisted, atomically publishes the bound target_configs row (if any)
+// and activates plugin_instances to its desired enabled/paused state in ONE BEGIN IMMEDIATE tx.
+func (s *SQLiteStore) PluginInstanceActivateWithTarget(
+	ctx context.Context,
+	instanceID string,
+	enabled bool,
+	paused bool,
+	targetIn *domain.TargetConfigCreateInput,
+) (domain.PluginInstance, *domain.TargetConfig, error) {
+	if strings.TrimSpace(instanceID) == "" {
+		return domain.PluginInstance{}, nil, domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+
+	var validatedTarget *domain.ValidatedTargetConfigCreateInput
+	if targetIn != nil {
+		cp := *targetIn
+		cp.PluginInstanceID = instanceID
+		vt, err := domain.ValidateTargetConfigCreateInput(cp)
+		if err != nil {
+			return domain.PluginInstance{}, nil, err
+		}
+		validatedTarget = &vt
+	}
+
+	var (
+		activated     domain.PluginInstance
+		createdTarget *domain.TargetConfig
+	)
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		cur, err := scanPluginInstance(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+pluginInstanceSelectColumns+" FROM plugin_instances WHERE instance_id = ?",
+				instanceID,
+			),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.NotFound(fmt.Sprintf("plugin instance %q not found", instanceID))
+		}
+		if err != nil {
+			return fmt.Errorf("load reserved plugin instance %q: %w", instanceID, err)
+		}
+
+		nowISO := domain.FormatUTC(s.clock.Now())
+
+		if validatedTarget != nil {
+			if existing, found, err := queryActiveTargetConfigTx(ctx, wtx.conn, validatedTarget.TargetID); err != nil {
+				return err
+			} else if found {
+				return domain.Conflict(fmt.Sprintf("active target_id %q already exists (instance %q)", existing.TargetID, existing.InstanceID))
+			}
+
+			targetInstID := s.idGen.NextID()
+			if existingInst, err := queryTargetConfigByInstanceTx(ctx, wtx.conn, targetInstID); err != nil {
+				return err
+			} else if existingInst != nil {
+				return domain.Conflict(fmt.Sprintf("target instance_id %q cannot be reused", targetInstID))
+			}
+
+			const initialRevision int64 = 1
+			if _, err := wtx.conn.ExecContext(
+				ctx,
+				`INSERT INTO target_configs (
+					instance_id, target_id, plugin_instance_id, destination_meta_json,
+					idempotency, max_attempts, config_revision, deleted_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+				targetInstID,
+				validatedTarget.TargetID,
+				validatedTarget.PluginInstanceID,
+				string(validatedTarget.DestinationMetaJSON),
+				string(validatedTarget.Idempotency),
+				validatedTarget.MaxAttempts,
+				initialRevision,
+				nowISO,
+			); err != nil {
+				return fmt.Errorf("insert target config %q: %w", validatedTarget.TargetID, err)
+			}
+
+			createdTarget = &domain.TargetConfig{
+				InstanceID:          targetInstID,
+				TargetID:            validatedTarget.TargetID,
+				PluginInstanceID:    validatedTarget.PluginInstanceID,
+				DestinationMetaJSON: append(json.RawMessage(nil), validatedTarget.DestinationMetaJSON...),
+				Idempotency:         validatedTarget.Idempotency,
+				MaxAttempts:         validatedTarget.MaxAttempts,
+				ConfigRevision:      initialRevision,
+				UpdatedAt:           nowISO,
+			}
+		}
+
+		nextStatus := derivePluginStatus(enabled, paused, domain.PluginStatusIdle)
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			`UPDATE plugin_instances
+			 SET enabled = ?, paused = ?, status = ?, updated_at = ?
+			 WHERE instance_id = ?`,
+			boolToInt(enabled),
+			boolToInt(paused),
+			string(nextStatus),
+			nowISO,
+			instanceID,
+		); err != nil {
+			return fmt.Errorf("activate plugin instance %q: %w", instanceID, err)
+		}
+
+		activated = cur.Clone()
+		activated.Enabled = enabled
+		activated.Paused = paused
+		activated.Status = nextStatus
+		activated.UpdatedAt = nowISO
+		return nil
+	})
+	if err != nil {
+		return domain.PluginInstance{}, nil, err
+	}
+	return activated, createdTarget, nil
+}
+
 // PluginInstanceCreate persists a newly authorized plugin instance.
 func (s *SQLiteStore) PluginInstanceCreate(
 	ctx context.Context,
@@ -684,6 +897,18 @@ func (s *SQLiteStore) PluginInstanceRecordRunState(
 			v := *lastRunAt
 			effectiveLastRunAt = &v
 		}
+		// R9: Routine run-state updates must NEVER overwrite reapproval_required back to idle/running/error.
+		// Only explicit reauthorization (PluginInstanceUpdateApproval) or disabling may clear it.
+		effectiveStatus := status
+		effectiveErrorSummary := lastErrorSummary
+		effectiveNextRunAt := nextRunAt
+		if cur.Status == domain.PluginStatusReapprovalRequired &&
+			status != domain.PluginStatusReapprovalRequired &&
+			status != domain.PluginStatusDisabled {
+			effectiveStatus = domain.PluginStatusReapprovalRequired
+			effectiveErrorSummary = cur.LastErrorSummary
+			effectiveNextRunAt = nil
+		}
 		nowISO := domain.FormatUTC(s.clock.Now())
 
 		_, err = wtx.conn.ExecContext(
@@ -691,10 +916,10 @@ func (s *SQLiteStore) PluginInstanceRecordRunState(
 			`UPDATE plugin_instances
 			 SET status = ?, last_run_at = ?, last_error_summary = ?, next_run_at = ?, updated_at = ?
 			 WHERE instance_id = ?`,
-			string(status),
+			string(effectiveStatus),
 			nullableStringArg(effectiveLastRunAt),
-			nullableStringArg(lastErrorSummary),
-			nullableStringArg(nextRunAt),
+			nullableStringArg(effectiveErrorSummary),
+			nullableStringArg(effectiveNextRunAt),
 			nowISO,
 			instanceID,
 		)
@@ -703,16 +928,16 @@ func (s *SQLiteStore) PluginInstanceRecordRunState(
 		}
 
 		updated = cur.Clone()
-		updated.Status = status
+		updated.Status = effectiveStatus
 		updated.LastRunAt = effectiveLastRunAt
-		if lastErrorSummary != nil {
-			v := *lastErrorSummary
+		if effectiveErrorSummary != nil {
+			v := *effectiveErrorSummary
 			updated.LastErrorSummary = &v
 		} else {
 			updated.LastErrorSummary = nil
 		}
-		if nextRunAt != nil {
-			v := *nextRunAt
+		if effectiveNextRunAt != nil {
+			v := *effectiveNextRunAt
 			updated.NextRunAt = &v
 		} else {
 			updated.NextRunAt = nil

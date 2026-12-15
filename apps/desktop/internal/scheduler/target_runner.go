@@ -104,11 +104,24 @@ func computeDeliverTimeout(leaseTTL time.Duration) time.Duration {
 	return d
 }
 
-// Start subscribes to post-commit delivery.pending events, executes startup expired-lease recovery,
-// and wakes workers for all targets with pending deliveries.
+// Start executes startup expired-lease recovery, subscribes to post-commit delivery.pending
+// events, and wakes workers for all targets with pending deliveries.
+// No background worker is ever started before Start() is called (N1).
 func (r *TargetRunner) Start(ctx context.Context) error {
 	r.mu.Lock()
-	if r.started {
+	if r.started || r.stopping.Load() {
+		r.mu.Unlock()
+		return nil
+	}
+	r.mu.Unlock()
+
+	// Startup / crash recovery: settle any expired claimed leases before subscribing or waking workers.
+	if _, err := r.manager.store.RecoverExpiredLeases(ctx); err != nil {
+		return fmt.Errorf("target runner startup recover expired leases: %w", err)
+	}
+
+	r.mu.Lock()
+	if r.started || r.stopping.Load() {
 		r.mu.Unlock()
 		return nil
 	}
@@ -127,16 +140,12 @@ func (r *TargetRunner) Start(ctx context.Context) error {
 	}
 	r.mu.Unlock()
 
-	// Startup / crash recovery: settle any expired claimed leases before resuming pending work.
-	if _, err := r.manager.store.RecoverExpiredLeases(ctx); err != nil {
-		return fmt.Errorf("target runner startup recover expired leases: %w", err)
-	}
-
 	r.WakeAll()
 	return nil
 }
 
 // WakeTarget signals (and lazily starts) the serial worker for targetID.
+// No-op before Start() or after Stop() (N1).
 func (r *TargetRunner) WakeTarget(targetID string) {
 	targetID = strings.TrimSpace(targetID)
 	if targetID == "" || r.stopping.Load() {
@@ -144,7 +153,7 @@ func (r *TargetRunner) WakeTarget(targetID string) {
 	}
 
 	r.mu.Lock()
-	if r.stopping.Load() {
+	if !r.started || r.stopping.Load() {
 		r.mu.Unlock()
 		return
 	}
@@ -167,8 +176,12 @@ func (r *TargetRunner) WakeTarget(targetID string) {
 }
 
 // WakeAll wakes workers for every active target and any target with pending deliveries.
+// No-op before Start() or after Stop() (N1).
 func (r *TargetRunner) WakeAll() {
-	if r.stopping.Load() {
+	r.mu.Lock()
+	started := r.started
+	r.mu.Unlock()
+	if !started || r.stopping.Load() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -343,15 +356,18 @@ func (r *TargetRunner) processClaimedDelivery(
 	// Re-verify artifact SHA-256 & build sandbox BEFORE MarkDeliverySendAttempted (zero outbound I/O).
 	inst, sb, gateErr := r.manager.loadVerifiedSandbox(r.inflightCtx, pluginInstanceID, deliverTimeout)
 	if gateErr != nil {
-		redactor := r.manager.buildInstanceRedactor(context.Background(), inst)
-		redactedSummary := redactAndTruncateError(redactor, gateErr, maxErrorSummaryBytes)
+		redactor, redactorErr := r.manager.buildInstanceRedactor(context.Background(), inst)
+		redactedSummary := safeRedactSummary(redactor, redactorErr, gateErr, maxErrorSummaryBytes)
 		errJSON := mustMarshalDeliveryError("plugin_unavailable", redactedSummary)
 		outcome := domain.DeliveryStatusFailed
 		if del.SendAttempted {
 			outcome = domain.DeliveryStatusUnknown
 		}
 		reported, reportErr := r.submitReport(del, claimID, outcome, nil, errJSON)
-		r.recordReportOutcome(inst.InstanceID, del.ID, outcome, reported, reportErr, false, 0, redactedSummary, redactor, domain.FormatUTC(r.manager.clock.Now()))
+		// R9: Pre-send approval gate failure already persisted authorization status (e.g.,
+		// reapproval_required). Record delivery settlement diagnostics without resetting
+		// plugin_instances.status back to idle.
+		r.recordGateFailureReportOutcome(inst.InstanceID, del.ID, outcome, reported, reportErr, redactedSummary, redactor, redactorErr)
 		return 0
 	}
 
@@ -581,6 +597,46 @@ func (r *TargetRunner) submitAbandon(
 		DeliveryID: del.ID,
 		ClaimID:    claimID,
 		ErrorJSON:  errorJSON,
+	})
+}
+
+// recordGateFailureReportOutcome records delivery-settlement diagnostics for a pre-send
+// approval/sandbox gate failure without mutating plugin_instances.status (preserving
+// reapproval_required / disabled authorization state, R9).
+func (r *TargetRunner) recordGateFailureReportOutcome(
+	instanceID, deliveryID string,
+	requestedOutcome domain.DeliveryStatus,
+	persisted domain.Delivery,
+	reportErr error,
+	gateErrSummary string,
+	redactor *plugins.Redactor,
+	redactorErr error,
+) {
+	if instanceID == "" {
+		return
+	}
+	outcomeLabel := string(persisted.Status)
+	errSummary := gateErrSummary
+	if reportErr != nil {
+		errSummary = safeRedactSummary(redactor, redactorErr, reportErr, maxErrorSummaryBytes)
+		outcomeLabel = "report_error"
+		if domain.IsErrorCode(reportErr, domain.ErrCodeClaimNotActive) {
+			if persisted.Status != "" {
+				outcomeLabel = "claim_not_active:" + string(persisted.Status)
+			} else {
+				outcomeLabel = "claim_not_active"
+			}
+		}
+	} else if outcomeLabel == "" {
+		outcomeLabel = string(requestedOutcome)
+	}
+	r.manager.recordRun(instanceID, RunRecord{
+		Timestamp:    r.manager.clock.Now().UTC(),
+		Hook:         "deliver",
+		Success:      false,
+		DeliveryID:   deliveryID,
+		Outcome:      outcomeLabel,
+		ErrorSummary: errSummary,
 	})
 }
 
