@@ -1,0 +1,10 @@
+{
+  "name": "PostPerch",
+  "slug": "postperch",
+  "identifier": "me.eruoo.postperch",
+  "main": "./cmd/postperch",
+  "out": "build",
+  "macos": {
+    "minimumSystemVersion": "12.0"
+  }
+}
