@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
@@ -26,6 +28,7 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type controllableAutostart struct {
@@ -312,8 +315,7 @@ func TestPR4cPluginsImportReviewSecretsConfigReauthorizeAndF7ZeroExecution(t *te
 	if err := tt.Click("plugin-test-connection"); err != nil {
 		t.Fatalf("click plugin-test-connection on target: %v", err)
 	}
-	tt.Frame()
-	if !tt.HasText("连接测试成功") || webhookHits.Load() == 0 {
+	if !waitForUIText(tt, "连接测试成功", 3*time.Second) || webhookHits.Load() == 0 {
 		t.Fatalf("expected target testConnection success, hits=%d, texts=%v", webhookHits.Load(), tt.Texts())
 	}
 
@@ -391,16 +393,14 @@ func TestPR4cPluginsImportReviewSecretsConfigReauthorizeAndF7ZeroExecution(t *te
 	if err := tt.Click("plugin-test-connection"); err != nil {
 		t.Fatalf("click source testConnection: %v", err)
 	}
-	tt.Frame()
-	if !tt.HasText("连接测试成功") {
+	if !waitForUIText(tt, "连接测试成功", 3*time.Second) {
 		t.Fatalf("expected source testConnection success, texts: %v", tt.Texts())
 	}
 
 	if err := tt.Click("plugin-sync-now"); err != nil {
 		t.Fatalf("click plugin-sync-now: %v", err)
 	}
-	tt.Frame()
-	if !tt.HasText("新增 1 条") {
+	if !waitForUIText(tt, "新增 1 条", 3*time.Second) {
 		t.Fatalf("expected sync feedback showing 1 committed message, texts: %v", tt.Texts())
 	}
 
@@ -415,7 +415,9 @@ func TestPR4cPluginsImportReviewSecretsConfigReauthorizeAndF7ZeroExecution(t *te
 	if err := tt.Click("plugin-sync-now"); err != nil {
 		t.Fatalf("click plugin-sync-now on tampered source: %v", err)
 	}
-	tt.Frame()
+	if !waitForUIText(tt, "重新审阅并授权", 3*time.Second) {
+		t.Fatalf("expected reapproval_required badge & CTA banner, texts: %v", tt.Texts())
+	}
 	if feedHits.Load() != hitsBeforeTamper {
 		t.Fatalf("tampered source must not execute HTTP requests")
 	}
@@ -950,10 +952,9 @@ func TestPR4cTrayModelLiveLinkageCallbacksAndZeroHandleLeak(t *testing.T) {
 		t.Fatalf("InstallPlugin: %v", err)
 	}
 
-	snap, items = trayCtrl.Snapshot()
-	if snap.EnabledRunnableSources != 1 || len(snap.Sources) != 1 {
-		t.Fatalf("expected 1 runnable source in tray, got %+v", snap)
-	}
+	snap, items = waitForTraySnapshot(t, trayCtrl, 2*time.Second, func(s TraySnapshot) bool {
+		return s.EnabledRunnableSources == 1 && len(s.Sources) == 1
+	})
 	syncAllItem = findMenuItemByID(items, "sync-all-sources")
 	if syncAllItem == nil || syncAllItem.Disabled {
 		t.Fatalf("expected sync-all-sources enabled after installing source")
@@ -976,10 +977,9 @@ func TestPR4cTrayModelLiveLinkageCallbacksAndZeroHandleLeak(t *testing.T) {
 	}
 	pauseItem.Click(pauseItem, nil)
 
-	snap, items = trayCtrl.Snapshot()
-	if len(snap.Sources) != 1 || !snap.Sources[0].Paused || snap.EnabledRunnableSources != 0 {
-		t.Fatalf("expected source paused in tray snapshot, got %+v", snap)
-	}
+	snap, items = waitForTraySnapshot(t, trayCtrl, 2*time.Second, func(s TraySnapshot) bool {
+		return len(s.Sources) == 1 && s.Sources[0].Paused && s.EnabledRunnableSources == 0
+	})
 	srcMenu = findMenuItemByID(items, "source-"+inst.InstanceID)
 	resumeItem := findMenuItemByID(srcMenu.Submenu, "source-pause-"+inst.InstanceID)
 	if resumeItem == nil || resumeItem.Label != "恢复同步" {
@@ -1007,7 +1007,9 @@ func TestPR4cTrayModelLiveLinkageCallbacksAndZeroHandleLeak(t *testing.T) {
 		t.Fatalf("EnableMCP: %v", err)
 	}
 	tok, _ := svc.MCP().Token()
-	snap, _ = trayCtrl.Snapshot()
+	snap, _ = waitForTraySnapshot(t, trayCtrl, 2*time.Second, func(s TraySnapshot) bool {
+		return strings.Contains(s.MCPLabel, "外部 MCP：已开启")
+	})
 	if !strings.Contains(snap.MCPLabel, "外部 MCP：已开启") || strings.Contains(snap.MCPLabel, tok) {
 		t.Fatalf("unexpected tray MCP label: %q", snap.MCPLabel)
 	}
@@ -1017,7 +1019,9 @@ func TestPR4cTrayModelLiveLinkageCallbacksAndZeroHandleLeak(t *testing.T) {
 		t.Fatalf("tamper srcPath: %v", err)
 	}
 	_, _ = svc.SyncPluginNow(ctx, inst.InstanceID)
-	snap, _ = trayCtrl.Snapshot()
+	snap, _ = waitForTraySnapshot(t, trayCtrl, 2*time.Second, func(s TraySnapshot) bool {
+		return s.Health == TrayHealthReapprovalRequired
+	})
 	if snap.Health != TrayHealthReapprovalRequired || snap.HealthLabel != "运行状态：待重新授权" {
 		t.Fatalf("expected tray health reapproval_required, got %+v", snap)
 	}
@@ -1180,6 +1184,791 @@ func TestPR4cCaptureVisualScreenshots(t *testing.T) {
 	}
 	tt.Frame()
 	savePNG(t, filepath.Join(outDir, "pr4c-4b-diagnostics-900x600.png"), tt.Image())
+
+	assertReactiveHygiene(t, tt)
+}
+
+func waitForUIText(tt *mygoui.Tester, substr string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		tt.Frame()
+		if tt.HasText(substr) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func waitForTraySnapshot(
+	t *testing.T,
+	ctrl *TrayController,
+	timeout time.Duration,
+	cond func(TraySnapshot) bool,
+) (TraySnapshot, []*mygo.MenuItem) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		snap, items := ctrl.Snapshot()
+		if cond(snap) {
+			return snap, items
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for tray snapshot condition; last=%+v", snap)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func writeCustomAuthBindingPlugin(t *testing.T, dir, fileName, version, pathPrefix string, disallowQueryExact bool, allowedQuery []string) string {
+	t.Helper()
+	allowedJSON, err := json.Marshal(allowedQuery)
+	if err != nil {
+		t.Fatalf("marshal allowedQuery: %v", err)
+	}
+	src := fmt.Sprintf(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "r2.authbinding.probe",
+  "name": "R2 AuthBinding Probe",
+  "version": %q,
+  "role": "source",
+  "entry": %q,
+  "entry_lang": "ts",
+  "exports": ["sync", "testConnection"],
+  "permissions": {
+    "network": {
+      "hosts": ["api.example.com"],
+      "derive_hosts_from_config": ["api_url"],
+      "allow_public_redirects": false,
+      "allow_loopback_config": true
+    },
+    "secrets": ["api_key"],
+    "auth_bindings": [
+      {
+        "secret_ref": "api_key",
+        "scheme": "https",
+        "host": "api.example.com",
+        "port": "443",
+        "methods": ["GET", "POST"],
+        "path_prefixes": [%q],
+        "exact_paths": ["/health"],
+        "header_name": "Authorization",
+        "header_template": "Bearer {{secret}}",
+        "allowed_query_params": %s,
+        "disallow_query_on_exact": %t
+      },
+      {
+        "secret_ref": "api_key",
+        "from_config_key": "api_url",
+        "methods": ["GET"],
+        "header_name": "X-Api-Key",
+        "header_template": "{{secret}}",
+        "disallow_query_on_exact": true
+      }
+    ]
+  },
+  "config_schema": {
+    "type": "object",
+    "required": ["api_url"],
+    "properties": {
+      "api_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "API 地址"
+      }
+    }
+  },
+  "limits": {
+    "run_timeout_ms": 15000,
+    "memory_limit_bytes": 33554432,
+    "max_response_bytes": 4194304,
+    "max_return_bytes": 2097152
+  }
+}
+*/
+export async function sync(_ctx: Record<string, unknown>) {
+  return { items: [], next_delay_ms: 60000 };
+}
+export async function testConnection(_ctx: Record<string, unknown>) {
+  return { ok: true, status: 200 };
+}
+`, version, fileName, pathPrefix, string(allowedJSON), disallowQueryExact)
+	path := filepath.Join(dir, fileName)
+	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+		t.Fatalf("writeCustomAuthBindingPlugin: %v", err)
+	}
+	return path
+}
+
+// TestPR4cR2AuthBindingsFullFiveTupleReviewAndReauthDiff verifies R2:
+// Static permission review & reauthorization modals render the full normalized 5-tuple
+// AuthBinding details and detect AuthBindings-only changes (path_prefixes / query rules)
+// rather than falsely reporting "静态权限范围未扩大".
+func TestPR4cR2AuthBindingsFullFiveTupleReviewAndReauthDiff(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	pluginFile := writeCustomAuthBindingPlugin(t, dir, "probe-source.ts", "1.0.0", "/v1/feed", true, []string{"cursor"})
+
+	svc := newPR4cTestAppService(t, nil)
+	tt := mygoui.NewTester(NewMainViewWithOptions(svc, MainViewOptions{
+		PickPluginFile: func() (string, error) { return pluginFile, nil },
+	}), 1280, 800)
+
+	if err := tt.Click("nav-插件管理"); err != nil {
+		t.Fatalf("click nav-插件管理: %v", err)
+	}
+	tt.Frame()
+
+	// 1. Open install review modal and verify full 5-tuple details are rendered!
+	if err := tt.Click("选择本地插件文件"); err != nil {
+		t.Fatalf("click 选择本地插件文件: %v", err)
+	}
+	tt.Frame()
+	scrollAreaDown(t, tt, "plugin-review-scroll", 250)
+	for _, want := range []string{
+		"五元组凭据注入规则",
+		"凭据=api_key",
+		"目标=https://api.example.com:443",
+		"方法=GET/POST",
+		"精确路径=/health（禁止查询参数）",
+		"路径前缀=/v1/feed",
+		"允许查询参数=cursor",
+		"请求头=Authorization: Bearer {{secret}}",
+		"目标=配置派生(api_url)",
+		"请求头=X-Api-Key: {{secret}}",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("R2 install review missing %q; got texts: %v", want, tt.Texts())
+		}
+	}
+
+	// Fill config + secret + loopback confirm and install.
+	if err := tt.Focus("review-cfg-api_url"); err != nil {
+		t.Fatalf("focus review-cfg-api_url: %v", err)
+	}
+	tt.Type("http://127.0.0.1:18080/v1/feed")
+	if err := tt.Focus("review-secret-api_key"); err != nil {
+		t.Fatalf("focus review-secret-api_key: %v", err)
+	}
+	tt.Type(randomTestSecret(t, "r2_key"))
+	if err := tt.Click("确认本机回环风险勾选框"); err != nil {
+		t.Fatalf("click loopback confirm: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("确认授权并安装"); err != nil {
+		t.Fatalf("click 确认授权并安装: %v", err)
+	}
+	tt.Frame()
+
+	// 2. Modify ONLY AuthBindings (same version 1.0.0; only path_prefixes & query rules changed) on disk!
+	_ = writeCustomAuthBindingPlugin(t, dir, "probe-source.ts", "1.0.0", "/v2/admin", false, []string{"cursor", "limit"})
+
+	// Trigger tamper detection so instance enters reapproval_required.
+	list, err := svc.ListPlugins(ctx, domain.Ptr(domain.PluginKindSource))
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListPlugins: %v (len=%d)", err, len(list))
+	}
+	_, _ = svc.SyncPluginNow(ctx, list[0].InstanceID)
+	if !waitForUIText(tt, "重新审阅并授权", 3*time.Second) {
+		t.Fatalf("expected reapproval_required CTA after auth_binding tamper, texts: %v", tt.Texts())
+	}
+
+	// 3. Open reauthorization modal and assert AuthBindings change + current config resolved targets are explicitly shown!
+	if err := tt.Click("plugin-reauthorize-btn"); err != nil {
+		t.Fatalf("click plugin-reauthorize-btn: %v", err)
+	}
+	tt.Frame()
+	scrollAreaDown(t, tt, "plugin-review-scroll", 180)
+	if tt.HasText("静态权限范围未扩大") {
+		t.Fatalf("R2 violation: AuthBindings-only change must NEVER report 静态权限范围未扩大; texts=%v", tt.Texts())
+	}
+	for _, want := range []string{
+		"新增凭据注入规则：",
+		"移除凭据注入规则：",
+		"路径前缀=/v2/admin",
+		"路径前缀=/v1/feed",
+		"允许查询参数=cursor, limit",
+		"按当前配置解析的实际派生目标",
+		"127.0.0.1:18080",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("R2 reauth diff missing %q; got texts: %v", want, tt.Texts())
+		}
+	}
+
+	assertReactiveHygiene(t, tt)
+}
+
+// TestPR4cR3DerivedHostApprovalBoundToFingerprintResetOnAddressB verifies R3:
+// Checking "确认授权派生地址" for address A binds approval to address A's derived diff fingerprint;
+// editing the field to address B immediately clears the checkbox and blocks saving until re-checked.
+func TestPR4cR3DerivedHostApprovalBoundToFingerprintResetOnAddressB(t *testing.T) {
+	ctx := context.Background()
+	srvInitial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srvInitial.Close()
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srvB.Close()
+
+	svc := newPR4cTestAppService(t, nil)
+	tgtPath := copyFixtureToTemp(t, filepath.Join("..", "..", "testdata", "canary", "canary-target.ts"))
+	prev, err := svc.PreviewPlugin(tgtPath, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin: %v", err)
+	}
+	inst, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+		InstanceID:             "r3-target",
+		DisplayName:            "R3 Target",
+		ArtifactPath:           tgtPath,
+		ExpectedArtifactSHA256: prev.ArtifactSHA256,
+		ExpectedManifestHash:   prev.ManifestHash,
+		Config:                 map[string]any{"webhook_url": srvInitial.URL + "/init"},
+		Secrets:                map[string]string{"webhook_token": randomTestSecret(t, "r3_tok")},
+		TargetID:               "r3-webhook",
+		TargetIdempotency:      domain.TargetIdempotencyDeliveryID,
+		TargetMaxAttempts:      3,
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	if err := tt.Click("nav-插件管理"); err != nil {
+		t.Fatalf("click nav-插件管理: %v", err)
+	}
+	tt.Frame()
+
+	// Step 1: Change webhook_url to Address A and check derived-host approval checkbox.
+	if err := tt.Focus("cfg-field-webhook_url"); err != nil {
+		t.Fatalf("focus cfg-field-webhook_url: %v", err)
+	}
+	tt.Key(mygoui.Cmd, mygoui.KeyA)
+	tt.Type(srvA.URL + "/hook-a")
+	tt.Frame()
+	if !tt.HasText("配置变更派生出新的访问目标") {
+		t.Fatalf("expected derived target prompt for address A")
+	}
+	if err := tt.Click("确认授权派生地址"); err != nil {
+		t.Fatalf("click 确认授权派生地址 for A: %v", err)
+	}
+	tt.Frame()
+
+	// Step 2: Without saving, edit webhook_url further to Address B (different loopback port).
+	if err := tt.Focus("cfg-field-webhook_url"); err != nil {
+		t.Fatalf("refocus cfg-field-webhook_url: %v", err)
+	}
+	tt.Key(mygoui.Cmd, mygoui.KeyA)
+	tt.Type(srvB.URL + "/hook-b")
+	tt.Frame()
+
+	if tt.Checked("确认授权派生地址") {
+		t.Fatalf("R3 violation: derived approval checkbox stayed checked after changing Address A -> Address B")
+	}
+
+	// Clicking save MUST NOT persist Address B because Address A's checkbox was automatically cleared!
+	_ = tt.Click("plugin-save-config")
+	tt.Frame()
+
+	gotInst, err := svc.GetPlugin(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("GetPlugin: %v", err)
+	}
+	if strings.Contains(string(gotInst.ConfigJSON), "/hook-b") {
+		t.Fatalf("R3 violation: Address B was saved without fresh derived-host approval! cfg=%s", string(gotInst.ConfigJSON))
+	}
+
+	// Step 3: Re-check the checkbox for Address B -> save now succeeds!
+	if err := tt.Click("确认授权派生地址"); err != nil {
+		t.Fatalf("click 确认授权派生地址 for B: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("plugin-save-config"); err != nil {
+		t.Fatalf("click plugin-save-config after re-approving B: %v", err)
+	}
+	tt.Frame()
+
+	gotInst, err = svc.GetPlugin(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("GetPlugin after B save: %v", err)
+	}
+	if !strings.Contains(string(gotInst.ConfigJSON), "/hook-b") {
+		t.Fatalf("expected Address B saved after fresh approval, got cfg=%s", string(gotInst.ConfigJSON))
+	}
+
+	assertReactiveHygiene(t, tt)
+}
+
+// TestPR4cR4InstallNewInstanceClearsAndIsolatesSecretDrafts verifies R4:
+// Typing an unsaved secret draft on Instance A and then importing/installing Instance B
+// that declares the same secret_ref MUST NOT carry over Instance A's secret draft.
+func TestPR4cR4InstallNewInstanceClearsAndIsolatesSecretDrafts(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tgtPathA := copyFixtureToTemp(t, filepath.Join("..", "..", "testdata", "canary", "canary-target.ts"))
+	tgtPathB := copyFixtureToTemp(t, filepath.Join("..", "..", "testdata", "canary", "canary-target.ts"))
+
+	svc := newPR4cTestAppService(t, nil)
+	prevA, err := svc.PreviewPlugin(tgtPathA, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin(A): %v", err)
+	}
+	if _, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+		InstanceID:             "r4-target-a",
+		DisplayName:            "R4 Target A",
+		ArtifactPath:           tgtPathA,
+		ExpectedArtifactSHA256: prevA.ArtifactSHA256,
+		ExpectedManifestHash:   prevA.ManifestHash,
+		Config:                 map[string]any{"webhook_url": srv.URL + "/a"},
+		Secrets:                map[string]string{"webhook_token": randomTestSecret(t, "a_init")},
+		TargetID:               "r4-webhook-a",
+		TargetIdempotency:      domain.TargetIdempotencyDeliveryID,
+		TargetMaxAttempts:      3,
+	}); err != nil {
+		t.Fatalf("InstallPlugin(A): %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainViewWithOptions(svc, MainViewOptions{
+		PickPluginFile: func() (string, error) { return tgtPathB, nil },
+	}), 1280, 800)
+	if err := tt.Click("nav-插件管理"); err != nil {
+		t.Fatalf("click nav-插件管理: %v", err)
+	}
+	tt.Frame()
+
+	// 1. Type an UNSAVED secret draft into Instance A's webhook_token input.
+	scrollAreaDown(t, tt, "plugin-detail-scroll", 400)
+	unsavedDraftA := randomTestSecret(t, "draft_from_a")
+	if err := tt.Focus("secret-input-webhook_token"); err != nil {
+		t.Fatalf("focus secret-input-webhook_token on A: %v", err)
+	}
+	tt.Type(unsavedDraftA)
+	tt.Frame()
+	scrollAreaDown(t, tt, "plugin-detail-scroll", -400)
+
+	// 2. Import and install Instance B (same Canary Target manifest declaring webhook_token).
+	if err := tt.Click("导入插件"); err != nil {
+		t.Fatalf("click 导入插件: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Focus("review-cfg-webhook_url"); err != nil {
+		t.Fatalf("focus review-cfg-webhook_url: %v", err)
+	}
+	tt.Type(srv.URL + "/b")
+	if err := tt.Focus("review-secret-webhook_token"); err != nil {
+		t.Fatalf("focus review-secret-webhook_token: %v", err)
+	}
+	tt.Type(randomTestSecret(t, "b_init"))
+	if err := tt.Click("确认本机回环风险勾选框"); err != nil {
+		t.Fatalf("click loopback confirm: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("确认授权并安装"); err != nil {
+		t.Fatalf("click 确认授权并安装 for B: %v", err)
+	}
+	tt.Frame()
+
+	// 3. Instance B is now selected; clicking "保存凭据" without typing MUST fail with "请输入「webhook_token」的新凭据值"
+	// proving Instance B's secret input is strictly empty (zero leakage of Instance A's draft!).
+	scrollAreaDown(t, tt, "plugin-detail-scroll", 400)
+	if err := tt.Click("secret-save-webhook_token"); err != nil {
+		t.Fatalf("click secret-save-webhook_token on B: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("请输入「webhook_token」的新凭据值") {
+		t.Fatalf("R4 violation: Instance B inherited Instance A's unsaved secret draft! texts=%v", tt.Texts())
+	}
+
+	assertReactiveHygiene(t, tt)
+}
+
+// TestPR4cR5TrayRefreshSerializedCoalescedAndSafeUnderRace verifies R5:
+// Concurrent refreshes from plugins, MCP, and EventBus interleaved with Close()
+// execute serially on the dispatch queue with zero concurrent SetMenu calls,
+// latest-wins state convergence, and zero callbacks after Close().
+func TestPR4cR5TrayRefreshSerializedCoalescedAndSafeUnderRace(t *testing.T) {
+	ctx := context.Background()
+	svc := newPR4cTestAppService(t, nil)
+
+	// Simulate serialized main-thread dispatch queue.
+	dispatchCh := make(chan func(), 256)
+	dispatchDone := make(chan struct{})
+	go func() {
+		defer close(dispatchDone)
+		for fn := range dispatchCh {
+			if fn != nil {
+				fn()
+			}
+		}
+	}()
+
+	var (
+		inCallback      atomic.Int32
+		maxConcurrency  atomic.Int32
+		closedFlag      atomic.Bool
+		afterCloseCalls atomic.Int32
+		lastMu          sync.Mutex
+		lastSnap        TraySnapshot
+	)
+
+	ctrl := NewTrayControllerWithOptions(svc, TrayActionCallbacks{}, func(snap TraySnapshot, _ []*mygo.MenuItem) {
+		cur := inCallback.Add(1)
+		defer inCallback.Add(-1)
+		for {
+			prev := maxConcurrency.Load()
+			if cur <= prev || maxConcurrency.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if closedFlag.Load() {
+			afterCloseCalls.Add(1)
+		}
+		lastMu.Lock()
+		lastSnap = snap
+		lastMu.Unlock()
+		time.Sleep(time.Millisecond)
+	}, TrayControllerOptions{
+		Dispatch: func(fn func()) {
+			dispatchCh <- fn
+		},
+	})
+
+	// Hammer concurrent Refresh calls alongside real MCP toggles.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				ctrl.Refresh()
+			}
+		}()
+	}
+	if _, err := svc.EnableMCP(ctx, mcpserver.EnableOptions{Host: "127.0.0.1"}); err != nil {
+		t.Fatalf("EnableMCP: %v", err)
+	}
+	wg.Wait()
+
+	// Wait until final dispatched state reflects MCP enabled.
+	waitForTraySnapshot(t, ctrl, 3*time.Second, func(s TraySnapshot) bool {
+		return strings.Contains(s.MCPLabel, "外部 MCP：已开启")
+	})
+
+	// Verify final rendered callback snapshot matches latest state and concurrency never exceeded 1.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		lastMu.Lock()
+		ok := strings.Contains(lastSnap.MCPLabel, "外部 MCP：已开启")
+		lastMu.Unlock()
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("R5 violation: latest tray state did not converge on callback")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if maxConcurrency.Load() > 1 {
+		t.Fatalf("R5 violation: concurrent tray onUpdate calls detected: max=%d", maxConcurrency.Load())
+	}
+
+	// Interleave Refresh storms with Close() -> ZERO callbacks after Close() returns!
+	var closeWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			for j := 0; j < 30; j++ {
+				ctrl.Refresh()
+			}
+		}()
+	}
+	time.Sleep(2 * time.Millisecond)
+	ctrl.Close()
+	closedFlag.Store(true)
+	closeWG.Wait()
+	_ = svc.DisableMCP(ctx)
+
+	// Drain dispatch queue completely to verify queued closures check closed under applyMu.
+	close(dispatchCh)
+	<-dispatchDone
+
+	if afterCloseCalls.Load() != 0 {
+		t.Fatalf("R5 violation: %d tray callbacks executed after Close()", afterCloseCalls.Load())
+	}
+}
+
+// TestPR4cR6AsyncSyncAndTestConnectionNeverBlockUIAndCancelOnClose verifies R6:
+// Clicking "测试连接" and "立即同步" returns immediately without blocking the UI thread,
+// allows navigating and interacting with other controls while in-flight, renders final results
+// upon release, and cancels in-flight operations promptly on unmount/close.
+func TestPR4cR6AsyncSyncAndTestConnectionNeverBlockUIAndCancelOnClose(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		blockMu     sync.Mutex
+		blockCh     = make(chan struct{})
+		reqStarted  = make(chan struct{}, 8)
+		reqCanceled = make(chan struct{}, 8)
+	)
+	getBlockCh := func() chan struct{} {
+		blockMu.Lock()
+		defer blockMu.Unlock()
+		return blockCh
+	}
+	resetBlockCh := func() chan struct{} {
+		blockMu.Lock()
+		defer blockMu.Unlock()
+		blockCh = make(chan struct{})
+		return blockCh
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqStarted <- struct{}{}:
+		default:
+		}
+		ch := getBlockCh()
+		select {
+		case <-ch:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"external_id":"r6-1","kind":"article","title":"Async Item","content":"Body","content_type":"text/plain"}],"next_delay_ms":60000}`))
+		case <-r.Context().Done():
+			select {
+			case reqCanceled <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer srv.Close()
+
+	svc := newPR4cTestAppService(t, nil)
+	srcPath := copyFixtureToTemp(t, filepath.Join("..", "..", "testdata", "canary", "canary-source.ts"))
+	prev, err := svc.PreviewPlugin(srcPath, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin: %v", err)
+	}
+	if _, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+		InstanceID:             "r6-source",
+		DisplayName:            "R6 Blocking Source",
+		ArtifactPath:           srcPath,
+		ExpectedArtifactSHA256: prev.ArtifactSHA256,
+		ExpectedManifestHash:   prev.ManifestHash,
+		Config:                 map[string]any{"feed_url": srv.URL + "/feed"},
+	}); err != nil {
+		t.Fatalf("InstallPlugin: %v", err)
+	}
+
+	mounted := mygoui.NewSignal(true)
+	mainView := NewMainView(svc)
+	tt := mygoui.NewTester(func() {
+		mygoui.Show(mounted.Get, mainView)
+	}, 1280, 800)
+	if err := tt.Click("nav-插件管理"); err != nil {
+		t.Fatalf("click nav-插件管理: %v", err)
+	}
+	tt.Frame()
+
+	// 1. Click "测试连接" while HTTP server blocks -> Click MUST return immediately!
+	start := time.Now()
+	if err := tt.Click("plugin-test-connection"); err != nil {
+		t.Fatalf("click plugin-test-connection: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("R6 violation: TestConnection blocked UI click for %v", elapsed)
+	}
+	tt.Frame()
+	if !tt.HasText("测试中…") {
+		t.Fatalf("expected 测试中… in-progress label while TestConnection is blocked, texts=%v", tt.Texts())
+	}
+	select {
+	case <-reqStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for TestConnection HTTP request to start")
+	}
+
+	// While blocked, UI MUST remain responsive: switch to 通用设置 and back!
+	if err := tt.Click("nav-通用设置"); err != nil {
+		t.Fatalf("click nav-通用设置 while TestConnection in-flight: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("通用设置") || !tt.HasText("登录自启") {
+		t.Fatalf("UI was not responsive while TestConnection in-flight")
+	}
+	if err := tt.Click("nav-插件管理"); err != nil {
+		t.Fatalf("click nav-插件管理 back: %v", err)
+	}
+	tt.Frame()
+
+	// Unblock TestConnection -> UI displays completion result!
+	close(getBlockCh())
+	if !waitForUIText(tt, "连接测试成功", 3*time.Second) {
+		t.Fatalf("expected 连接测试成功 after unblocking TestConnection, texts=%v", tt.Texts())
+	}
+
+	// 2. Click "立即同步" while HTTP server blocks -> returns immediately, UI responsive, unblocks cleanly!
+	ch2 := resetBlockCh()
+	start = time.Now()
+	if err := tt.Click("plugin-sync-now"); err != nil {
+		t.Fatalf("click plugin-sync-now: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("R6 violation: SyncNow blocked UI click for %v", elapsed)
+	}
+	tt.Frame()
+	if !tt.HasText("同步中…") {
+		t.Fatalf("expected 同步中… in-progress label while SyncNow is blocked, texts=%v", tt.Texts())
+	}
+	select {
+	case <-reqStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for SyncNow HTTP request to start")
+	}
+	close(ch2)
+	if !waitForUIText(tt, "新增 1 条", 3*time.Second) {
+		t.Fatalf("expected 新增 1 条 after unblocking SyncNow, texts=%v", tt.Texts())
+	}
+
+	// 3. Start another blocked TestConnection and unmount/close the view -> cancels in-flight HTTP request!
+	ch3 := resetBlockCh()
+	defer func() {
+		select {
+		case <-ch3:
+		default:
+			close(ch3)
+		}
+	}()
+	if err := tt.Click("plugin-test-connection"); err != nil {
+		t.Fatalf("click plugin-test-connection for cancel check: %v", err)
+	}
+	select {
+	case <-reqStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for cancellable TestConnection request")
+	}
+	assertReactiveHygiene(t, tt)
+	mounted.Set(false)
+	tt.Frame()
+
+	select {
+	case <-reqCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("R6 violation: unmounting view did not cancel in-flight plugin HTTP request")
+	}
+}
+
+type r7AuthRoundTripper struct {
+	token string
+}
+
+func (rt *r7AuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := req.Clone(req.Context())
+	if rt.token != "" {
+		cloned.Header.Set("Authorization", "Bearer "+rt.token)
+	}
+	return http.DefaultTransport.RoundTrip(cloned)
+}
+
+// TestPR4cR7MCPLiveSessionAndSubscriptionCountsInUI verifies R7:
+// Enabling MCP in the mounted UI, connecting a real MCP client, subscribing to postperch://inbox,
+// unsubscribing, and closing the session updates the MCP Settings view counts in real time
+// (0 -> 1 个会话 · 1 项订阅 -> 1 个会话 · 0 项订阅 -> 0 个会话 · 0 项订阅).
+func TestPR4cR7MCPLiveSessionAndSubscriptionCountsInUI(t *testing.T) {
+	ctx := context.Background()
+	svc := newPR4cTestAppService(t, nil)
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+
+	if err := tt.Click("nav-MCP 接入"); err != nil {
+		t.Fatalf("click nav-MCP 接入: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("开启外部 MCP"); err != nil {
+		t.Fatalf("click 开启外部 MCP: %v", err)
+	}
+	tt.Frame()
+	if !waitForUIText(tt, "0 个会话 · 0 项订阅", 2*time.Second) {
+		t.Fatalf("expected initial 0 个会话 · 0 项订阅, texts=%v", tt.Texts())
+	}
+
+	status := svc.MCPStatus()
+	token, err := svc.MCP().Token()
+	if err != nil || token == "" {
+		t.Fatalf("MCP Token: %v", err)
+	}
+
+	httpClient := &http.Client{
+		Transport: &r7AuthRoundTripper{token: token},
+	}
+	defer httpClient.CloseIdleConnections()
+	client := mcp.NewClient(&mcp.Implementation{
+		Name:    "r7-ui-client",
+		Version: "1.0.0",
+	}, &mcp.ClientOptions{
+		ResourceUpdatedHandler: func(context.Context, *mcp.ResourceUpdatedNotificationRequest) {},
+	})
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:   status.Endpoint,
+		HTTPClient: httpClient,
+		MaxRetries: -1,
+	}
+
+	connCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	session, err := client.Connect(connCtx, transport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+
+	// Real-time update: 1 session, 0 subscriptions.
+	if !waitForUIText(tt, "1 个会话 · 0 项订阅", 3*time.Second) {
+		_ = session.Close()
+		t.Fatalf("R7 violation: UI did not update to 1 个会话 · 0 项订阅 after connect; texts=%v", tt.Texts())
+	}
+
+	// Subscribe to postperch://inbox -> real-time update to 1 session, 1 subscription!
+	if err := session.Subscribe(connCtx, &mcp.SubscribeParams{URI: "postperch://inbox"}); err != nil {
+		_ = session.Close()
+		t.Fatalf("session.Subscribe: %v", err)
+	}
+	if !waitForUIText(tt, "1 个会话 · 1 项订阅", 3*time.Second) {
+		_ = session.Close()
+		t.Fatalf("R7 violation: UI did not update to 1 个会话 · 1 项订阅 after subscribe; texts=%v", tt.Texts())
+	}
+
+	// Unsubscribe -> real-time update back to 1 session, 0 subscriptions!
+	if err := session.Unsubscribe(connCtx, &mcp.UnsubscribeParams{URI: "postperch://inbox"}); err != nil {
+		_ = session.Close()
+		t.Fatalf("session.Unsubscribe: %v", err)
+	}
+	if !waitForUIText(tt, "1 个会话 · 0 项订阅", 3*time.Second) {
+		_ = session.Close()
+		t.Fatalf("R7 violation: UI did not update to 1 个会话 · 0 项订阅 after unsubscribe; texts=%v", tt.Texts())
+	}
+
+	// Close session -> real-time update back to 0 sessions, 0 subscriptions!
+	if err := session.Close(); err != nil {
+		t.Fatalf("session.Close: %v", err)
+	}
+	if !waitForUIText(tt, "0 个会话 · 0 项订阅", 3*time.Second) {
+		t.Fatalf("R7 violation: UI did not return to 0 个会话 · 0 项订阅 after session close; texts=%v", tt.Texts())
+	}
 
 	assertReactiveHygiene(t, tt)
 }

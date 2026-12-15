@@ -221,15 +221,50 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 									renderPluginMetaRow("声明凭据槽位", secretsText, true)
 
 									if len(m.Permissions.AuthBindings) > 0 {
-										var rules []string
-										for _, b := range m.Permissions.AuthBindings {
-											target := b.Host
-											if b.FromConfigKey != "" {
-												target = "配置项(" + b.FromConfigKey + ")"
-											}
-											rules = append(rules, fmt.Sprintf("%s → %s (%s)", b.SecretRef, target, strings.Join(b.Methods, "/")))
-										}
-										renderPluginMetaRow("凭据注入规则", strings.Join(rules, "；"), false)
+										mygoui.Column().
+											Label("review-auth-bindings").
+											Style(s.Width(s.Fill), s.Gap(4)).
+											Children(func() {
+												mygoui.Text("五元组凭据注入规则").Style(
+													s.FontSize(12),
+													s.FontWeight(s.Semibold),
+													s.TextColor(paperSky.TextMuted),
+												)
+												for _, b := range m.Permissions.AuthBindings {
+													mygoui.Text("• "+formatAuthBindingDetail(b)).Style(
+														s.Width(s.Fill),
+														s.FontSize(12),
+														s.FontFeatures("tnum"),
+														s.TextColor(paperSky.TextPrimary),
+													)
+												}
+											})
+									}
+									if isReauth && (len(rs.ResolvedDerivedHosts) > 0 || len(rs.ResolvedLoopbacks) > 0 || len(rs.ResolvedDerivedAuth) > 0) {
+										mygoui.Column().
+											Label("reauth-resolved-derived").
+											Style(s.Width(s.Fill), s.Gap(4)).
+											Children(func() {
+												mygoui.Text("按当前配置解析的实际派生目标").Style(
+													s.FontSize(12),
+													s.FontWeight(s.Semibold),
+													s.TextColor(paperSky.TextMuted),
+												)
+												if len(rs.ResolvedDerivedHosts) > 0 {
+													renderPluginMetaRow("当前派生域名", strings.Join(rs.ResolvedDerivedHosts, "、"), true)
+												}
+												if len(rs.ResolvedLoopbacks) > 0 {
+													renderPluginMetaRow("当前派生回环地址", strings.Join(rs.ResolvedLoopbacks, "、"), true)
+												}
+												for _, db := range rs.ResolvedDerivedAuth {
+													mygoui.Text("• "+formatAuthBindingDetail(db)).Style(
+														s.Width(s.Fill),
+														s.FontSize(12),
+														s.FontFeatures("tnum"),
+														s.TextColor(paperSky.TextPrimary),
+													)
+												}
+											})
 									}
 									if len(m.Permissions.CryptoHMACSecrets) > 0 {
 										renderPluginMetaRow("HMAC 签名凭据", strings.Join(m.Permissions.CryptoHMACSecrets, "、"), true)

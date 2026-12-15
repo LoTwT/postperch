@@ -887,7 +887,9 @@ func (m *Manager) SetPluginEnabled(ctx context.Context, instanceID string, enabl
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
-	if updated.Enabled && !updated.Paused && updated.Status != domain.PluginStatusReapprovalRequired {
+	if updated.Status == domain.PluginStatusReapprovalRequired {
+		m.sourceScheduler.UnscheduleInstance(updated.InstanceID)
+	} else if updated.Enabled && !updated.Paused {
 		if updated.Kind == domain.PluginKindSource {
 			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
 		} else {
@@ -913,7 +915,9 @@ func (m *Manager) SetPluginPaused(ctx context.Context, instanceID string, paused
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
-	if updated.Enabled && !updated.Paused && updated.Status != domain.PluginStatusReapprovalRequired {
+	if updated.Status == domain.PluginStatusReapprovalRequired {
+		m.sourceScheduler.UnscheduleInstance(updated.InstanceID)
+	} else if updated.Enabled && !updated.Paused {
 		if updated.Kind == domain.PluginKindSource {
 			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
 		} else {

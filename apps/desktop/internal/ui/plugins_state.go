@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -27,15 +28,18 @@ const (
 )
 
 type pluginReviewState struct {
-	Mode              pluginReviewMode
-	TargetInstanceID  string
-	Preview           *scheduler.PluginPreview
-	OldApprovedSHA256 string
-	OldManifestHash   string
-	OldManifest       *plugins.Manifest
-	ConfigSpecs       []configFieldSpec
-	PermissionDiffs   []string
-	Generation        int
+	Mode                 pluginReviewMode
+	TargetInstanceID     string
+	Preview              *scheduler.PluginPreview
+	OldApprovedSHA256    string
+	OldManifestHash      string
+	OldManifest          *plugins.Manifest
+	ConfigSpecs          []configFieldSpec
+	PermissionDiffs      []string
+	ResolvedDerivedHosts []string
+	ResolvedLoopbacks    []string
+	ResolvedDerivedAuth  []plugins.AuthBinding
+	Generation           int
 }
 
 type pluginDetailEditState struct {
@@ -58,6 +62,8 @@ type pluginsController struct {
 
 	closed       atomic.Bool
 	reloadQueued atomic.Bool
+	opCtx        context.Context
+	opCancel     context.CancelFunc
 
 	// Inventory & selection
 	instances  *mygoui.Signal[[]domain.PluginInstance]
@@ -65,18 +71,23 @@ type pluginsController struct {
 	editState  *mygoui.Signal[*pluginDetailEditState]
 
 	// Dynamic config editor signals for selected instance (keyed by schema property key)
-	cfgStrSignals  map[string]*mygoui.Signal[string]
-	cfgBoolSignals map[string]*mygoui.Signal[bool]
-	cfgDirty       *mygoui.Signal[bool]
-	approveDerived *mygoui.Signal[bool]
-	derivedDiff    *mygoui.Signal[derivedTargetsDiff]
+	cfgStrSignals              map[string]*mygoui.Signal[string]
+	cfgBoolSignals             map[string]*mygoui.Signal[bool]
+	cfgDirty                   *mygoui.Signal[bool]
+	approveDerived             *mygoui.Signal[bool]
+	approvedDerivedFingerprint *mygoui.Signal[string]
+	derivedDiff                *mygoui.Signal[derivedTargetsDiff]
 
 	// Target delivery strategy signals for selected target instance
 	targetIdemSig        *mygoui.Signal[string]
 	targetMaxAttemptsSig *mygoui.Signal[string]
 
-	// Write-only secret inputs for selected instance (NEVER populated from storage)
-	secretInputs map[string]*mygoui.Signal[string]
+	// Write-only secret inputs strictly isolated by (instanceID, secretRef) and wiped on switch/install/uninstall (R4)
+	secretInputs map[string]map[string]*mygoui.Signal[string]
+
+	// Async per-instance in-flight operation flags (R6)
+	syncingInstances *mygoui.Signal[map[string]bool]
+	testingInstances *mygoui.Signal[map[string]bool]
 
 	// Import path bar (alongside native file picker)
 	showImportBar   *mygoui.Signal[bool]
@@ -108,13 +119,16 @@ type pluginsController struct {
 }
 
 func newPluginsController(svc *application.AppService, parent *inboxController, opts MainViewOptions) *pluginsController {
+	opCtx, opCancel := context.WithCancel(context.Background())
 	return &pluginsController{
 		svc:                  svc,
 		parent:               parent,
 		opts:                 opts,
+		opCtx:                opCtx,
+		opCancel:             opCancel,
 		cfgStrSignals:        make(map[string]*mygoui.Signal[string]),
 		cfgBoolSignals:       make(map[string]*mygoui.Signal[bool]),
-		secretInputs:         make(map[string]*mygoui.Signal[string]),
+		secretInputs:         make(map[string]map[string]*mygoui.Signal[string]),
 		reviewCfgStrSignals:  make(map[string]*mygoui.Signal[string]),
 		reviewCfgBoolSignals: make(map[string]*mygoui.Signal[bool]),
 		reviewSecretInputs:   make(map[string]*mygoui.Signal[string]),
@@ -149,7 +163,10 @@ func (p *pluginsController) init() {
 
 	p.cfgDirty = mygoui.NewSignal(false)
 	p.approveDerived = mygoui.NewSignal(false)
+	p.approvedDerivedFingerprint = mygoui.NewSignal("")
 	p.derivedDiff = mygoui.NewSignalFunc(derivedTargetsDiff{}, derivedTargetsDiffEqual)
+	p.syncingInstances = mygoui.NewSignalFunc(map[string]bool{}, stringBoolMapEqual)
+	p.testingInstances = mygoui.NewSignalFunc(map[string]bool{}, stringBoolMapEqual)
 
 	p.targetIdemSig = mygoui.NewSignal(initTargetIdem)
 	p.targetMaxAttemptsSig = mygoui.NewSignal(initTargetMaxAttempts)
@@ -190,6 +207,7 @@ func (p *pluginsController) init() {
 	})
 	mygoui.OnCleanup(func() {
 		p.closed.Store(true)
+		p.opCancel()
 		unsub()
 	})
 }
@@ -238,7 +256,7 @@ func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *p
 	}
 	if manifest != nil {
 		for _, ref := range manifest.Permissions.Secrets {
-			p.secretInputs[ref] = mygoui.NewSignal("")
+			_ = p.getOrCreateSecretInput(inst.InstanceID, ref)
 		}
 	}
 
@@ -311,29 +329,41 @@ func (p *pluginsController) Refresh(forceReloadDraft bool) {
 	if selected == nil && len(list) > 0 {
 		cp := list[0].Clone()
 		selected = &cp
+		p.clearAllSecretInputs()
 		p.selectedID.Set(cp.InstanceID)
+		p.resetDerivedApproval()
 		forceReloadDraft = true
 	} else if selected == nil {
+		p.clearAllSecretInputs()
 		p.selectedID.Set("")
 		p.editState.Set(nil)
 		p.cfgDirty.Set(false)
+		p.resetDerivedApproval()
 		return
 	}
 
 	p.loadEditState(*selected, forceReloadDraft || !p.cfgDirty.Peek())
 }
 
+// switchSelectedInstance is the single unified selection-transition entry point across
+// sidebar/list selection, post-install activation, re-authorization, and uninstall (R4).
+func (p *pluginsController) switchSelectedInstance(instanceID string, clearFeedback bool) {
+	p.clearAllSecretInputs()
+	p.selectedID.Set(instanceID)
+	p.resetDerivedApproval()
+	p.cfgDirty.Set(false)
+	p.testConnResultMsg.Set("")
+	if clearFeedback {
+		p.feedbackMsg.Set("")
+		p.errorMsg.Set("")
+	}
+}
+
 func (p *pluginsController) SelectInstance(instanceID string) {
 	if p.selectedID.Peek() == instanceID {
 		return
 	}
-	p.selectedID.Set(instanceID)
-	p.feedbackMsg.Set("")
-	p.errorMsg.Set("")
-	p.testConnResultMsg.Set("")
-	p.approveDerived.Set(false)
-	p.cfgDirty.Set(false)
-	p.clearSelectedSecretInputs()
+	p.switchSelectedInstance(instanceID, true)
 
 	for _, inst := range p.instances.Peek() {
 		if inst.InstanceID == instanceID {
@@ -415,16 +445,16 @@ func (p *pluginsController) loadEditState(inst domain.PluginInstance, resetForm 
 			p.targetMaxAttemptsSig.Set(strconv.Itoa(boundTC.MaxAttempts))
 		}
 		p.cfgDirty.Set(false)
-		p.approveDerived.Set(false)
+		p.resetDerivedApproval()
 		p.derivedDiff.Set(derivedTargetsDiff{})
 	} else {
 		p.recomputeDerivedDiff(manifest, approval, specs, baseCfg)
 	}
 
-	// Ensure write-only secret input signals exist and remain untouched (empty unless user is typing).
+	// Ensure write-only secret input signals exist for THIS instance only (R4).
 	if manifest != nil {
 		for _, ref := range manifest.Permissions.Secrets {
-			_ = p.getOrCreateSecretInput(ref)
+			_ = p.getOrCreateSecretInput(inst.InstanceID, ref)
 		}
 	}
 
@@ -481,19 +511,59 @@ func (p *pluginsController) getOrCreateCfgBoolSignal(key string) *mygoui.Signal[
 	return sig
 }
 
-func (p *pluginsController) getOrCreateSecretInput(ref string) *mygoui.Signal[string] {
-	if sig, ok := p.secretInputs[ref]; ok {
+func (p *pluginsController) getOrCreateSecretInput(instanceID, ref string) *mygoui.Signal[string] {
+	instMap, ok := p.secretInputs[instanceID]
+	if !ok {
+		instMap = make(map[string]*mygoui.Signal[string])
+		p.secretInputs[instanceID] = instMap
+	}
+	if sig, ok := instMap[ref]; ok {
 		return sig
 	}
 	sig := mygoui.NewSignal("")
-	p.secretInputs[ref] = sig
+	instMap[ref] = sig
 	return sig
 }
 
-func (p *pluginsController) clearSelectedSecretInputs() {
-	for _, sig := range p.secretInputs {
-		sig.Set("")
+func (p *pluginsController) clearAllSecretInputs() {
+	for _, instMap := range p.secretInputs {
+		for _, sig := range instMap {
+			sig.Set("")
+		}
 	}
+}
+
+func (p *pluginsController) resetDerivedApproval() {
+	p.approveDerived.Set(false)
+	p.approvedDerivedFingerprint.Set("")
+}
+
+func (p *pluginsController) syncApprovedDerivedFingerprint() {
+	if p.approveDerived.Peek() {
+		diff := p.derivedDiff.Peek()
+		if diff.NeedsApproval {
+			p.approvedDerivedFingerprint.Set(diff.Fingerprint())
+			return
+		}
+	}
+	p.approvedDerivedFingerprint.Set("")
+}
+
+func (p *pluginsController) isDerivedApprovalValid(diff derivedTargetsDiff) bool {
+	if !diff.NeedsApproval {
+		return true
+	}
+	fp := diff.Fingerprint()
+	return fp != "" && p.approveDerived.Peek() && p.approvedDerivedFingerprint.Peek() == fp
+}
+
+func (p *pluginsController) isDerivedApprovalValidReactive() bool {
+	diff := p.derivedDiff.Get()
+	if !diff.NeedsApproval {
+		return true
+	}
+	fp := diff.Fingerprint()
+	return fp != "" && p.approveDerived.Get() && p.approvedDerivedFingerprint.Get() == fp
 }
 
 func (p *pluginsController) onConfigFieldChanged() {
@@ -515,6 +585,7 @@ func (p *pluginsController) recomputeDerivedDiff(
 ) {
 	if manifest == nil || approval == nil {
 		p.derivedDiff.Set(derivedTargetsDiff{})
+		p.resetDerivedApproval()
 		return
 	}
 	strVals := make(map[string]string, len(specs))
@@ -528,15 +599,19 @@ func (p *pluginsController) recomputeDerivedDiff(
 	}
 	cfgMap, err := parseDraftToConfigMap(specs, strVals, boolVals, baseCfg)
 	if err != nil {
+		// Config is mid-edit / invalid URL: invalidate any previously checked derived approval (R3).
+		p.resetDerivedApproval()
 		return
 	}
 	diff, err := computeDerivedTargetsDiff(manifest, approval, cfgMap)
 	if err != nil {
+		p.resetDerivedApproval()
 		return
 	}
 	p.derivedDiff.Set(diff)
-	if !diff.NeedsApproval {
-		p.approveDerived.Set(false)
+	// R3: Any change to the exact derived-targets fingerprint immediately invalidates prior approval.
+	if !diff.NeedsApproval || p.approvedDerivedFingerprint.Peek() != diff.Fingerprint() {
+		p.resetDerivedApproval()
 	}
 }
 
@@ -666,24 +741,38 @@ func (p *pluginsController) OpenReauthorizePreview(instanceID string) {
 
 	oldManifest := decodePluginManifest(inst.ApprovedManifestJSON)
 	oldApproval := decodeApprovalRecord(inst.ApprovalRecordJSON)
+	curCfg := decodePluginConfigMap(inst.ConfigJSON)
 	oldManifestHash := ""
 	if oldApproval != nil {
 		oldManifestHash = oldApproval.ManifestHash
 	}
-	diffs := buildManifestPermissionDiffs(oldManifest, &preview.Manifest, inst.ApprovedSHA256, preview.ArtifactSHA256)
+
+	resolvedHosts, resolvedLoopbacks, _ := plugins.DeriveNetworkTargetsFromConfig(&preview.Manifest, curCfg)
+	_, resolvedDerivedAuth, _ := plugins.ResolveAuthBindings(&preview.Manifest, curCfg)
+	diffs := buildManifestPermissionDiffs(
+		oldManifest,
+		&preview.Manifest,
+		oldApproval,
+		curCfg,
+		inst.ApprovedSHA256,
+		preview.ArtifactSHA256,
+	)
 
 	p.reviewLoopbackConfirmed.Set(false)
 	p.reviewError.Set("")
 	p.reviewGen++
 	p.reviewState.Set(&pluginReviewState{
-		Mode:              reviewModeReauthorize,
-		TargetInstanceID:  inst.InstanceID,
-		Preview:           preview,
-		OldApprovedSHA256: inst.ApprovedSHA256,
-		OldManifestHash:   oldManifestHash,
-		OldManifest:       oldManifest,
-		PermissionDiffs:   diffs,
-		Generation:        p.reviewGen,
+		Mode:                 reviewModeReauthorize,
+		TargetInstanceID:     inst.InstanceID,
+		Preview:              preview,
+		OldApprovedSHA256:    inst.ApprovedSHA256,
+		OldManifestHash:      oldManifestHash,
+		OldManifest:          oldManifest,
+		PermissionDiffs:      diffs,
+		ResolvedDerivedHosts: resolvedHosts,
+		ResolvedLoopbacks:    resolvedLoopbacks,
+		ResolvedDerivedAuth:  resolvedDerivedAuth,
+		Generation:           p.reviewGen,
 	})
 	p.reviewOpen.Set(true)
 }
@@ -721,8 +810,8 @@ func (p *pluginsController) ConfirmReview() {
 		}
 		p.reviewOpen.Set(false)
 		p.reviewError.Set("")
+		p.switchSelectedInstance(updated.InstanceID, true)
 		p.feedbackMsg.Set(fmt.Sprintf("已重新授权「%s」，制品校验已恢复正常。", updated.DisplayName))
-		p.selectedID.Set(updated.InstanceID)
 		p.Refresh(true)
 		return
 	}
@@ -798,7 +887,7 @@ func (p *pluginsController) ConfirmReview() {
 		return
 	}
 
-	// Immediately wipe write-only secret inputs from memory/signals.
+	// Immediately wipe write-only secret inputs from memory/signals and switch cleanly (R4).
 	for _, sig := range p.reviewSecretInputs {
 		sig.Set("")
 	}
@@ -806,7 +895,7 @@ func (p *pluginsController) ConfirmReview() {
 	p.reviewError.Set("")
 	p.showImportBar.Set(false)
 	p.importPathInput.Set("")
-	p.selectedID.Set(inst.InstanceID)
+	p.switchSelectedInstance(inst.InstanceID, true)
 	p.feedbackMsg.Set(fmt.Sprintf("已授权并安装插件「%s」。", inst.DisplayName))
 	p.Refresh(true)
 }
@@ -836,19 +925,21 @@ func (p *pluginsController) SaveSelectedConfig() {
 
 	diff, err := computeDerivedTargetsDiff(es.Manifest, es.Approval, cfgMap)
 	if err != nil {
+		p.resetDerivedApproval()
 		p.errorMsg.Set("派生访问地址校验失败：" + sanitizeUserVisibleSummary(err.Error()))
 		return
 	}
 	p.derivedDiff.Set(diff)
-	if diff.NeedsApproval && !p.approveDerived.Peek() {
-		p.errorMsg.Set("配置派生出了新的访问地址，请先勾选下方确认框授权新派生地址后再保存。")
+	if !p.isDerivedApprovalValid(diff) {
+		p.resetDerivedApproval()
+		p.errorMsg.Set("配置派生出了新的访问地址，请先勾选下方确认框授权当前派生地址后再保存。")
 		return
 	}
 
 	in := scheduler.UpdatePluginConfigInput{
 		InstanceID:          es.InstanceID,
 		Config:              cfgMap,
-		ApproveDerivedHosts: diff.NeedsApproval && p.approveDerived.Peek(),
+		ApproveDerivedHosts: diff.NeedsApproval && p.isDerivedApprovalValid(diff),
 	}
 	if es.TargetConfig != nil {
 		idem := domain.TargetIdempotency(strings.TrimSpace(p.targetIdemSig.Peek()))
@@ -877,7 +968,7 @@ func (p *pluginsController) SaveSelectedConfig() {
 	}
 
 	p.cfgDirty.Set(false)
-	p.approveDerived.Set(false)
+	p.resetDerivedApproval()
 	p.derivedDiff.Set(derivedTargetsDiff{})
 	if es.TargetConfig != nil {
 		p.feedbackMsg.Set(fmt.Sprintf("已保存配置并升级目标配置版本（v%d → v%d），既有在途交付保持原版本绑定。", es.TargetConfig.ConfigRevision, es.TargetConfig.ConfigRevision+1))
@@ -894,7 +985,7 @@ func (p *pluginsController) SaveSelectedSecret(secretRef string) {
 	}
 	p.errorMsg.Set("")
 	p.feedbackMsg.Set("")
-	sig := p.getOrCreateSecretInput(secretRef)
+	sig := p.getOrCreateSecretInput(es.InstanceID, secretRef)
 	val := sig.Peek()
 	if val == "" {
 		p.errorMsg.Set(fmt.Sprintf("请输入「%s」的新凭据值", secretRef))
@@ -921,7 +1012,7 @@ func (p *pluginsController) ClearSelectedSecret(secretRef string) {
 		p.errorMsg.Set("清空凭据失败：" + sanitizeUserVisibleSummary(err.Error()))
 		return
 	}
-	p.getOrCreateSecretInput(secretRef).Set("")
+	p.getOrCreateSecretInput(es.InstanceID, secretRef).Set("")
 	p.feedbackMsg.Set(fmt.Sprintf("已清空凭据「%s」。", secretRef))
 	p.Refresh(false)
 }
@@ -958,32 +1049,92 @@ func (p *pluginsController) TogglePaused(inst domain.PluginInstance) {
 	p.Refresh(false)
 }
 
-func (p *pluginsController) SyncNow(inst domain.PluginInstance) {
-	p.errorMsg.Set("")
-	p.feedbackMsg.Set("")
-	summary, err := p.svc.SyncPluginNow(context.Background(), inst.InstanceID)
-	if err != nil {
-		p.errorMsg.Set("立即同步失败：" + sanitizeUserVisibleSummary(err.Error()))
-		p.Refresh(false)
-		return
-	}
-	p.feedbackMsg.Set(fmt.Sprintf("同步完成：新增 %d 条，去重 %d 条。", summary.Committed, summary.Deduplicated))
-	p.Refresh(false)
+func (p *pluginsController) isSyncing(instanceID string) bool {
+	return p.syncingInstances.Get()[instanceID]
 }
 
-func (p *pluginsController) TestConnection(inst domain.PluginInstance) {
-	p.errorMsg.Set("")
-	p.feedbackMsg.Set("")
-	res, err := p.svc.TestPluginConnection(context.Background(), inst.InstanceID)
-	if err != nil {
-		p.testConnResultOK.Set(false)
-		p.testConnResultMsg.Set("连接测试失败：" + sanitizeUserVisibleSummary(err.Error()))
-		p.Refresh(false)
+func (p *pluginsController) isTesting(instanceID string) bool {
+	return p.testingInstances.Get()[instanceID]
+}
+
+func setFlagInMapSignal(sig *mygoui.Signal[map[string]bool], key string, val bool) {
+	cur := sig.Peek()
+	next := make(map[string]bool, len(cur)+1)
+	for k, v := range cur {
+		next[k] = v
+	}
+	if val {
+		next[key] = true
+	} else {
+		delete(next, key)
+	}
+	sig.Set(next)
+}
+
+// SyncNow triggers Source sync asynchronously off the UI thread with view-lifecycle cancellation
+// and per-instance duplicate-click protection (R6).
+func (p *pluginsController) SyncNow(inst domain.PluginInstance) {
+	instID := inst.InstanceID
+	if p.syncingInstances.Peek()[instID] {
 		return
 	}
-	p.testConnResultOK.Set(true)
-	p.testConnResultMsg.Set("连接测试成功：" + formatRedactedTestResult(res))
-	p.Refresh(false)
+	p.errorMsg.Set("")
+	p.feedbackMsg.Set("")
+	setFlagInMapSignal(p.syncingInstances, instID, true)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(p.opCtx, 30*time.Second)
+		defer cancel()
+		summary, err := p.svc.SyncPluginNow(ctx, instID)
+		p.parent.uiCtx.Post(func() {
+			if p.closed.Load() {
+				return
+			}
+			setFlagInMapSignal(p.syncingInstances, instID, false)
+			if p.selectedID.Peek() == instID {
+				if err != nil {
+					p.errorMsg.Set("立即同步失败：" + sanitizeUserVisibleSummary(err.Error()))
+				} else {
+					p.feedbackMsg.Set(fmt.Sprintf("同步完成：新增 %d 条，去重 %d 条。", summary.Committed, summary.Deduplicated))
+				}
+			}
+			p.Refresh(false)
+		})
+	}()
+}
+
+// TestConnection triggers TestPluginConnection asynchronously off the UI thread with view-lifecycle
+// cancellation and per-instance duplicate-click protection (R6).
+func (p *pluginsController) TestConnection(inst domain.PluginInstance) {
+	instID := inst.InstanceID
+	if p.testingInstances.Peek()[instID] {
+		return
+	}
+	p.errorMsg.Set("")
+	p.feedbackMsg.Set("")
+	setFlagInMapSignal(p.testingInstances, instID, true)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(p.opCtx, 30*time.Second)
+		defer cancel()
+		res, err := p.svc.TestPluginConnection(ctx, instID)
+		p.parent.uiCtx.Post(func() {
+			if p.closed.Load() {
+				return
+			}
+			setFlagInMapSignal(p.testingInstances, instID, false)
+			if p.selectedID.Peek() == instID {
+				if err != nil {
+					p.testConnResultOK.Set(false)
+					p.testConnResultMsg.Set("连接测试失败：" + sanitizeUserVisibleSummary(err.Error()))
+				} else {
+					p.testConnResultOK.Set(true)
+					p.testConnResultMsg.Set("连接测试成功：" + formatRedactedTestResult(res))
+				}
+			}
+			p.Refresh(false)
+		})
+	}()
 }
 
 func (p *pluginsController) RequestUninstall(inst domain.PluginInstance) {
@@ -1010,7 +1161,9 @@ func (p *pluginsController) ConfirmUninstall() {
 	}
 	p.uninstallOpen.Set(false)
 	p.uninstallTarget.Set(nil)
-	p.clearSelectedSecretInputs()
+	delete(p.secretInputs, target.InstanceID)
+	p.clearAllSecretInputs()
+	p.resetDerivedApproval()
 	p.testConnResultMsg.Set("")
 	p.feedbackMsg.Set(fmt.Sprintf("已卸载插件「%s」并清理相关凭据与调度任务。", name))
 	p.Refresh(true)
@@ -1054,7 +1207,12 @@ func defaultTargetIDFromManifest(m plugins.Manifest) string {
 	return base
 }
 
-func buildManifestPermissionDiffs(oldM, newM *plugins.Manifest, oldSHA, newSHA string) []string {
+func buildManifestPermissionDiffs(
+	oldM, newM *plugins.Manifest,
+	oldApproval *plugins.ApprovalRecord,
+	curCfg map[string]any,
+	oldSHA, newSHA string,
+) []string {
 	var diffs []string
 	if !strings.EqualFold(oldSHA, newSHA) {
 		diffs = append(diffs, fmt.Sprintf("代码制品内容已变化（SHA-256：%s → %s）", shortDigest(oldSHA), shortDigest(newSHA)))
@@ -1070,20 +1228,41 @@ func buildManifestPermissionDiffs(oldM, newM *plugins.Manifest, oldSHA, newSHA s
 			diffs = append(diffs, "新增静态访问域名："+h)
 		}
 	}
+	for _, h := range oldM.Permissions.Network.Hosts {
+		if !slices.Contains(newM.Permissions.Network.Hosts, h) {
+			diffs = append(diffs, "移除静态访问域名："+h)
+		}
+	}
 	for _, k := range newM.Permissions.Network.DeriveHostsFromConfig {
 		if !slices.Contains(oldM.Permissions.Network.DeriveHostsFromConfig, k) {
 			diffs = append(diffs, "新增配置派生域名字段："+k)
 		}
 	}
+	for _, k := range oldM.Permissions.Network.DeriveHostsFromConfig {
+		if !slices.Contains(newM.Permissions.Network.DeriveHostsFromConfig, k) {
+			diffs = append(diffs, "移除配置派生域名字段："+k)
+		}
+	}
 	if !oldM.Permissions.Network.AllowPublicRedirects && newM.Permissions.Network.AllowPublicRedirects {
 		diffs = append(diffs, "新增公开重定向权限（允许跟随有限跳数重定向）")
+	} else if oldM.Permissions.Network.AllowPublicRedirects && !newM.Permissions.Network.AllowPublicRedirects {
+		diffs = append(diffs, "关闭公开重定向权限")
+	} else if oldM.Permissions.Network.MaxRedirects != newM.Permissions.Network.MaxRedirects {
+		diffs = append(diffs, fmt.Sprintf("重定向跳数上限变更：%d → %d", oldM.Permissions.Network.MaxRedirects, newM.Permissions.Network.MaxRedirects))
 	}
 	if !oldM.Permissions.Network.AllowLoopbackConfig && newM.Permissions.Network.AllowLoopbackConfig {
 		diffs = append(diffs, "新增本机回环地址访问权限声明")
+	} else if oldM.Permissions.Network.AllowLoopbackConfig && !newM.Permissions.Network.AllowLoopbackConfig {
+		diffs = append(diffs, "移除本机回环地址访问权限声明")
 	}
 	for _, sec := range newM.Permissions.Secrets {
 		if !slices.Contains(oldM.Permissions.Secrets, sec) {
 			diffs = append(diffs, "新增声明凭据项："+sec)
+		}
+	}
+	for _, sec := range oldM.Permissions.Secrets {
+		if !slices.Contains(newM.Permissions.Secrets, sec) {
+			diffs = append(diffs, "移除声明凭据项："+sec)
 		}
 	}
 	for _, hmacSec := range newM.Permissions.CryptoHMACSecrets {
@@ -1091,6 +1270,47 @@ func buildManifestPermissionDiffs(oldM, newM *plugins.Manifest, oldSHA, newSHA s
 			diffs = append(diffs, "新增 HMAC 签名凭据引用："+hmacSec)
 		}
 	}
+	for _, hmacSec := range oldM.Permissions.CryptoHMACSecrets {
+		if !slices.Contains(newM.Permissions.CryptoHMACSecrets, hmacSec) {
+			diffs = append(diffs, "移除 HMAC 签名凭据引用："+hmacSec)
+		}
+	}
+
+	// R2: Strictly compare every normalized 5-tuple AuthBinding (paths, methods, query rules, scheme/host/port, header).
+	oldBindings := make(map[string]plugins.AuthBinding, len(oldM.Permissions.AuthBindings))
+	for _, b := range oldM.Permissions.AuthBindings {
+		oldBindings[canonicalAuthBindingKey(b)] = b
+	}
+	newBindings := make(map[string]plugins.AuthBinding, len(newM.Permissions.AuthBindings))
+	for _, b := range newM.Permissions.AuthBindings {
+		newBindings[canonicalAuthBindingKey(b)] = b
+	}
+	for _, b := range newM.Permissions.AuthBindings {
+		if _, ok := oldBindings[canonicalAuthBindingKey(b)]; !ok {
+			diffs = append(diffs, "新增凭据注入规则："+formatAuthBindingDetail(b))
+		}
+	}
+	for _, b := range oldM.Permissions.AuthBindings {
+		if _, ok := newBindings[canonicalAuthBindingKey(b)]; !ok {
+			diffs = append(diffs, "移除凭据注入规则："+formatAuthBindingDetail(b))
+		}
+	}
+
+	// R2: Compare concrete config-derived targets resolved from current configuration against oldApproval.
+	if oldApproval != nil && len(curCfg) > 0 {
+		if derivedDiff, err := computeDerivedTargetsDiff(newM, oldApproval, curCfg); err == nil && derivedDiff.NeedsApproval {
+			if len(derivedDiff.NewHosts) > 0 {
+				diffs = append(diffs, "当前配置新派生域名："+strings.Join(derivedDiff.NewHosts, "、"))
+			}
+			if len(derivedDiff.NewLoopbackAddrs) > 0 {
+				diffs = append(diffs, "当前配置新派生回环地址："+strings.Join(derivedDiff.NewLoopbackAddrs, "、"))
+			}
+			if len(derivedDiff.NewAuthEndpoints) > 0 {
+				diffs = append(diffs, "当前配置新派生凭据端点："+strings.Join(derivedDiff.NewAuthEndpoints, "、"))
+			}
+		}
+	}
+
 	if len(diffs) == 0 {
 		diffs = append(diffs, "静态权限范围未扩大，需人工显式确认后解除待重授状态。")
 	}
@@ -1173,6 +1393,18 @@ func derivedTargetsDiffEqual(a, b derivedTargetsDiff) bool {
 		slices.Equal(a.NewHosts, b.NewHosts) &&
 		slices.Equal(a.NewLoopbackAddrs, b.NewLoopbackAddrs) &&
 		slices.Equal(a.NewAuthEndpoints, b.NewAuthEndpoints)
+}
+
+func stringBoolMapEqual(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 func formatArtifactBasename(p string) string {

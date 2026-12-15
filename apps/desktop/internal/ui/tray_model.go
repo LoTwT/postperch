@@ -278,30 +278,59 @@ func BuildTrayMenuItems(snap TraySnapshot, cb TrayActionCallbacks) []*mygo.MenuI
 	return items
 }
 
+// TrayControllerOptions configures how TrayController serializes and dispatches menu updates.
+type TrayControllerOptions struct {
+	// Dispatch schedules coalesced tray rebuild work onto the UI main thread (e.g., uiCtx.Post).
+	// When nil, TrayController uses an internal single serial worker goroutine so updates are
+	// always strictly serialized and coalesced.
+	Dispatch func(fn func())
+}
+
 // TrayController observes core EventBus, plugin manager state, and external MCP state,
-// rebuilding the menu bar snapshot and menu items reactively with deterministic cleanup.
+// rebuilding the menu bar snapshot and menu items serially and coalesced with deterministic cleanup (R5).
 type TrayController struct {
 	svc      *application.AppService
 	cb       TrayActionCallbacks
-	onUpdate func(TraySnapshot, []*mygo.MenuItem)
+	dispatch func(func())
 
-	closed atomic.Bool
+	closed    atomic.Bool
+	dirty     atomic.Bool
+	scheduled atomic.Bool
 
+	// applyMu strictly serializes BuildTraySnapshot + onUpdate + Close so stale snapshots
+	// can never overwrite newer states and Close guarantees zero post-close callbacks (R5).
+	applyMu  sync.Mutex
 	mu       sync.Mutex
+	onUpdate func(TraySnapshot, []*mygo.MenuItem)
 	snapshot TraySnapshot
 	items    []*mygo.MenuItem
 	unsubs   []func()
+
+	notifyCh chan struct{}
+	stopCh   chan struct{}
+	doneCh   chan struct{}
 }
 
-// NewTrayController creates a reactive TrayController subscribed to plugin, MCP, and inbox events.
+// NewTrayController creates a reactive TrayController with serialized, coalesced refreshes.
 func NewTrayController(
 	svc *application.AppService,
 	cb TrayActionCallbacks,
 	onUpdate func(TraySnapshot, []*mygo.MenuItem),
 ) *TrayController {
+	return NewTrayControllerWithOptions(svc, cb, onUpdate, TrayControllerOptions{})
+}
+
+// NewTrayControllerWithOptions creates a reactive TrayController using custom dispatch (e.g., main thread).
+func NewTrayControllerWithOptions(
+	svc *application.AppService,
+	cb TrayActionCallbacks,
+	onUpdate func(TraySnapshot, []*mygo.MenuItem),
+	opts TrayControllerOptions,
+) *TrayController {
 	tc := &TrayController{
 		svc:      svc,
 		cb:       cb,
+		dispatch: opts.Dispatch,
 		onUpdate: onUpdate,
 	}
 
@@ -309,6 +338,13 @@ func NewTrayController(
 	items := BuildTrayMenuItems(snap, cb)
 	tc.snapshot = snap
 	tc.items = items
+
+	if tc.dispatch == nil {
+		tc.notifyCh = make(chan struct{}, 1)
+		tc.stopCh = make(chan struct{})
+		tc.doneCh = make(chan struct{})
+		go tc.workerLoop()
+	}
 
 	tc.unsubs = append(tc.unsubs,
 		svc.OnMCPStatusChange(func(_ mcpserver.Status) { tc.Refresh() }),
@@ -318,6 +354,18 @@ func NewTrayController(
 	return tc
 }
 
+func (t *TrayController) workerLoop() {
+	defer close(t.doneCh)
+	for {
+		select {
+		case <-t.stopCh:
+			return
+		case <-t.notifyCh:
+			t.drain()
+		}
+	}
+}
+
 // Snapshot returns the most recently computed TraySnapshot and menu items.
 func (t *TrayController) Snapshot() (TraySnapshot, []*mygo.MenuItem) {
 	t.mu.Lock()
@@ -325,30 +373,65 @@ func (t *TrayController) Snapshot() (TraySnapshot, []*mygo.MenuItem) {
 	return t.snapshot, t.items
 }
 
-// Refresh recomputes the TraySnapshot from AppService and notifies onUpdate unless closed.
+// Refresh coalesces concurrent refresh triggers and dispatches serialized snapshot recomputation (R5).
 func (t *TrayController) Refresh() {
 	if t == nil || t.closed.Load() {
 		return
 	}
-	snap := BuildTraySnapshot(t.svc)
-	items := BuildTrayMenuItems(snap, t.cb)
-
-	t.mu.Lock()
-	if t.closed.Load() {
-		t.mu.Unlock()
+	t.dirty.Store(true)
+	if t.dispatch != nil {
+		if t.scheduled.CompareAndSwap(false, true) {
+			t.dispatch(t.drain)
+		}
 		return
 	}
-	t.snapshot = snap
-	t.items = items
-	fn := t.onUpdate
-	t.mu.Unlock()
-
-	if fn != nil {
-		fn(snap, items)
+	select {
+	case t.notifyCh <- struct{}{}:
+	default:
 	}
 }
 
-// Close unsubscribes all MCP, plugin, and EventBus listeners with zero residual handles.
+// drain executes strictly serialized snapshot recomputation and onUpdate dispatch.
+// Every iteration builds a fresh snapshot right before calling onUpdate so no stale
+// snapshot can ever overwrite a newer state.
+func (t *TrayController) drain() {
+	for {
+		t.dirty.Store(false)
+
+		t.applyMu.Lock()
+		if t.closed.Load() {
+			t.applyMu.Unlock()
+			return
+		}
+		snap := BuildTraySnapshot(t.svc)
+		items := BuildTrayMenuItems(snap, t.cb)
+
+		t.mu.Lock()
+		t.snapshot = snap
+		t.items = items
+		fn := t.onUpdate
+		t.mu.Unlock()
+
+		if fn != nil {
+			fn(snap, items)
+		}
+		t.applyMu.Unlock()
+
+		if !t.dirty.Load() {
+			if t.dispatch != nil {
+				t.scheduled.Store(false)
+				// Double-check to avoid missing a Refresh() that arrived right before clearing scheduled.
+				if t.dirty.Load() && !t.closed.Load() && t.scheduled.CompareAndSwap(false, true) {
+					continue
+				}
+			}
+			return
+		}
+	}
+}
+
+// Close unsubscribes all MCP, plugin, and EventBus listeners, synchronizes with any in-flight
+// refresh, and guarantees zero callbacks after Close returns (R5).
 func (t *TrayController) Close() {
 	if t == nil {
 		return
@@ -356,6 +439,7 @@ func (t *TrayController) Close() {
 	if !t.closed.CompareAndSwap(false, true) {
 		return
 	}
+
 	t.mu.Lock()
 	unsubs := t.unsubs
 	t.unsubs = nil
@@ -365,4 +449,15 @@ func (t *TrayController) Close() {
 			fn()
 		}
 	}
+
+	if t.stopCh != nil {
+		close(t.stopCh)
+		<-t.doneCh
+	}
+
+	t.applyMu.Lock()
+	t.mu.Lock()
+	t.onUpdate = nil
+	t.mu.Unlock()
+	t.applyMu.Unlock()
 }

@@ -425,6 +425,17 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 							)
 							renderPluginRoleBadge(inst.Kind)
 							renderPluginStatusBadge(inst)
+							if !inst.Enabled && inst.Status == domain.PluginStatusReapprovalRequired {
+								mygoui.Text("已禁用").Style(
+									s.FontSize(12),
+									s.FontWeight(s.Medium),
+									s.TextColor(paperSky.TextMuted),
+									s.Background(paperSky.SurfaceSubtle),
+									s.Padding(2, 8),
+									s.Radius(paperSky.RadiusControl),
+									s.NoShrink(true),
+								)
+							}
 							if es.Manifest != nil && es.Manifest.Version != "" {
 								mygoui.Text("v"+es.Manifest.Version).Style(
 									s.FontSize(12),
@@ -457,26 +468,50 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 							}
 
 							if inst.Kind == domain.PluginKindSource {
-								canSync := inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired
-								mygoui.Button("立即同步").
-									Label("plugin-sync-now").
-									Disabled(!canSync).
-									Style(
-										primaryCompactButtonStyle(),
-										s.When(!canSync, disabledCompactButtonStyle()),
-									).
-									OnClick(func() { pc.SyncNow(inst) })
+								baseCanSync := inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired
+								instID := inst.InstanceID
+								mygoui.Show(func() bool { return pc.isSyncing(instID) }, func() {
+									mygoui.Button("同步中…").
+										Label("plugin-sync-now").
+										Disabled(true).
+										Style(
+											primaryCompactButtonStyle(),
+											disabledCompactButtonStyle(),
+										)
+								})
+								mygoui.Show(func() bool { return !pc.isSyncing(instID) }, func() {
+									mygoui.Button("立即同步").
+										Label("plugin-sync-now").
+										Disabled(!baseCanSync).
+										Style(
+											primaryCompactButtonStyle(),
+											s.When(func() bool { return !baseCanSync }, disabledCompactButtonStyle()),
+										).
+										OnClick(func() { pc.SyncNow(inst) })
+								})
 							}
 
-							canTest := inst.Enabled && inst.Status != domain.PluginStatusReapprovalRequired
-							mygoui.Button("测试连接").
-								Label("plugin-test-connection").
-								Disabled(!canTest).
-								Style(
-									secondaryCompactButtonStyle(),
-									s.When(!canTest, disabledCompactButtonStyle()),
-								).
-								OnClick(func() { pc.TestConnection(inst) })
+							baseCanTest := inst.Enabled && inst.Status != domain.PluginStatusReapprovalRequired
+							testInstID := inst.InstanceID
+							mygoui.Show(func() bool { return pc.isTesting(testInstID) }, func() {
+								mygoui.Button("测试中…").
+									Label("plugin-test-connection").
+									Disabled(true).
+									Style(
+										secondaryCompactButtonStyle(),
+										disabledCompactButtonStyle(),
+									)
+							})
+							mygoui.Show(func() bool { return !pc.isTesting(testInstID) }, func() {
+								mygoui.Button("测试连接").
+									Label("plugin-test-connection").
+									Disabled(!baseCanTest).
+									Style(
+										secondaryCompactButtonStyle(),
+										s.When(func() bool { return !baseCanTest }, disabledCompactButtonStyle()),
+									).
+									OnClick(func() { pc.TestConnection(inst) })
+							})
 
 							mygoui.Spacer()
 
@@ -734,6 +769,7 @@ func renderPluginDynamicConfigSection(pc *pluginsController, inst domain.PluginI
 							"我确认授权此插件访问上述新增配置派生地址",
 						).
 							Label("确认授权派生地址").
+							OnChange(pc.syncApprovedDerivedFingerprint).
 							Style(s.Width(s.Fill), s.FontSize(13), s.TextColor(paperSky.TextPrimary))
 					})
 			})
@@ -741,7 +777,7 @@ func renderPluginDynamicConfigSection(pc *pluginsController, inst domain.PluginI
 			if len(es.ConfigSpecs) > 0 || es.TargetConfig != nil {
 				mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 					saveDisabled := func() bool {
-						return pc.derivedDiff.Get().NeedsApproval && !pc.approveDerived.Get()
+						return !pc.isDerivedApprovalValidReactive()
 					}
 					mygoui.Button("保存配置").
 						Label("plugin-save-config").
@@ -777,7 +813,7 @@ func renderPluginWriteOnlySecretsSection(pc *pluginsController, es *pluginDetail
 			for _, secRef := range es.Manifest.Permissions.Secrets {
 				ref := secRef
 				configured := es.SecretPresence[ref]
-				sig := pc.getOrCreateSecretInput(ref)
+				sig := pc.getOrCreateSecretInput(es.InstanceID, ref)
 
 				mygoui.Column().
 					Label("secret-row-"+ref).

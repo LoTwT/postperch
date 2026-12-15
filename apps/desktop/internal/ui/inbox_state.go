@@ -96,12 +96,14 @@ type ShellContext struct {
 	Navigate      func(ShellSection)
 }
 
-// ShellNavigator bridges external native host actions (such as macOS menu bar tray clicks)
-// to the active MyGo main view section safely across goroutines.
+// ShellNavigator bridges external native host actions (such as macOS menu bar tray clicks
+// and main-thread tray menu rebuilds) to the active MyGo UI context safely across goroutines.
 type ShellNavigator struct {
-	mu       sync.Mutex
-	pending  *ShellSection
-	navigate func(ShellSection)
+	mu          sync.Mutex
+	pending     *ShellSection
+	pendingPost []func()
+	navigate    func(ShellSection)
+	post        func(func())
 }
 
 func NewShellNavigator() *ShellNavigator {
@@ -124,23 +126,50 @@ func (n *ShellNavigator) Navigate(sec ShellSection) {
 	fn(sec)
 }
 
-func (n *ShellNavigator) attach(fn func(ShellSection)) func() {
+// Post schedules fn onto the attached MyGo UI main thread (or queues it until attach).
+func (n *ShellNavigator) Post(fn func()) {
 	if n == nil || fn == nil {
+		return
+	}
+	n.mu.Lock()
+	postFn := n.post
+	if postFn == nil {
+		n.pendingPost = append(n.pendingPost, fn)
+		n.mu.Unlock()
+		return
+	}
+	n.mu.Unlock()
+	postFn(fn)
+}
+
+func (n *ShellNavigator) attach(postFn func(func()), navFn func(ShellSection)) func() {
+	if n == nil || navFn == nil {
 		return func() {}
 	}
 	n.mu.Lock()
-	n.navigate = fn
+	n.post = postFn
+	n.navigate = navFn
 	pending := n.pending
 	n.pending = nil
+	queued := n.pendingPost
+	n.pendingPost = nil
 	n.mu.Unlock()
+
+	if postFn != nil {
+		for _, fn := range queued {
+			postFn(fn)
+		}
+	}
 	if pending != nil {
-		fn(*pending)
+		navFn(*pending)
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			n.mu.Lock()
 			n.navigate = nil
+			n.post = nil
+			n.pendingPost = nil
 			n.mu.Unlock()
 		})
 	}
@@ -542,17 +571,30 @@ func (c *inboxController) init() {
 	c.diagnostics.init()
 
 	if c.opts.Navigator != nil {
-		detachNav := c.opts.Navigator.attach(func(sec ShellSection) {
-			if c.closed.Load() {
-				return
-			}
-			c.uiCtx.Post(func() {
+		detachNav := c.opts.Navigator.attach(
+			func(fn func()) {
+				if c.closed.Load() || fn == nil {
+					return
+				}
+				c.uiCtx.Post(func() {
+					if c.closed.Load() {
+						return
+					}
+					fn()
+				})
+			},
+			func(sec ShellSection) {
 				if c.closed.Load() {
 					return
 				}
-				c.NavigateToSection(sec)
-			})
-		})
+				c.uiCtx.Post(func() {
+					if c.closed.Load() {
+						return
+					}
+					c.NavigateToSection(sec)
+				})
+			},
+		)
 		mygoui.OnCleanup(detachNav)
 	}
 
@@ -1859,7 +1901,13 @@ func formatMCPStatusBadge(status mcpserver.Status) string {
 }
 
 func mcpStatusEqual(a, b mcpserver.Status) bool {
-	return a.Enabled == b.Enabled && a.Endpoint == b.Endpoint
+	return a.Enabled == b.Enabled &&
+		a.Endpoint == b.Endpoint &&
+		a.Host == b.Host &&
+		a.Port == b.Port &&
+		a.ActiveSessions == b.ActiveSessions &&
+		a.ActiveSubscriptions == b.ActiveSubscriptions &&
+		a.HasToken == b.HasToken
 }
 
 func sourceOptionsEqual(a, b []sourceOption) bool {

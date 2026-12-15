@@ -394,7 +394,7 @@ func computeDerivedTargetsDiff(
 	}
 	approvedAuthKeys := make(map[string]struct{}, len(currentApproval.ApprovedDerivedAuthBinding))
 	for _, b := range currentApproval.ApprovedDerivedAuthBinding {
-		approvedAuthKeys[authBindingKey(b)] = struct{}{}
+		approvedAuthKeys[canonicalAuthBindingKey(b)] = struct{}{}
 	}
 
 	var diff derivedTargetsDiff
@@ -409,7 +409,7 @@ func computeDerivedTargetsDiff(
 		}
 	}
 	for _, b := range derivedBindings {
-		if _, ok := approvedAuthKeys[authBindingKey(b)]; !ok {
+		if _, ok := approvedAuthKeys[canonicalAuthBindingKey(b)]; !ok {
 			pathPart := "/"
 			if len(b.ExactPaths) > 0 {
 				pathPart = b.ExactPaths[0]
@@ -417,20 +417,148 @@ func computeDerivedTargetsDiff(
 			diff.NewAuthEndpoints = append(diff.NewAuthEndpoints, fmt.Sprintf("%s://%s:%s%s", b.Scheme, b.Host, b.Port, pathPart))
 		}
 	}
+	slices.Sort(diff.NewHosts)
+	slices.Sort(diff.NewLoopbackAddrs)
+	slices.Sort(diff.NewAuthEndpoints)
 	diff.NeedsApproval = len(diff.NewHosts) > 0 || len(diff.NewLoopbackAddrs) > 0 || len(diff.NewAuthEndpoints) > 0
 	return diff, nil
 }
 
-func authBindingKey(b plugins.AuthBinding) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s",
-		b.SecretRef,
-		b.Scheme,
-		b.Host,
-		b.Port,
-		strings.Join(b.Methods, ","),
-		strings.Join(b.ExactPaths, ","),
-		b.HeaderName,
-	)
+// Fingerprint produces a collision-free canonical key for the exact set of newly derived
+// hosts, loopback ip:port targets, and derived auth endpoints so approval checkboxes stay
+// strictly bound to the reviewed snapshot (R3).
+func (d derivedTargetsDiff) Fingerprint() string {
+	if !d.NeedsApproval {
+		return ""
+	}
+	writeList := func(b *strings.Builder, tag string, items []string) {
+		sorted := slices.Clone(items)
+		slices.Sort(sorted)
+		fmt.Fprintf(b, "%s:%d[", tag, len(sorted))
+		for _, item := range sorted {
+			fmt.Fprintf(b, "%d:%s;", len(item), item)
+		}
+		b.WriteByte(']')
+	}
+	var b strings.Builder
+	writeList(&b, "h", d.NewHosts)
+	writeList(&b, "l", d.NewLoopbackAddrs)
+	writeList(&b, "a", d.NewAuthEndpoints)
+	return b.String()
+}
+
+func normalizeBindingForDisplay(b plugins.AuthBinding) plugins.AuthBinding {
+	out := b
+	out.SecretRef = strings.TrimSpace(out.SecretRef)
+	out.FromConfigKey = strings.TrimSpace(out.FromConfigKey)
+	out.Scheme = strings.ToLower(strings.TrimSpace(out.Scheme))
+	out.Host = strings.ToLower(strings.TrimSpace(out.Host))
+	out.Port = strings.TrimSpace(out.Port)
+	if out.FromConfigKey == "" && out.Port == "" {
+		switch out.Scheme {
+		case "http":
+			out.Port = "80"
+		case "https":
+			out.Port = "443"
+		}
+	}
+	methods := make([]string, 0, len(out.Methods))
+	for _, m := range out.Methods {
+		m = strings.ToUpper(strings.TrimSpace(m))
+		if m != "" && !slices.Contains(methods, m) {
+			methods = append(methods, m)
+		}
+	}
+	slices.Sort(methods)
+	out.Methods = methods
+
+	exactPaths := slices.Clone(out.ExactPaths)
+	slices.Sort(exactPaths)
+	out.ExactPaths = exactPaths
+
+	prefixes := make([]string, 0, len(out.PathPrefixes)+1)
+	if out.PathPrefix != "" {
+		prefixes = append(prefixes, out.PathPrefix)
+	}
+	for _, p := range out.PathPrefixes {
+		if p != "" && !slices.Contains(prefixes, p) {
+			prefixes = append(prefixes, p)
+		}
+	}
+	slices.Sort(prefixes)
+	out.PathPrefix = ""
+	out.PathPrefixes = prefixes
+
+	allowedQuery := make([]string, 0, len(out.AllowedQueryParams))
+	for _, q := range out.AllowedQueryParams {
+		q = strings.TrimSpace(q)
+		if q != "" && !slices.Contains(allowedQuery, q) {
+			allowedQuery = append(allowedQuery, q)
+		}
+	}
+	slices.Sort(allowedQuery)
+	out.AllowedQueryParams = allowedQuery
+
+	out.HeaderName = strings.TrimSpace(out.HeaderName)
+	out.HeaderTemplate = strings.TrimSpace(out.HeaderTemplate)
+	return out
+}
+
+// canonicalAuthBindingKey encodes EVERY field of a normalized 5-tuple AuthBinding
+// (secret, target/from_config_key, scheme, host, port, methods, exact_paths, disallow_query_on_exact,
+// path_prefixes, allowed_query_params, header_name, header_template) without ambiguity (R2).
+func canonicalAuthBindingKey(b plugins.AuthBinding) string {
+	n := normalizeBindingForDisplay(b)
+	raw, err := json.Marshal(n)
+	if err != nil {
+		return fmt.Sprintf("%+v", n)
+	}
+	return string(raw)
+}
+
+// formatAuthBindingDetail renders every component of a normalized 5-tuple AuthBinding
+// for explicit user review in the Static Manifest Permission Review and Reauthorize modals (R2).
+func formatAuthBindingDetail(b plugins.AuthBinding) string {
+	n := normalizeBindingForDisplay(b)
+	var target string
+	if n.FromConfigKey != "" {
+		target = fmt.Sprintf("配置派生(%s)", n.FromConfigKey)
+	} else {
+		target = fmt.Sprintf("%s://%s:%s", n.Scheme, n.Host, n.Port)
+	}
+
+	var pathParts []string
+	if len(n.ExactPaths) > 0 {
+		pDesc := "精确路径=" + strings.Join(n.ExactPaths, ", ")
+		if n.DisallowQueryExact {
+			pDesc += "（禁止查询参数）"
+		}
+		pathParts = append(pathParts, pDesc)
+	}
+	if len(n.PathPrefixes) > 0 {
+		pathParts = append(pathParts, "路径前缀="+strings.Join(n.PathPrefixes, ", "))
+	}
+	if len(pathParts) == 0 && n.FromConfigKey != "" {
+		pathParts = append(pathParts, "精确路径=由配置地址派生")
+	}
+
+	var queryParts []string
+	if len(n.AllowedQueryParams) > 0 {
+		queryParts = append(queryParts, "允许查询参数="+strings.Join(n.AllowedQueryParams, ", "))
+	}
+	if n.DisallowQueryExact && len(n.ExactPaths) == 0 {
+		queryParts = append(queryParts, "精确路径禁止查询参数")
+	}
+
+	parts := []string{
+		fmt.Sprintf("凭据=%s", n.SecretRef),
+		fmt.Sprintf("目标=%s", target),
+		fmt.Sprintf("方法=%s", strings.Join(n.Methods, "/")),
+	}
+	parts = append(parts, pathParts...)
+	parts = append(parts, queryParts...)
+	parts = append(parts, fmt.Sprintf("请求头=%s: %s", n.HeaderName, n.HeaderTemplate))
+	return strings.Join(parts, " · ")
 }
 
 func decodePluginManifest(raw json.RawMessage) *plugins.Manifest {

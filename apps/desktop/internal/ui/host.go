@@ -30,12 +30,15 @@ const (
 // Host owns the thin native main window, macOS menu bar tray, close-to-tray interception,
 // section navigation bridge, and graceful shutdown bridge to AppService.
 type Host struct {
-	svc       *application.AppService
-	win       *mygo.Window
-	tray      *mygo.Tray
-	trayCtrl  *TrayController
-	navigator *ShellNavigator
-	quitting  atomic.Bool
+	svc        *application.AppService
+	win        *mygo.Window
+	tray       *mygo.Tray
+	trayCtrl   *TrayController
+	navigator  *ShellNavigator
+	quitting   atomic.Bool
+	syncingAll atomic.Bool
+	opCtx      context.Context
+	opCancel   context.CancelFunc
 
 	mu         sync.Mutex
 	unsubHooks []func()
@@ -67,9 +70,12 @@ func StartHost(svc *application.AppService) (*Host, error) {
 		return nil, fmt.Errorf("ui: AppService must not be nil")
 	}
 
+	opCtx, opCancel := context.WithCancel(context.Background())
 	h := &Host{
 		svc:       svc,
 		navigator: NewShellNavigator(),
+		opCtx:     opCtx,
+		opCancel:  opCancel,
 	}
 
 	callbacks := TrayActionCallbacks{
@@ -80,11 +86,12 @@ func StartHost(svc *application.AppService) (*Host, error) {
 			h.OpenSection(SectionPlugins)
 		},
 		SyncAllSources: func() {
-			if h.quitting.Load() {
+			if h.quitting.Load() || !h.syncingAll.CompareAndSwap(false, true) {
 				return
 			}
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), trayActionTimeout)
+				defer h.syncingAll.Store(false)
+				ctx, cancel := context.WithTimeout(h.opCtx, trayActionTimeout)
 				defer cancel()
 				_ = svc.SyncAllEnabledSources(ctx)
 			}()
@@ -94,7 +101,7 @@ func StartHost(svc *application.AppService) (*Host, error) {
 				return
 			}
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), trayActionTimeout)
+				ctx, cancel := context.WithTimeout(h.opCtx, trayActionTimeout)
 				defer cancel()
 				_, _ = svc.SetPluginPaused(ctx, instanceID, paused)
 			}()
@@ -104,7 +111,7 @@ func StartHost(svc *application.AppService) (*Host, error) {
 				return
 			}
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), trayActionTimeout)
+				ctx, cancel := context.WithTimeout(h.opCtx, trayActionTimeout)
 				defer cancel()
 				_, _ = svc.SyncPluginNow(ctx, instanceID)
 			}()
@@ -114,18 +121,26 @@ func StartHost(svc *application.AppService) (*Host, error) {
 		},
 	}
 
-	h.trayCtrl = NewTrayController(svc, callbacks, func(snap TraySnapshot, items []*mygo.MenuItem) {
-		if h.quitting.Load() {
-			return
-		}
-		h.mu.Lock()
-		tray := h.tray
-		h.mu.Unlock()
-		if tray != nil {
-			tray.SetMenu(mygo.NewMenu(items))
-			tray.SetToolTip(snap.ToolTip)
-		}
-	})
+	h.trayCtrl = NewTrayControllerWithOptions(
+		svc,
+		callbacks,
+		func(snap TraySnapshot, items []*mygo.MenuItem) {
+			if h.quitting.Load() {
+				return
+			}
+			h.mu.Lock()
+			tray := h.tray
+			h.mu.Unlock()
+			if tray != nil {
+				tray.SetMenu(mygo.NewMenu(items))
+				tray.SetToolTip(snap.ToolTip)
+			}
+		},
+		TrayControllerOptions{
+			// R5: Marshal coalesced tray rebuilds serially onto the MyGo UI main thread.
+			Dispatch: h.navigator.Post,
+		},
+	)
 
 	initialSnap, initialItems := h.trayCtrl.Snapshot()
 	tray, err := mygo.NewTray(mygo.TrayOptions{
@@ -175,8 +190,17 @@ func StartHost(svc *application.AppService) (*Host, error) {
 	}))
 	h.addUnsub(mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		h.quitting.Store(true)
+		if h.opCancel != nil {
+			h.opCancel()
+		}
 	}))
 	h.addUnsub(mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if h.opCancel != nil {
+			h.opCancel()
+		}
+		if h.trayCtrl != nil {
+			h.trayCtrl.Close()
+		}
 		h.destroyTray()
 	}))
 	h.addUnsub(mygo.App.OnQuit(func() {
@@ -238,6 +262,9 @@ func (h *Host) destroyTray() {
 }
 
 func (h *Host) cleanup() {
+	if h.opCancel != nil {
+		h.opCancel()
+	}
 	h.mu.Lock()
 	hooks := h.unsubHooks
 	h.unsubHooks = nil
