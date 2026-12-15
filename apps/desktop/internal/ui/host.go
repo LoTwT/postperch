@@ -171,33 +171,9 @@ func StartHostWithOptions(svc *application.AppService, opts HostOptions) (*Host,
 	h.mu.Unlock()
 	h.addUnsub(h.trayCtrl.Close)
 
-	var (
-		firstInteractiveMu     sync.Mutex
-		windowReadySeen        bool
-		initialViewReadySeen   bool
-		initialLoadedMessages  int
-		firstInteractivePosted bool
-	)
-	maybeEmitFirstInteractive := func() {
-		if h.startup == nil {
-			return
-		}
-		firstInteractiveMu.Lock()
-		ready := windowReadySeen && initialViewReadySeen && !firstInteractivePosted
-		loaded := initialLoadedMessages
-		if ready {
-			firstInteractivePosted = true
-		}
-		firstInteractiveMu.Unlock()
-		if !ready {
-			return
-		}
-		// Post onto the UI main thread after OnReadyToShow (first frame drawn) so
-		// first_interactive reflects an unblocked, interactive inbox event loop (F15).
-		h.navigator.Post(func() {
-			h.startup.MarkFirstInteractive(time.Now(), loaded)
-		})
-	}
+	// Post onto the UI main thread after BOTH OnReadyToShow (first frame drawn) and the first
+	// error-free inbox list load succeed so first_interactive reflects a genuinely interactive inbox (F15).
+	startupCoord := NewStartupCoordinator(h.startup, h.navigator.Post)
 
 	startHidden := svc.Autostart() != nil && svc.Autostart().WasOpenedAtLogin()
 	h.win = mygo.NewWindow(mygo.WindowOptions{
@@ -209,27 +185,13 @@ func StartHostWithOptions(svc *application.AppService, opts HostOptions) (*Host,
 		Hidden:        startHidden,
 		TitleBarStyle: mygo.TitleBarHiddenInset,
 		Content: mygoui.View(NewMainViewWithOptions(svc, MainViewOptions{
-			Navigator: h.navigator,
-			Startup:   h.startup,
-			OnInitialInboxReady: func(loadedMessages int) {
-				firstInteractiveMu.Lock()
-				initialViewReadySeen = true
-				initialLoadedMessages = loadedMessages
-				firstInteractiveMu.Unlock()
-				maybeEmitFirstInteractive()
-			},
+			Navigator:           h.navigator,
+			Startup:             h.startup,
+			OnInitialInboxReady: startupCoord.NotifyInboxReady,
 		})),
 	})
 
-	h.addUnsub(h.win.OnReadyToShow(func() {
-		if h.startup != nil {
-			h.startup.MarkWindowReady(time.Now())
-		}
-		firstInteractiveMu.Lock()
-		windowReadySeen = true
-		firstInteractiveMu.Unlock()
-		maybeEmitFirstInteractive()
-	}))
+	h.addUnsub(h.win.OnReadyToShow(startupCoord.NotifyWindowReady))
 
 	h.win.OnClose(func(e *mygo.CloseEvent) {
 		if !h.quitting.Load() {

@@ -62,17 +62,40 @@ type Options struct {
 
 // MyGoKeychainBackend stores secrets in the OS credential store via mygo.Secrets.
 type MyGoKeychainBackend struct {
-	mod mygo.SecretsModule
+	mod     mygo.SecretsModule
+	service string
 }
 
 // NewMyGoKeychainBackend constructs a KeychainBackend backed by mygo.Secrets.
 // When service is empty, mygo.Secrets automatically scopes secrets to the app bundle identifier.
 func NewMyGoKeychainBackend(service string) *MyGoKeychainBackend {
 	mod := mygo.Secrets
-	if trimmed := strings.TrimSpace(service); trimmed != "" {
+	trimmed := strings.TrimSpace(service)
+	if trimmed != "" {
 		mod = mygo.Secrets.Service(trimmed)
 	}
-	return &MyGoKeychainBackend{mod: mod}
+	return &MyGoKeychainBackend{mod: mod, service: trimmed}
+}
+
+// Service returns the explicit Keychain service namespace (empty when using the default app bundle ID).
+func (b *MyGoKeychainBackend) Service() string {
+	if b == nil {
+		return ""
+	}
+	return b.service
+}
+
+// KeychainService returns the explicit Keychain service namespace configured on store,
+// or empty string when using the default bundle identifier or a non-MyGo backend.
+func KeychainService(store SecretsStore) string {
+	ks, ok := store.(*keychainStore)
+	if !ok || ks == nil {
+		return ""
+	}
+	if mb, ok := ks.backend.(*MyGoKeychainBackend); ok {
+		return mb.Service()
+	}
+	return ""
 }
 
 func (b *MyGoKeychainBackend) Get(key string) ([]byte, error) {

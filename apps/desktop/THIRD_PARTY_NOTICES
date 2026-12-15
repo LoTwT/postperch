@@ -91,7 +91,7 @@ SECTION 2. LINKED INDIRECT GO MODULES & GO RUNTIME (19 MODULES + GO 1.27.3)
 2.6 github.com/google/uuid v1.6.0
     License: BSD-3-Clause
     Copyright: Copyright (c) 2009,2014 Google Inc. All rights reserved.
-    Introduced via: modernc.org/libc, github.com/egoist/mygo
+    Introduced via: modernc.org/libc
     See: Section 4.10
 
 2.7 github.com/mattn/go-isatty v0.0.24
@@ -103,13 +103,13 @@ SECTION 2. LINKED INDIRECT GO MODULES & GO RUNTIME (19 MODULES + GO 1.27.3)
 2.8 github.com/ncruces/go-strftime v1.1.0
     License: MIT
     Copyright: Copyright (c) 2022 Nuno Cruces
-    Introduced via: modernc.org/sqlite
+    Introduced via: modernc.org/libc
     See: Section 4.12
 
 2.9 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec
     License: BSD-3-Clause
     Copyright: Copyright (c) 2012 The Go Authors. All rights reserved.
-    Introduced via: modernc.org/libc, modernc.org/mathutil
+    Introduced via: modernc.org/mathutil
     See: Section 4.13
 
 2.10 github.com/segmentio/asm v1.1.3
@@ -139,19 +139,20 @@ SECTION 2. LINKED INDIRECT GO MODULES & GO RUNTIME (19 MODULES + GO 1.27.3)
 2.14 golang.org/x/sync v0.25.0
      License: BSD-3-Clause
      Copyright: Copyright 2009 The Go Authors.
-     Introduced via: github.com/egoist/mygo, github.com/MoeForge/moejs
+     Introduced via: github.com/modelcontextprotocol/go-sdk
      See: Section 4.5
 
 2.15 golang.org/x/sys v0.49.0
      License: BSD-3-Clause
      Copyright: Copyright 2009 The Go Authors.
-     Introduced via: github.com/egoist/mygo, modernc.org/libc
+     Introduced via: github.com/mattn/go-isatty, github.com/segmentio/asm,
+                     modernc.org/libc, modernc.org/memory, modernc.org/sqlite
      See: Section 4.5
 
 2.16 golang.org/x/time v0.15.0
      License: BSD-3-Clause
      Copyright: Copyright 2009 The Go Authors.
-     Introduced via: github.com/egoist/mygo
+     Introduced via: github.com/modelcontextprotocol/go-sdk
      See: Section 4.5
 
 2.17 modernc.org/libc v1.80.1
@@ -166,7 +167,7 @@ SECTION 2. LINKED INDIRECT GO MODULES & GO RUNTIME (19 MODULES + GO 1.27.3)
      License: BSD-3-Clause
      Copyright: Copyright (c) 2014 The mathutil Authors. All rights reserved.
                 Copyright (c) 2014 The mersenne Authors. All rights reserved.
-     Introduced via: modernc.org/libc, modernc.org/memory
+     Introduced via: modernc.org/libc
      See: Section 4.17
 
 2.19 modernc.org/memory v1.12.1
@@ -174,7 +175,7 @@ SECTION 2. LINKED INDIRECT GO MODULES & GO RUNTIME (19 MODULES + GO 1.27.3)
      Copyright: Copyright (c) 2017 The Memory Authors. All rights reserved.
                 Copyright (c) 2009 The Go Authors. All rights reserved.
                 Copyright (c) 2011, Evan Shaw <edsrzf@gmail.com> All rights reserved.
-     Introduced via: modernc.org/libc, modernc.org/sqlite
+     Introduced via: modernc.org/libc
      See: Section 4.17 and Section 4.18
 
 2.20 Go Standard Library and Runtime (go1.27.3)
@@ -293,12 +294,46 @@ authorization of the copyright holder.
 --------------------------------------------------------------------------------
 3.3 ICU 78.3 Ported Code (via github.com/MoeForge/moejs v0.2.0-alpha.3)
 --------------------------------------------------------------------------------
-What:     International Components for Unicode (ported date, time zone,
-          number formatting, and segmentation logic).
+What:     International Components for Unicode. moejs ports parts of
+          ICU4C's date, time zone and number formatting to Go, so that Intl
+          formats as V8 with ICU does.
 Upstream: ICU 78.3, https://icu.unicode.org/
           https://github.com/unicode-org/icu, tag release-78.3
-License:  Unicode License v3 (SPDX: Unicode-3.0);
-          ICU License (ICU 1.8.1 to ICU 57.1)
+License:  Unicode License v3 (SPDX: Unicode-3.0). Parts of the ported ICU
+          files are also "Copyright (C) 1997-2016, International Business
+          Machines Corporation and others" under the ICU License for ICU
+          1.8.1 to ICU 57.1.
+
+Files (in github.com/MoeForge/moejs):
+  engine/intl_date_pattern.go     DateTimePatternGenerator (i18n/dtptngen.cpp)
+  engine/intl_date_range.go       DateIntervalFormat and DateIntervalInfo
+                                  (i18n/dtitvfmt.cpp, dtitvinf.cpp)
+  engine/intl_date_format.go      SimpleDateFormat (i18n/smpdtfmt.cpp)
+  engine/intl_tz.go               TimeZoneFormat, TimeZoneNames and
+                                  TimeZoneGenericNames (i18n/tzfmt.cpp,
+                                  tznames_impl.cpp, tzgnames.cpp)
+  engine/intl_number_format.go    the number formatter and
+                                  NumberRangeFormatter (i18n/number_*.cpp,
+                                  numrange_impl.cpp)
+  engine/intl_number_pattern.go   number patterns
+                                  (i18n/number_patternstring.cpp,
+                                  number_affixutils.cpp,
+                                  number_patternmodifier.cpp)
+  engine/builtin_intl_datetimeformat.go
+                                  the style patterns of SimpleDateFormat
+  internal/gen/cldr/date.go       ICU's reading of CLDR's calendar data
+                                  (DateFormatSymbols, DayPeriodRules)
+  internal/gen/cldr/tz.go         ICU's reading of CLDR's time zone data
+                                  (getCanonicalCountry, getReferenceZoneID,
+                                  the offset patterns) and the spans in which
+                                  ICU's DST flag differs from tzdata's
+  engine/segment.go               the word-like status of a segment, after
+  internal/gen/ucd/seg.go         ICU's word break rules
+                                  (data/brkitr/rules/word.txt)
+
+The texts below are verbatim from github.com/MoeForge/moejs@v0.2.0-alpha.3
+THIRD_PARTY_NOTICES (first two parts of the LICENSE file of
+https://github.com/unicode-org/icu at tag release-78.3).
 
 UNICODE LICENSE V3
 
@@ -369,7 +404,7 @@ HOLDERS INCLUDED IN THIS NOTICE BE LIABLE FOR ANY CLAIM, OR ANY
 SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES, OR ANY DAMAGES WHATSOEVER
 RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF
 CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
-CONNECTION WITH THE USE OR PERFORMANCE OF THE SOFTWARE.
+CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Except as contained in this notice, the name of a copyright holder
 shall not be used in advertising or otherwise to promote the sale, use
@@ -382,12 +417,74 @@ property of their respective owners.
 --------------------------------------------------------------------------------
 3.4 V8 branch-heads/13.6 Ported Code (via github.com/MoeForge/moejs v0.2.0-alpha.3)
 --------------------------------------------------------------------------------
-What:     Ported V8 date string parser, stack trace serialization, and
-          error message formatting code.
+What:     Google's JavaScript engine. moejs ports V8's date string parser
+          and the code behind V8's stack traces and error messages, so that
+          Date.parse, Error.prototype.stack and TypeError messages match
+          Node.js.
 Upstream: V8, https://v8.dev/
-          https://chromium.googlesource.com/v8/v8 (mirror https://github.com/v8/v8),
-          branch-heads/13.6
-License:  BSD-3-Clause
+          https://chromium.googlesource.com/v8/v8 (mirror
+          https://github.com/v8/v8), branch-heads/13.6 (the V8 of Node.js 24)
+License:  BSD-3-Clause. The ported files carry "Copyright <year> the V8
+          project authors. All rights reserved.": 2011 for
+          src/date/dateparser* and src/execution/messages.cc, 2012 for
+          src/ast/prettyprinter.cc, 2018 for
+          src/objects/js-date-time-format.cc and 2019 for
+          src/objects/call-site-info.cc.
+
+Files (in github.com/MoeForge/moejs):
+  engine/date_parse.go            DateParser (src/date/dateparser.h,
+                                  dateparser-inl.h, dateparser.cc)
+  engine/interp_stack.go          stack trace serialization
+                                  (src/objects/call-site-info.cc:
+                                  SerializeJSStackFrame, AppendMethodCall,
+                                  AppendFileLocation and the functions they
+                                  call)
+  engine/builtin_error.go         Error.captureStackTrace
+                                  (ErrorUtils::CaptureStackTrace,
+                                  src/execution/messages.cc)
+  compiler/callee.go              CallPrinter (src/ast/prettyprinter.cc)
+  engine/builtin_intl_datetimeformat.go
+                                  ReplaceSkeleton, HourCycleFromPattern and
+                                  ReplaceHourCycleInPattern
+                                  (src/objects/js-date-time-format.cc)
+
+The text below is verbatim from github.com/MoeForge/moejs@v0.2.0-alpha.3
+THIRD_PARTY_NOTICES (the LICENSE file of V8 at branch-heads/13.6).
+
+This license applies to all parts of V8 that are not externally
+maintained libraries.  The externally maintained libraries used by V8
+are:
+
+  - PCRE test suite, located in
+    test/mjsunit/third_party/regexp-pcre/regexp-pcre.js.  This is based on the
+    test suite from PCRE-7.3, which is copyrighted by the University
+    of Cambridge and Google, Inc.  The copyright notice and license
+    are embedded in regexp-pcre.js.
+
+  - Layout tests, located in test/mjsunit/third_party/object-keys.  These are
+    based on layout tests from webkit.org which are copyrighted by
+    Apple Computer, Inc. and released under a 3-clause BSD license.
+
+  - Strongtalk assembler, the basis of the files assembler-arm-inl.h,
+    assembler-arm.cc, assembler-arm.h, assembler-ia32-inl.h,
+    assembler-ia32.cc, assembler-ia32.h, assembler-x64-inl.h,
+    assembler-x64.cc, assembler-x64.h, assembler.cc and assembler.h.
+    This code is copyrighted by Sun Microsystems Inc. and released
+    under a 3-clause BSD license.
+
+  - Valgrind client API header, located at third_party/valgrind/valgrind.h
+    This is released under the BSD license.
+
+  - The Wasm C/C++ API headers, located at third_party/wasm-api/wasm.{h,hh}
+    This is released under the Apache license. The API's upstream prototype
+    implementation also formed the basis of V8's implementation in
+    src/wasm/c-api.cc.
+
+These libraries have their own licenses; we recommend you read them,
+as their terms may differ from the terms below.
+
+Further license information can be found in LICENSE files located in
+sub-directories.
 
 Copyright 2014, the V8 project authors. All rights reserved.
 Redistribution and use in source and binary forms, with or without

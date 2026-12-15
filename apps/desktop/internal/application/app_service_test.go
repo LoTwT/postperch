@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -830,5 +831,198 @@ func TestAppServicePendingDispatchesAndTargetLookup(t *testing.T) {
 	}
 	if got, err := svc.GetPendingDispatch(ctx, req2); err != nil || got.RequestID != req2 {
 		t.Fatalf("GetPendingDispatch(req2) = (%+v, %v)", got, err)
+	}
+}
+
+func TestCustomDataDirValidationIsolationKeychainAndSingleInstanceR1(t *testing.T) {
+	base := t.TempDir()
+	appDataRoot := filepath.Join(base, "AppSupport")
+	if err := os.MkdirAll(appDataRoot, 0o700); err != nil {
+		t.Fatalf("MkdirAll appDataRoot: %v", err)
+	}
+	prodFlag := false
+	devFlag := true
+	appDataFn := func() (string, error) { return appDataRoot, nil }
+
+	// 1. Reject relative path.
+	if _, err := ResolveDataPaths(PathOptions{
+		DataDir:    "relative/postperch-data",
+		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
+		AppDataDir: appDataFn,
+	}); !errors.Is(err, ErrInvalidDataDir) {
+		t.Fatalf("expected ErrInvalidDataDir for relative path, got %v", err)
+	}
+
+	// 2. Reject symlink target directory AND symlink existing parent directory.
+	realTarget := filepath.Join(base, "real-dir")
+	if err := os.MkdirAll(realTarget, 0o700); err != nil {
+		t.Fatalf("MkdirAll realTarget: %v", err)
+	}
+	symlinkDir := filepath.Join(base, "sym-dir")
+	if err := os.Symlink(realTarget, symlinkDir); err != nil {
+		t.Fatalf("Symlink target: %v", err)
+	}
+	if _, err := ResolveDataPaths(PathOptions{
+		DataDir:    symlinkDir,
+		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
+		AppDataDir: appDataFn,
+	}); !errors.Is(err, ErrInvalidDataDir) {
+		t.Fatalf("expected ErrInvalidDataDir for symlink target dir, got %v", err)
+	}
+	if _, err := ResolveDataPaths(PathOptions{
+		DataDir:    filepath.Join(symlinkDir, "nested-child"),
+		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
+		AppDataDir: appDataFn,
+	}); !errors.Is(err, ErrInvalidDataDir) {
+		t.Fatalf("expected ErrInvalidDataDir for symlink parent dir, got %v", err)
+	}
+
+	// 3. Reject existing directory with group/world writable permissions (mode & 0o022 != 0).
+	looseDir := filepath.Join(base, "loose-dir")
+	if err := os.MkdirAll(looseDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll looseDir: %v", err)
+	}
+	if err := os.Chmod(looseDir, 0o775); err != nil {
+		t.Fatalf("Chmod 0775: %v", err)
+	}
+	if _, err := ResolveDataPaths(PathOptions{
+		DataDir:    looseDir,
+		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
+		AppDataDir: appDataFn,
+	}); !errors.Is(err, ErrInvalidDataDir) {
+		t.Fatalf("expected ErrInvalidDataDir for group-writable dir (0775), got %v", err)
+	}
+	if err := os.Chmod(looseDir, 0o707); err != nil {
+		t.Fatalf("Chmod 0707: %v", err)
+	}
+	if _, err := ResolveDataPaths(PathOptions{
+		DataDir:    looseDir,
+		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
+		AppDataDir: appDataFn,
+	}); !errors.Is(err, ErrInvalidDataDir) {
+		t.Fatalf("expected ErrInvalidDataDir for world-writable dir (0707), got %v", err)
+	}
+
+	// 4. Reject dev <-> prod default data directory cross-reuse (both exact and subpath).
+	defaultProdDir := filepath.Join(appDataRoot, buildinfo.ProductionAppName)
+	defaultDevDir := filepath.Join(appDataRoot, buildinfo.DevAppName)
+
+	if _, err := ResolveDataPaths(PathOptions{
+		DataDir:    defaultProdDir,
+		IsDev:      &devFlag,
+		IsDevBuild: &devFlag,
+		AppDataDir: appDataFn,
+	}); !errors.Is(err, ErrInvalidDataDir) {
+		t.Fatalf("expected ErrInvalidDataDir when dev build targets default prod dir, got %v", err)
+	}
+	if _, err := ResolveDataPaths(PathOptions{
+		DataDir:    filepath.Join(defaultProdDir, "sub"),
+		IsDev:      &devFlag,
+		IsDevBuild: &devFlag,
+		AppDataDir: appDataFn,
+	}); !errors.Is(err, ErrInvalidDataDir) {
+		t.Fatalf("expected ErrInvalidDataDir when dev build targets subpath of default prod dir, got %v", err)
+	}
+	if _, err := ResolveDataPaths(PathOptions{
+		DataDir:    defaultDevDir,
+		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
+		AppDataDir: appDataFn,
+	}); !errors.Is(err, ErrInvalidDataDir) {
+		t.Fatalf("expected ErrInvalidDataDir when prod build targets default dev dir, got %v", err)
+	}
+
+	// 5. Valid custom isolated dirs derive distinct Keychain service namespaces and single-instance names,
+	//    and their AppService instances / file locks do not interfere with each other or defaults.
+	isoDirA := filepath.Join(base, "isolated-a")
+	isoDirB := filepath.Join(base, "isolated-b")
+
+	pathsA, err := ResolveDataPaths(PathOptions{
+		DataDir:    isoDirA,
+		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
+		AppDataDir: appDataFn,
+	})
+	if err != nil {
+		t.Fatalf("ResolveDataPaths(isoDirA): %v", err)
+	}
+	pathsB, err := ResolveDataPaths(PathOptions{
+		DataDir:    isoDirB,
+		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
+		AppDataDir: appDataFn,
+	})
+	if err != nil {
+		t.Fatalf("ResolveDataPaths(isoDirB): %v", err)
+	}
+	if !pathsA.IsIsolated || !pathsB.IsIsolated {
+		t.Fatalf("expected IsIsolated=true for custom dirs, got A=%v B=%v", pathsA.IsIsolated, pathsB.IsIsolated)
+	}
+	if !strings.HasPrefix(pathsA.KeychainService, buildinfo.ProductionBundleID+".isolated.") {
+		t.Fatalf("unexpected isolated KeychainService A: %q", pathsA.KeychainService)
+	}
+	if pathsA.KeychainService == pathsB.KeychainService {
+		t.Fatalf("distinct isolated dirs must derive distinct KeychainService namespaces: %q", pathsA.KeychainService)
+	}
+	if pathsA.SingleInstanceAppName == "" || pathsA.SingleInstanceAppName == buildinfo.ProductionAppName || pathsA.SingleInstanceAppName == pathsB.SingleInstanceAppName {
+		t.Fatalf("isolated single-instance app names must be distinct and non-default: A=%q B=%q", pathsA.SingleInstanceAppName, pathsB.SingleInstanceAppName)
+	}
+
+	// Verify NewAppService automatically binds the derived KeychainService when using an isolated DataDir
+	// (without touching the default production Keychain namespace), and independent single-instance locks coexist.
+	svcA, err := NewAppService(context.Background(), Options{
+		Paths: PathOptions{
+			DataDir:    isoDirA,
+			IsDev:      &prodFlag,
+			IsDevBuild: &prodFlag,
+			AppDataDir: appDataFn,
+		},
+		Power:     NoopPowerController{},
+		Autostart: &fakeAutostart{},
+	})
+	if err != nil {
+		t.Fatalf("NewAppService(isoDirA): %v", err)
+	}
+	defer func() { _ = svcA.Close() }()
+
+	if !buildinfo.IsDevBuild() {
+		if gotSvc := secrets.KeychainService(svcA.Secrets()); gotSvc != pathsA.KeychainService {
+			t.Fatalf("AppService KeychainService = %q, want %q", gotSvc, pathsA.KeychainService)
+		}
+	}
+
+	// Second isolated instance at isoDirB acquires its own independent single-instance lock simultaneously.
+	svcB, err := NewAppService(context.Background(), Options{
+		Paths: PathOptions{
+			DataDir:    isoDirB,
+			IsDev:      &prodFlag,
+			IsDevBuild: &prodFlag,
+			AppDataDir: appDataFn,
+		},
+		Power:     NoopPowerController{},
+		Autostart: &fakeAutostart{},
+	})
+	if err != nil {
+		t.Fatalf("NewAppService(isoDirB) should not collide with isoDirA lock: %v", err)
+	}
+	defer func() { _ = svcB.Close() }()
+
+	// A duplicate instance pointing at the SAME isoDirA MUST be rejected by its file lock.
+	if _, err := NewAppService(context.Background(), Options{
+		Paths: PathOptions{
+			DataDir:    isoDirA,
+			IsDev:      &prodFlag,
+			IsDevBuild: &prodFlag,
+			AppDataDir: appDataFn,
+		},
+		Power:     NoopPowerController{},
+		Autostart: &fakeAutostart{},
+	}); !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("expected ErrAlreadyRunning for duplicate instance at isoDirA, got %v", err)
 	}
 }

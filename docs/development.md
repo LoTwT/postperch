@@ -62,7 +62,10 @@ cmp apps/desktop/THIRD_PARTY_NOTICES \
   /tmp/postperch-build/darwin-arm64/PostPerch.app/Contents/Resources/THIRD_PARTY_NOTICES
 ```
 
-> 隔离运行构建产物时，可通过 `POSTPERCH_DATA_DIR=/tmp/postperch-isolated-data` 指向临时数据目录，避免触碰日常 `~/Library/Application Support/PostPerch/`，且启动日志会按顺序输出 `F15` 三阶段打点：`milestone=core_ready`、`milestone=window_ready`、`milestone=first_interactive`。
+> **隔离运行边界（`POSTPERCH_DATA_DIR`）**：
+> - 通过 `POSTPERCH_DATA_DIR=/private/tmp/postperch-isolated-data`（或 `/tmp/...` 经系统根路径规范化）启动干净 `.app` 时，宿主在启动早期对路径执行严格校验：**必须为绝对路径**、**拒绝目标目录或其既有祖先为符号链接**、**拒绝已存在且为 group/other 可写（`mode & 0o022 != 0`）的目录**，且**严禁开发构建指向默认生产数据目录或生产构建指向默认开发数据目录**；
+> - 通过校验的隔离目录会自动派生独立的 Keychain service 命名空间（`<bundleID>.isolated.<sha256(canonicalDir)[:12]>`）与独立的单实例锁标识（`<appName>-isolated-<hash12>`），确保隔离运行（含关闭/清理 MCP 令牌）绝不触碰日常生产/开发数据目录、Keychain 凭据或单实例进程；生产构建仍编译期移除文件凭据后端并彻底忽略 `POSTPERCH_DEV_SECRETS_FILE`；
+> - 启动日志会按顺序输出 `F15` 三阶段打点：`milestone=core_ready`、`milestone=window_ready`、`milestone=first_interactive`（仅在首屏收件箱查询成功无错且渲染可交互后触发一次）。
 
 ### 2.3 开发态凭据隔离（`-tags postperch_dev` 与 `POSTPERCH_DEV_SECRETS_FILE`）
 
@@ -75,9 +78,10 @@ cmp apps/desktop/THIRD_PARTY_NOTICES \
 
 ```bash
 cd apps/desktop
-touch /tmp/postperch-dev-secrets.json && chmod 600 /tmp/postperch-dev-secrets.json
-POSTPERCH_DATA_DIR=/tmp/postperch-dev-data \
-POSTPERCH_DEV_SECRETS_FILE=/tmp/postperch-dev-secrets.json \
+mkdir -m 0700 -p /private/tmp/postperch-dev-data
+touch /private/tmp/postperch-dev-secrets.json && chmod 600 /private/tmp/postperch-dev-secrets.json
+POSTPERCH_DATA_DIR=/private/tmp/postperch-dev-data \
+POSTPERCH_DEV_SECRETS_FILE=/private/tmp/postperch-dev-secrets.json \
 GOTOOLCHAIN=auto CGO_ENABLED=0 go run -tags postperch_dev ./cmd/postperch
 ```
 
@@ -102,34 +106,44 @@ POSTPERCH_STRESS_LOG_PATH=/tmp/stress-samples.jsonl \
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestM5MultiRoundMoeJSSQLiteStressF6F14'
 ```
 
-在实机 `.app` 上手工演练外置 Canary 流程时：
-
-1. 使用隔离数据目录启动干净 `.app`，确认初始收件箱为空态且插件管理列表为 0 实例；
-2. 点击「前往插件管理」→「选择本地插件文件」，导入 `apps/desktop/testdata/canary/canary-source.ts`，在静态权限审查弹窗核对权限与本机回环风险后配置本地 mock `feed_url` 并授权安装，点击「立即同步」确认消息入库；
-3. 进入「MCP 接入」开启外部 MCP（默认关闭），连接本地 MCP Agent 完成分拣并测试「轮换令牌」立即失效旧令牌与旧会话；
-4. 导入 `apps/desktop/testdata/canary/canary-target.ts`，配置本地 mock `webhook_url` 与只写不回显凭据（`webhook_token`、`hmac_secret`），在收件箱详情发起外发并在「交付记录」核验状态。
-
 ---
 
-## 三、自动化 `ui.Tester` 与 macOS 实机手工点验边界（`F2`）
+## 三、自动化 + 干净 `.app` 与 macOS 实机图形桌面签收边界（`F2` / §5.3）
 
-> **重要边界区分**：`apps/desktop/internal/ui/*_test.go` 中的 `mygoui.NewTester` 运行在内存测试上下文中，使用**测试剪贴板**与合成键盘事件，能够确定性验证布局护栏（`900×600` / `1280×800`）、无损标签编辑、`FocusTakesText()` 快捷键守卫、草稿与跨视口选区保真及事件总线实时刷新，但**不能替代 macOS 原生输入法（IME）与系统粘贴板（`NSPasteboard`）的真实交互**。
+> **重要边界区分（诚实报告红线）**：
+> - **`mygoui.NewTester` + 自动化测试与无头 `.app` 实测可独立验证项**：构建产物溯源（`R7` `go version -m` / `otool -L` / `codesign` / `THIRD_PARTY_NOTICES` 逐字节校验）、隔离目录与 Keychain 命名空间隔离（`POSTPERCH_DATA_DIR`）、真实 `.app` 启动 `F15` 三阶段打点（`core_ready` / `window_ready` / `first_interactive`）、`footprint` / `ps rss` / 空闲 CPU 采样、以及内存 `ui.Tester` 下的完整外置 Canary 导入→同步→真实 TS MCP Client 分拣/轮换→外发 `F19`/HMAC/Bearer→跨重启零静默重放与 200 轮压测。
+> - **必须由用户在 macOS 实机图形桌面签收项**：无头自动化环境无法替代 macOS 原生系统输入法（IME）、系统粘贴板（`NSPasteboard`）跨应用复制粘贴、原生 `NSOpenPanel` 文件选择对话框点击，以及物理盒盖/系统休眠唤醒。下列 5 项必须在真实 macOS 图形桌面运行干净构建的 `PostPerch.app` 手工点验并记录签收结果。
 
-### macOS 实机手工点验清单（`F2`）
+### macOS 实机手工点验清单（5 项）
 
-在每次大版本或底座验收构建干净 `.app` 后，需在真实 macOS 桌面环境手工点验以下项目并记录结果：
+启动前建议先创建隔离临时目录运行干净 `.app`（避免影响日常生产数据与 Keychain）：
 
-1. **中文 IME 组合输入（拼音 / 五笔）**：
-   - 在收件箱详情「分拣摘要」多行输入框、无损标签「新增标签 / 单条编辑」输入框、以及「按标签筛选」输入框中切换至 macOS 系统中文输入法；
+```bash
+mkdir -m 0700 -p /private/tmp/postperch-manual-check
+POSTPERCH_DATA_DIR=/private/tmp/postperch-manual-check \
+  /path/to/PostPerch.app/Contents/MacOS/PostPerch
+```
+
+1. **外置 Canary Source / Target 经原生文件选择导入、静态审查、同步与本地 Webhook 外发（§5.3）**：
+   - 确认全新空库启动后收件箱展示空态引导、插件管理列表为 **0 个已安装实例**（无任何内置 Canary）；
+   - 点击「前往插件管理」→「选择本地插件文件」，在 macOS 原生文件选择框中导入 `apps/desktop/testdata/canary/canary-source.ts`，核对静态权限审查弹窗与本机回环风险勾选框，填写本地 mock `feed_url` 授权安装并点击「立即同步」，确认消息入库且收件箱自动刷新；
+   - 同理导入 `apps/desktop/testdata/canary/canary-target.ts`，填写本地 mock `webhook_url` 与只写不回显凭据（`webhook_token`、`hmac_secret`）并授权安装；在收件箱详情发起外发，确认本地 mock Webhook 收到含蛇形 `delivery_id`、`X-PostPerch-Signature-256` 与 `Authorization: Bearer` 的请求，且「交付记录」视图显示已送达状态。
+2. **原生窗口人工分拣与外部 MCP Agent 协同**：
+   - 在收件箱原生窗口执行人工分拣（更改状态、编辑摘要与无损标签、切换已读/未读，验证打开不自动标已读）；
+   - 进入「MCP 接入」确认默认关闭，显式开启后连接本地 MCP Agent 对未分拣消息执行分拣，确认人工已分拣消息受保护不被 Agent 覆盖，且收件箱实时同步 Agent 分拣与「Agent 忽略」分组；点击「轮换令牌」确认旧令牌/旧会话立即失效。
+3. **关窗常驻菜单栏、macOS 休眠唤醒与重启状态恢复**：
+   - 核验融合标题栏红黄绿交通灯区域无控件遮挡、窗口拖缩至 `900×600` 三栏无溢出或坍缩；
+   - 点击主窗口关闭按钮确认窗口隐藏至 macOS 菜单栏常驻而非退出进程，通过菜单栏项重新打开窗口与触发同步；
+   - 触发一次真实 macOS 休眠与唤醒（盒盖或「睡眠」菜单），确认唤醒后菜单栏与插件调度恢复正常、无挂死；
+   - 通过菜单栏「退出 PostPerch」确认干净退出（无残留 `PostPerch` 进程），同 `POSTPERCH_DATA_DIR` 再次启动，确认已安装插件、消息、分拣状态与未决外发记录（零静默重放）完整恢复。
+4. **中文 IME 组合输入与 `FocusTakesText()` 快捷键守卫（`F2`）**：
+   - 在收件箱详情「分拣摘要」多行输入框、无损标签「新增标签 / 单条编辑」输入框、以及「按标签筛选」输入框中切换至 macOS 系统中文输入法（拼音/五笔）；
    - 输入带候选词的拼音串（含数字选词 `1`–`3`、方向键 `↑`/`↓` 翻选候选词、`Esc` 取消组合、`Enter` 确认上屏）；
    - **预期**：组合输入期间全局快捷键（`j`/`k`/`1`/`2`/`3`/`0`/`e`/`m`/`Esc`）绝不被误触发，候选框位置正常，中文上屏完整无吞字或乱序。
-2. **macOS 系统剪贴板跨应用粘贴（`Cmd+C` / `Cmd+V`）**：
-   - 在收件箱详情长文阅读区拖选跨屏文本（含中英文与换行）按 `Cmd+C`，切到外部应用（如终端、备忘录或编辑器）按 `Cmd+V`，验证粘贴内容逐字一致；
-   - 在外部应用复制一段含中文、逗号与换行的文本，切回 PostPerch 的摘要框或无损标签输入框按 `Cmd+V`，验证粘贴完整且未触发意外切分或裁剪；
+5. **macOS 系统剪贴板跨应用粘贴（`Cmd+C` / `Cmd+V`，`F2`）**：
+   - 在收件箱详情长文阅读区拖选跨屏文本（含中英文与换行）按 `Cmd+C`，切到外部应用（终端、备忘录或编辑器）按 `Cmd+V`，验证粘贴内容逐字一致；
+   - 在外部应用复制含中文、逗号与换行的文本，切回 PostPerch 摘要框或无损标签输入框按 `Cmd+V`，验证粘贴完整且未触发意外切分或裁剪；
    - 在「MCP 接入」页点击「复制客户端配置」，切到外部编辑器按 `Cmd+V`，验证粘贴出包含当前回环端点与 Bearer Token 的合法 JSON。
-3. **窗口生命周期与菜单栏常驻**：
-   - 核验融合标题栏红黄绿交通灯区域无控件遮挡、窗口拖缩至 `900×600` 三栏无溢出或坍缩；
-   - 点击主窗口关闭按钮确认窗口隐藏至 macOS 菜单栏常驻而非退出进程；从菜单栏点击「打开 PostPerch 收件箱」恢复窗口，最后通过菜单栏「退出 PostPerch」确认进程干净退出（无残留 `PostPerch` 进程）。
 
 ---
 

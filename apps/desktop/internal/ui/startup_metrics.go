@@ -173,3 +173,73 @@ func clampNonNegative(d time.Duration) time.Duration {
 	}
 	return d
 }
+
+// StartupCoordinator coordinates OnReadyToShow (window_ready) and the first successful
+// inbox list load (OnInitialInboxReady), posting MarkFirstInteractive onto the UI main
+// thread exactly once after BOTH milestones have occurred regardless of arrival order (F15).
+type StartupCoordinator struct {
+	tracker *StartupTracker
+	post    func(func())
+	now     func() time.Time
+
+	mu                     sync.Mutex
+	windowReadySeen        bool
+	initialViewReadySeen   bool
+	initialLoadedMessages  int
+	firstInteractivePosted bool
+}
+
+// NewStartupCoordinator creates a StartupCoordinator bound to tracker and UI-thread postFn.
+func NewStartupCoordinator(tracker *StartupTracker, postFn func(func())) *StartupCoordinator {
+	if postFn == nil {
+		postFn = func(fn func()) { fn() }
+	}
+	return &StartupCoordinator{
+		tracker: tracker,
+		post:    postFn,
+		now:     time.Now,
+	}
+}
+
+// NotifyWindowReady records window_ready (idempotent) and advances first_interactive if inbox is already ready.
+func (c *StartupCoordinator) NotifyWindowReady() {
+	if c == nil || c.tracker == nil {
+		return
+	}
+	c.tracker.MarkWindowReady(c.now())
+	c.mu.Lock()
+	c.windowReadySeen = true
+	c.mu.Unlock()
+	c.maybeEmitFirstInteractive()
+}
+
+// NotifyInboxReady records the first successful inbox list load (idempotent) and advances
+// first_interactive if window_ready has already fired.
+func (c *StartupCoordinator) NotifyInboxReady(loadedMessages int) {
+	if c == nil || c.tracker == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.initialViewReadySeen {
+		c.initialViewReadySeen = true
+		c.initialLoadedMessages = loadedMessages
+	}
+	c.mu.Unlock()
+	c.maybeEmitFirstInteractive()
+}
+
+func (c *StartupCoordinator) maybeEmitFirstInteractive() {
+	c.mu.Lock()
+	ready := c.windowReadySeen && c.initialViewReadySeen && !c.firstInteractivePosted
+	loaded := c.initialLoadedMessages
+	if ready {
+		c.firstInteractivePosted = true
+	}
+	c.mu.Unlock()
+	if !ready {
+		return
+	}
+	c.post(func() {
+		c.tracker.MarkFirstInteractive(c.now(), loaded)
+	})
+}

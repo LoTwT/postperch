@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -103,6 +104,158 @@ func TestM5StartupMilestonesF15(t *testing.T) {
 	}
 	assertNoForbiddenInternalCopy(t, tt)
 	assertReactiveHygiene(t, tt)
+}
+
+func TestM5StartupFirstInteractiveErrorGatingAndOrderR3(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Initial ListMessages fails -> first_interactive MUST NOT fire even after window_ready.
+	//    When subsequent retry refresh succeeds -> first_interactive fires ONCE with exact loaded count.
+	svc := newPR4cTestAppService(t, nil)
+	for i := 1; i <= 2; i++ {
+		if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID:    "r3-src",
+			ExternalID:  fmt.Sprintf("r3-msg-%d", i),
+			Kind:        "article",
+			Title:       fmt.Sprintf("R3 Message %d", i),
+			Content:     "Body",
+			ContentType: domain.ContentTypePlain,
+		}); err != nil {
+			t.Fatalf("CreateMessage(%d): %v", i, err)
+		}
+	}
+
+	var (
+		logMu     sync.Mutex
+		logs      []string
+		failFirst atomic.Bool
+	)
+	failFirst.Store(true)
+
+	boot := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	tracker := NewStartupTracker(boot, func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	})
+	tracker.MarkCoreReady(boot.Add(15 * time.Millisecond))
+
+	coord := NewStartupCoordinator(tracker, func(fn func()) { fn() })
+	var fakeNowMu sync.Mutex
+	fakeNow := boot.Add(200 * time.Millisecond)
+	coord.now = func() time.Time {
+		fakeNowMu.Lock()
+		defer fakeNowMu.Unlock()
+		return fakeNow
+	}
+
+	tt := mygoui.NewTester(NewMainViewWithOptions(svc, MainViewOptions{
+		Startup:             tracker,
+		OnInitialInboxReady: coord.NotifyInboxReady,
+		listMessages: func(c context.Context, in domain.MessageListInput) (domain.MessageListOutput, error) {
+			if failFirst.Load() {
+				return domain.MessageListOutput{}, errors.New("simulated sqlite busy")
+			}
+			return svc.ListMessages(c, in)
+		},
+	}), 1280, 800)
+	tt.Frame()
+
+	// window_ready arrives while initial inbox query is in error state -> MUST NOT fire first_interactive.
+	coord.NotifyWindowReady()
+	tt.Frame()
+	if snap := tracker.Snapshot(); !snap.WindowReadySet || snap.FirstInteractiveOK {
+		t.Fatalf("first_interactive must NOT fire while initial inbox query failed, got %+v", snap)
+	}
+	if !tt.HasText("读取收件箱失败") {
+		t.Fatalf("expected inbox error view on failed initial query, texts: %v", tt.Texts())
+	}
+
+	// Clear injected error and click "重试" -> first successful query fires first_interactive ONCE with loaded=2.
+	failFirst.Store(false)
+	fakeNowMu.Lock()
+	fakeNow = boot.Add(340 * time.Millisecond)
+	fakeNowMu.Unlock()
+	if err := tt.Click("重试"); err != nil {
+		t.Fatalf("click 重试: %v", err)
+	}
+	tt.Frame()
+
+	snap := tracker.Snapshot()
+	if !snap.FirstInteractiveOK || snap.LoadedMessages != 2 || snap.FirstInteractive != 340*time.Millisecond {
+		t.Fatalf("expected first_interactive=340ms loaded=2 after recovery refresh, got %+v", snap)
+	}
+
+	// Duplicate callbacks & subsequent refreshes must remain strictly idempotent (never overwrite).
+	fakeNowMu.Lock()
+	fakeNow = boot.Add(999 * time.Millisecond)
+	fakeNowMu.Unlock()
+	coord.NotifyWindowReady()
+	coord.NotifyInboxReady(99)
+	tracker.MarkFirstInteractive(boot.Add(999*time.Millisecond), 99)
+
+	snapAfter := tracker.Snapshot()
+	if snapAfter.FirstInteractive != 340*time.Millisecond || snapAfter.LoadedMessages != 2 || snapAfter.WindowReady != 200*time.Millisecond {
+		t.Fatalf("duplicate callbacks overwrote F15 milestones: before=%+v after=%+v", snap, snapAfter)
+	}
+	logMu.Lock()
+	firstInteractiveLogs := 0
+	for _, line := range logs {
+		if strings.Contains(line, "milestone=first_interactive") {
+			firstInteractiveLogs++
+		}
+	}
+	logMu.Unlock()
+	if firstInteractiveLogs != 1 {
+		t.Fatalf("expected exactly 1 first_interactive log line, got %d (%v)", firstInteractiveLogs, logs)
+	}
+
+	// 2. Non-empty initial list succeeds immediately & test BOTH coordination orders:
+	//    Order A: window_ready before inbox_ready; Order B: inbox_ready before window_ready.
+	for _, order := range []string{"window_then_inbox", "inbox_then_window"} {
+		t.Run(order, func(t *testing.T) {
+			var lines []string
+			tr := NewStartupTracker(boot, func(format string, args ...any) {
+				lines = append(lines, fmt.Sprintf(format, args...))
+			})
+			tr.MarkCoreReady(boot.Add(10 * time.Millisecond))
+
+			c := NewStartupCoordinator(tr, func(fn func()) { fn() })
+			curTime := boot.Add(100 * time.Millisecond)
+			c.now = func() time.Time { return curTime }
+
+			if order == "window_then_inbox" {
+				c.NotifyWindowReady()
+				if tr.Snapshot().FirstInteractiveOK {
+					t.Fatalf("first_interactive must wait for inbox_ready")
+				}
+				curTime = boot.Add(150 * time.Millisecond)
+				c.NotifyInboxReady(5)
+			} else {
+				c.NotifyInboxReady(5)
+				if tr.Snapshot().FirstInteractiveOK || tr.Snapshot().WindowReadySet {
+					t.Fatalf("first_interactive must wait for window_ready")
+				}
+				curTime = boot.Add(150 * time.Millisecond)
+				c.NotifyWindowReady()
+			}
+
+			s := tr.Snapshot()
+			if !s.WindowReadySet || !s.FirstInteractiveOK || s.LoadedMessages != 5 {
+				t.Fatalf("order=%s unexpected snapshot: %+v", order, s)
+			}
+			if !(s.CoreReady <= s.WindowReady && s.WindowReady <= s.FirstInteractive) {
+				t.Fatalf("order=%s non-monotonic milestones: %+v", order, s)
+			}
+			// Idempotency check
+			curTime = boot.Add(500 * time.Millisecond)
+			c.NotifyWindowReady()
+			c.NotifyInboxReady(77)
+			if s2 := tr.Snapshot(); s2 != s {
+				t.Fatalf("order=%s duplicate notifications mutated snapshot: %+v vs %+v", order, s, s2)
+			}
+		})
+	}
 }
 
 func TestM5FullBaseEndToEndAcceptance(t *testing.T) {
@@ -833,7 +986,9 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 			t.Fatalf("round %d expected non-empty ListMessages result", round)
 		}
 
-		if round == 1 || round%20 == 0 {
+		// R4: Align forced runtime.GC() strictly on every 25th round (including all 4 segment
+		// endpoints: rounds 50, 100, 150, 200) so post-GC heap comparisons share an identical basis.
+		if round == 1 || round%25 == 0 {
 			runtime.GC()
 		}
 		var ms runtime.MemStats
@@ -885,14 +1040,8 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 		t.Fatalf("expected %d total messages in SQLite after stress test, got %d", totalRounds, totalStored)
 	}
 
-	// Multi-segment trend analysis across 4 x 50-round segments (F6 / F14).
-	type segStats struct {
-		avgGoroutines float64
-		maxGoroutines int
-		endHeapBytes  uint64
-		avgDurationMS float64
-	}
-	calcSeg := func(startIdx, endIdx int) segStats {
+	// Multi-segment trend analysis across 4 x 50-round segments (F6 / F14 / R4).
+	calcSeg := func(startIdx, endIdx int) stressSegment {
 		var sumG int
 		var maxG int
 		var sumDur float64
@@ -905,37 +1054,29 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 			sumDur += samples[i].DurationMS
 		}
 		n := float64(endIdx - startIdx)
-		return segStats{
-			avgGoroutines: float64(sumG) / n,
-			maxGoroutines: maxG,
-			endHeapBytes:  samples[endIdx-1].HeapAllocBytes,
-			avgDurationMS: sumDur / n,
+		return stressSegment{
+			AvgGoroutines: float64(sumG) / n,
+			MaxGoroutines: maxG,
+			EndHeapBytes:  samples[endIdx-1].HeapAllocBytes,
+			AvgDurationMS: sumDur / n,
 		}
 	}
-	seg1 := calcSeg(0, 50)
-	seg2 := calcSeg(50, 100)
-	seg3 := calcSeg(100, 150)
-	seg4 := calcSeg(150, 200)
-
-	t.Logf("M5 200-round stress segments (baseGoroutines=%d):", baseGoroutines)
-	t.Logf("  seg1 [1..50]:    avgG=%.2f maxG=%d endHeap=%.2fMiB avgDur=%.2fms", seg1.avgGoroutines, seg1.maxGoroutines, float64(seg1.endHeapBytes)/(1024*1024), seg1.avgDurationMS)
-	t.Logf("  seg2 [51..100]:  avgG=%.2f maxG=%d endHeap=%.2fMiB avgDur=%.2fms", seg2.avgGoroutines, seg2.maxGoroutines, float64(seg2.endHeapBytes)/(1024*1024), seg2.avgDurationMS)
-	t.Logf("  seg3 [101..150]: avgG=%.2f maxG=%d endHeap=%.2fMiB avgDur=%.2fms", seg3.avgGoroutines, seg3.maxGoroutines, float64(seg3.endHeapBytes)/(1024*1024), seg3.avgDurationMS)
-	t.Logf("  seg4 [151..200]: avgG=%.2f maxG=%d endHeap=%.2fMiB avgDur=%.2fms", seg4.avgGoroutines, seg4.maxGoroutines, float64(seg4.endHeapBytes)/(1024*1024), seg4.avgDurationMS)
-
-	// Assert no sustained monotonic goroutine leak across segments.
-	if seg4.avgGoroutines > seg1.avgGoroutines+6 {
-		_ = svc.Close()
-		t.Fatalf("F6: sustained goroutine growth detected across 200 rounds: seg1=%.2f seg4=%.2f", seg1.avgGoroutines, seg4.avgGoroutines)
+	segments := []stressSegment{
+		calcSeg(0, 50),
+		calcSeg(50, 100),
+		calcSeg(100, 150),
+		calcSeg(150, 200),
 	}
 
-	// Assert no runaway monotonic heap growth after warm-up (allow 32 MiB headroom above seg2 post-GC heap).
-	const maxWarmHeapGrowthBytes = 32 * 1024 * 1024
-	if seg4.endHeapBytes > seg2.endHeapBytes+maxWarmHeapGrowthBytes &&
-		seg3.endHeapBytes > seg2.endHeapBytes &&
-		seg4.endHeapBytes > seg3.endHeapBytes {
+	t.Logf("M5 200-round stress segments (baseGoroutines=%d, post-GC aligned at rounds 50/100/150/200):", baseGoroutines)
+	for i, seg := range segments {
+		t.Logf("  seg%d [%d..%d]: avgG=%.2f maxG=%d endHeap=%.2fMiB avgDur=%.2fms",
+			i+1, i*50+1, (i+1)*50, seg.AvgGoroutines, seg.MaxGoroutines, float64(seg.EndHeapBytes)/(1024*1024), seg.AvgDurationMS)
+	}
+
+	if err := EvaluateStressTrend(segments); err != nil {
 		_ = svc.Close()
-		t.Fatalf("F6/F14: monotonic post-GC HeapAlloc growth detected: seg2=%d seg3=%d seg4=%d", seg2.endHeapBytes, seg3.endHeapBytes, seg4.endHeapBytes)
+		t.Fatalf("F6/F14: %v", err)
 	}
 
 	if err := svc.Close(); err != nil {
@@ -949,6 +1090,117 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 	}
 	if afterClose := runtime.NumGoroutine(); afterClose > baseGoroutines+4 {
 		t.Fatalf("F6: goroutines did not settle after Close: before=%d after=%d", baseGoroutines, afterClose)
+	}
+}
+
+type stressSegment struct {
+	AvgGoroutines float64
+	MaxGoroutines int
+	EndHeapBytes  uint64
+	AvgDurationMS float64
+}
+
+// EvaluateStressTrend validates multi-segment post-GC stress samples (F6 / R4).
+// It rejects sustained monotonic goroutine growth or sustained monotonic post-GC heap
+// growth across >=3 consecutive segments while tolerating normal bounded steady-state noise.
+func EvaluateStressTrend(segments []stressSegment) error {
+	if len(segments) < 3 {
+		return fmt.Errorf("stress trend requires at least 3 segments, got %d", len(segments))
+	}
+
+	const (
+		minMonotonicGoroutineDelta  = 2.0
+		maxTotalGoroutineDelta      = 6.0
+		minMonotonicHeapStepBytes   = 2 * 1024 * 1024  // 2 MiB sustained step per segment
+		maxTotalWarmHeapGrowthBytes = 32 * 1024 * 1024 // 32 MiB absolute headroom
+	)
+
+	first := segments[0]
+	last := segments[len(segments)-1]
+	if last.AvgGoroutines > first.AvgGoroutines+maxTotalGoroutineDelta {
+		return fmt.Errorf("sustained goroutine growth: first=%.2f last=%.2f", first.AvgGoroutines, last.AvgGoroutines)
+	}
+
+	for i := 0; i+2 < len(segments); i++ {
+		a, b, c := segments[i], segments[i+1], segments[i+2]
+		if a.AvgGoroutines < b.AvgGoroutines && b.AvgGoroutines < c.AvgGoroutines &&
+			(c.AvgGoroutines-a.AvgGoroutines) >= minMonotonicGoroutineDelta {
+			return fmt.Errorf(
+				"monotonic goroutine leak across segments %d..%d: %.2f -> %.2f -> %.2f",
+				i+1, i+3, a.AvgGoroutines, b.AvgGoroutines, c.AvgGoroutines,
+			)
+		}
+		if b.EndHeapBytes > a.EndHeapBytes && c.EndHeapBytes > b.EndHeapBytes &&
+			(b.EndHeapBytes-a.EndHeapBytes) >= minMonotonicHeapStepBytes &&
+			(c.EndHeapBytes-b.EndHeapBytes) >= minMonotonicHeapStepBytes {
+			return fmt.Errorf(
+				"monotonic post-GC heap leak across segments %d..%d: %.2fMiB -> %.2fMiB -> %.2fMiB",
+				i+1, i+3,
+				float64(a.EndHeapBytes)/(1024*1024),
+				float64(b.EndHeapBytes)/(1024*1024),
+				float64(c.EndHeapBytes)/(1024*1024),
+			)
+		}
+	}
+
+	warmBase := segments[0].EndHeapBytes
+	if len(segments) >= 4 {
+		warmBase = segments[1].EndHeapBytes
+	}
+	if last.EndHeapBytes > warmBase+maxTotalWarmHeapGrowthBytes {
+		return fmt.Errorf(
+			"excessive post-GC heap growth: warmBase=%.2fMiB last=%.2fMiB",
+			float64(warmBase)/(1024*1024),
+			float64(last.EndHeapBytes)/(1024*1024),
+		)
+	}
+	return nil
+}
+
+func TestM5StressTrendEvaluatorR4(t *testing.T) {
+	const mib = 1024 * 1024
+
+	// Negative counterexample 1: sustained goroutine leak 7 -> 9 -> 11 -> 13 MUST be rejected.
+	goroutineLeak := []stressSegment{
+		{AvgGoroutines: 7, EndHeapBytes: 2 * mib},
+		{AvgGoroutines: 9, EndHeapBytes: 2 * mib},
+		{AvgGoroutines: 11, EndHeapBytes: 2 * mib},
+		{AvgGoroutines: 13, EndHeapBytes: 2 * mib},
+	}
+	if err := EvaluateStressTrend(goroutineLeak); err == nil {
+		t.Fatalf("expected EvaluateStressTrend to reject goroutine leak 7->9->11->13")
+	}
+
+	// Negative counterexample 2: sustained post-GC heap leak 2 -> 12 -> 22 MiB MUST be rejected.
+	heapLeak3 := []stressSegment{
+		{AvgGoroutines: 7, EndHeapBytes: 2 * mib},
+		{AvgGoroutines: 7, EndHeapBytes: 12 * mib},
+		{AvgGoroutines: 7, EndHeapBytes: 22 * mib},
+	}
+	if err := EvaluateStressTrend(heapLeak3); err == nil {
+		t.Fatalf("expected EvaluateStressTrend to reject post-GC heap leak 2->12->22 MiB")
+	}
+
+	heapLeak4 := []stressSegment{
+		{AvgGoroutines: 7, EndHeapBytes: 2 * mib},
+		{AvgGoroutines: 7, EndHeapBytes: 12 * mib},
+		{AvgGoroutines: 7, EndHeapBytes: 22 * mib},
+		{AvgGoroutines: 7, EndHeapBytes: 32 * mib},
+	}
+	if err := EvaluateStressTrend(heapLeak4); err == nil {
+		t.Fatalf("expected EvaluateStressTrend to reject post-GC heap leak 2->12->22->32 MiB")
+	}
+
+	// Positive steady-state sequences (flat or minor bounded GC jitter) MUST pass.
+	const kib = 1024
+	steady := []stressSegment{
+		{AvgGoroutines: 7.0, EndHeapBytes: 1515 * kib},
+		{AvgGoroutines: 7.0, EndHeapBytes: 1556 * kib},
+		{AvgGoroutines: 7.1, EndHeapBytes: 1495 * kib},
+		{AvgGoroutines: 7.0, EndHeapBytes: 1536 * kib},
+	}
+	if err := EvaluateStressTrend(steady); err != nil {
+		t.Fatalf("expected steady-state stress segments to pass, got error: %v", err)
 	}
 }
 

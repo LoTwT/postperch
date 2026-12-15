@@ -112,3 +112,30 @@ func TestProductionBuildIgnoresDevSecretsFileEnvAndAlwaysUsesKeychain(t *testing
 		t.Fatalf("expected explicit keychain error, got %v", err)
 	}
 }
+
+func TestProductionBuildIsolatedKeychainServiceNamespaceAndIgnoresDevSecrets(t *testing.T) {
+	t.Setenv(EnvDevSecretsFile, filepath.Join(t.TempDir(), "should-be-ignored.json"))
+
+	defaultStore, err := NewStore(Options{})
+	if err != nil {
+		t.Fatalf("NewStore(default): %v", err)
+	}
+	if defaultStore.Mode() != ModeKeychain {
+		t.Fatalf("defaultStore.Mode() = %q, want %q", defaultStore.Mode(), ModeKeychain)
+	}
+	if got := KeychainService(defaultStore); got != "" {
+		t.Fatalf("default KeychainService = %q, want empty (default bundle ID)", got)
+	}
+
+	isolatedSvc := "me.eruoo.postperch.isolated.a1b2c3d4e5f6"
+	isolatedStore, err := NewStore(Options{Service: isolatedSvc})
+	if err != nil {
+		t.Fatalf("NewStore(isolated): %v", err)
+	}
+	if isolatedStore.Mode() != ModeKeychain {
+		t.Fatalf("isolatedStore.Mode() = %q, want %q", isolatedStore.Mode(), ModeKeychain)
+	}
+	if got := KeychainService(isolatedStore); got != isolatedSvc {
+		t.Fatalf("isolated KeychainService = %q, want %q", got, isolatedSvc)
+	}
+}

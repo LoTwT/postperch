@@ -195,6 +195,7 @@ type MainViewOptions struct {
 	// Internal hooks used by startup timing, dispatch persistence ordering, and fault-injection tests.
 	afterSubscribe        func()
 	afterInitialLoad      func()
+	listMessages          func(ctx context.Context, in domain.MessageListInput) (domain.MessageListOutput, error)
 	beforeDeliveryCreate  func(pd domain.PendingDispatch) error
 	deletePendingDispatch func(ctx context.Context, requestID string) error
 }
@@ -355,6 +356,7 @@ type inboxController struct {
 	pendingDeliveryReload atomic.Bool
 	deliveryReloadQueued  atomic.Bool
 	ready                 atomic.Bool
+	initialInboxReadyOnce atomic.Bool
 
 	// Outbound dispatch, cross-restart pending_dispatches recovery, and Deliveries view controller
 	deliveries *deliveriesController
@@ -604,16 +606,7 @@ func (c *inboxController) init() {
 	}
 
 	c.ready.Store(true)
-	if c.opts.OnInitialInboxReady != nil {
-		loadedCount := len(initialList.messages)
-		cb := c.opts.OnInitialInboxReady
-		c.uiCtx.Post(func() {
-			if c.closed.Load() {
-				return
-			}
-			cb(loadedCount)
-		})
-	}
+	c.notifyInitialInboxReady(initialList)
 	if c.pendingReload.Swap(false) {
 		c.uiCtx.Post(c.refreshFromEventBus)
 	}
@@ -697,8 +690,12 @@ func (c *inboxController) queryListPages(group InboxGroup, unreadOnly bool, sour
 		cursor     *string
 		nextCursor *string
 	)
+	listFn := c.svc.ListMessages
+	if c.opts.listMessages != nil {
+		listFn = c.opts.listMessages
+	}
 	for page := 0; page < pages; page++ {
-		out, err := c.svc.ListMessages(context.Background(), c.buildListInput(group, unreadOnly, sourceID, label, cursor))
+		out, err := listFn(context.Background(), c.buildListInput(group, unreadOnly, sourceID, label, cursor))
 		if err != nil {
 			return inboxListState{
 				errMsg: "读取收件箱失败：" + err.Error(),
@@ -784,6 +781,23 @@ func (c *inboxController) loadSourcesAndPluginCount(msgs []domain.Message) ([]so
 	return out, pluginCount, sourcePluginCount, reapprovalCount
 }
 
+func (c *inboxController) notifyInitialInboxReady(state inboxListState) {
+	if c.opts.OnInitialInboxReady == nil || state.errMsg != "" {
+		return
+	}
+	if !c.initialInboxReadyOnce.CompareAndSwap(false, true) {
+		return
+	}
+	loadedCount := len(state.messages)
+	cb := c.opts.OnInitialInboxReady
+	c.uiCtx.Post(func() {
+		if c.closed.Load() {
+			return
+		}
+		cb(loadedCount)
+	})
+}
+
 func (c *inboxController) reloadListResetPagination() {
 	c.loadedPages = 1
 	next := c.queryListPages(
@@ -795,6 +809,7 @@ func (c *inboxController) reloadListResetPagination() {
 	)
 	c.listState.Set(next)
 	c.syncDerivedCatalogs(next.messages)
+	c.notifyInitialInboxReady(next)
 }
 
 func (c *inboxController) syncDerivedCatalogs(msgs []domain.Message) {
@@ -827,6 +842,7 @@ func (c *inboxController) refreshFromEventBus() {
 	)
 	c.listState.Set(next)
 	c.syncDerivedCatalogs(next.messages)
+	c.notifyInitialInboxReady(next)
 
 	selID := c.selectedID.Peek()
 	if selID == "" {
