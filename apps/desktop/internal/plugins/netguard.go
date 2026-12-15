@@ -80,8 +80,8 @@ type NetworkGuard struct {
 	diagnosticHook       func(NetworkDiagnostic)
 
 	mu               sync.RWMutex
-	approvedBindings []AuthBinding // immutable approved base bindings from Manifest
-	derivedBindings  []AuthBinding // host-verified derived path extensions constrained to approvedBindings
+	approvedBindings []AuthBinding          // immutable approved base bindings from Manifest
+	derivedBindings  map[string]AuthBinding // active host-verified derived binding per canonical repo key
 	baseTransport    *http.Transport
 	client           *http.Client
 }
@@ -132,6 +132,7 @@ func NewNetworkGuard(policy NetworkPolicy) (*NetworkGuard, error) {
 		redactor:             policy.Redactor,
 		diagnostics:          policy.Diagnostics,
 		diagnosticHook:       policy.DiagnosticHook,
+		derivedBindings:      make(map[string]AuthBinding),
 	}
 
 	if g.resolver == nil {
@@ -324,43 +325,92 @@ func (g *NetworkGuard) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerificati
 		return 0, fmt.Errorf("%w: no approved metadata auth_binding for %s://%s:%s%s", ErrPermissionExpanded, scheme, host, port, metaPath)
 	}
 
-	// Discover the exact stream subpaths covered by the approved binding's PathPrefixes.
-	approvedStreams := make([]string, 0, len(matchedBase.PathPrefixes))
+	// Discover the exact stream subpaths covered by the approved binding's PathPrefixes,
+	// preserving trailing-slash boundary semantics so a trailing-slash subpath grant
+	// (e.g. /repos/<owner>/<repo>/issues/) never widens to allow the stream root.
+	approvedStreamSpecs := make(map[string]bool) // canonical stream name -> requires trailing slash
 	for _, p := range matchedBase.PathPrefixes {
 		if !strings.HasPrefix(p, streamPrefixBase) {
 			continue
 		}
-		stream := strings.TrimSuffix(strings.TrimPrefix(p, streamPrefixBase), "/")
-		if !isSafeStreamPath(stream) {
+		rawSuffix := strings.TrimPrefix(p, streamPrefixBase)
+		hasTrailing := strings.HasSuffix(rawSuffix, "/")
+		streamName := strings.TrimSuffix(rawSuffix, "/")
+		if !isSafeStreamPath(streamName) {
 			continue
 		}
-		if !slices.Contains(approvedStreams, stream) {
-			approvedStreams = append(approvedStreams, stream)
+		if prevTrailing, exists := approvedStreamSpecs[streamName]; !exists {
+			approvedStreamSpecs[streamName] = hasTrailing
+		} else if prevTrailing && !hasTrailing {
+			// A broader approved prefix without trailing slash also covers the stream root.
+			approvedStreamSpecs[streamName] = false
 		}
 	}
-	slices.Sort(approvedStreams)
-	if len(approvedStreams) == 0 {
+	if len(approvedStreamSpecs) == 0 {
 		return 0, fmt.Errorf("%w: approved binding for %s covers no stream path_prefixes", ErrPermissionExpanded, metaPath)
 	}
 
-	targetStreams := approvedStreams
-	if len(v.Streams) > 0 {
-		targetStreams = make([]string, 0, len(v.Streams))
+	type targetStreamSpec struct {
+		name          string
+		trailingSlash bool
+	}
+	var targetStreams []targetStreamSpec
+	if len(v.Streams) == 0 {
+		names := make([]string, 0, len(approvedStreamSpecs))
+		for name := range approvedStreamSpecs {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		targetStreams = make([]targetStreamSpec, 0, len(names))
+		for _, name := range names {
+			targetStreams = append(targetStreams, targetStreamSpec{
+				name:          name,
+				trailingSlash: approvedStreamSpecs[name],
+			})
+		}
+	} else {
+		selected := make(map[string]bool, len(v.Streams))
 		for _, rawStream := range v.Streams {
-			s := strings.Trim(strings.TrimSpace(rawStream), "/")
-			if !isSafeStreamPath(s) || !slices.Contains(approvedStreams, s) {
+			trimmed := strings.TrimSpace(rawStream)
+			if strings.HasPrefix(trimmed, "/") {
+				return 0, fmt.Errorf("%w: stream %q must be a relative stream path", ErrPermissionExpanded, rawStream)
+			}
+			wantTrailing := strings.HasSuffix(trimmed, "/")
+			name := strings.TrimSuffix(trimmed, "/")
+			if !isSafeStreamPath(name) {
 				return 0, fmt.Errorf("%w: stream %q is not covered by approved binding for %s", ErrPermissionExpanded, rawStream, metaPath)
 			}
-			if !slices.Contains(targetStreams, s) {
-				targetStreams = append(targetStreams, s)
+			reqTrailing, ok := approvedStreamSpecs[name]
+			if !ok {
+				return 0, fmt.Errorf("%w: stream %q is not covered by approved binding for %s", ErrPermissionExpanded, rawStream, metaPath)
+			}
+			// Never widen beyond the approved trailing-slash restriction; caller may only tighten.
+			effectiveTrailing := reqTrailing || wantTrailing
+			if prev, exists := selected[name]; !exists || (prev && !effectiveTrailing) {
+				selected[name] = effectiveTrailing
 			}
 		}
-		slices.Sort(targetStreams)
+		names := make([]string, 0, len(selected))
+		for name := range selected {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		targetStreams = make([]targetStreamSpec, 0, len(names))
+		for _, name := range names {
+			targetStreams = append(targetStreams, targetStreamSpec{
+				name:          name,
+				trailingSlash: selected[name],
+			})
+		}
 	}
 
 	derivedPrefixes := make([]string, 0, len(targetStreams))
-	for _, s := range targetStreams {
-		derivedPrefixes = append(derivedPrefixes, fmt.Sprintf("/repositories/%d/%s", repoID, s))
+	for _, ts := range targetStreams {
+		prefix := fmt.Sprintf("/repositories/%d/%s", repoID, ts.name)
+		if ts.trailingSlash {
+			prefix += "/"
+		}
+		derivedPrefixes = append(derivedPrefixes, prefix)
 	}
 
 	derived := normalizeAuthBinding(AuthBinding{
@@ -382,7 +432,9 @@ func (g *NetworkGuard) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerificati
 		return 0, fmt.Errorf("%w: generated derived binding violates approved constraints", ErrPermissionExpanded)
 	}
 
-	g.derivedBindings = append(g.derivedBindings, derived)
+	// Atomically replace any previously derived rule for this canonical approved repository identity.
+	repoKey := fmt.Sprintf("%s://%s:%s%s", scheme, host, port, metaPath)
+	g.derivedBindings[repoKey] = derived
 	return repoID, nil
 }
 
@@ -759,7 +811,16 @@ func (g *NetworkGuard) allBindingsSnapshot() []AuthBinding {
 	defer g.mu.RUnlock()
 	out := make([]AuthBinding, 0, len(g.approvedBindings)+len(g.derivedBindings))
 	out = append(out, g.approvedBindings...)
-	out = append(out, g.derivedBindings...)
+	if len(g.derivedBindings) > 0 {
+		keys := make([]string, 0, len(g.derivedBindings))
+		for k := range g.derivedBindings {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			out = append(out, g.derivedBindings[k])
+		}
+	}
 	return out
 }
 

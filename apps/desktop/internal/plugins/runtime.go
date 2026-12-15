@@ -396,13 +396,10 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 		case moejs.PromiseFulfilled:
 			finalVal = settled
 		case moejs.PromiseRejected:
-			if runCtx.Err() != nil {
-				return nil, s.finalizeContextError(runCtx.Err())
-			}
-			return nil, s.finalizeRejectedPromise(rt, rs, settled)
+			return nil, s.finalizeRejectedPromise(rt, rs, runCtx, settled)
 		default:
 			if runCtx.Err() != nil {
-				return nil, s.finalizeContextError(runCtx.Err())
+				return nil, s.finalizeContextErrorWithRunState(rs, runCtx.Err())
 			}
 			return nil, s.redactor.RedactError(ErrPromiseUnsettled)
 		}
@@ -437,18 +434,18 @@ func (s *Sandbox) finalizeCallError(rt *moejs.Runtime, rs *runState, runCtx cont
 	if runCtx.Err() != nil {
 		var intr *moejs.InterruptedError
 		if errors.As(err, &intr) {
-			if expErr := rs.lastExpiredError(); expErr != nil {
-				return s.redactor.RedactError(expErr)
-			}
-			return s.finalizeContextError(runCtx.Err())
+			return s.finalizeContextErrorWithRunState(rs, runCtx.Err())
 		}
 	}
 	return s.redactor.RedactError(err)
 }
 
-func (s *Sandbox) finalizeRejectedPromise(rt *moejs.Runtime, rs *runState, reason moejs.Value) error {
+func (s *Sandbox) finalizeRejectedPromise(rt *moejs.Runtime, rs *runState, runCtx context.Context, reason moejs.Value) error {
 	if hostErr, found := rs.lookupHostError(reason); found {
 		return s.redactor.RedactError(hostErr)
+	}
+	if runCtx != nil && runCtx.Err() != nil {
+		return s.finalizeContextErrorWithRunState(rs, runCtx.Err())
 	}
 	// If webapi.fetch rejected with TypeError("fetch failed", { cause }), link the matching
 	// NetworkDiagnostic sentinel error so Go callers can match errors.Is(err, ErrSSRFBlocked) etc.
@@ -476,6 +473,13 @@ func (s *Sandbox) finalizeRejectedPromise(rt *moejs.Runtime, rs *runState, reaso
 		}
 	}
 	return WrapRedactedError(fmt.Errorf("%w: %s", exc, msg), s.redactor)
+}
+
+func (s *Sandbox) finalizeContextErrorWithRunState(rs *runState, ctxErr error) error {
+	if expErr := rs.lastExpiredError(); expErr != nil {
+		return s.redactor.RedactError(expErr)
+	}
+	return s.finalizeContextError(ctxErr)
 }
 
 func (s *Sandbox) finalizeContextError(ctxErr error) error {

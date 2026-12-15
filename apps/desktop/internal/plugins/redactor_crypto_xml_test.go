@@ -997,13 +997,10 @@ func TestR03DerivedBindingConstrainedToApprovedAuthorization(t *testing.T) {
 
 	guard.mu.RLock()
 	derivedCount := len(guard.derivedBindings)
-	var generated AuthBinding
-	if derivedCount > 0 {
-		generated = guard.derivedBindings[derivedCount-1]
-	}
+	generated, hasGenerated := guard.derivedBindings["https://api.github.com:443/repos/octo/postperch"]
 	guard.mu.RUnlock()
-	if derivedCount != 1 {
-		t.Fatalf("expected 1 derived binding, got %d", derivedCount)
+	if derivedCount != 1 || !hasGenerated {
+		t.Fatalf("expected 1 derived binding for octo/postperch, got count=%d found=%v", derivedCount, hasGenerated)
 	}
 	if generated.SecretRef != base.SecretRef ||
 		generated.Scheme != base.Scheme ||
@@ -1150,5 +1147,316 @@ export function triggerMethodDiag(badUrl, secretMethod) {
 	last := diags[len(diags)-1]
 	if strings.Contains(last.Method, hdrSecret) || !strings.Contains(last.Method, RedactedPlaceholder) {
 		t.Fatalf("diagnostic Method was not redacted: %q", last.Method)
+	}
+}
+
+func TestR03RepoDerivedBindingReplacementAndMultiRepoIsolation(t *testing.T) {
+	secret := randomSecret(t)
+	expectedAuth := "Bearer " + secret
+
+	var (
+		mu       sync.Mutex
+		lastAuth string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	src := fmt.Sprintf(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r03-replace",
+  "name": "R03Replace",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["api_base"],
+      "allow_loopback_config": true
+    },
+    "secrets": ["github_pat"],
+    "auth_bindings": [
+      {
+        "secret_ref": "github_pat",
+        "scheme": "http",
+        "host": %q,
+        "port": %q,
+        "methods": ["GET"],
+        "exact_paths": ["/repos/octo/alpha"],
+        "path_prefixes": ["/repos/octo/alpha/issues"],
+        "header_name": "Authorization",
+        "header_template": "Bearer {{secret}}"
+      },
+      {
+        "secret_ref": "github_pat",
+        "scheme": "http",
+        "host": %q,
+        "port": %q,
+        "methods": ["GET"],
+        "exact_paths": ["/repos/octo/beta"],
+        "path_prefixes": ["/repos/octo/beta/issues"],
+        "header_name": "Authorization",
+        "header_template": "Bearer {{secret}}"
+      }
+    ]
+  }
+}
+*/
+export function req(urlStr) {
+  return host.http.request({ url: urlStr }).status;
+}
+`, u.Hostname(), u.Port(), u.Hostname(), u.Port())
+
+	sb := buildApprovedSandbox(t, src, map[string]any{"api_base": srv.URL}, func(o *SandboxOptions) {
+		o.SecretProvider = MapSecretProvider{"github_pat": secret}
+	})
+
+	callAndGetAuth := func(path string) string {
+		t.Helper()
+		mu.Lock()
+		lastAuth = ""
+		mu.Unlock()
+		if _, err := sb.Call(context.Background(), "req", srv.URL+path); err != nil {
+			t.Fatalf("Call(%s) failed: %v", path, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return lastAuth
+	}
+
+	// 1. Register alpha=1001 and beta=2002.
+	if _, err := sb.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+		Scheme:       "http",
+		Host:         u.Hostname(),
+		Port:         u.Port(),
+		Owner:        "octo",
+		Repo:         "alpha",
+		MetadataJSON: []byte(`{"id":1001,"full_name":"octo/alpha"}`),
+	}); err != nil {
+		t.Fatalf("register alpha=1001: %v", err)
+	}
+	if _, err := sb.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+		Scheme:       "http",
+		Host:         u.Hostname(),
+		Port:         u.Port(),
+		Owner:        "octo",
+		Repo:         "beta",
+		MetadataJSON: []byte(`{"id":2002,"full_name":"octo/beta"}`),
+	}); err != nil {
+		t.Fatalf("register beta=2002: %v", err)
+	}
+
+	if got := callAndGetAuth("/repositories/1001/issues"); got != expectedAuth {
+		t.Fatalf("expected auth for alpha=1001, got %q", got)
+	}
+	if got := callAndGetAuth("/repositories/2002/issues"); got != expectedAuth {
+		t.Fatalf("expected auth for beta=2002, got %q", got)
+	}
+
+	// 2. Re-verify alpha with new repo_id=3003 -> old id=1001 MUST immediately stop matching,
+	// new id=3003 MUST match, and beta=2002 MUST remain unaffected.
+	if _, err := sb.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+		Scheme:       "http",
+		Host:         u.Hostname(),
+		Port:         u.Port(),
+		Owner:        "octo",
+		Repo:         "alpha",
+		MetadataJSON: []byte(`{"id":3003,"full_name":"octo/alpha"}`),
+	}); err != nil {
+		t.Fatalf("re-register alpha=3003: %v", err)
+	}
+
+	if got := callAndGetAuth("/repositories/1001/issues"); got != "" {
+		t.Fatalf("old repo_id=1001 MUST NOT receive credentials after replacement, got %q", got)
+	}
+	if got := callAndGetAuth("/repositories/3003/issues"); got != expectedAuth {
+		t.Fatalf("new repo_id=3003 expected credentials, got %q", got)
+	}
+	if got := callAndGetAuth("/repositories/2002/issues"); got != expectedAuth {
+		t.Fatalf("unrelated repo beta=2002 must remain authorized, got %q", got)
+	}
+
+	// 3. Repeatedly re-registering the same repo identity must NOT grow derivedBindings count.
+	for i := 0; i < 10; i++ {
+		if _, err := sb.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+			Scheme:       "http",
+			Host:         u.Hostname(),
+			Port:         u.Port(),
+			Owner:        "octo",
+			Repo:         "alpha",
+			MetadataJSON: []byte(fmt.Sprintf(`{"id":%d,"full_name":"octo/alpha"}`, 4000+i)),
+		}); err != nil {
+			t.Fatalf("repeat register %d: %v", i, err)
+		}
+	}
+	ng := sb.NetworkGuard()
+	ng.mu.RLock()
+	derivedCount := len(ng.derivedBindings)
+	ng.mu.RUnlock()
+	if derivedCount != 2 {
+		t.Fatalf("expected exactly 2 derived entries (alpha + beta) after repeated registrations, got %d", derivedCount)
+	}
+	// Only the latest alpha id (4009) matches; earlier 3003 and 4000 do not.
+	if got := callAndGetAuth("/repositories/3003/issues"); got != "" {
+		t.Fatalf("superseded alpha id=3003 must not receive credentials, got %q", got)
+	}
+	if got := callAndGetAuth("/repositories/4000/issues"); got != "" {
+		t.Fatalf("superseded alpha id=4000 must not receive credentials, got %q", got)
+	}
+	if got := callAndGetAuth("/repositories/4009/issues"); got != expectedAuth {
+		t.Fatalf("latest alpha id=4009 expected credentials, got %q", got)
+	}
+	if got := callAndGetAuth("/repositories/2002/issues"); got != expectedAuth {
+		t.Fatalf("beta=2002 must stay unaffected after alpha re-registrations, got %q", got)
+	}
+}
+
+func TestR03RepoDerivedTrailingSlashBoundaryPreservation(t *testing.T) {
+	secret := randomSecret(t)
+	expectedAuth := "Bearer " + secret
+
+	var (
+		mu       sync.Mutex
+		lastAuth string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	// Approved binding intentionally has:
+	// - "/repos/octo/postperch/issues/" (trailing slash: subpaths ONLY, stream root disallowed)
+	// - "/repos/octo/postperch/pulls"   (no trailing slash: stream root AND subpaths allowed)
+	src := fmt.Sprintf(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r03-slash",
+  "name": "R03Slash",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["api_base"],
+      "allow_loopback_config": true
+    },
+    "secrets": ["github_pat"],
+    "auth_bindings": [
+      {
+        "secret_ref": "github_pat",
+        "scheme": "http",
+        "host": %q,
+        "port": %q,
+        "methods": ["GET"],
+        "exact_paths": ["/repos/octo/postperch"],
+        "path_prefixes": ["/repos/octo/postperch/issues/", "/repos/octo/postperch/pulls"],
+        "header_name": "Authorization",
+        "header_template": "Bearer {{secret}}"
+      }
+    ]
+  }
+}
+*/
+export function req(urlStr) {
+  return host.http.request({ url: urlStr }).status;
+}
+`, u.Hostname(), u.Port())
+
+	sb := buildApprovedSandbox(t, src, map[string]any{"api_base": srv.URL}, func(o *SandboxOptions) {
+		o.SecretProvider = MapSecretProvider{"github_pat": secret}
+	})
+
+	callAndGetAuth := func(path string) string {
+		t.Helper()
+		mu.Lock()
+		lastAuth = ""
+		mu.Unlock()
+		if _, err := sb.Call(context.Background(), "req", srv.URL+path); err != nil {
+			t.Fatalf("Call(%s) failed: %v", path, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return lastAuth
+	}
+
+	// Test both implicit derivation (Streams: nil) and explicit stream filter without trailing slash
+	// ("issues" must STILL preserve the approved trailing slash and never widen to allow the stream root).
+	for _, streams := range [][]string{nil, {"issues", "pulls"}} {
+		if _, err := sb.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+			Scheme:       "http",
+			Host:         u.Hostname(),
+			Port:         u.Port(),
+			Owner:        "octo",
+			Repo:         "postperch",
+			MetadataJSON: []byte(`{"id":424242,"full_name":"octo/postperch"}`),
+			Streams:      streams,
+		}); err != nil {
+			t.Fatalf("RegisterVerifiedRepoDerivedPaths(streams=%v): %v", streams, err)
+		}
+
+		// Verify exact preserved prefixes inside derived binding.
+		ng := sb.NetworkGuard()
+		repoKey := fmt.Sprintf("http://%s:%s/repos/octo/postperch", u.Hostname(), u.Port())
+		ng.mu.RLock()
+		derived := ng.derivedBindings[repoKey]
+		ng.mu.RUnlock()
+		wantPrefixes := []string{"/repositories/424242/issues/", "/repositories/424242/pulls"}
+		if fmt.Sprint(derived.PathPrefixes) != fmt.Sprint(wantPrefixes) {
+			t.Fatalf("streams=%v: expected preserved prefixes %v, got %v", streams, wantPrefixes, derived.PathPrefixes)
+		}
+
+		cases := []struct {
+			path       string
+			wantInject bool
+		}{
+			// Original base binding parity checks
+			{"/repos/octo/postperch/issues", false},
+			{"/repos/octo/postperch/issues/", true},
+			{"/repos/octo/postperch/issues/12", true},
+			{"/repos/octo/postperch/pulls", true},
+			{"/repos/octo/postperch/pulls/34", true},
+
+			// Derived trailing-slash stream ("/repositories/424242/issues/")
+			{"/repositories/424242/issues", false},
+			{"/repositories/424242/issues/", true},
+			{"/repositories/424242/issues/12", true},
+			{"/repositories/424242/issues2", false},
+
+			// Derived non-trailing-slash stream ("/repositories/424242/pulls")
+			{"/repositories/424242/pulls", true},
+			{"/repositories/424242/pulls/", true},
+			{"/repositories/424242/pulls/34", true},
+			{"/repositories/424242/pulls2", false},
+		}
+
+		for _, tc := range cases {
+			got := callAndGetAuth(tc.path)
+			if tc.wantInject && got != expectedAuth {
+				t.Fatalf("streams=%v path=%s: expected credential injection, got %q", streams, tc.path, got)
+			}
+			if !tc.wantInject && got != "" {
+				t.Fatalf("streams=%v path=%s: MUST NOT inject credential, got %q", streams, tc.path, got)
+			}
+		}
 	}
 }

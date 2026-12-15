@@ -886,6 +886,63 @@ export function deleteKV() {
 		}
 	})
 
+	t.Run("async_hook_delete_blocked_on_lock_then_ctx_canceled", func(t *testing.T) {
+		memKV := NewMemoryKVStore()
+		attemptCh := make(chan struct{}, 1)
+		obsKV := &lockObserverKVStore{inner: memKV, onAttempt: attemptCh}
+
+		src := `/* @postperch-manifest
+{"schema_version":1,"id":"postperch.r02-async-kv-del","name":"R02AsyncDel","version":"1.0.0","role":"source","entry_lang":"js","permissions":{"network":{}}}
+*/
+export async function deleteKVAsync() {
+  await Promise.resolve();
+  host.kv.delete("keep_async");
+  return "ok";
+}
+`
+		sb := buildApprovedSandbox(t, src, nil, func(o *SandboxOptions) {
+			o.KVStore = obsKV
+			o.RunTimeout = 5 * time.Second
+		})
+		if err := memKV.Set(context.Background(), sb.instanceID, "keep_async", "original"); err != nil {
+			t.Fatalf("seed KV: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		memKV.mu.Lock()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := sb.Call(ctx, "deleteKVAsync")
+			errCh <- err
+		}()
+
+		select {
+		case <-attemptCh:
+		case <-time.After(3 * time.Second):
+			memKV.mu.Unlock()
+			t.Fatalf("timed out waiting for async kv.delete to reach storage lock")
+		}
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+		memKV.mu.Unlock()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrRunExpired) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("async hook expected BOTH ErrRunExpired and context.Canceled when ctx canceled while waiting for KV lock, got %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for deleteKVAsync call")
+		}
+
+		val, found, err := memKV.Get(context.Background(), sb.instanceID, "keep_async")
+		if err != nil || !found || val != "original" {
+			t.Fatalf("expected pre-existing key preserved after canceled async lock-wait delete, got found=%v val=%q err=%v", found, val, err)
+		}
+	})
+
 	t.Run("plain_unbound_canceled_ctx_keeps_plain_context_canceled", func(t *testing.T) {
 		memKV := NewMemoryKVStore()
 		ctx, cancel := context.WithCancel(context.Background())
