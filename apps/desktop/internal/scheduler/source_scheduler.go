@@ -195,6 +195,22 @@ func (s *SourceScheduler) ScheduleInstanceAfter(instanceID string, delay time.Du
 	s.armSlotLocked(instanceID, slot, clampDelay(delay, s.minDelay, s.maxDelay), "scheduled")
 }
 
+// EnsureScheduled ensures an enabled Source instance has a timer armed without duplicating or
+// unnecessarily resetting an already-armed timer (N3). No-op before Start() or after Stop().
+func (s *SourceScheduler) EnsureScheduled(instanceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started || s.stopped {
+		return
+	}
+	slot := s.getOrCreateSlotLocked(instanceID)
+	slot.scheduled = true
+	if slot.timer != nil {
+		return
+	}
+	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
+}
+
 // UnscheduleInstance cancels any armed timer for instanceID.
 func (s *SourceScheduler) UnscheduleInstance(instanceID string) {
 	s.mu.Lock()
@@ -343,6 +359,10 @@ func (s *SourceScheduler) executeLocked(
 			errors.Is(err, plugins.ErrInstanceClosed) ||
 			domain.IsErrorCode(err, domain.ErrCodeNotFound) {
 			s.UnscheduleInstance(instanceID)
+		} else if errors.Is(err, plugins.ErrRunExpired) {
+			// N3: If generation was invalidated by a live config/secret update (not disable/pause/
+			// uninstall/reapproval_required), restore automatic polling without clobbering any newer timer.
+			s.rearmAfterRunExpired(instanceID, slot)
 		}
 		return SourceRunSummary{InstanceID: instanceID}, err
 	}
@@ -387,20 +407,30 @@ func (s *SourceScheduler) executeLocked(
 	finishedISO := domain.FormatUTC(finishedAt)
 
 	if callErr != nil {
+		callErr = safeRedactError(sb.Redactor(), nil, callErr)
+		if errors.Is(callErr, plugins.ErrRunExpired) || errors.Is(callErr, plugins.ErrInstanceClosed) {
+			// N3: Host-initiated cancellation (reconfigure/secret update vs disable/pause/uninstall).
+			// Re-verify persisted state before deciding whether to restore polling or unschedule.
+			s.rearmAfterRunExpired(inst.InstanceID, slot)
+			return SourceRunSummary{InstanceID: inst.InstanceID}, callErr
+		}
+
 		s.mu.Lock()
 		slot.consecutiveErrors++
 		consecErrs := slot.consecutiveErrors
 		s.mu.Unlock()
 
 		backoff := clampDelay(computeExpBackoff(s.initBackoff, s.maxBackoff, consecErrs), s.minDelay, s.maxDelay)
-		callErr = safeRedactError(sb.Redactor(), nil, callErr)
 		redactedErr := safeRedactSummary(sb.Redactor(), nil, callErr, maxErrorSummaryBytes)
 
 		var nextRunPtr *string
-		if inst.Enabled && !inst.Paused && s.isActive() {
+		latest, latestErr := s.manager.store.PluginInstanceGet(context.Background(), inst.InstanceID)
+		if latestErr == nil && latest.Enabled && !latest.Paused && latest.Status != domain.PluginStatusReapprovalRequired && s.isActive() {
 			nextISO := domain.FormatUTC(finishedAt.Add(backoff))
 			nextRunPtr = &nextISO
 			s.rearmIfActive(inst.InstanceID, slot, backoff)
+		} else if latestErr != nil || !latest.Enabled || latest.Paused || latest.Status == domain.PluginStatusReapprovalRequired {
+			s.UnscheduleInstance(inst.InstanceID)
 		}
 
 		persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -476,6 +506,34 @@ func (s *SourceScheduler) executeLocked(
 		Deduplicated: summary.Deduplicated,
 	})
 	return summary, nil
+}
+
+// rearmAfterRunExpired re-checks SQLite after a generation invalidation (ErrRunExpired /
+// ErrInstanceClosed) and restores automatic polling ONLY when the instance still exists,
+// is an enabled unpaused Source not requiring reapproval, the scheduler is active, the slot
+// remains scheduled, and no newer timer is already armed (N3).
+func (s *SourceScheduler) rearmAfterRunExpired(instanceID string, slot *sourceSlot) {
+	if !s.isActive() {
+		return
+	}
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	latest, err := s.manager.store.PluginInstanceGet(lookupCtx, instanceID)
+	cancel()
+	if err != nil ||
+		latest.Kind != domain.PluginKindSource ||
+		!latest.Enabled ||
+		latest.Paused ||
+		latest.Status == domain.PluginStatusReapprovalRequired {
+		s.UnscheduleInstance(instanceID)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started || s.stopped || !slot.scheduled || slot.timer != nil {
+		return
+	}
+	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
 }
 
 func (s *SourceScheduler) rearmIfActive(instanceID string, slot *sourceSlot, delay time.Duration) {

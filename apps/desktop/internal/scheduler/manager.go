@@ -740,7 +740,11 @@ func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigI
 		return domain.PluginInstance{}, err
 	}
 
-	// Wake updated target workers outside the SQLite write lock and lifecycle lock.
+	// Wake updated target workers and ensure enabled Source instances stay scheduled outside
+	// the SQLite write lock and lifecycle lock (N3).
+	if updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused && updated.Status != domain.PluginStatusReapprovalRequired {
+		m.sourceScheduler.EnsureScheduled(updated.InstanceID)
+	}
 	for _, targetID := range updatedTargetIDs {
 		m.targetRunner.WakeTarget(targetID)
 	}
@@ -751,30 +755,39 @@ func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigI
 // SetPluginSecrets stores write-only secrets for declared secret refs and refreshes the instance sandbox.
 func (m *Manager) SetPluginSecrets(ctx context.Context, instanceID string, secretValues map[string]string) error {
 	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
-	defer unlockLifecycle()
+	inst, err := func() (domain.PluginInstance, error) {
+		defer unlockLifecycle()
 
-	inst, err := m.store.PluginInstanceGet(ctx, instanceID)
+		inst, err := m.store.PluginInstanceGet(ctx, instanceID)
+		if err != nil {
+			return domain.PluginInstance{}, err
+		}
+		var manifest plugins.Manifest
+		if err := json.Unmarshal(inst.ApprovedManifestJSON, &manifest); err != nil {
+			return domain.PluginInstance{}, fmt.Errorf("decode approved manifest: %w", err)
+		}
+		for ref := range secretValues {
+			if !slices.Contains(manifest.Permissions.Secrets, ref) {
+				return domain.PluginInstance{}, fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, ref)
+			}
+		}
+		for ref, val := range secretValues {
+			if err := m.secProvider.SetSecret(instanceID, ref, val); err != nil {
+				return domain.PluginInstance{}, fmt.Errorf("store plugin secret %q: %w", ref, err)
+			}
+		}
+		m.mu.Lock()
+		m.secretGen[instanceID]++
+		m.mu.Unlock()
+		m.invalidateSandbox(instanceID)
+		return inst, nil
+	}()
 	if err != nil {
 		return err
 	}
-	var manifest plugins.Manifest
-	if err := json.Unmarshal(inst.ApprovedManifestJSON, &manifest); err != nil {
-		return fmt.Errorf("decode approved manifest: %w", err)
+	if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
+		m.sourceScheduler.EnsureScheduled(inst.InstanceID)
 	}
-	for ref := range secretValues {
-		if !slices.Contains(manifest.Permissions.Secrets, ref) {
-			return fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, ref)
-		}
-	}
-	for ref, val := range secretValues {
-		if err := m.secProvider.SetSecret(instanceID, ref, val); err != nil {
-			return fmt.Errorf("store plugin secret %q: %w", ref, err)
-		}
-	}
-	m.mu.Lock()
-	m.secretGen[instanceID]++
-	m.mu.Unlock()
-	m.invalidateSandbox(instanceID)
 	return nil
 }
 

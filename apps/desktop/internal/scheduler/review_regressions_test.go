@@ -2165,5 +2165,307 @@ export async function sync() {
 	}
 }
 
+// TestN3SourcePollingResumesAfterReconfigureDuringSecretReadAndStaysStoppedWhenDisabled reproduces
+// Astra's Round 4 N3 counterexample:
+//  1. Enabled Source (30ms poll) blocks during scheduled tick's secret read -> UpdatePluginConfig
+//     commits new URL -> secret read unblocks -> without manual SyncNow, automatic polling continues
+//     hitting the NEW config URL (covering both immediate-unblock and delayed-unblock Case A2).
+//  2. Disable / Pause / Uninstall / reapproval_required during scheduled tick's secret read MUST
+//     NEVER re-arm the timer (0 HTTP hits and slot stays unscheduled with timer == nil).
+func TestN3SourcePollingResumesAfterReconfigureDuringSecretReadAndStaysStoppedWhenDisabled(t *testing.T) {
+	const pluginTemplate = `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.n3-poll",
+  "name": "N3 Poll",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_loopback_config": true
+    },
+    "secrets": ["api_token"]
+  }
+}
+*/
+export async function sync() {
+  const url = host.config.get("feed_url") as string;
+  host.http.request({ url });
+  return { committed: 0, next_delay_ms: 30 };
+}
+`
+
+	// Subtest 1: Reconfigure (and secret rotation) during blocked scheduled secret read -> polling resumes automatically.
+	for _, tc := range []struct {
+		name              string
+		waitBeforeUnblock time.Duration
+		alsoRotateSecret  bool
+	}{
+		{name: "reconfigure_immediate_unblock", waitBeforeUnblock: 0},
+		{name: "reconfigure_after_timer_overlap", waitBeforeUnblock: 50 * time.Millisecond},
+		{name: "secret_rotation_during_tick", waitBeforeUnblock: 50 * time.Millisecond, alsoRotateSecret: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var v1Hits atomic.Int32
+			var v2Hits atomic.Int32
+			v2ReachedTwo := make(chan struct{}, 1)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1":
+					v1Hits.Add(1)
+				case "/v2":
+					if v2Hits.Add(1) >= 2 {
+						select {
+						case v2ReachedTwo <- struct{}{}:
+						default:
+						}
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"items":[]}`))
+			}))
+			defer srv.Close()
+
+			inSecretRead := make(chan struct{}, 1)
+			releaseSecretRead := make(chan struct{})
+			var blockOnce atomic.Bool
+			var armed atomic.Bool
+
+			failSec := &failingSecretsStore{
+				memSecretsStore: newMemSecretsStore(),
+				onGet: func(key string) error {
+					if armed.Load() && strings.Contains(key, "n3-src") && blockOnce.CompareAndSwap(false, true) {
+						select {
+						case inSecretRead <- struct{}{}:
+						default:
+						}
+						<-releaseSecretRead
+					}
+					return nil
+				},
+			}
+
+			st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "n3-resume.sqlite")})
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			bus := service.NewResourceEventBus()
+			detach := bus.AttachStore(st)
+			defer detach()
+
+			mgr := NewManager(ManagerOptions{
+				Store:               st,
+				EventBus:            bus,
+				Secrets:             failSec,
+				DefaultPollInterval: 30 * time.Millisecond,
+				MinPollDelay:        10 * time.Millisecond,
+				MaxPollDelay:        1 * time.Second,
+			})
+			if err := mgr.Start(ctx); err != nil {
+				t.Fatalf("mgr.Start: %v", err)
+			}
+			defer mgr.Close(ctx)
+
+			pluginFile := filepath.Join(t.TempDir(), "n3-poll.ts")
+			if err := os.WriteFile(pluginFile, []byte(pluginTemplate), 0o600); err != nil {
+				t.Fatalf("write plugin: %v", err)
+			}
+
+			armed.Store(true)
+			inst := mustPreviewAndInstall(t, mgr, InstallPluginInput{
+				InstanceID:   "n3-src",
+				ArtifactPath: pluginFile,
+				Config:       map[string]any{"feed_url": srv.URL + "/v1"},
+				Secrets:      map[string]string{"api_token": randomSecret(t)},
+			})
+
+			select {
+			case <-inSecretRead:
+			case <-time.After(3 * time.Second):
+				close(releaseSecretRead)
+				t.Fatalf("timed out waiting for scheduled tick to enter secret read")
+			}
+
+			// Reconfigure to /v2 while scheduled tick is blocked in secret read.
+			if _, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+				InstanceID:          inst.InstanceID,
+				Config:              map[string]any{"feed_url": srv.URL + "/v2"},
+				ApproveDerivedHosts: true,
+			}); err != nil {
+				close(releaseSecretRead)
+				t.Fatalf("UpdatePluginConfig: %v", err)
+			}
+			if tc.alsoRotateSecret {
+				if err := mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"api_token": randomSecret(t)}); err != nil {
+					close(releaseSecretRead)
+					t.Fatalf("SetPluginSecrets: %v", err)
+				}
+			}
+
+			if tc.waitBeforeUnblock > 0 {
+				time.Sleep(tc.waitBeforeUnblock)
+			}
+			close(releaseSecretRead)
+
+			// Without ANY manual SyncNow, automatic polling MUST continue hitting /v2 repeatedly!
+			select {
+			case <-v2ReachedTwo:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("N3 violation (%s): Source stopped automatic polling after reconfigure (v1Hits=%d v2Hits=%d)", tc.name, v1Hits.Load(), v2Hits.Load())
+			}
+
+			if gotV1 := v1Hits.Load(); gotV1 != 0 {
+				t.Fatalf("expected 0 hits to old /v1 after reconfigure during secret read, got %d", gotV1)
+			}
+		})
+	}
+
+	// Subtest 2: Disable / Pause / Uninstall / reapproval_required during scheduled tick MUST NOT re-arm!
+	stopCases := []struct {
+		name   string
+		action func(ctx context.Context, mgr *Manager, instID, pluginFile string) error
+	}{
+		{
+			name: "disable",
+			action: func(ctx context.Context, mgr *Manager, instID, _ string) error {
+				_, err := mgr.SetPluginEnabled(ctx, instID, false)
+				return err
+			},
+		},
+		{
+			name: "pause",
+			action: func(ctx context.Context, mgr *Manager, instID, _ string) error {
+				_, err := mgr.SetPluginPaused(ctx, instID, true)
+				return err
+			},
+		},
+		{
+			name: "uninstall",
+			action: func(ctx context.Context, mgr *Manager, instID, _ string) error {
+				return mgr.UninstallPlugin(ctx, instID)
+			},
+		},
+		{
+			name: "reapproval_required",
+			action: func(ctx context.Context, mgr *Manager, instID, pluginFile string) error {
+				// Tamper file on disk and trigger UpdatePluginConfig so SQLite persists reapproval_required
+				// and invalidates instanceGen while the scheduled tick is still blocked on secret read.
+				if err := os.WriteFile(pluginFile, []byte(pluginTemplate+"\n// tampered\n"), 0o600); err != nil {
+					return err
+				}
+				_, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+					InstanceID: instID,
+					Config:     map[string]any{"feed_url": "http://127.0.0.1:1/tampered"},
+				})
+				if !errors.Is(err, plugins.ErrApprovalRequired) {
+					return fmt.Errorf("expected ErrApprovalRequired on tampered file, got %v", err)
+				}
+				return nil
+			},
+		},
+	}
+
+	for _, sc := range stopCases {
+		t.Run("no_rearm_on_"+sc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"items":[]}`))
+			}))
+			defer srv.Close()
+
+			inSecretRead := make(chan struct{}, 1)
+			releaseSecretRead := make(chan struct{})
+			var blockOnce atomic.Bool
+			var armed atomic.Bool
+
+			failSec := &failingSecretsStore{
+				memSecretsStore: newMemSecretsStore(),
+				onGet: func(key string) error {
+					if armed.Load() && strings.Contains(key, "n3-stop") && blockOnce.CompareAndSwap(false, true) {
+						select {
+						case inSecretRead <- struct{}{}:
+						default:
+						}
+						<-releaseSecretRead
+					}
+					return nil
+				},
+			}
+
+			st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "n3-stop-"+sc.name+".sqlite")})
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			bus := service.NewResourceEventBus()
+			detach := bus.AttachStore(st)
+			defer detach()
+
+			mgr := NewManager(ManagerOptions{
+				Store:               st,
+				EventBus:            bus,
+				Secrets:             failSec,
+				DefaultPollInterval: 30 * time.Millisecond,
+				MinPollDelay:        10 * time.Millisecond,
+				MaxPollDelay:        1 * time.Second,
+			})
+			if err := mgr.Start(ctx); err != nil {
+				t.Fatalf("mgr.Start: %v", err)
+			}
+			defer mgr.Close(ctx)
+
+			pluginFile := filepath.Join(t.TempDir(), "n3-stop.ts")
+			if err := os.WriteFile(pluginFile, []byte(pluginTemplate), 0o600); err != nil {
+				t.Fatalf("write plugin: %v", err)
+			}
+
+			armed.Store(true)
+			inst := mustPreviewAndInstall(t, mgr, InstallPluginInput{
+				InstanceID:   "n3-stop-" + sc.name,
+				ArtifactPath: pluginFile,
+				Config:       map[string]any{"feed_url": srv.URL + "/v1"},
+				Secrets:      map[string]string{"api_token": randomSecret(t)},
+			})
+
+			select {
+			case <-inSecretRead:
+			case <-time.After(3 * time.Second):
+				close(releaseSecretRead)
+				t.Fatalf("timed out waiting for scheduled tick secret read")
+			}
+
+			if err := sc.action(ctx, mgr, inst.InstanceID, pluginFile); err != nil {
+				close(releaseSecretRead)
+				t.Fatalf("stop action %s failed: %v", sc.name, err)
+			}
+			close(releaseSecretRead)
+
+			// Wait across multiple 30ms poll intervals and assert 0 HTTP requests and no armed timer.
+			time.Sleep(110 * time.Millisecond)
+
+			if got := hits.Load(); got != 0 {
+				t.Fatalf("N3 violation (%s): Source emitted %d HTTP hits after stop action, want 0", sc.name, got)
+			}
+			sched := mgr.SourceScheduler()
+			sched.mu.Lock()
+			slot := sched.slots[inst.InstanceID]
+			stillScheduled := slot != nil && slot.scheduled
+			hasTimer := slot != nil && slot.timer != nil
+			sched.mu.Unlock()
+			if stillScheduled || hasTimer {
+				t.Fatalf("N3 violation (%s): timer re-armed on stopped Source (scheduled=%v timer=%v)", sc.name, stillScheduled, hasTimer)
+			}
+		})
+	}
+}
+
 // Keep secrets import used cleanly across all test fixtures.
 var _ secrets.SecretsStore = (*failingSecretsStore)(nil)
