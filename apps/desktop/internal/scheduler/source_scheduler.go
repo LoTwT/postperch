@@ -19,7 +19,7 @@ import (
 const (
 	DefaultSourcePollInterval = 5 * time.Minute
 	DefaultSourceMinDelay     = 1 * time.Second
-	DefaultSourceMaxDelay     = 1 * time.Hour
+	DefaultSourceMaxDelay     = 24 * time.Hour
 	DefaultSourceInitBackoff  = 5 * time.Second
 	DefaultSourceMaxBackoff   = 30 * time.Minute
 	DefaultResumeJitterMax    = 5 * time.Second

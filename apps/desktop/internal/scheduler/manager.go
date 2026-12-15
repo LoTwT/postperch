@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -112,6 +113,7 @@ type ManagerOptions struct {
 	IDGenerator        domain.IDGenerator
 	TimerScheduler     service.TimerScheduler
 	Resolver           plugins.IPResolver
+	BaseTransport      http.RoundTripper
 	LeaseTTL           time.Duration
 	DiagnosticCapacity int
 
@@ -144,15 +146,16 @@ type activeProbe struct {
 // Manager coordinates plugin authorization governance, SHA-256 execution gating,
 // bounded diagnostics (F17), Source scheduling, and host-managed Target delivery execution.
 type Manager struct {
-	store       *store.SQLiteStore
-	eventBus    *service.ResourceEventBus
-	secProvider *SecretsStoreProvider
-	kvStore     *SQLiteKVStore
-	committer   *SQLiteBatchCommitter
-	clock       domain.Clock
-	idGen       domain.IDGenerator
-	resolver    plugins.IPResolver
-	diagCap     int
+	store         *store.SQLiteStore
+	eventBus      *service.ResourceEventBus
+	secProvider   *SecretsStoreProvider
+	kvStore       *SQLiteKVStore
+	committer     *SQLiteBatchCommitter
+	clock         domain.Clock
+	idGen         domain.IDGenerator
+	resolver      plugins.IPResolver
+	baseTransport http.RoundTripper
+	diagCap       int
 
 	sourceScheduler *SourceScheduler
 	targetRunner    *TargetRunner
@@ -205,6 +208,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		clock:          clock,
 		idGen:          idGen,
 		resolver:       opts.Resolver,
+		baseTransport:  opts.BaseTransport,
 		diagCap:        diagCap,
 		lifecycleLocks: make(map[string]*sync.Mutex),
 		sandboxes:      make(map[string]*plugins.Sandbox),
@@ -1331,6 +1335,7 @@ func (m *Manager) buildSandbox(
 		SecretProvider:     secProvider,
 		Redactor:           redactor,
 		Resolver:           m.resolver,
+		BaseTransport:      m.baseTransport,
 		RunTimeout:         runTimeoutOverride,
 		DiagnosticCapacity: m.diagCap,
 		LogCapacity:        m.diagCap,

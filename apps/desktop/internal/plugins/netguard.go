@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 )
 
 // SecretProvider retrieves secret values on demand inside the Go host.
@@ -58,6 +61,11 @@ type NetworkPolicy struct {
 	Redactor             *Redactor
 	Diagnostics          *RingBuffer[NetworkDiagnostic]
 	DiagnosticHook       func(NetworkDiagnostic)
+	// BaseTransport optionally replaces only the lowest-level http.RoundTripper (for Go tests
+	// mocking external origins such as https://api.github.com). When nil, NetworkGuard uses its
+	// hardened SSRF-guarded *http.Transport (Proxy: nil + IP-validated DialContext). All outer
+	// NetworkGuard security layers remain enforced either way.
+	BaseTransport http.RoundTripper
 }
 
 // NetworkGuard enforces SSRF, domain allowlist, layered redirect policy, R2-a decompression,
@@ -82,7 +90,8 @@ type NetworkGuard struct {
 	mu               sync.RWMutex
 	approvedBindings []AuthBinding          // immutable approved base bindings from Manifest
 	derivedBindings  map[string]AuthBinding // active host-verified derived binding per canonical repo key
-	baseTransport    *http.Transport
+	verifiedPublic   map[string]bool        // runtime per-call public-repo verification state per canonical repo key
+	baseTransport    http.RoundTripper
 	client           *http.Client
 }
 
@@ -139,6 +148,7 @@ func NewNetworkGuard(policy NetworkPolicy) (*NetworkGuard, error) {
 		diagnostics:          policy.Diagnostics,
 		diagnosticHook:       policy.DiagnosticHook,
 		derivedBindings:      make(map[string]AuthBinding),
+		verifiedPublic:       make(map[string]bool),
 	}
 
 	if g.resolver == nil {
@@ -216,18 +226,22 @@ func NewNetworkGuard(policy NetworkPolicy) (*NetworkGuard, error) {
 		KeepAlive: 30 * time.Second,
 	}
 
-	g.baseTransport = &http.Transport{
-		Proxy:                 nil, // Never allow environment/system proxies to bypass SSRF checks.
-		DisableCompression:    true,
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   4,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return g.guardedDialContext(ctx, dialer, network, addr)
-		},
+	if policy.BaseTransport != nil {
+		g.baseTransport = policy.BaseTransport
+	} else {
+		g.baseTransport = &http.Transport{
+			Proxy:                 nil, // Never allow environment/system proxies to bypass SSRF checks.
+			DisableCompression:    true,
+			ForceAttemptHTTP2:     false,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return g.guardedDialContext(ctx, dialer, network, addr)
+			},
+		}
 	}
 
 	g.client = &http.Client{
@@ -250,9 +264,39 @@ func (g *NetworkGuard) Diagnostics() *RingBuffer[NetworkDiagnostic] {
 
 // CloseIdleConnections releases idle pooled TCP connections on the underlying transport.
 func (g *NetworkGuard) CloseIdleConnections() {
-	if g != nil && g.baseTransport != nil {
-		g.baseTransport.CloseIdleConnections()
+	if g == nil || g.baseTransport == nil {
+		return
 	}
+	if closer, ok := g.baseTransport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// ResetPublicRepoVerification clears all per-run public-repo verification entries and removes
+// any RequirePublicOnly derived /repositories/<repo_id>/... bindings so each Sandbox.Call
+// must freshly verify GET /repos/<owner>/<repo> with private === false before stream access.
+func (g *NetworkGuard) ResetPublicRepoVerification() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	clear(g.verifiedPublic)
+	for repoKey, b := range g.derivedBindings {
+		if b.RequirePublicOnly {
+			delete(g.derivedBindings, repoKey)
+		}
+	}
+}
+
+func (g *NetworkGuard) revokePublicRepo(repoKey string) {
+	if g == nil || repoKey == "" {
+		return
+	}
+	g.mu.Lock()
+	delete(g.verifiedPublic, repoKey)
+	delete(g.derivedBindings, repoKey)
+	g.mu.Unlock()
 }
 
 // RepoMetadataVerification carries the raw JSON metadata payload returned by an approved
@@ -294,17 +338,7 @@ func (g *NetworkGuard) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerificati
 		port = defaultPortForScheme(scheme)
 	}
 
-	repoID, fullName, err := parseVerifiedRepoMetadata(v.MetadataJSON)
-	if err != nil {
-		return 0, err
-	}
-	expectedFullName := owner + "/" + repo
-	if fullName != expectedFullName {
-		return 0, fmt.Errorf("%w: metadata full_name %q does not match approved repository %q", ErrPermissionExpanded, fullName, expectedFullName)
-	}
-
 	metaPath := "/repos/" + owner + "/" + repo
-	streamPrefixBase := metaPath + "/"
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -322,6 +356,18 @@ func (g *NetworkGuard) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerificati
 		if _, ok := g.declaredSecrets[base.SecretRef]; !ok {
 			continue
 		}
+		if base.RequirePublicOnly {
+			for _, ep := range base.ExactPaths {
+				if strings.EqualFold(ep, metaPath) {
+					matchedBase = base
+					break
+				}
+			}
+			if matchedBase != nil {
+				break
+			}
+			continue
+		}
 		if slices.Contains(base.ExactPaths, metaPath) {
 			matchedBase = base
 			break
@@ -331,15 +377,52 @@ func (g *NetworkGuard) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerificati
 		return 0, fmt.Errorf("%w: no approved metadata auth_binding for %s://%s:%s%s", ErrPermissionExpanded, scheme, host, port, metaPath)
 	}
 
+	effectiveMetaPath := metaPath
+	if matchedBase.RequirePublicOnly {
+		effectiveMetaPath = "/repos/" + strings.ToLower(owner) + "/" + strings.ToLower(repo)
+	}
+	repoKey := fmt.Sprintf("%s://%s:%s%s", scheme, host, port, effectiveMetaPath)
+	revokeOnErr := func() {
+		if matchedBase.RequirePublicOnly {
+			delete(g.verifiedPublic, repoKey)
+			delete(g.derivedBindings, repoKey)
+		}
+	}
+
+	repoID, fullName, hasPrivate, privateIsBool, privateVal, err := parseVerifiedRepoMetadata(v.MetadataJSON)
+	if err != nil {
+		revokeOnErr()
+		return 0, err
+	}
+	expectedFullName := owner + "/" + repo
+	if matchedBase.RequirePublicOnly {
+		if !strings.EqualFold(fullName, expectedFullName) {
+			revokeOnErr()
+			return 0, fmt.Errorf("%w: metadata full_name %q does not match approved repository %q", ErrPermissionExpanded, fullName, expectedFullName)
+		}
+		if !hasPrivate || !privateIsBool || privateVal {
+			revokeOnErr()
+			return 0, fmt.Errorf("%w: repository %s metadata requires explicit boolean private=false", ErrRepoPrivateForbidden, strings.ToLower(expectedFullName))
+		}
+	} else if fullName != expectedFullName {
+		return 0, fmt.Errorf("%w: metadata full_name %q does not match approved repository %q", ErrPermissionExpanded, fullName, expectedFullName)
+	}
+
+	streamPrefixBase := effectiveMetaPath + "/"
+
 	// Discover the exact stream subpaths covered by the approved binding's PathPrefixes,
 	// preserving trailing-slash boundary semantics so a trailing-slash subpath grant
 	// (e.g. /repos/<owner>/<repo>/issues/) never widens to allow the stream root.
 	approvedStreamSpecs := make(map[string]bool) // canonical stream name -> requires trailing slash
 	for _, p := range matchedBase.PathPrefixes {
-		if !strings.HasPrefix(p, streamPrefixBase) {
+		candidate := p
+		if matchedBase.RequirePublicOnly {
+			candidate = strings.ToLower(p)
+		}
+		if !strings.HasPrefix(candidate, streamPrefixBase) {
 			continue
 		}
-		rawSuffix := strings.TrimPrefix(p, streamPrefixBase)
+		rawSuffix := strings.TrimPrefix(candidate, streamPrefixBase)
 		hasTrailing := strings.HasSuffix(rawSuffix, "/")
 		streamName := strings.TrimSuffix(rawSuffix, "/")
 		if !isSafeStreamPath(streamName) {
@@ -353,7 +436,8 @@ func (g *NetworkGuard) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerificati
 		}
 	}
 	if len(approvedStreamSpecs) == 0 {
-		return 0, fmt.Errorf("%w: approved binding for %s covers no stream path_prefixes", ErrPermissionExpanded, metaPath)
+		revokeOnErr()
+		return 0, fmt.Errorf("%w: approved binding for %s covers no stream path_prefixes", ErrPermissionExpanded, effectiveMetaPath)
 	}
 
 	type targetStreamSpec struct {
@@ -421,6 +505,8 @@ func (g *NetworkGuard) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerificati
 
 	derived := normalizeAuthBinding(AuthBinding{
 		SecretRef:          matchedBase.SecretRef,
+		Optional:           matchedBase.Optional,
+		RequirePublicOnly:  matchedBase.RequirePublicOnly,
 		Scheme:             matchedBase.Scheme,
 		Host:               matchedBase.Host,
 		Port:               matchedBase.Port,
@@ -432,48 +518,60 @@ func (g *NetworkGuard) RegisterVerifiedRepoDerivedPaths(v RepoMetadataVerificati
 		HeaderTemplate:     matchedBase.HeaderTemplate,
 	})
 	if err := validateAuthBinding(derived, g.declaredSecrets); err != nil {
+		revokeOnErr()
 		return 0, fmt.Errorf("%w: %v", ErrManifestInvalid, err)
 	}
 	if !derivedBindingConformsToApproved(derived, g.approvedBindings) {
+		revokeOnErr()
 		return 0, fmt.Errorf("%w: generated derived binding violates approved constraints", ErrPermissionExpanded)
 	}
 
 	// Atomically replace any previously derived rule for this canonical approved repository identity.
-	repoKey := fmt.Sprintf("%s://%s:%s%s", scheme, host, port, metaPath)
 	g.derivedBindings[repoKey] = derived
+	if matchedBase.RequirePublicOnly {
+		g.verifiedPublic[repoKey] = true
+	}
 	return repoID, nil
 }
 
-func parseVerifiedRepoMetadata(raw []byte) (int64, string, error) {
+func parseVerifiedRepoMetadata(raw []byte) (int64, string, bool, bool, bool, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return 0, "", fmt.Errorf("%w: empty repository metadata response", ErrPermissionExpanded)
+		return 0, "", false, false, false, fmt.Errorf("%w: empty repository metadata response", ErrPermissionExpanded)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var doc map[string]any
 	if err := dec.Decode(&doc); err != nil {
-		return 0, "", fmt.Errorf("%w: invalid repository metadata JSON: %v", ErrPermissionExpanded, err)
+		return 0, "", false, false, false, fmt.Errorf("%w: invalid repository metadata JSON: %v", ErrPermissionExpanded, err)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return 0, "", fmt.Errorf("%w: trailing content in repository metadata JSON", ErrPermissionExpanded)
+		return 0, "", false, false, false, fmt.Errorf("%w: trailing content in repository metadata JSON", ErrPermissionExpanded)
 	}
 	rawID, ok := doc["id"]
 	if !ok {
-		return 0, "", fmt.Errorf("%w: repository metadata missing id", ErrPermissionExpanded)
+		return 0, "", false, false, false, fmt.Errorf("%w: repository metadata missing id", ErrPermissionExpanded)
 	}
 	num, ok := rawID.(json.Number)
 	if !ok {
-		return 0, "", fmt.Errorf("%w: repository metadata id must be an integer", ErrPermissionExpanded)
+		return 0, "", false, false, false, fmt.Errorf("%w: repository metadata id must be an integer", ErrPermissionExpanded)
 	}
 	id, err := strconv.ParseInt(num.String(), 10, 64)
 	if err != nil || id <= 0 {
-		return 0, "", fmt.Errorf("%w: repository metadata id must be > 0, got %q", ErrPermissionExpanded, num.String())
+		return 0, "", false, false, false, fmt.Errorf("%w: repository metadata id must be > 0, got %q", ErrPermissionExpanded, num.String())
 	}
 	fullName, ok := doc["full_name"].(string)
 	if !ok || strings.TrimSpace(fullName) == "" {
-		return 0, "", fmt.Errorf("%w: repository metadata missing full_name", ErrPermissionExpanded)
+		return 0, "", false, false, false, fmt.Errorf("%w: repository metadata missing full_name", ErrPermissionExpanded)
 	}
-	return id, fullName, nil
+	rawPrivate, hasPrivate := doc["private"]
+	var (
+		privateIsBool bool
+		privateVal    bool
+	)
+	if hasPrivate {
+		privateVal, privateIsBool = rawPrivate.(bool)
+	}
+	return id, fullName, hasPrivate, privateIsBool, privateVal, nil
 }
 
 func isSafePathSegment(seg string) bool {
@@ -502,11 +600,15 @@ func isSafeStreamPath(stream string) bool {
 func derivedBindingConformsToApproved(derived AuthBinding, approved []AuthBinding) bool {
 	for _, base := range approved {
 		if base.SecretRef != derived.SecretRef ||
+			base.Optional != derived.Optional ||
 			base.Scheme != derived.Scheme ||
 			base.Host != derived.Host ||
 			base.Port != derived.Port ||
 			!strings.EqualFold(base.HeaderName, derived.HeaderName) ||
 			base.HeaderTemplate != derived.HeaderTemplate {
+			continue
+		}
+		if base.RequirePublicOnly && !derived.RequirePublicOnly {
 			continue
 		}
 		if base.DisallowQueryExact && !derived.DisallowQueryExact {
@@ -547,6 +649,9 @@ func (g *NetworkGuard) AllowRequest(req *http.Request) error {
 		if hdrHost == "" || !g.isHostAllowed(hdrHost) {
 			return g.recordAndWrapError(req, fmt.Errorf("%w: Host header %q is not allowed", ErrDomainDenied, hdrHost))
 		}
+	}
+	if err := g.checkPublicRepoPreSend(req); err != nil {
+		return g.recordAndWrapError(req, err)
 	}
 	return nil
 }
@@ -596,6 +701,7 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	hasCredentials := hasExplicitAuthHeader(outReq.Header)
 	isConditional := isConditionalRequest(outReq.Header)
+	metaMatch, hasMetaMatch := g.matchPublicRepoMetadataRequest(req)
 
 	// Never inject credentials on redirect hops (req.Response != nil).
 	if req.Response == nil {
@@ -615,6 +721,9 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	resp, err := g.baseTransport.RoundTrip(outReq)
 	if err != nil {
+		if hasMetaMatch {
+			g.revokePublicRepo(metaMatch.repoKey)
+		}
 		return nil, g.recordAndWrapError(req, err)
 	}
 
@@ -623,18 +732,34 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		switch {
 		case resp.StatusCode == http.StatusNotModified && isConditional:
 			// Compliant conditional 304 Not Modified: allowed, never follow Location.
+			// For RequirePublicOnly metadata endpoints, 304 does not prove current publicness, so revoke.
+			if hasMetaMatch {
+				g.revokePublicRepo(metaMatch.repoKey)
+			}
 			resp.Header.Del("Location")
+		case hasMetaMatch:
+			g.revokePublicRepo(metaMatch.repoKey)
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d blocked on public-only metadata request", ErrRedirectBlocked, resp.StatusCode))
 		case hasCredentials:
-			_ = resp.Body.Close()
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d blocked on credentialed request", ErrRedirectBlocked, resp.StatusCode))
 		case !g.allowPublicRedirects:
-			_ = resp.Body.Close()
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d blocked (allow_public_redirects is false)", ErrRedirectBlocked, resp.StatusCode))
 		default:
 			// Public source with allow_public_redirects == true and no credentials:
 			// Only standard redirect statuses with Location may proceed to http.Client.CheckRedirect.
 			if !isFollowableRedirectStatus(resp.StatusCode) || resp.Header.Get("Location") == "" {
-				_ = resp.Body.Close()
+				if resp.Body != nil {
+					_ = resp.Body.Close()
+				}
 				return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d is not an allowed redirect", ErrRedirectBlocked, resp.StatusCode))
 			}
 		}
@@ -642,20 +767,41 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// R2-a / F20: ALWAYS validate all Content-Encoding headers even on bodyless HEAD/204/304 responses (R06).
 	if _, encErr := parseContentEncoding(resp.Header); encErr != nil {
-		_ = resp.Body.Close()
+		if hasMetaMatch {
+			g.revokePublicRepo(metaMatch.repoKey)
+		}
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return nil, g.recordAndWrapError(req, encErr)
 	}
 
 	// R2-a / F20 controlled decompression with dual compressed/decompressed hard byte ceilings.
 	var decoded []byte
 	if req.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
-		_ = resp.Body.Close()
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		resp.Header.Del("Content-Encoding")
 		resp.Uncompressed = true
 	} else {
 		decoded, err = decompressAndLimitResponse(resp, g.maxCompressedBytes, g.maxResponseBytes)
 		if err != nil {
+			if hasMetaMatch {
+				g.revokePublicRepo(metaMatch.repoKey)
+			}
 			return nil, g.recordAndWrapError(req, err)
+		}
+	}
+
+	// Zero-trust host public-repo verification after R2-a decompression and byte-cap checks.
+	if hasMetaMatch {
+		if resp.StatusCode == http.StatusOK {
+			if verifyErr := g.verifyAndRegisterPublicRepoMetadata(metaMatch, decoded); verifyErr != nil {
+				return nil, g.recordAndWrapError(req, verifyErr)
+			}
+		} else {
+			g.revokePublicRepo(metaMatch.repoKey)
 		}
 	}
 
@@ -858,7 +1004,10 @@ func (g *NetworkGuard) injectCredentials(req *http.Request) (bool, error) {
 		}
 		secretVal, err := g.secrets.GetSecret(req.Context(), g.instanceID, b.SecretRef)
 		if err != nil {
-			return false, fmt.Errorf("%w: %v", ErrSecretNotAuthorized, err)
+			if b.Optional && (errors.Is(err, ErrSecretNotFound) || errors.Is(err, secrets.ErrSecretNotFound)) {
+				continue
+			}
+			return false, fmt.Errorf("%w: %w", ErrSecretNotAuthorized, err)
 		}
 		if secretVal == "" {
 			return false, fmt.Errorf("%w: secret %q is empty", ErrSecretNotAuthorized, b.SecretRef)
@@ -873,9 +1022,196 @@ func (g *NetworkGuard) injectCredentials(req *http.Request) (bool, error) {
 	return injected, nil
 }
 
-// authBindingMatchesRequest enforces exact 5-tuple matching:
-// (Scheme, Host, Port, Methods, PathRules) with raw path safety and query allowlist checks.
-func authBindingMatchesRequest(b AuthBinding, req *http.Request) bool {
+type publicRepoMetaMatch struct {
+	scheme  string
+	host    string
+	port    string
+	owner   string
+	repo    string
+	repoKey string
+}
+
+func canonicalRepoKey(scheme, host, port, owner, repo string) string {
+	return fmt.Sprintf("%s://%s:%s/repos/%s/%s",
+		strings.ToLower(scheme),
+		strings.ToLower(host),
+		port,
+		strings.ToLower(owner),
+		strings.ToLower(repo),
+	)
+}
+
+func splitRepoAPIPath(lowerPath string) (owner, repo, rest string, ok bool) {
+	if !strings.HasPrefix(lowerPath, "/repos/") {
+		return "", "", "", false
+	}
+	trimmed := strings.TrimPrefix(lowerPath, "/repos/")
+	i := strings.IndexByte(trimmed, '/')
+	if i <= 0 {
+		return "", "", "", false
+	}
+	owner = trimmed[:i]
+	afterOwner := trimmed[i+1:]
+	if afterOwner == "" {
+		return "", "", "", false
+	}
+	j := strings.IndexByte(afterOwner, '/')
+	if j < 0 {
+		return owner, afterOwner, "", true
+	}
+	if j == 0 {
+		return "", "", "", false
+	}
+	return owner, afterOwner[:j], afterOwner[j:], true
+}
+
+func (g *NetworkGuard) findRequirePublicBindingLocked(scheme, host, port, ownerLower, repoLower string) *AuthBinding {
+	targetExact := "/repos/" + ownerLower + "/" + repoLower
+	for i := range g.approvedBindings {
+		b := &g.approvedBindings[i]
+		if !b.RequirePublicOnly || b.Scheme != scheme || b.Host != host || b.Port != port {
+			continue
+		}
+		for _, ep := range b.ExactPaths {
+			if strings.ToLower(ep) == targetExact {
+				return b
+			}
+		}
+	}
+	return nil
+}
+
+func (g *NetworkGuard) matchPublicRepoMetadataRequest(req *http.Request) (publicRepoMetaMatch, bool) {
+	if req == nil || req.URL == nil || req.Response != nil {
+		return publicRepoMetaMatch{}, false
+	}
+	if requestHasUnsafePath(req) {
+		return publicRepoMetaMatch{}, false
+	}
+	reqPath := req.URL.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	owner, repo, rest, ok := splitRepoAPIPath(strings.ToLower(reqPath))
+	if !ok || rest != "" {
+		return publicRepoMetaMatch{}, false
+	}
+
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	for i := range g.approvedBindings {
+		b := &g.approvedBindings[i]
+		if !b.RequirePublicOnly {
+			continue
+		}
+		if authBindingMatchesExact(*b, req) {
+			return publicRepoMetaMatch{
+				scheme:  b.Scheme,
+				host:    b.Host,
+				port:    b.Port,
+				owner:   owner,
+				repo:    repo,
+				repoKey: canonicalRepoKey(b.Scheme, b.Host, b.Port, owner, repo),
+			}, true
+		}
+	}
+	return publicRepoMetaMatch{}, false
+}
+
+func (g *NetworkGuard) checkPublicRepoPreSend(req *http.Request) error {
+	scheme := strings.ToLower(req.URL.Scheme)
+	host := strings.ToLower(req.URL.Hostname())
+	port := effectiveURLPort(req.URL)
+
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	hasPublicOnlyOnHost := false
+	for i := range g.approvedBindings {
+		b := &g.approvedBindings[i]
+		if b.RequirePublicOnly && b.Scheme == scheme && b.Host == host && b.Port == port {
+			hasPublicOnlyOnHost = true
+			break
+		}
+	}
+	if !hasPublicOnlyOnHost {
+		return nil
+	}
+
+	if requestHasUnsafePath(req) {
+		return fmt.Errorf("%w: unsafe path %q", ErrRepoNotVerifiedPublic, req.URL.Path)
+	}
+
+	reqPath := req.URL.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	lowerPath := strings.ToLower(reqPath)
+
+	// Derived /repositories/<id>/<stream> paths require an active verified public derived binding.
+	if lowerPath == "/repositories" || strings.HasPrefix(lowerPath, "/repositories/") {
+		for repoKey, derived := range g.derivedBindings {
+			if !derived.RequirePublicOnly || !g.verifiedPublic[repoKey] {
+				continue
+			}
+			if derived.Scheme != scheme || derived.Host != host || derived.Port != port {
+				continue
+			}
+			for _, prefix := range derived.PathPrefixes {
+				if pathMatchesPrefixBoundary(lowerPath, strings.ToLower(prefix)) {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("%w: derived repository path %q requires verified public metadata in current run", ErrRepoNotVerifiedPublic, req.URL.Path)
+	}
+
+	// /repos/<owner>/<repo> (exact metadata) and /repos/<owner>/<repo>/<stream> (stream paths).
+	if owner, repo, rest, ok := splitRepoAPIPath(lowerPath); ok {
+		matchedBase := g.findRequirePublicBindingLocked(scheme, host, port, owner, repo)
+		if rest == "" {
+			if matchedBase != nil && !authBindingMatchesExact(*matchedBase, req) {
+				return fmt.Errorf("%w: metadata request %s %s violates approved public-only binding", ErrRepoNotVerifiedPublic, req.Method, req.URL.Path)
+			}
+			return nil
+		}
+		if matchedBase != nil {
+			repoKey := canonicalRepoKey(scheme, host, port, owner, repo)
+			if !g.verifiedPublic[repoKey] {
+				return fmt.Errorf("%w: repository %s/%s must be verified public via GET /repos/%s/%s before stream request %q", ErrRepoNotVerifiedPublic, owner, repo, owner, repo, req.URL.Path)
+			}
+			return nil
+		}
+		return fmt.Errorf("%w: repository %s/%s is not an approved verified public repository", ErrRepoNotVerifiedPublic, owner, repo)
+	}
+
+	return nil
+}
+
+func (g *NetworkGuard) verifyAndRegisterPublicRepoMetadata(m publicRepoMetaMatch, decoded []byte) error {
+	_, err := g.RegisterVerifiedRepoDerivedPaths(RepoMetadataVerification{
+		Scheme:       m.scheme,
+		Host:         m.host,
+		Port:         m.port,
+		Owner:        m.owner,
+		Repo:         m.repo,
+		MetadataJSON: decoded,
+	})
+	if err == nil {
+		return nil
+	}
+	g.revokePublicRepo(m.repoKey)
+	if errors.Is(err, ErrRepoPrivateForbidden) {
+		return err
+	}
+	return &NetworkError{
+		Phase:       PhaseDomainDenied,
+		MayHaveSent: true,
+		Err:         fmt.Errorf("%w: %w", ErrRepoNotVerifiedPublic, err),
+	}
+}
+
+func authBindingMatchesTargetAndMethod(b AuthBinding, req *http.Request) bool {
 	if req == nil || req.URL == nil {
 		return false
 	}
@@ -902,15 +1238,62 @@ func authBindingMatchesRequest(b AuthBinding, req *http.Request) bool {
 	if requestHasUnsafePath(req) {
 		return false
 	}
+	return true
+}
+
+func authBindingMatchesExact(b AuthBinding, req *http.Request) bool {
+	if !authBindingMatchesTargetAndMethod(b, req) {
+		return false
+	}
+	reqPath := req.URL.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	matchPath := reqPath
+	if b.RequirePublicOnly {
+		matchPath = strings.ToLower(reqPath)
+	}
+	for _, exact := range b.ExactPaths {
+		target := exact
+		if b.RequirePublicOnly {
+			target = strings.ToLower(exact)
+		}
+		if matchPath == target {
+			if b.DisallowQueryExact && req.URL.RawQuery != "" {
+				return false
+			}
+			if !queryParamsAllowed(req.URL.RawQuery, b.AllowedQueryParams) {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// authBindingMatchesRequest enforces exact 5-tuple matching:
+// (Scheme, Host, Port, Methods, PathRules) with raw path safety and query allowlist checks.
+func authBindingMatchesRequest(b AuthBinding, req *http.Request) bool {
+	if !authBindingMatchesTargetAndMethod(b, req) {
+		return false
+	}
 
 	reqPath := req.URL.Path
 	if reqPath == "" {
 		reqPath = "/"
 	}
+	matchPath := reqPath
+	if b.RequirePublicOnly {
+		matchPath = strings.ToLower(reqPath)
+	}
 
 	// 1. Check ExactPaths
 	for _, exact := range b.ExactPaths {
-		if reqPath == exact {
+		target := exact
+		if b.RequirePublicOnly {
+			target = strings.ToLower(exact)
+		}
+		if matchPath == target {
 			if b.DisallowQueryExact && req.URL.RawQuery != "" {
 				return false
 			}
@@ -923,7 +1306,11 @@ func authBindingMatchesRequest(b AuthBinding, req *http.Request) bool {
 
 	// 2. Check PathPrefixes with strict path-segment boundary protection.
 	for _, prefix := range b.PathPrefixes {
-		if pathMatchesPrefixBoundary(reqPath, prefix) {
+		target := prefix
+		if b.RequirePublicOnly {
+			target = strings.ToLower(prefix)
+		}
+		if pathMatchesPrefixBoundary(matchPath, target) {
 			if !queryParamsAllowed(req.URL.RawQuery, b.AllowedQueryParams) {
 				return false
 			}
