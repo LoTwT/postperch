@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/MoeForge/moejs"
 	"github.com/MoeForge/moejs/engine"
 	"github.com/MoeForge/moejs/eventloop"
@@ -28,6 +29,7 @@ type SandboxOptions struct {
 	KVStore            KVStore
 	BatchCommitter     BatchCommitter
 	SecretProvider     SecretProvider
+	Redactor           *Redactor
 	Resolver           IPResolver
 	LogSink            func(LogEntry)
 	DiagnosticHook     func(NetworkDiagnostic)
@@ -125,15 +127,27 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 		return nil, fmt.Errorf("%w: module imports %v", ErrDynamicImportDisallowed, reqs)
 	}
 
-	redactor := NewRedactor()
+	redactor := opts.Redactor
+	if redactor == nil {
+		redactor = NewRedactor()
+	}
 	if opts.SecretProvider != nil {
-		preRegisterSecrets(context.Background(), instanceID, &manifestCopy, opts.SecretProvider, redactor)
+		if err := preRegisterSecrets(context.Background(), instanceID, &manifestCopy, opts.SecretProvider, redactor); err != nil {
+			return nil, err
+		}
 	}
 
 	derivedHosts, derivedLoopbacks, err := DeriveNetworkTargetsFromConfig(&manifestCopy, opts.Config)
 	if err != nil {
 		return nil, err
 	}
+	staticAuthBindings, derivedAuthBindings, err := ResolveAuthBindings(&manifestCopy, opts.Config)
+	if err != nil {
+		return nil, err
+	}
+	effectiveAuthBindings := make([]AuthBinding, 0, len(staticAuthBindings)+len(derivedAuthBindings))
+	effectiveAuthBindings = append(effectiveAuthBindings, staticAuthBindings...)
+	effectiveAuthBindings = append(effectiveAuthBindings, derivedAuthBindings...)
 	allAllowedHosts := mergeUniqueSorted(manifestCopy.Permissions.Network.Hosts, derivedHosts)
 
 	runTimeout := resolveDurationLimit(opts.RunTimeout, time.Duration(manifestCopy.Limits.RunTimeoutMS)*time.Millisecond, DefaultRunTimeout, MaxRunTimeout)
@@ -170,7 +184,7 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 		AllowLoopbackConfig:  manifestCopy.Permissions.Network.AllowLoopbackConfig,
 		AllowedLoopbackAddrs: derivedLoopbacks,
 		DeclaredSecrets:      slices.Clone(manifestCopy.Permissions.Secrets),
-		AuthBindings:         manifestCopy.Permissions.AuthBindings,
+		AuthBindings:         effectiveAuthBindings,
 		MaxCompressedBytes:   maxCompBytes,
 		MaxResponseBytes:     maxRespBytes,
 		Resolver:             opts.Resolver,
@@ -271,8 +285,11 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 	}
 
 	// Refresh secret registrations before each run in case secrets were populated/rotated.
+	// Fail closed immediately on any secret backend failure BEFORE executing any JS (R6).
 	if s.secrets != nil {
-		preRegisterSecrets(ctx, s.instanceID, &s.manifest, s.secrets, s.redactor)
+		if err := preRegisterSecrets(ctx, s.instanceID, &s.manifest, s.secrets, s.redactor); err != nil {
+			return nil, err
+		}
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, s.runTimeout)
@@ -555,13 +572,36 @@ func (s *Sandbox) checkRunActive(runCtx context.Context, gen uint64) error {
 	return nil
 }
 
-func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, provider SecretProvider, redactor *Redactor) {
+func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, provider SecretProvider, redactor *Redactor) error {
 	if provider == nil || m == nil || redactor == nil {
-		return
+		return nil
 	}
+	seenRefs := make(map[string]struct{}, len(m.Permissions.Secrets))
 	for _, ref := range m.Permissions.Secrets {
+		if ref != "" {
+			seenRefs[ref] = struct{}{}
+		}
+	}
+	for _, b := range m.Permissions.AuthBindings {
+		if b.SecretRef != "" {
+			seenRefs[b.SecretRef] = struct{}{}
+		}
+	}
+	for _, ref := range m.Permissions.CryptoHMACSecrets {
+		if ref != "" {
+			seenRefs[ref] = struct{}{}
+		}
+	}
+	for ref := range seenRefs {
 		val, err := provider.GetSecret(ctx, instanceID, ref)
-		if err != nil || val == "" {
+		if err != nil {
+			if errors.Is(err, ErrSecretNotFound) || errors.Is(err, secrets.ErrSecretNotFound) {
+				continue
+			}
+			// R6: Fail closed with fixed safe copy; never expose untrusted/backend details or run JS unredacted.
+			return fmt.Errorf("%w: plugin authorization check failed: secret backend unavailable (details redacted)", ErrRedactionUnavailable)
+		}
+		if val == "" {
 			continue
 		}
 		redactor.AddSecret(val)
@@ -571,6 +611,7 @@ func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, pro
 			}
 		}
 	}
+	return nil
 }
 
 func resolveDurationLimit(hostOverride, manifestReq, def, ceil time.Duration) time.Duration {

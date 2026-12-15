@@ -252,3 +252,69 @@ export function sync() { return { ok: true }; }
 		t.Fatalf("unexpected artifact hash format: %q", approval.ArtifactHash)
 	}
 }
+
+func TestR2ConfigDerivedPathLosslessNormalizationPreventsAuthBypass(t *testing.T) {
+	src := []byte(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r2-path-lossless",
+  "name": "R2 Path Lossless",
+  "version": "1.0.0",
+  "role": "target",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["webhook_url"],
+      "allow_loopback_config": true
+    },
+    "secrets": ["webhook_token"],
+    "auth_bindings": [
+      {
+        "secret_ref": "webhook_token",
+        "from_config_key": "webhook_url",
+        "methods": ["POST"],
+        "header_name": "Authorization",
+        "header_template": "Bearer {{secret}}"
+      }
+    ]
+  }
+}
+*/
+export async function deliver() { return { outcome: "delivered", receipt: { ok: true } }; }
+`)
+
+	m, err := ParseEmbeddedManifest(src)
+	if err != nil {
+		t.Fatalf("ParseEmbeddedManifest: %v", err)
+	}
+
+	// Authorize exact URL ending with percent-encoded trailing space "/b%20".
+	origCfg := map[string]any{"webhook_url": "http://127.0.0.1:45678/b%20"}
+	approval, err := NewApprovalRecord(m, src, origCfg, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewApprovalRecord: %v", err)
+	}
+	if len(approval.ApprovedDerivedAuthBinding) != 1 || len(approval.ApprovedDerivedAuthBinding[0].ExactPaths) != 1 {
+		t.Fatalf("unexpected ApprovedDerivedAuthBinding: %+v", approval.ApprovedDerivedAuthBinding)
+	}
+	if got := approval.ApprovedDerivedAuthBinding[0].ExactPaths[0]; got != "/b " {
+		t.Fatalf("R2: expected lossless exact path \"/b \", got %q", got)
+	}
+
+	// Re-verifying with the exact approved URL must pass.
+	if err := VerifyApproval(m, src, origCfg, approval); err != nil {
+		t.Fatalf("VerifyApproval(origCfg) failed: %v", err)
+	}
+
+	// Changing URL to "/b" (without trailing space) MUST be rejected without re-approval!
+	trimmedCfg := map[string]any{"webhook_url": "http://127.0.0.1:45678/b"}
+	if err := VerifyApproval(m, src, trimmedCfg, approval); !errors.Is(err, ErrDerivedHostNotAuthorized) || !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("R2 violation: changing /b%%20 to /b must fail with ErrDerivedHostNotAuthorized + ErrApprovalRequired, got %v", err)
+	}
+
+	// Unencoded trailing whitespace in config URL must also be rejected rather than silently trimmed.
+	rawSpaceCfg := map[string]any{"webhook_url": "http://127.0.0.1:45678/b "}
+	if _, _, err := ResolveAuthBindings(m, rawSpaceCfg); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("R2: expected ErrManifestInvalid for raw trailing whitespace in URL, got %v", err)
+	}
+}

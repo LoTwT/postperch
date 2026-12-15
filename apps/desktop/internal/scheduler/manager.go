@@ -1,0 +1,1500 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
+	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
+	"github.com/LoTwT/postperch/apps/desktop/internal/service"
+	"github.com/LoTwT/postperch/apps/desktop/internal/store"
+)
+
+const (
+	defaultDiagnosticCapacity       = 64
+	maxErrorSummaryBytes            = 512
+	defaultShutdownTimeout          = 5 * time.Second
+	safeRedactionUnavailableSummary = "plugin authorization check failed: secret backend unavailable (details redacted)"
+)
+
+// ErrSyncInProgress is returned when SyncNow is invoked for a Source instance that is already syncing.
+var ErrSyncInProgress = fmt.Errorf("scheduler: source sync already in progress: %w", plugins.ErrConcurrentCall)
+
+// ErrRedactionUnavailable is returned when the secret backend fails while preparing instance
+// secret redaction, forcing a fail-closed safe generic error with zero untrusted detail (R6).
+var ErrRedactionUnavailable = plugins.ErrRedactionUnavailable
+
+// PluginPreview is the zero-execution static inspection result returned before user authorization.
+type PluginPreview struct {
+	Manifest       plugins.Manifest `json:"manifest"`
+	ArtifactPath   string           `json:"artifact_path"`
+	ArtifactSHA256 string           `json:"artifact_sha256"`
+	ManifestHash   string           `json:"manifest_hash"`
+}
+
+// InstallPluginInput configures importing and authorizing a single-file local plugin.
+// ExpectedArtifactSHA256 and ExpectedManifestHash must come from PreviewArtifact to prevent
+// preview-to-install TOCTOU substitution (R7).
+type InstallPluginInput struct {
+	InstanceID             string                   `json:"instance_id,omitempty"`
+	DisplayName            string                   `json:"display_name,omitempty"`
+	ArtifactPath           string                   `json:"artifact_path"`
+	ManifestPath           string                   `json:"manifest_path,omitempty"`
+	ExpectedArtifactSHA256 string                   `json:"expected_artifact_sha256"`
+	ExpectedManifestHash   string                   `json:"expected_manifest_hash"`
+	Config                 map[string]any           `json:"config,omitempty"`
+	Secrets                map[string]string        `json:"secrets,omitempty"`
+	Enabled                *bool                    `json:"enabled,omitempty"`
+	Paused                 bool                     `json:"paused,omitempty"`
+	TargetID               string                   `json:"target_id,omitempty"`
+	TargetIdempotency      domain.TargetIdempotency `json:"target_idempotency,omitempty"`
+	TargetMaxAttempts      int                      `json:"target_max_attempts,omitempty"`
+	DestinationMetaJSON    json.RawMessage          `json:"destination_meta_json,omitempty"`
+}
+
+// ReauthorizePluginInput re-authorizes an installed plugin instance against the exact
+// artifact SHA-256 and manifest hash the user reviewed in PreviewArtifact (R7).
+type ReauthorizePluginInput struct {
+	InstanceID             string `json:"instance_id"`
+	ExpectedArtifactSHA256 string `json:"expected_artifact_sha256"`
+	ExpectedManifestHash   string `json:"expected_manifest_hash"`
+	ManifestPath           string `json:"manifest_path,omitempty"`
+}
+
+// UpdatePluginConfigInput updates an installed plugin instance's non-secret configuration.
+type UpdatePluginConfigInput struct {
+	InstanceID          string                    `json:"instance_id"`
+	Config              map[string]any            `json:"config"`
+	ApproveDerivedHosts bool                      `json:"approve_derived_hosts,omitempty"`
+	TargetIdempotency   *domain.TargetIdempotency `json:"target_idempotency,omitempty"`
+	TargetMaxAttempts   *int                      `json:"target_max_attempts,omitempty"`
+	DestinationMetaJSON json.RawMessage           `json:"destination_meta_json,omitempty"`
+}
+
+// RunRecord captures one bounded, redacted execution diagnostic entry (F17).
+type RunRecord struct {
+	Timestamp    time.Time     `json:"timestamp"`
+	Hook         string        `json:"hook"`
+	Trigger      string        `json:"trigger,omitempty"`
+	Success      bool          `json:"success"`
+	Duration     time.Duration `json:"duration_ms"`
+	ErrorSummary string        `json:"error_summary,omitempty"`
+	Committed    int           `json:"committed,omitempty"`
+	Deduplicated int           `json:"deduplicated,omitempty"`
+	DeliveryID   string        `json:"delivery_id,omitempty"`
+	Outcome      string        `json:"outcome,omitempty"`
+}
+
+// PluginDiagnostics aggregates all bounded per-instance diagnostics (F17).
+type PluginDiagnostics struct {
+	InstanceID         string                      `json:"instance_id"`
+	Runs               []RunRecord                 `json:"runs"`
+	Logs               []plugins.LogEntry          `json:"logs"`
+	NetworkDiagnostics []plugins.NetworkDiagnostic `json:"network_diagnostics"`
+}
+
+// ManagerOptions configures Manager, SourceScheduler, and TargetRunner.
+type ManagerOptions struct {
+	Store              *store.SQLiteStore
+	EventBus           *service.ResourceEventBus
+	Secrets            secrets.SecretsStore
+	Clock              domain.Clock
+	IDGenerator        domain.IDGenerator
+	TimerScheduler     service.TimerScheduler
+	Resolver           plugins.IPResolver
+	LeaseTTL           time.Duration
+	DiagnosticCapacity int
+
+	// Source scheduler tuning (all optional with safe production defaults).
+	DefaultPollInterval time.Duration
+	MinPollDelay        time.Duration
+	MaxPollDelay        time.Duration
+	InitialBackoff      time.Duration
+	MaxBackoff          time.Duration
+	ResumeJitterMax     time.Duration
+	RandInt63n          func(n int64) int64
+
+	// Target runner tuning (optional).
+	TargetRetryDelay        time.Duration
+	BeforeMarkSendAttempted func(del domain.Delivery)
+	BeforeSubmitReport      func(del domain.Delivery)
+}
+
+type instanceDiagnostics struct {
+	runs *plugins.RingBuffer[RunRecord]
+	logs *plugins.RingBuffer[plugins.LogEntry]
+	net  *plugins.RingBuffer[plugins.NetworkDiagnostic]
+}
+
+type activeProbe struct {
+	cancel  context.CancelFunc
+	sandbox *plugins.Sandbox
+}
+
+// Manager coordinates plugin authorization governance, SHA-256 execution gating,
+// bounded diagnostics (F17), Source scheduling, and host-managed Target delivery execution.
+type Manager struct {
+	store       *store.SQLiteStore
+	eventBus    *service.ResourceEventBus
+	secProvider *SecretsStoreProvider
+	kvStore     *SQLiteKVStore
+	committer   *SQLiteBatchCommitter
+	clock       domain.Clock
+	idGen       domain.IDGenerator
+	resolver    plugins.IPResolver
+	diagCap     int
+
+	sourceScheduler *SourceScheduler
+	targetRunner    *TargetRunner
+
+	mu             sync.Mutex
+	lifecycleLocks map[string]*sync.Mutex // per-instance lifecycle serialization lock (R5)
+	sandboxes      map[string]*plugins.Sandbox
+	sandboxKey     map[string]string // cache key: approvedSHA256 + "|" + configJSON + "|" + secretGen
+	secretGen      map[string]uint64
+	instanceGen    map[string]uint64
+	mutating       map[string]int // per-instance revoking-mutation barrier preventing sandbox/probe escape (R8)
+	activeProbes   map[string]map[uint64]*activeProbe
+	nextProbeID    uint64
+	diags          map[string]*instanceDiagnostics
+	started        bool
+	closed         bool
+}
+
+// NewManager constructs a PluginManager with its SourceScheduler and TargetRunner.
+// Production startup NEVER embeds or preinstalls any Canary plugins (§5.3).
+func NewManager(opts ManagerOptions) *Manager {
+	clock := opts.Clock
+	if clock == nil {
+		clock = domain.SystemClock{}
+	}
+	idGen := opts.IDGenerator
+	if idGen == nil {
+		idGen = domain.RandomIDGenerator{}
+	}
+	diagCap := opts.DiagnosticCapacity
+	if diagCap <= 0 {
+		diagCap = defaultDiagnosticCapacity
+	}
+
+	m := &Manager{
+		store:          opts.Store,
+		eventBus:       opts.EventBus,
+		secProvider:    NewSecretsStoreProvider(opts.Secrets),
+		kvStore:        NewSQLiteKVStore(opts.Store),
+		committer:      NewSQLiteBatchCommitter(opts.Store),
+		clock:          clock,
+		idGen:          idGen,
+		resolver:       opts.Resolver,
+		diagCap:        diagCap,
+		lifecycleLocks: make(map[string]*sync.Mutex),
+		sandboxes:      make(map[string]*plugins.Sandbox),
+		sandboxKey:     make(map[string]string),
+		secretGen:      make(map[string]uint64),
+		instanceGen:    make(map[string]uint64),
+		mutating:       make(map[string]int),
+		activeProbes:   make(map[string]map[uint64]*activeProbe),
+		diags:          make(map[string]*instanceDiagnostics),
+	}
+
+	m.sourceScheduler = newSourceScheduler(m, SourceSchedulerOptions{
+		Clock:               clock,
+		TimerScheduler:      opts.TimerScheduler,
+		DefaultPollInterval: opts.DefaultPollInterval,
+		MinPollDelay:        opts.MinPollDelay,
+		MaxPollDelay:        opts.MaxPollDelay,
+		InitialBackoff:      opts.InitialBackoff,
+		MaxBackoff:          opts.MaxBackoff,
+		ResumeJitterMax:     opts.ResumeJitterMax,
+		RandInt63n:          opts.RandInt63n,
+	})
+	m.targetRunner = newTargetRunner(m, TargetRunnerOptions{
+		LeaseTTL:                opts.LeaseTTL,
+		DefaultRetryDelay:       opts.TargetRetryDelay,
+		BeforeMarkSendAttempted: opts.BeforeMarkSendAttempted,
+		BeforeSubmitReport:      opts.BeforeSubmitReport,
+	})
+	return m
+}
+
+// SourceScheduler returns the managed SourceScheduler.
+func (m *Manager) SourceScheduler() *SourceScheduler { return m.sourceScheduler }
+
+// TargetRunner returns the managed TargetRunner.
+func (m *Manager) TargetRunner() *TargetRunner { return m.targetRunner }
+
+// Start loads persisted plugin instances (0 on a fresh install) and starts the Source scheduler
+// and Target runner (including expired lease startup recovery).
+func (m *Manager) Start(ctx context.Context) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return plugins.ErrInstanceClosed
+	}
+	if m.started {
+		m.mu.Unlock()
+		return nil
+	}
+	m.started = true
+	m.mu.Unlock()
+
+	if err := m.targetRunner.Start(ctx); err != nil {
+		return err
+	}
+	if err := m.sourceScheduler.Start(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// OnResume notifies both the Source scheduler (with bounded random jitter) and the Target runner
+// after the host wakes from sleep.
+func (m *Manager) OnResume() {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return
+	}
+	m.sourceScheduler.OnResume()
+	m.targetRunner.WakeAll()
+}
+
+// Close gracefully shuts down TargetRunner (waiting for in-flight deliver calls within ctx),
+// SourceScheduler, and all cached sandboxes.
+func (m *Manager) Close(ctx context.Context) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	var initialProbes []*activeProbe
+	for instID, instProbes := range m.activeProbes {
+		m.instanceGen[instID]++
+		for _, p := range instProbes {
+			initialProbes = append(initialProbes, p)
+		}
+	}
+	m.activeProbes = make(map[string]map[uint64]*activeProbe)
+	m.mu.Unlock()
+
+	for _, p := range initialProbes {
+		if p.cancel != nil {
+			p.cancel()
+		}
+		if p.sandbox != nil {
+			p.sandbox.Close()
+		}
+	}
+
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), defaultShutdownTimeout)
+		defer cancel()
+	}
+
+	// Stop new target claims and wait for in-flight deliveries first, while stopping source timers.
+	m.sourceScheduler.Stop(ctx)
+	m.targetRunner.Stop(ctx)
+
+	m.mu.Lock()
+	sandboxes := make([]*plugins.Sandbox, 0, len(m.sandboxes))
+	for _, sb := range m.sandboxes {
+		sandboxes = append(sandboxes, sb)
+	}
+	var probes []*activeProbe
+	for instID, instProbes := range m.activeProbes {
+		m.instanceGen[instID]++
+		for _, p := range instProbes {
+			probes = append(probes, p)
+		}
+	}
+	m.sandboxes = make(map[string]*plugins.Sandbox)
+	m.sandboxKey = make(map[string]string)
+	m.activeProbes = make(map[string]map[uint64]*activeProbe)
+	m.mu.Unlock()
+
+	for _, p := range probes {
+		if p.cancel != nil {
+			p.cancel()
+		}
+		if p.sandbox != nil {
+			p.sandbox.Close()
+		}
+	}
+	for _, sb := range sandboxes {
+		sb.Close()
+	}
+}
+
+// PreviewArtifact statically parses the plugin manifest and computes its SHA-256 digest
+// WITHOUT compiling or executing any JS/TS code.
+func (m *Manager) PreviewArtifact(artifactPath, manifestPath string) (*PluginPreview, error) {
+	absArtifact, artifactBytes, manifest, err := loadArtifactAndManifestStatic(artifactPath, manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	manifestHash, err := plugins.ComputeManifestHash(manifest)
+	if err != nil {
+		return nil, err
+	}
+	return &PluginPreview{
+		Manifest:       *manifest,
+		ArtifactPath:   absArtifact,
+		ArtifactSHA256: plugins.ComputeArtifactHash(artifactBytes),
+		ManifestHash:   manifestHash,
+	}, nil
+}
+
+// InstallPlugin statically validates, verifies previewed expected artifact/manifest hashes (R7),
+// authorizes, atomically persists plugin_instances (+ target_configs if target) BEFORE writing
+// secrets (R5), stores write-only secrets with surgical rollback on partial failure, and activates
+// scheduling/delivery if enabled and unpaused.
+func (m *Manager) InstallPlugin(ctx context.Context, in InstallPluginInput) (domain.PluginInstance, error) {
+	expectedArtifactHash := strings.TrimSpace(in.ExpectedArtifactSHA256)
+	expectedManifestHash := strings.TrimSpace(in.ExpectedManifestHash)
+	if expectedArtifactHash == "" {
+		return domain.PluginInstance{}, domain.InvalidArgument("expected_artifact_sha256 is required (call PreviewArtifact first)")
+	}
+	if expectedManifestHash == "" {
+		return domain.PluginInstance{}, domain.InvalidArgument("expected_manifest_hash is required (call PreviewArtifact first)")
+	}
+
+	absArtifact, artifactBytes, manifest, err := loadArtifactAndManifestStatic(in.ArtifactPath, in.ManifestPath)
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+
+	// R7: Bind install strictly to the exact bytes & manifest hash the user reviewed in PreviewArtifact.
+	actualArtifactHash := plugins.ComputeArtifactHash(artifactBytes)
+	if !strings.EqualFold(actualArtifactHash, expectedArtifactHash) {
+		return domain.PluginInstance{}, fmt.Errorf("%w: %w: expected %s, got %s", plugins.ErrApprovalRequired, plugins.ErrArtifactHashMismatch, expectedArtifactHash, actualArtifactHash)
+	}
+	actualManifestHash, err := plugins.ComputeManifestHash(manifest)
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+	if !strings.EqualFold(actualManifestHash, expectedManifestHash) {
+		return domain.PluginInstance{}, fmt.Errorf("%w: %w: expected manifest hash %s, got %s", plugins.ErrApprovalRequired, plugins.ErrPermissionExpanded, expectedManifestHash, actualManifestHash)
+	}
+
+	cfg := in.Config
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return domain.PluginInstance{}, domain.InvalidArgument(fmt.Sprintf("marshal plugin config: %v", err))
+	}
+
+	approval, err := plugins.NewApprovalRecord(manifest, artifactBytes, cfg, m.clock.Now())
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+
+	// Validate declared secrets only.
+	for ref := range in.Secrets {
+		if !slices.Contains(manifest.Permissions.Secrets, ref) {
+			return domain.PluginInstance{}, fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, ref)
+		}
+	}
+
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		return domain.PluginInstance{}, fmt.Errorf("marshal approved manifest: %w", err)
+	}
+	approvalJSON, err := json.Marshal(approval)
+	if err != nil {
+		return domain.PluginInstance{}, fmt.Errorf("marshal approval record: %w", err)
+	}
+
+	instanceID := strings.TrimSpace(in.InstanceID)
+	if instanceID == "" {
+		instanceID = m.idGen.NextID()
+	}
+	displayName := strings.TrimSpace(in.DisplayName)
+	if displayName == "" {
+		displayName = manifest.Name
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+
+	// Pre-validate compilation without executing hooks or touching any existing instance secrets.
+	testSB, err := m.buildSandbox(instanceID, manifest, artifactBytes, approval, cfg, 0, nil, false)
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+	testSB.Close()
+
+	// R5: Two-phase atomic installation serialized per instance_id with a unique reservation token:
+	// Phase 1 reserves instance_id in SQLite as an unpublished disabled placeholder bound to
+	// reservationToken WITHOUT creating active target_configs. Phase 2 verifies reservationToken,
+	// publishes target_configs, and activates plugin_instances in ONE BEGIN IMMEDIATE transaction.
+	var targetIn *domain.TargetConfigCreateInput
+	if domain.PluginKind(manifest.Role) == domain.PluginKindTarget {
+		targetID := strings.TrimSpace(in.TargetID)
+		if targetID == "" {
+			targetID = instanceID
+		}
+		idem := in.TargetIdempotency
+		if idem == "" {
+			idem = domain.TargetIdempotencyUnknown
+		}
+		targetIn = &domain.TargetConfigCreateInput{
+			TargetID:            targetID,
+			PluginInstanceID:    instanceID,
+			DestinationMetaJSON: in.DestinationMetaJSON,
+			Idempotency:         idem,
+			MaxAttempts:         in.TargetMaxAttempts,
+		}
+	}
+
+	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
+	inst, err := func() (domain.PluginInstance, error) {
+		defer unlockLifecycle()
+
+		reserved, reservationToken, reserveErr := m.store.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+			InstanceID:           instanceID,
+			PluginID:             manifest.ID,
+			Kind:                 domain.PluginKind(manifest.Role),
+			DisplayName:          displayName,
+			ArtifactPath:         absArtifact,
+			ApprovedSHA256:       approval.ArtifactHash,
+			ApprovedManifestJSON: manifestJSON,
+			ApprovalRecordJSON:   approvalJSON,
+			ConfigJSON:           cfgJSON,
+		}, targetIn)
+		if reserveErr != nil {
+			return domain.PluginInstance{}, reserveErr
+		}
+
+		// Persist write-only secrets in deterministic order; if any write fails, verify ownership
+		// via reservationToken before removing the placeholder row and ONLY the secrets written
+		// by THIS install call, never swallowing cleanup errors (R5).
+		writtenRefs := make([]string, 0, len(in.Secrets))
+		if len(in.Secrets) > 0 {
+			refs := make([]string, 0, len(in.Secrets))
+			for ref := range in.Secrets {
+				refs = append(refs, ref)
+			}
+			slices.Sort(refs)
+			for _, ref := range refs {
+				if secErr := m.secProvider.SetSecret(reserved.InstanceID, ref, in.Secrets[ref]); secErr != nil {
+					dbCleanupErr := m.store.PluginInstanceRollbackReserved(context.Background(), reserved.InstanceID, reservationToken)
+					var secCleanupErr error
+					if dbCleanupErr == nil {
+						secCleanupErr = m.deleteInstanceSecretsErr(reserved.InstanceID, writtenRefs)
+					}
+					return domain.PluginInstance{}, errors.Join(
+						fmt.Errorf("store plugin secret %q: %w", ref, secErr),
+						dbCleanupErr,
+						secCleanupErr,
+					)
+				}
+				writtenRefs = append(writtenRefs, ref)
+			}
+		}
+
+		// Phase 2: atomically verify reservationToken, publish target_configs, and activate.
+		activated, _, activateErr := m.store.PluginInstanceActivateWithTarget(
+			ctx,
+			reserved.InstanceID,
+			reservationToken,
+			enabled,
+			in.Paused,
+			targetIn,
+		)
+		if activateErr != nil {
+			dbCleanupErr := m.store.PluginInstanceRollbackReserved(context.Background(), reserved.InstanceID, reservationToken)
+			var secCleanupErr error
+			if dbCleanupErr == nil {
+				secCleanupErr = m.deleteInstanceSecretsErr(reserved.InstanceID, writtenRefs)
+			}
+			return domain.PluginInstance{}, errors.Join(activateErr, dbCleanupErr, secCleanupErr)
+		}
+		return activated, nil
+	}()
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+
+	if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused {
+		m.sourceScheduler.ScheduleInstance(inst.InstanceID)
+	}
+	if inst.Kind == domain.PluginKindTarget && inst.Enabled && !inst.Paused {
+		m.targetRunner.WakeAll()
+	}
+	return inst, nil
+}
+
+// ReauthorizePlugin re-reads the on-disk artifact once, verifies ExpectedArtifactSHA256 and
+// ExpectedManifestHash from the user's preview (R7), persists the new approval snapshot, clears
+// reapproval_required, and resumes scheduling/delivery if enabled and unpaused.
+func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInput) (domain.PluginInstance, error) {
+	expectedArtifactHash := strings.TrimSpace(in.ExpectedArtifactSHA256)
+	expectedManifestHash := strings.TrimSpace(in.ExpectedManifestHash)
+	if expectedArtifactHash == "" {
+		return domain.PluginInstance{}, domain.InvalidArgument("expected_artifact_sha256 is required (call PreviewArtifact first)")
+	}
+	if expectedManifestHash == "" {
+		return domain.PluginInstance{}, domain.InvalidArgument("expected_manifest_hash is required (call PreviewArtifact first)")
+	}
+
+	// N2: Serialize per-instance lifecycle mutations and invalidate cached sandboxes/probes
+	// ONLY AFTER all validation and the DB commit succeed so rejected updates never disrupt
+	// valid in-flight runs.
+	unlockLifecycle := m.lockInstanceLifecycle(in.InstanceID)
+	updated, err := func() (domain.PluginInstance, error) {
+		defer unlockLifecycle()
+
+		inst, err := m.store.PluginInstanceGet(ctx, in.InstanceID)
+		if err != nil {
+			return domain.PluginInstance{}, err
+		}
+		redactor, redactorErr := m.buildInstanceRedactor(ctx, inst)
+
+		_, artifactBytes, manifest, err := loadArtifactAndManifestStatic(inst.ArtifactPath, in.ManifestPath)
+		if err != nil {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, err)
+		}
+		actualArtifactHash := plugins.ComputeArtifactHash(artifactBytes)
+		if !strings.EqualFold(actualArtifactHash, expectedArtifactHash) {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr,
+				fmt.Errorf("%w: %w: expected %s, got %s", plugins.ErrApprovalRequired, plugins.ErrArtifactHashMismatch, expectedArtifactHash, actualArtifactHash),
+			)
+		}
+		actualManifestHash, err := plugins.ComputeManifestHash(manifest)
+		if err != nil {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, err)
+		}
+		if !strings.EqualFold(actualManifestHash, expectedManifestHash) {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr,
+				fmt.Errorf("%w: %w: expected manifest hash %s, got %s", plugins.ErrApprovalRequired, plugins.ErrPermissionExpanded, expectedManifestHash, actualManifestHash),
+			)
+		}
+		if string(manifest.Role) != string(inst.Kind) {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr,
+				fmt.Errorf("%w: plugin role changed from %q to %q", plugins.ErrPermissionExpanded, inst.Kind, manifest.Role),
+			)
+		}
+		cfg, err := decodeConfigJSON(inst.ConfigJSON)
+		if err != nil {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, err)
+		}
+		approval, err := plugins.NewApprovalRecord(manifest, artifactBytes, cfg, m.clock.Now())
+		if err != nil {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, err)
+		}
+
+		// Verify compilation before approving (using the exact verified bytes).
+		testSB, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, 0, redactor, false)
+		if err != nil {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, err)
+		}
+		testSB.Close()
+
+		manifestJSON, err := json.Marshal(manifest)
+		if err != nil {
+			return domain.PluginInstance{}, err
+		}
+		approvalJSON, err := json.Marshal(approval)
+		if err != nil {
+			return domain.PluginInstance{}, err
+		}
+
+		saved, err := m.store.PluginInstanceUpdateApproval(
+			ctx,
+			inst.InstanceID,
+			approval.ArtifactHash,
+			manifestJSON,
+			approvalJSON,
+			nil,
+		)
+		if err != nil {
+			return domain.PluginInstance{}, err
+		}
+		m.invalidateSandbox(inst.InstanceID)
+		return saved, nil
+	}()
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+
+	if updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused {
+		m.sourceScheduler.ScheduleInstance(updated.InstanceID)
+	}
+	if updated.Kind == domain.PluginKindTarget && updated.Enabled && !updated.Paused {
+		m.targetRunner.WakeAll()
+	}
+	return updated, nil
+}
+
+// UpdatePluginConfig updates non-secret configuration atomically with all bound target_configs
+// config_revisions in a single SQLite BEGIN IMMEDIATE transaction (R1).
+// Even when ApproveDerivedHosts is true, it strictly enforces that artifact SHA-256 and static
+// manifest hash/permissions are completely unchanged (R3) so static permission expansions can
+// never be approved through a config update.
+func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigInput) (domain.PluginInstance, error) {
+	// N2: Never close or invalidate live sandboxes before validation and atomic DB commit succeed!
+	// Invalid or rolled-back config updates must leave legitimate in-flight deliveries untouched.
+	unlockLifecycle := m.lockInstanceLifecycle(in.InstanceID)
+	updated, updatedTargetIDs, err := func() (domain.PluginInstance, []string, error) {
+		defer unlockLifecycle()
+
+		inst, err := m.store.PluginInstanceGet(ctx, in.InstanceID)
+		if err != nil {
+			return domain.PluginInstance{}, nil, err
+		}
+		redactor, redactorErr := m.buildInstanceRedactor(ctx, inst)
+
+		_, artifactBytes, manifest, err := loadArtifactAndManifestStatic(inst.ArtifactPath, "")
+		if err != nil {
+			return domain.PluginInstance{}, nil, safeRedactError(redactor, redactorErr, err)
+		}
+		// Never silently approve a tampered artifact during a config update.
+		if actualHash := plugins.ComputeArtifactHash(artifactBytes); !strings.EqualFold(actualHash, inst.ApprovedSHA256) {
+			gateErr := fmt.Errorf("%w: %w: expected %s, got %s", plugins.ErrApprovalRequired, plugins.ErrArtifactHashMismatch, inst.ApprovedSHA256, actualHash)
+			m.invalidateSandbox(inst.InstanceID)
+			m.markReapprovalRequired(ctx, inst.InstanceID, redactor, redactorErr, gateErr)
+			return domain.PluginInstance{}, nil, safeRedactError(redactor, redactorErr, gateErr)
+		}
+
+		var currentApproval plugins.ApprovalRecord
+		if err := json.Unmarshal(inst.ApprovalRecordJSON, &currentApproval); err != nil {
+			return domain.PluginInstance{}, nil, fmt.Errorf("decode stored approval record: %w", err)
+		}
+
+		// R3: Config updates NEVER approve static manifest changes or permission expansions.
+		actualManifestHash, err := plugins.ComputeManifestHash(manifest)
+		if err != nil {
+			return domain.PluginInstance{}, nil, safeRedactError(redactor, redactorErr, err)
+		}
+		if !strings.EqualFold(actualManifestHash, currentApproval.ManifestHash) {
+			gateErr := fmt.Errorf("%w: %w: static manifest changed (expected hash %s, got %s); full re-authorization required", plugins.ErrApprovalRequired, plugins.ErrPermissionExpanded, currentApproval.ManifestHash, actualManifestHash)
+			m.invalidateSandbox(inst.InstanceID)
+			m.markReapprovalRequired(ctx, inst.InstanceID, redactor, redactorErr, gateErr)
+			return domain.PluginInstance{}, nil, safeRedactError(redactor, redactorErr, gateErr)
+		}
+
+		cfg := in.Config
+		if cfg == nil {
+			cfg = map[string]any{}
+		}
+		cfgJSON, err := json.Marshal(cfg)
+		if err != nil {
+			return domain.PluginInstance{}, nil, domain.InvalidArgument(fmt.Sprintf("marshal config: %v", err))
+		}
+
+		nextApproval := &currentApproval
+		if in.ApproveDerivedHosts {
+			nextApproval, err = plugins.UpdateApprovalDerivedTargets(manifest, artifactBytes, cfg, &currentApproval, m.clock.Now())
+			if err != nil {
+				return domain.PluginInstance{}, nil, safeRedactError(redactor, redactorErr, err)
+			}
+		} else {
+			if err := plugins.VerifyApproval(manifest, artifactBytes, cfg, &currentApproval); err != nil {
+				return domain.PluginInstance{}, nil, safeRedactError(redactor, redactorErr, err)
+			}
+		}
+
+		approvalJSON, err := json.Marshal(nextApproval)
+		if err != nil {
+			return domain.PluginInstance{}, nil, err
+		}
+
+		// R1: Atomically update plugin_instances AND advance config_revision on all bound active
+		// target_configs inside ONE BEGIN IMMEDIATE transaction. Any validation error rolls back both.
+		updated, updatedTargets, err := m.store.PluginInstanceUpdateConfigAndTargets(ctx, store.PluginInstanceConfigUpdateInput{
+			InstanceID:           inst.InstanceID,
+			ApprovedSHA256:       nextApproval.ArtifactHash,
+			ApprovedManifestJSON: inst.ApprovedManifestJSON,
+			ApprovalRecordJSON:   approvalJSON,
+			ConfigJSON:           cfgJSON,
+			DestinationMetaJSON:  in.DestinationMetaJSON,
+			TargetIdempotency:    in.TargetIdempotency,
+			TargetMaxAttempts:    in.TargetMaxAttempts,
+		})
+		if err != nil {
+			return domain.PluginInstance{}, nil, safeRedactError(redactor, redactorErr, err)
+		}
+
+		// N2 + R8: Advance instanceGen and invalidate cached sandboxes + active probes ONLY AFTER
+		// atomic DB commit succeeds.
+		m.invalidateSandbox(inst.InstanceID)
+		return updated, updatedTargets, nil
+	}()
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+
+	// Wake updated target workers and ensure enabled Source instances stay scheduled outside
+	// the SQLite write lock and lifecycle lock (N3), never resuming reapproval_required plugins.
+	if updated.Status != domain.PluginStatusReapprovalRequired {
+		if updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused {
+			m.sourceScheduler.EnsureScheduled(updated.InstanceID)
+		}
+		for _, targetID := range updatedTargetIDs {
+			m.targetRunner.WakeTarget(targetID)
+		}
+	}
+
+	return updated, nil
+}
+
+// SetPluginSecrets stores write-only secrets for declared secret refs and refreshes the instance sandbox.
+func (m *Manager) SetPluginSecrets(ctx context.Context, instanceID string, secretValues map[string]string) error {
+	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
+	inst, err := func() (domain.PluginInstance, error) {
+		defer unlockLifecycle()
+
+		inst, err := m.store.PluginInstanceGet(ctx, instanceID)
+		if err != nil {
+			return domain.PluginInstance{}, err
+		}
+		var manifest plugins.Manifest
+		if err := json.Unmarshal(inst.ApprovedManifestJSON, &manifest); err != nil {
+			return domain.PluginInstance{}, fmt.Errorf("decode approved manifest: %w", err)
+		}
+		for ref := range secretValues {
+			if !slices.Contains(manifest.Permissions.Secrets, ref) {
+				return domain.PluginInstance{}, fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, ref)
+			}
+		}
+		for ref, val := range secretValues {
+			if err := m.secProvider.SetSecret(instanceID, ref, val); err != nil {
+				return domain.PluginInstance{}, fmt.Errorf("store plugin secret %q: %w", ref, err)
+			}
+		}
+		m.mu.Lock()
+		m.secretGen[instanceID]++
+		m.mu.Unlock()
+		m.invalidateSandbox(instanceID)
+		return inst, nil
+	}()
+	if err != nil {
+		return err
+	}
+	if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
+		m.sourceScheduler.EnsureScheduled(inst.InstanceID)
+	}
+	return nil
+}
+
+// SetPluginEnabled enables or disables an installed plugin instance.
+func (m *Manager) SetPluginEnabled(ctx context.Context, instanceID string, enabled bool) (domain.PluginInstance, error) {
+	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
+	updated, err := func() (domain.PluginInstance, error) {
+		defer unlockLifecycle()
+		if !enabled {
+			m.beginInstanceMutation(instanceID)
+			defer m.endInstanceMutation(instanceID)
+			m.sourceScheduler.UnscheduleInstance(instanceID)
+		}
+		return m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, &enabled, nil)
+	}()
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+	if updated.Enabled && !updated.Paused && updated.Status != domain.PluginStatusReapprovalRequired {
+		if updated.Kind == domain.PluginKindSource {
+			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
+		} else {
+			m.targetRunner.WakeAll()
+		}
+	}
+	return updated, nil
+}
+
+// SetPluginPaused pauses or resumes an installed plugin instance.
+func (m *Manager) SetPluginPaused(ctx context.Context, instanceID string, paused bool) (domain.PluginInstance, error) {
+	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
+	updated, err := func() (domain.PluginInstance, error) {
+		defer unlockLifecycle()
+		if paused {
+			m.beginInstanceMutation(instanceID)
+			defer m.endInstanceMutation(instanceID)
+			m.sourceScheduler.UnscheduleInstance(instanceID)
+		}
+		return m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, nil, &paused)
+	}()
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+	if updated.Enabled && !updated.Paused && updated.Status != domain.PluginStatusReapprovalRequired {
+		if updated.Kind == domain.PluginKindSource {
+			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
+		} else {
+			m.targetRunner.WakeAll()
+		}
+	}
+	return updated, nil
+}
+
+// UninstallPlugin stops scheduling, cancels active runs, soft-deletes any bound target_configs (R5-a),
+// removes plugin_instances + isolated KV + checkpoints, and deletes stored secrets.
+func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error {
+	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
+	deletedTargets, err := func() ([]string, error) {
+		defer unlockLifecycle()
+		m.beginInstanceMutation(instanceID)
+		defer m.endInstanceMutation(instanceID)
+
+		inst, err := m.store.PluginInstanceGet(ctx, instanceID)
+		if err != nil {
+			return nil, err
+		}
+		m.sourceScheduler.UnscheduleInstance(instanceID)
+
+		var deletedTargets []string
+		if inst.Kind == domain.PluginKindTarget {
+			targets, err := m.store.TargetConfigList(ctx, false)
+			if err != nil {
+				return nil, err
+			}
+			for _, tc := range targets {
+				if tc.PluginInstanceID == instanceID {
+					if _, err := m.store.TargetConfigDelete(ctx, tc.TargetID); err != nil && !domain.IsErrorCode(err, domain.ErrCodeNotFound) {
+						return nil, err
+					}
+					deletedTargets = append(deletedTargets, tc.TargetID)
+				}
+			}
+		}
+
+		var manifest plugins.Manifest
+		_ = json.Unmarshal(inst.ApprovedManifestJSON, &manifest)
+
+		if err := m.store.PluginInstanceDelete(ctx, instanceID); err != nil {
+			return nil, err
+		}
+		m.deleteInstanceSecrets(instanceID, manifest.Permissions.Secrets)
+
+		m.mu.Lock()
+		delete(m.diags, instanceID)
+		delete(m.secretGen, instanceID)
+		m.mu.Unlock()
+		return deletedTargets, nil
+	}()
+	if err != nil {
+		return err
+	}
+
+	for _, targetID := range deletedTargets {
+		m.targetRunner.WakeTarget(targetID)
+	}
+	return nil
+}
+
+// ListPlugins lists installed plugin instances, optionally filtered by kind.
+func (m *Manager) ListPlugins(ctx context.Context, kind *domain.PluginKind) ([]domain.PluginInstance, error) {
+	return m.store.PluginInstanceList(ctx, kind)
+}
+
+// GetPlugin retrieves one installed plugin instance by instance_id.
+func (m *Manager) GetPlugin(ctx context.Context, instanceID string) (domain.PluginInstance, error) {
+	return m.store.PluginInstanceGet(ctx, instanceID)
+}
+
+// TestPluginConnection runs the plugin's read-only testConnection hook after enforcing
+// the artifact SHA-256 and approval gate. Its ephemeral sandbox is tracked under the instance's
+// cancellation & generation lifecycle (R8) so disabling, pausing, uninstalling, or reconfiguring
+// the instance immediately aborts in-flight probes and blocks subsequent outbound requests.
+func (m *Manager) TestPluginConnection(ctx context.Context, instanceID string) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, plugins.ErrInstanceClosed
+	}
+	if m.mutating[instanceID] > 0 {
+		m.mu.Unlock()
+		return nil, plugins.ErrRunExpired
+	}
+	startGen := m.instanceGen[instanceID]
+	m.mu.Unlock()
+
+	inst, manifest, artifactBytes, approval, cfg, redactor, err := m.verifyInstanceArtifact(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	sb, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, 0, redactor, true)
+	if err != nil {
+		return nil, safeRedactError(redactor, nil, err)
+	}
+
+	probeCtx, probeCancel := context.WithCancel(ctx)
+	probe := &activeProbe{cancel: probeCancel, sandbox: sb}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		probeCancel()
+		sb.Close()
+		return nil, plugins.ErrInstanceClosed
+	}
+	if m.mutating[inst.InstanceID] > 0 || m.instanceGen[inst.InstanceID] != startGen {
+		m.mu.Unlock()
+		probeCancel()
+		sb.Close()
+		return nil, plugins.ErrRunExpired
+	}
+	m.nextProbeID++
+	probeID := m.nextProbeID
+	if m.activeProbes[inst.InstanceID] == nil {
+		m.activeProbes[inst.InstanceID] = make(map[uint64]*activeProbe)
+	}
+	m.activeProbes[inst.InstanceID][probeID] = probe
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		if instProbes := m.activeProbes[inst.InstanceID]; instProbes != nil {
+			delete(instProbes, probeID)
+			if len(instProbes) == 0 {
+				delete(m.activeProbes, inst.InstanceID)
+			}
+		}
+		m.mu.Unlock()
+		probeCancel()
+		sb.Close()
+	}()
+
+	start := time.Now()
+	res, callErr := sb.Call(probeCtx, "testConnection", map[string]any{
+		"instance_id": inst.InstanceID,
+	})
+	rec := RunRecord{
+		Timestamp: m.clock.Now().UTC(),
+		Hook:      "testConnection",
+		Trigger:   "manual",
+		Success:   callErr == nil,
+		Duration:  time.Since(start),
+	}
+	if callErr != nil {
+		callErr = safeRedactError(sb.Redactor(), nil, callErr)
+		rec.ErrorSummary = safeRedactSummary(sb.Redactor(), nil, callErr, maxErrorSummaryBytes)
+	}
+	m.recordRun(inst.InstanceID, rec)
+	return res, callErr
+}
+
+// SyncNow triggers an immediate synchronous run of a Source plugin instance without overlapping
+// any in-flight scheduled or manual sync.
+func (m *Manager) SyncNow(ctx context.Context, instanceID string) (SourceRunSummary, error) {
+	return m.sourceScheduler.SyncNow(ctx, instanceID)
+}
+
+// GetDiagnostics returns bounded, redacted diagnostics for an installed plugin instance (F17).
+func (m *Manager) GetDiagnostics(instanceID string) PluginDiagnostics {
+	d := m.getOrCreateDiags(instanceID)
+	return PluginDiagnostics{
+		InstanceID:         instanceID,
+		Runs:               d.runs.Snapshot(),
+		Logs:               d.logs.Snapshot(),
+		NetworkDiagnostics: d.net.Snapshot(),
+	}
+}
+
+// verifyInstanceArtifact re-reads the on-disk artifact, recomputes SHA-256, and verifies
+// approval against stored approved_sha256 & approval_record_json.
+// R6: Builds an instance-level Redactor from stored approved secrets BEFORE reading or parsing
+// disk artifacts/manifests so every failure exit (returned error, diagnostics, last_error_summary)
+// is strictly redacted before truncation.
+func (m *Manager) verifyInstanceArtifact(
+	ctx context.Context,
+	instanceID string,
+) (domain.PluginInstance, *plugins.Manifest, []byte, *plugins.ApprovalRecord, map[string]any, *plugins.Redactor, error) {
+	inst, err := m.store.PluginInstanceGet(ctx, instanceID)
+	if err != nil {
+		return domain.PluginInstance{}, nil, nil, nil, nil, nil, err
+	}
+	if !inst.Enabled {
+		return inst, nil, nil, nil, nil, nil, plugins.ErrInstanceDisabled
+	}
+
+	redactor, redactorErr := m.buildInstanceRedactor(ctx, inst)
+
+	artifactBytes, err := os.ReadFile(inst.ArtifactPath)
+	if err != nil {
+		gateErr := fmt.Errorf("%w: read artifact %q: %w", plugins.ErrApprovalRequired, inst.ArtifactPath, err)
+		m.invalidateSandbox(inst.InstanceID)
+		m.markReapprovalRequired(ctx, inst.InstanceID, redactor, redactorErr, gateErr)
+		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, gateErr)
+	}
+
+	// Gate 1: Strict SHA-256 check against approved_sha256 BEFORE parsing or compiling anything.
+	actualHash := plugins.ComputeArtifactHash(artifactBytes)
+	if !strings.EqualFold(actualHash, inst.ApprovedSHA256) {
+		gateErr := fmt.Errorf("%w: %w: expected %s, got %s", plugins.ErrApprovalRequired, plugins.ErrArtifactHashMismatch, inst.ApprovedSHA256, actualHash)
+		m.invalidateSandbox(inst.InstanceID)
+		m.markReapprovalRequired(ctx, inst.InstanceID, redactor, redactorErr, gateErr)
+		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, gateErr)
+	}
+
+	// Gate 2: Parse manifest statically and run full VerifyApproval (permissions + derived hosts).
+	manifest, err := parseManifestForArtifact(inst.ArtifactPath, "", artifactBytes)
+	if err != nil {
+		gateErr := fmt.Errorf("%w: %w", plugins.ErrApprovalRequired, err)
+		m.invalidateSandbox(inst.InstanceID)
+		m.markReapprovalRequired(ctx, inst.InstanceID, redactor, redactorErr, gateErr)
+		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, gateErr)
+	}
+	var approval plugins.ApprovalRecord
+	if err := json.Unmarshal(inst.ApprovalRecordJSON, &approval); err != nil {
+		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, fmt.Errorf("decode approval record: %w", err))
+	}
+	cfg, err := decodeConfigJSON(inst.ConfigJSON)
+	if err != nil {
+		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, err)
+	}
+	if err := plugins.VerifyApproval(manifest, artifactBytes, cfg, &approval); err != nil {
+		m.invalidateSandbox(inst.InstanceID)
+		m.markReapprovalRequired(ctx, inst.InstanceID, redactor, redactorErr, err)
+		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, err)
+	}
+	if redactorErr != nil {
+		return inst, nil, nil, nil, nil, nil, safeRedactError(redactor, redactorErr, redactorErr)
+	}
+	return inst, manifest, artifactBytes, &approval, cfg, redactor, nil
+}
+
+// loadVerifiedSandbox enforces the artifact SHA-256 & approval gate, shares the exact
+// instanceGen & revoking-mutation barrier with TestPluginConnection (R8), injects the verified
+// Redactor into the sandbox (R6), and returns a cached or freshly compiled Sandbox.
+func (m *Manager) loadVerifiedSandbox(
+	ctx context.Context,
+	instanceID string,
+	runTimeoutOverride time.Duration,
+) (domain.PluginInstance, *plugins.Sandbox, error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return domain.PluginInstance{}, nil, plugins.ErrInstanceClosed
+	}
+	if m.mutating[instanceID] > 0 {
+		m.mu.Unlock()
+		return domain.PluginInstance{}, nil, plugins.ErrRunExpired
+	}
+	startGen := m.instanceGen[instanceID]
+	m.mu.Unlock()
+
+	inst, manifest, artifactBytes, approval, cfg, redactor, err := m.verifyInstanceArtifact(ctx, instanceID)
+	if err != nil {
+		return inst, nil, err
+	}
+	actualHash := plugins.ComputeArtifactHash(artifactBytes)
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return inst, nil, plugins.ErrInstanceClosed
+	}
+	if m.mutating[inst.InstanceID] > 0 || m.instanceGen[inst.InstanceID] != startGen {
+		m.mu.Unlock()
+		return inst, nil, plugins.ErrRunExpired
+	}
+	sGen := m.secretGen[inst.InstanceID]
+	cacheKey := fmt.Sprintf("%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), sGen, runTimeoutOverride.Nanoseconds())
+	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == cacheKey {
+		m.mu.Unlock()
+		return inst, existing, nil
+	}
+	m.mu.Unlock()
+
+	sb, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, runTimeoutOverride, redactor, true)
+	if err != nil {
+		return inst, nil, safeRedactError(redactor, nil, err)
+	}
+
+	var prevToClose *plugins.Sandbox
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		sb.Close()
+		return inst, nil, plugins.ErrInstanceClosed
+	}
+	if m.mutating[inst.InstanceID] > 0 || m.instanceGen[inst.InstanceID] != startGen {
+		m.mu.Unlock()
+		sb.Close()
+		return inst, nil, plugins.ErrRunExpired
+	}
+	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == cacheKey {
+		m.mu.Unlock()
+		sb.Close()
+		return inst, existing, nil
+	}
+	prevToClose = m.sandboxes[inst.InstanceID]
+	m.sandboxes[inst.InstanceID] = sb
+	m.sandboxKey[inst.InstanceID] = cacheKey
+	m.mu.Unlock()
+
+	if prevToClose != nil {
+		prevToClose.Close()
+	}
+	return inst, sb, nil
+}
+
+func (m *Manager) buildSandbox(
+	instanceID string,
+	manifest *plugins.Manifest,
+	artifactBytes []byte,
+	approval *plugins.ApprovalRecord,
+	cfg map[string]any,
+	runTimeoutOverride time.Duration,
+	redactor *plugins.Redactor,
+	attachSecretProvider bool,
+) (*plugins.Sandbox, error) {
+	d := m.getOrCreateDiags(instanceID)
+	cfgCopy := make(map[string]any, len(cfg))
+	maps.Copy(cfgCopy, cfg)
+
+	var secProvider plugins.SecretProvider
+	if attachSecretProvider {
+		secProvider = m.secProvider
+	}
+
+	return plugins.NewSandbox(plugins.SandboxOptions{
+		InstanceID:         instanceID,
+		Manifest:           manifest,
+		Source:             artifactBytes,
+		Approval:           approval,
+		Config:             cfgCopy,
+		KVStore:            m.kvStore,
+		BatchCommitter:     m.committer,
+		SecretProvider:     secProvider,
+		Redactor:           redactor,
+		Resolver:           m.resolver,
+		RunTimeout:         runTimeoutOverride,
+		DiagnosticCapacity: m.diagCap,
+		LogCapacity:        m.diagCap,
+		LogSink: func(entry plugins.LogEntry) {
+			d.logs.Push(entry)
+		},
+		DiagnosticHook: func(diag plugins.NetworkDiagnostic) {
+			d.net.Push(diag)
+		},
+	})
+}
+
+// lockInstanceLifecycle acquires the per-instance lifecycle mutex so install/uninstall/enable/
+// pause/reconfigure/reauthorize/secret updates on the same instance_id strictly serialize (R5).
+// Lock ordering invariant: ALWAYS acquire lifecycleMu BEFORE m.mu (never reverse).
+func (m *Manager) lockInstanceLifecycle(instanceID string) func() {
+	m.mu.Lock()
+	lmu, ok := m.lifecycleLocks[instanceID]
+	if !ok {
+		lmu = &sync.Mutex{}
+		m.lifecycleLocks[instanceID] = lmu
+	}
+	m.mu.Unlock()
+	lmu.Lock()
+	return lmu.Unlock
+}
+
+func (m *Manager) beginInstanceMutation(instanceID string) {
+	m.mu.Lock()
+	m.mutating[instanceID]++
+	m.instanceGen[instanceID]++
+	sb, probes := m.detachInstanceLocked(instanceID)
+	m.mu.Unlock()
+	closeDetachedInstance(sb, probes)
+}
+
+func (m *Manager) endInstanceMutation(instanceID string) {
+	m.mu.Lock()
+	if m.mutating[instanceID] > 1 {
+		m.mutating[instanceID]--
+	} else {
+		delete(m.mutating, instanceID)
+	}
+	m.instanceGen[instanceID]++
+	sb, probes := m.detachInstanceLocked(instanceID)
+	m.mu.Unlock()
+	closeDetachedInstance(sb, probes)
+}
+
+func (m *Manager) invalidateSandbox(instanceID string) {
+	m.mu.Lock()
+	m.instanceGen[instanceID]++
+	sb, probes := m.detachInstanceLocked(instanceID)
+	m.mu.Unlock()
+	closeDetachedInstance(sb, probes)
+}
+
+func (m *Manager) detachInstanceLocked(instanceID string) (*plugins.Sandbox, []*activeProbe) {
+	sb := m.sandboxes[instanceID]
+	delete(m.sandboxes, instanceID)
+	delete(m.sandboxKey, instanceID)
+	var probes []*activeProbe
+	if instProbes := m.activeProbes[instanceID]; len(instProbes) > 0 {
+		probes = make([]*activeProbe, 0, len(instProbes))
+		for _, p := range instProbes {
+			probes = append(probes, p)
+		}
+		delete(m.activeProbes, instanceID)
+	}
+	return sb, probes
+}
+
+func closeDetachedInstance(sb *plugins.Sandbox, probes []*activeProbe) {
+	for _, p := range probes {
+		if p.cancel != nil {
+			p.cancel()
+		}
+		if p.sandbox != nil {
+			p.sandbox.Close()
+		}
+	}
+	if sb != nil {
+		sb.Close()
+	}
+}
+
+// buildInstanceRedactor builds an instance-scoped Redactor pre-populated with all secrets
+// declared in the persisted approved manifest (plus composed auth header templates) BEFORE any
+// disk artifact or companion manifest is read or validated (R6).
+// Distinguishes secrets.ErrSecretNotFound (unconfigured) from real backend failures: any backend
+// read failure returns ErrRedactionUnavailable so callers fail closed with fixed safe copy.
+func (m *Manager) buildInstanceRedactor(ctx context.Context, inst domain.PluginInstance) (*plugins.Redactor, error) {
+	r := plugins.NewRedactor()
+	if inst.InstanceID == "" {
+		return r, nil
+	}
+	var approvedManifest plugins.Manifest
+	if len(inst.ApprovedManifestJSON) > 0 {
+		if err := json.Unmarshal(inst.ApprovedManifestJSON, &approvedManifest); err != nil {
+			return nil, ErrRedactionUnavailable
+		}
+	}
+	seenRefs := make(map[string]struct{}, len(approvedManifest.Permissions.Secrets))
+	for _, ref := range approvedManifest.Permissions.Secrets {
+		if ref != "" {
+			seenRefs[ref] = struct{}{}
+		}
+	}
+	for _, b := range approvedManifest.Permissions.AuthBindings {
+		if b.SecretRef != "" {
+			seenRefs[b.SecretRef] = struct{}{}
+		}
+	}
+	for _, ref := range approvedManifest.Permissions.CryptoHMACSecrets {
+		if ref != "" {
+			seenRefs[ref] = struct{}{}
+		}
+	}
+	if len(seenRefs) == 0 {
+		return r, nil
+	}
+	if m.secProvider == nil {
+		return nil, ErrRedactionUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for ref := range seenRefs {
+		val, err := m.secProvider.GetSecret(ctx, inst.InstanceID, ref)
+		if err != nil {
+			if errors.Is(err, secrets.ErrSecretNotFound) {
+				continue
+			}
+			return nil, ErrRedactionUnavailable
+		}
+		if val == "" {
+			continue
+		}
+		r.AddSecret(val)
+		for _, b := range approvedManifest.Permissions.AuthBindings {
+			if b.SecretRef == ref && b.HeaderTemplate != "" {
+				r.AddSecret(strings.ReplaceAll(b.HeaderTemplate, "{{secret}}", val))
+			}
+		}
+	}
+	return r, nil
+}
+
+func (m *Manager) getOrCreateDiags(instanceID string) *instanceDiagnostics {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, ok := m.diags[instanceID]
+	if !ok {
+		d = &instanceDiagnostics{
+			runs: plugins.NewRingBuffer[RunRecord](m.diagCap),
+			logs: plugins.NewRingBuffer[plugins.LogEntry](m.diagCap),
+			net:  plugins.NewRingBuffer[plugins.NetworkDiagnostic](m.diagCap),
+		}
+		m.diags[instanceID] = d
+	}
+	return d
+}
+
+func (m *Manager) recordRun(instanceID string, rec RunRecord) {
+	m.getOrCreateDiags(instanceID).runs.Push(rec)
+}
+
+func (m *Manager) markReapprovalRequired(ctx context.Context, instanceID string, redactor *plugins.Redactor, redactorErr error, err error) {
+	summary := safeRedactSummary(redactor, redactorErr, err, maxErrorSummaryBytes)
+	nowISO := domain.FormatUTC(m.clock.Now())
+	persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = m.store.PluginInstanceRecordRunState(
+		persistCtx,
+		instanceID,
+		domain.PluginStatusReapprovalRequired,
+		&nowISO,
+		&summary,
+		nil,
+	)
+	m.recordRun(instanceID, RunRecord{
+		Timestamp:    m.clock.Now().UTC(),
+		Hook:         "verifyApproval",
+		Success:      false,
+		ErrorSummary: summary,
+	})
+}
+
+func (m *Manager) deleteInstanceSecrets(instanceID string, secretRefs []string) {
+	for _, ref := range secretRefs {
+		_ = m.secProvider.DeleteSecret(instanceID, ref)
+	}
+}
+
+func (m *Manager) deleteInstanceSecretsErr(instanceID string, secretRefs []string) error {
+	var errs []error
+	for _, ref := range secretRefs {
+		if err := m.secProvider.DeleteSecret(instanceID, ref); err != nil && !errors.Is(err, secrets.ErrSecretNotFound) {
+			errs = append(errs, fmt.Errorf("rollback plugin secret %q: %w", ref, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func loadArtifactAndManifestStatic(artifactPath, manifestPath string) (string, []byte, *plugins.Manifest, error) {
+	if strings.TrimSpace(artifactPath) == "" {
+		return "", nil, nil, domain.InvalidArgument("artifact_path must be a non-empty string")
+	}
+	absArtifact, err := filepath.Abs(artifactPath)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("resolve artifact_path: %w", err)
+	}
+	artifactBytes, err := os.ReadFile(absArtifact)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("read plugin artifact %q: %w", absArtifact, err)
+	}
+	manifest, err := parseManifestForArtifact(absArtifact, manifestPath, artifactBytes)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return absArtifact, artifactBytes, manifest, nil
+}
+
+func parseManifestForArtifact(artifactPath, manifestPath string, artifactBytes []byte) (*plugins.Manifest, error) {
+	if strings.TrimSpace(manifestPath) != "" {
+		raw, err := os.ReadFile(manifestPath)
+		if err != nil {
+			return nil, fmt.Errorf("read manifest %q: %w", manifestPath, err)
+		}
+		return plugins.ParseManifestJSON(raw)
+	}
+	ext := filepath.Ext(artifactPath)
+	companion := strings.TrimSuffix(artifactPath, ext) + ".manifest.json"
+	if raw, err := os.ReadFile(companion); err == nil {
+		return plugins.ParseManifestJSON(raw)
+	}
+	return plugins.ParseEmbeddedManifest(artifactBytes)
+}
+
+func decodeConfigJSON(raw json.RawMessage) (map[string]any, error) {
+	if len(raw) == 0 {
+		return map[string]any{}, nil
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("decode plugin config_json: %w", err)
+	}
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	return cfg, nil
+}
+
+func redactAndTruncateError(redactor *plugins.Redactor, err error, maxBytes int) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if redactor != nil {
+		return redactor.RedactAndTruncate(msg, maxBytes)
+	}
+	// Even without an instance redactor, truncate cleanly on UTF-8 boundary.
+	return plugins.NewRedactor().RedactAndTruncate(msg, maxBytes)
+}
+
+type safeRedactedError struct {
+	msg       string
+	sentinels []error
+}
+
+func (e *safeRedactedError) Error() string {
+	return e.msg
+}
+
+func (e *safeRedactedError) Unwrap() []error {
+	return e.sentinels
+}
+
+// safeRedactError fails closed whenever secret redaction is unavailable (R6): it NEVER formats
+// untrusted error text (which may contain manifest/artifact/URL substrings) and preserves only
+// known safe sentinel errors for programmatic errors.Is checks.
+func safeRedactError(redactor *plugins.Redactor, redactorErr error, err error) error {
+	if err == nil {
+		return nil
+	}
+	if redactorErr != nil || errors.Is(err, plugins.ErrRedactionUnavailable) {
+		sentinels := []error{ErrRedactionUnavailable}
+		for _, candidate := range []error{
+			plugins.ErrApprovalRequired,
+			plugins.ErrArtifactHashMismatch,
+			plugins.ErrPermissionExpanded,
+			plugins.ErrInstanceDisabled,
+			plugins.ErrInstanceClosed,
+			plugins.ErrSecretNotAuthorized,
+		} {
+			if errors.Is(err, candidate) {
+				sentinels = append(sentinels, candidate)
+			}
+		}
+		return &safeRedactedError{
+			msg:       safeRedactionUnavailableSummary,
+			sentinels: sentinels,
+		}
+	}
+	if redactor != nil {
+		return redactor.RedactError(err)
+	}
+	return err
+}
+
+func safeRedactSummary(redactor *plugins.Redactor, redactorErr error, err error, maxBytes int) string {
+	if err == nil {
+		return ""
+	}
+	if redactorErr != nil || errors.Is(err, plugins.ErrRedactionUnavailable) {
+		return plugins.NewRedactor().RedactAndTruncate(safeRedactionUnavailableSummary, maxBytes)
+	}
+	return redactAndTruncateError(redactor, err, maxBytes)
+}

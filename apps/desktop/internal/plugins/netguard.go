@@ -29,7 +29,7 @@ type MapSecretProvider map[string]string
 func (m MapSecretProvider) GetSecret(_ context.Context, _, secretRef string) (string, error) {
 	v, ok := m[secretRef]
 	if !ok {
-		return "", fmt.Errorf("%w: secret %q not found", ErrSecretNotAuthorized, secretRef)
+		return "", fmt.Errorf("%w: %w: secret %q not found", ErrSecretNotAuthorized, ErrSecretNotFound, secretRef)
 	}
 	return v, nil
 }
@@ -97,6 +97,12 @@ func withRunValidator(ctx context.Context, fn runValidatorFunc) context.Context 
 		return ctx
 	}
 	return context.WithValue(ctx, runValidatorContextKey{}, fn)
+}
+
+// ValidateRunContext verifies that the plugin run context and generation bound to ctx are still active (R1-b).
+// Host storage adapters call this inside BEGIN IMMEDIATE write transactions after acquiring writeMu.
+func ValidateRunContext(ctx context.Context) error {
+	return checkRunValidator(ctx)
 }
 
 func checkRunValidator(ctx context.Context) error {

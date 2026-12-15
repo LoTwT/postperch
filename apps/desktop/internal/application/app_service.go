@@ -10,6 +10,8 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
+	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
+	"github.com/LoTwT/postperch/apps/desktop/internal/scheduler"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/LoTwT/postperch/apps/desktop/internal/service"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
@@ -22,23 +24,25 @@ const (
 
 // Options configures NewAppService.
 type Options struct {
-	BuildInfo          *buildinfo.Info
-	Paths              PathOptions
-	Clock              domain.Clock
-	IDGenerator        domain.IDGenerator
-	LeaseTTL           time.Duration
-	TimerScheduler     service.TimerScheduler
-	Secrets            secrets.SecretsStore
-	SecretsOptions     secrets.Options
-	MCPOptions         *mcpserver.ControllerOptions
-	Power              PowerController
-	Autostart          AutostartManager
-	SingleInstance     SingleInstanceGuard
-	KeepRunningReason  string
-	DisableKeepRunning bool
-	OnTimerError       func(error)
-	OnEventPanic       service.PanicHandler
-	OnStoreHookPanic   func(any)
+	BuildInfo              *buildinfo.Info
+	Paths                  PathOptions
+	Clock                  domain.Clock
+	IDGenerator            domain.IDGenerator
+	LeaseTTL               time.Duration
+	TimerScheduler         service.TimerScheduler
+	Secrets                secrets.SecretsStore
+	SecretsOptions         secrets.Options
+	MCPOptions             *mcpserver.ControllerOptions
+	Power                  PowerController
+	Autostart              AutostartManager
+	SingleInstance         SingleInstanceGuard
+	KeepRunningReason      string
+	DisableKeepRunning     bool
+	PluginResolver         plugins.IPResolver
+	PluginSchedulerOptions *scheduler.ManagerOptions
+	OnTimerError           func(error)
+	OnEventPanic           service.PanicHandler
+	OnStoreHookPanic       func(any)
 }
 
 type resumeHookEntry struct {
@@ -60,6 +64,7 @@ type AppService struct {
 	store          *store.SQLiteStore
 	eventBus       *service.ResourceEventBus
 	leaseTimer     *service.NextDeadlineTimer
+	pluginManager  *scheduler.Manager
 	secrets        secrets.SecretsStore
 	mcp            *mcpserver.Controller
 	power          PowerController
@@ -177,6 +182,57 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 		releaseKeep = powerCtrl.KeepRunning(reason)
 	}
 
+	mgrOpts := scheduler.ManagerOptions{
+		Store:          st,
+		EventBus:       bus,
+		Secrets:        secStore,
+		Clock:          opts.Clock,
+		IDGenerator:    opts.IDGenerator,
+		TimerScheduler: opts.TimerScheduler,
+		Resolver:       opts.PluginResolver,
+		LeaseTTL:       opts.LeaseTTL,
+	}
+	if opts.PluginSchedulerOptions != nil {
+		override := *opts.PluginSchedulerOptions
+		if override.DiagnosticCapacity > 0 {
+			mgrOpts.DiagnosticCapacity = override.DiagnosticCapacity
+		}
+		if override.DefaultPollInterval > 0 {
+			mgrOpts.DefaultPollInterval = override.DefaultPollInterval
+		}
+		if override.MinPollDelay > 0 {
+			mgrOpts.MinPollDelay = override.MinPollDelay
+		}
+		if override.MaxPollDelay > 0 {
+			mgrOpts.MaxPollDelay = override.MaxPollDelay
+		}
+		if override.InitialBackoff > 0 {
+			mgrOpts.InitialBackoff = override.InitialBackoff
+		}
+		if override.MaxBackoff > 0 {
+			mgrOpts.MaxBackoff = override.MaxBackoff
+		}
+		if override.ResumeJitterMax > 0 {
+			mgrOpts.ResumeJitterMax = override.ResumeJitterMax
+		}
+		if override.RandInt63n != nil {
+			mgrOpts.RandInt63n = override.RandInt63n
+		}
+		if override.TargetRetryDelay > 0 {
+			mgrOpts.TargetRetryDelay = override.TargetRetryDelay
+		}
+		if override.BeforeMarkSendAttempted != nil {
+			mgrOpts.BeforeMarkSendAttempted = override.BeforeMarkSendAttempted
+		}
+		if override.BeforeSubmitReport != nil {
+			mgrOpts.BeforeSubmitReport = override.BeforeSubmitReport
+		}
+		if override.Resolver != nil {
+			mgrOpts.Resolver = override.Resolver
+		}
+	}
+	pluginMgr := scheduler.NewManager(mgrOpts)
+
 	var mcpOpts mcpserver.ControllerOptions
 	if opts.MCPOptions != nil {
 		mcpOpts = *opts.MCPOptions
@@ -195,6 +251,7 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 		store:              st,
 		eventBus:           bus,
 		leaseTimer:         leaseTimer,
+		pluginManager:      pluginMgr,
 		secrets:            secStore,
 		mcp:                mcpCtrl,
 		power:              powerCtrl,
@@ -205,11 +262,20 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 		releaseKeepRunning: releaseKeep,
 	}
 
+	svc.RegisterResumeHook(pluginMgr.OnResume)
+	svc.RegisterShutdownHook(pluginMgr.Close)
+
 	svc.unsubResume = powerCtrl.OnResume(svc.handleResume)
 	svc.unsubSecondInstance = guard.OnSecondInstance(svc.handleSecondInstance)
 
 	// Perform immediate startup recovery of expired leases and arm the single alarm.
 	leaseTimer.Start()
+
+	// Start plugin manager (loads persisted plugin_instances only; empty by default per §5.3).
+	if err := pluginMgr.Start(ctx); err != nil {
+		_ = svc.Close()
+		return nil, fmt.Errorf("application: start plugin manager: %w", err)
+	}
 
 	return svc, nil
 }
@@ -219,6 +285,7 @@ func (a *AppService) Paths() DataPaths                       { return a.paths }
 func (a *AppService) Store() *store.SQLiteStore              { return a.store }
 func (a *AppService) EventBus() *service.ResourceEventBus    { return a.eventBus }
 func (a *AppService) LeaseTimer() *service.NextDeadlineTimer { return a.leaseTimer }
+func (a *AppService) Plugins() *scheduler.Manager            { return a.pluginManager }
 func (a *AppService) Secrets() secrets.SecretsStore          { return a.secrets }
 func (a *AppService) Autostart() AutostartManager            { return a.autostart }
 func (a *AppService) MCP() *mcpserver.Controller             { return a.mcp }
@@ -260,6 +327,91 @@ func (a *AppService) OnMCPStatusChange(fn func(mcpserver.Status)) func() {
 		return func() {}
 	}
 	return a.mcp.SubscribeStatus(fn)
+}
+
+// PreviewPlugin statically inspects a single-file plugin and its manifest without executing code.
+func (a *AppService) PreviewPlugin(artifactPath, manifestPath string) (*scheduler.PluginPreview, error) {
+	return a.pluginManager.PreviewArtifact(artifactPath, manifestPath)
+}
+
+// InstallPlugin authorizes and installs a local single-file plugin instance.
+func (a *AppService) InstallPlugin(ctx context.Context, in scheduler.InstallPluginInput) (domain.PluginInstance, error) {
+	return a.pluginManager.InstallPlugin(ctx, in)
+}
+
+// ReauthorizePlugin re-approves an installed plugin instance against previewed hashes (R7).
+func (a *AppService) ReauthorizePlugin(ctx context.Context, in scheduler.ReauthorizePluginInput) (domain.PluginInstance, error) {
+	return a.pluginManager.ReauthorizePlugin(ctx, in)
+}
+
+// UpdatePluginConfig updates non-secret plugin configuration and bumps target config_revision if applicable.
+func (a *AppService) UpdatePluginConfig(ctx context.Context, in scheduler.UpdatePluginConfigInput) (domain.PluginInstance, error) {
+	return a.pluginManager.UpdatePluginConfig(ctx, in)
+}
+
+// SetPluginSecrets stores write-only secrets for declared secret refs on an installed plugin instance.
+func (a *AppService) SetPluginSecrets(ctx context.Context, instanceID string, secretValues map[string]string) error {
+	return a.pluginManager.SetPluginSecrets(ctx, instanceID, secretValues)
+}
+
+// SetPluginEnabled enables or disables an installed plugin instance.
+func (a *AppService) SetPluginEnabled(ctx context.Context, instanceID string, enabled bool) (domain.PluginInstance, error) {
+	return a.pluginManager.SetPluginEnabled(ctx, instanceID, enabled)
+}
+
+// SetPluginPaused pauses or resumes an installed plugin instance.
+func (a *AppService) SetPluginPaused(ctx context.Context, instanceID string, paused bool) (domain.PluginInstance, error) {
+	return a.pluginManager.SetPluginPaused(ctx, instanceID, paused)
+}
+
+// UninstallPlugin removes an installed plugin instance and soft-deletes any bound target config.
+func (a *AppService) UninstallPlugin(ctx context.Context, instanceID string) error {
+	return a.pluginManager.UninstallPlugin(ctx, instanceID)
+}
+
+// ListPlugins returns persisted plugin instances (empty by default on fresh install).
+func (a *AppService) ListPlugins(ctx context.Context, kind *domain.PluginKind) ([]domain.PluginInstance, error) {
+	return a.pluginManager.ListPlugins(ctx, kind)
+}
+
+// GetPlugin retrieves one persisted plugin instance by ID.
+func (a *AppService) GetPlugin(ctx context.Context, instanceID string) (domain.PluginInstance, error) {
+	return a.pluginManager.GetPlugin(ctx, instanceID)
+}
+
+// TestPluginConnection executes a plugin's read-only testConnection hook.
+func (a *AppService) TestPluginConnection(ctx context.Context, instanceID string) (any, error) {
+	return a.pluginManager.TestPluginConnection(ctx, instanceID)
+}
+
+// SyncPluginNow triggers an immediate non-overlapping sync for a Source plugin instance.
+func (a *AppService) SyncPluginNow(ctx context.Context, instanceID string) (scheduler.SourceRunSummary, error) {
+	return a.pluginManager.SyncNow(ctx, instanceID)
+}
+
+// GetPluginDiagnostics returns bounded, redacted run/log/network diagnostics for a plugin instance.
+func (a *AppService) GetPluginDiagnostics(instanceID string) scheduler.PluginDiagnostics {
+	return a.pluginManager.GetDiagnostics(instanceID)
+}
+
+// CreateDelivery creates an outbound delivery bound to an active target configuration.
+func (a *AppService) CreateDelivery(ctx context.Context, in domain.DeliveryCreateInput) (domain.DeliveryCreateOutput, error) {
+	return a.store.DeliveryCreate(ctx, in)
+}
+
+// GetDelivery fetches a single delivery record by ID (lazily settling expired leases).
+func (a *AppService) GetDelivery(ctx context.Context, deliveryID string) (domain.Delivery, error) {
+	return a.store.DeliveryGet(ctx, deliveryID)
+}
+
+// ListDeliveries queries delivery records with optional filters.
+func (a *AppService) ListDeliveries(ctx context.Context, in domain.DeliveryListInput) (domain.DeliveryListOutput, error) {
+	return a.store.DeliveryList(ctx, in)
+}
+
+// ListTargetConfigs lists active (or all) target configurations.
+func (a *AppService) ListTargetConfigs(ctx context.Context, includeDeleted bool) ([]domain.TargetConfig, error) {
+	return a.store.TargetConfigList(ctx, includeDeleted)
 }
 
 // CreateMessage inserts or deduplicates an inbox message.

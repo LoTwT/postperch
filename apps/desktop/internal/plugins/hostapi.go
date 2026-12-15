@@ -91,16 +91,22 @@ func (m *MemoryKVStore) Delete(ctx context.Context, instanceID, key string) erro
 
 // BatchCommitRequest carries a redacted batch of messages and checkpoint for atomic persistence.
 type BatchCommitRequest struct {
-	InstanceID       string           `json:"instance_id"`
-	Messages         []map[string]any `json:"messages"`
-	Checkpoint       json.RawMessage  `json:"checkpoint"`
-	ExpectedRevision int64            `json:"expected_revision"`
+	InstanceID         string           `json:"instance_id"`
+	Messages           []map[string]any `json:"messages"`
+	Checkpoint         json.RawMessage  `json:"checkpoint"`
+	HasCheckpoint      bool             `json:"has_checkpoint,omitempty"`
+	ExpectedRevision   int64            `json:"expected_revision"`
+	HasExpectedRev     bool             `json:"has_expected_revision,omitempty"`
+	ExpectedCheckpoint json.RawMessage  `json:"expected_checkpoint,omitempty"`
+	HasExpectedCP      bool             `json:"has_expected_checkpoint,omitempty"`
+	CheckpointKVKey    string           `json:"checkpoint_kv_key,omitempty"`
 }
 
 // BatchCommitResult reports the result of an atomic source batch commit.
 type BatchCommitResult struct {
-	Committed int   `json:"committed"`
-	Revision  int64 `json:"revision"`
+	Committed    int   `json:"committed"`
+	Deduplicated int   `json:"deduplicated,omitempty"`
+	Revision     int64 `json:"revision"`
 }
 
 // BatchCommitter persists source batches atomically.
@@ -642,21 +648,72 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 		messages = append(messages, redactedMap)
 	}
 
-	var checkpointJSON json.RawMessage
-	if !checkpointVal.IsUndefined() && !checkpointVal.IsNull() {
-		if err := rt.UnmarshalWith(checkpointVal, &checkpointJSON, decodeOpts); err != nil {
-			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: checkpoint: %w", ErrInputTooLarge, err))
+	var (
+		checkpointJSON json.RawMessage
+		hasCheckpoint  bool
+	)
+	if !checkpointVal.IsUndefined() {
+		hasCheckpoint = true
+		if checkpointVal.IsNull() {
+			checkpointJSON = json.RawMessage("null")
+		} else {
+			if err := rt.UnmarshalWith(checkpointVal, &checkpointJSON, decodeOpts); err != nil {
+				return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: checkpoint: %w", ErrInputTooLarge, err))
+			}
+			checkpointJSON = s.redactor.RedactJSON(checkpointJSON)
 		}
-		checkpointJSON = s.redactor.RedactJSON(checkpointJSON)
 	}
 
-	var expectedRevision int64
+	var (
+		expectedRevision   int64
+		hasExpectedRev     bool
+		expectedCheckpoint json.RawMessage
+		hasExpectedCP      bool
+		checkpointKVKey    string
+	)
 	if !expectedRevVal.IsUndefined() && !expectedRevVal.IsNull() {
-		f, err := r.ToNumber(expectedRevVal)
-		if err != nil {
-			return engine.Undefined(), err
+		if expectedRevVal.IsObject() {
+			optsObj := expectedRevVal.AsObject()
+			if revProp, err := optsObj.GetProp(r, engine.InternKey("expected_revision")); err != nil {
+				return engine.Undefined(), err
+			} else if !revProp.IsUndefined() && !revProp.IsNull() {
+				f, err := r.ToNumber(revProp)
+				if err != nil {
+					return engine.Undefined(), err
+				}
+				expectedRevision = int64(f)
+				hasExpectedRev = true
+			}
+			if cpProp, err := optsObj.GetProp(r, engine.InternKey("expected_checkpoint")); err != nil {
+				return engine.Undefined(), err
+			} else if !cpProp.IsUndefined() {
+				hasExpectedCP = true
+				if cpProp.IsNull() {
+					expectedCheckpoint = json.RawMessage("null")
+				} else {
+					if err := rt.UnmarshalWith(cpProp, &expectedCheckpoint, decodeOpts); err != nil {
+						return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: expected_checkpoint: %w", ErrInputTooLarge, err))
+					}
+					expectedCheckpoint = s.redactor.RedactJSON(expectedCheckpoint)
+				}
+			}
+			if kvKeyProp, err := optsObj.GetProp(r, engine.InternKey("checkpoint_kv_key")); err != nil {
+				return engine.Undefined(), err
+			} else if !kvKeyProp.IsUndefined() && !kvKeyProp.IsNull() {
+				kvKeyStr, err := r.ToString(kvKeyProp)
+				if err != nil {
+					return engine.Undefined(), err
+				}
+				checkpointKVKey = s.redactor.RedactString(strings.TrimSpace(kvKeyStr.String()))
+			}
+		} else {
+			f, err := r.ToNumber(expectedRevVal)
+			if err != nil {
+				return engine.Undefined(), err
+			}
+			expectedRevision = int64(f)
+			hasExpectedRev = true
 		}
-		expectedRevision = int64(f)
 	}
 
 	// Write-point re-check AFTER all JS conversions/getters/toJSON (R1-b).
@@ -665,10 +722,15 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 	}
 
 	res, err := s.committer.CommitBatch(rs.ctx, BatchCommitRequest{
-		InstanceID:       s.instanceID,
-		Messages:         messages,
-		Checkpoint:       checkpointJSON,
-		ExpectedRevision: expectedRevision,
+		InstanceID:         s.instanceID,
+		Messages:           messages,
+		Checkpoint:         checkpointJSON,
+		HasCheckpoint:      hasCheckpoint,
+		ExpectedRevision:   expectedRevision,
+		HasExpectedRev:     hasExpectedRev,
+		ExpectedCheckpoint: expectedCheckpoint,
+		HasExpectedCP:      hasExpectedCP,
+		CheckpointKVKey:    checkpointKVKey,
 	})
 	if err != nil {
 		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
@@ -676,6 +738,7 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 
 	outObj := r.NewObject()
 	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("committed"), engine.IntValue(res.Committed))
+	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("deduplicated"), engine.IntValue(res.Deduplicated))
 	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("revision"), engine.Int64Value(res.Revision))
 	return engine.ObjectValue(outObj), nil
 }

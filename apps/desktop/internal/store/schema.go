@@ -11,7 +11,8 @@ import (
 
 // SupportedSchemaVersion is the current independent Desktop SQLite schema version.
 // Desktop intentionally does not migrate or import legacy TypeScript v1 databases.
-const SupportedSchemaVersion = 1
+// Baseline Desktop v1 databases (with DesktopApplicationID) upgrade transactionally to v2.
+const SupportedSchemaVersion = 2
 
 // DesktopApplicationID identifies SQLite files created by PostPerch Desktop ("PPD1" in ASCII).
 // Together with SupportedSchemaVersion and schema verification, this prevents opening legacy
@@ -144,6 +145,31 @@ CREATE INDEX idx_events_target_seq
   ON events (target_id, seq ASC);
 `
 
+const desktopSchemaV1ToV2SQL = `
+CREATE TABLE IF NOT EXISTS plugin_instances (
+  instance_id TEXT PRIMARY KEY,
+  plugin_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  artifact_path TEXT NOT NULL,
+  approved_sha256 TEXT NOT NULL,
+  approved_manifest_json TEXT NOT NULL,
+  approval_record_json TEXT NOT NULL,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  paused INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'idle',
+  last_run_at TEXT,
+  last_error_summary TEXT,
+  next_run_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plugin_instances_kind_enabled
+  ON plugin_instances (kind, enabled, paused, instance_id);
+`
+
 func (s *SQLiteStore) initSchema(ctx context.Context) error {
 	return s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		var version int
@@ -160,7 +186,7 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 			return domain.UnsupportedSchemaVersion(version, SupportedSchemaVersion)
 		}
 
-		if version == SupportedSchemaVersion {
+		if version == 1 {
 			if appID != DesktopApplicationID {
 				return domain.UnsupportedSchema(
 					fmt.Sprintf(
@@ -172,6 +198,35 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 				)
 			}
 			if err := verifyDesktopSchemaV1(ctx, wtx.conn); err != nil {
+				return err
+			}
+			if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1ToV2SQL); err != nil {
+				return fmt.Errorf("upgrade desktop schema v1 -> v2: %w", err)
+			}
+			if err := verifyDesktopSchemaV2(ctx, wtx.conn); err != nil {
+				return err
+			}
+			if _, err := wtx.conn.ExecContext(
+				ctx,
+				fmt.Sprintf("PRAGMA user_version = %d", SupportedSchemaVersion),
+			); err != nil {
+				return fmt.Errorf("set upgraded PRAGMA user_version: %w", err)
+			}
+			return nil
+		}
+
+		if version == SupportedSchemaVersion {
+			if appID != DesktopApplicationID {
+				return domain.UnsupportedSchema(
+					fmt.Sprintf(
+						"database user_version=%d has non-desktop application_id=0x%08x (expected 0x%08x)",
+						version,
+						uint32(appID),
+						uint32(DesktopApplicationID),
+					),
+				)
+			}
+			if err := verifyDesktopSchemaV2(ctx, wtx.conn); err != nil {
 				return err
 			}
 			return nil
@@ -199,6 +254,9 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 
 		if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1SQL); err != nil {
 			return fmt.Errorf("apply desktop schema v1: %w", err)
+		}
+		if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1ToV2SQL); err != nil {
+			return fmt.Errorf("apply desktop schema v2 tables: %w", err)
 		}
 
 		nowISO := domain.FormatUTC(s.clock.Now())
@@ -232,7 +290,30 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 }
 
 func verifyDesktopSchemaV1(ctx context.Context, conn *sql.Conn) error {
-	requiredTables := []string{"messages", "target_configs", "deliveries", "events", "resource_watermarks"}
+	requiredTables := []string{
+		"messages",
+		"target_configs",
+		"deliveries",
+		"events",
+		"resource_watermarks",
+		"source_checkpoints",
+		"plugin_kv",
+		"pending_dispatches",
+	}
+	if err := verifyRequiredTables(ctx, conn, requiredTables); err != nil {
+		return err
+	}
+	return verifyMessagesTriageRevisionColumn(ctx, conn)
+}
+
+func verifyDesktopSchemaV2(ctx context.Context, conn *sql.Conn) error {
+	if err := verifyDesktopSchemaV1(ctx, conn); err != nil {
+		return err
+	}
+	return verifyRequiredTables(ctx, conn, []string{"plugin_instances"})
+}
+
+func verifyRequiredTables(ctx context.Context, conn *sql.Conn, requiredTables []string) error {
 	for _, table := range requiredTables {
 		var name string
 		err := conn.QueryRowContext(
@@ -247,7 +328,10 @@ func verifyDesktopSchemaV1(ctx context.Context, conn *sql.Conn) error {
 			return fmt.Errorf("verify desktop table %q: %w", table, err)
 		}
 	}
+	return nil
+}
 
+func verifyMessagesTriageRevisionColumn(ctx context.Context, conn *sql.Conn) error {
 	rows, err := conn.QueryContext(ctx, "PRAGMA table_info(messages)")
 	if err != nil {
 		return fmt.Errorf("inspect messages columns: %w", err)

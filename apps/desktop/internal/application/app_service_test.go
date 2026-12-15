@@ -688,6 +688,8 @@ func TestAppServiceMCPLifecycleDefaultDisabledAndGracefulClose(t *testing.T) {
 		t.Fatalf("RotateMCPToken failed: err=%v", err)
 	}
 
+	baseBusSubs := svc.EventBus().SubscriptionCount()
+
 	// Open an MCP session & resource subscription before closing AppService.
 	initReq, _ := http.NewRequest(http.MethodPost, enabledStatus.Endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"app-test","version":"1.0"}}}`))
 	initReq.Header.Set("Authorization", "Bearer "+tok2)
@@ -711,8 +713,8 @@ func TestAppServiceMCPLifecycleDefaultDisabledAndGracefulClose(t *testing.T) {
 	}
 	_ = subResp.Body.Close()
 
-	if svc.MCP().ActiveSubscriptions() != 1 || svc.EventBus().SubscriptionCount() != 1 {
-		t.Fatalf("expected 1 active subscription before AppService.Close, got mcp=%d bus=%d", svc.MCP().ActiveSubscriptions(), svc.EventBus().SubscriptionCount())
+	if svc.MCP().ActiveSubscriptions() != 1 || svc.EventBus().SubscriptionCount() != baseBusSubs+1 {
+		t.Fatalf("expected 1 MCP subscription (+%d baseline bus subs) before AppService.Close, got mcp=%d bus=%d", baseBusSubs, svc.MCP().ActiveSubscriptions(), svc.EventBus().SubscriptionCount())
 	}
 
 	boundAddr := fmt.Sprintf("127.0.0.1:%d", enabledStatus.Port)
