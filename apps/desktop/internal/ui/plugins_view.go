@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 	s "github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 )
@@ -113,14 +114,14 @@ func renderPluginsEmptyWorkspace(ctrl *inboxController, pc *pluginsController) {
 						Style(
 							s.Width(s.Fill),
 							s.Align(s.Center),
-							s.Padding(48, 24),
+							s.Padding(36, 24),
 							s.Gap(16),
 						).
 						Children(func() {
 							mygoui.Column().
 								Style(
 									s.Width(s.Fill),
-									s.MaxWidth(520),
+									s.MaxWidth(620),
 									s.Align(s.Center),
 									s.Gap(12),
 								).
@@ -130,7 +131,7 @@ func renderPluginsEmptyWorkspace(ctrl *inboxController, pc *pluginsController) {
 										s.FontWeight(s.Bold),
 										s.TextColor(paperSky.TextPrimary),
 									)
-									mygoui.Text("全新安装默认不包含任何预装或内置测试插件。选择本地单文件插件（.ts / .js）后，宿主将在零代码执行的前提下静态解析权限清单，待您确认授权后再安装。").Style(
+									mygoui.Text("全新安装默认不包含任何预装或内置测试插件。选择官方目录条目或本地单文件插件（.ts / .js）后，宿主将在零代码执行的前提下静态解析权限清单，待您确认授权后再安装。").Style(
 										s.FontSize(14),
 										s.TextColor(paperSky.TextSecondary),
 										s.TextAlign(s.Center),
@@ -142,6 +143,9 @@ func renderPluginsEmptyWorkspace(ctrl *inboxController, pc *pluginsController) {
 											Style(primaryActionButtonStyle()).
 											OnClick(pc.PickAndPreviewPlugin)
 									})
+
+									// Official Plugin Catalog (zero-privilege static review entry)
+									renderOfficialPluginCatalogSection(pc, false)
 
 									// Direct path entry for power users and deterministic tests
 									mygoui.Column().
@@ -297,6 +301,10 @@ func renderPluginsListPane(ctrl *inboxController, pc *pluginsController) {
 								renderPluginListRow(pc, inst)
 							},
 						)
+						mygoui.Row().Style(s.Width(s.Fill), s.Padding(8, 4, 4, 4)).Children(func() {
+							renderSubtleHorizontalRule()
+						})
+						renderOfficialPluginCatalogSection(pc, true)
 					})
 				})
 		})
@@ -337,6 +345,17 @@ func renderPluginListRow(pc *pluginsController, inst domain.PluginInstance) {
 
 			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 				renderPluginStatusBadge(inst)
+				if _, hasUpgrade := pc.svc.AvailableOfficialUpgrade(inst); hasUpgrade {
+					mygoui.Text("有更新").Style(
+						s.FontSize(11),
+						s.FontWeight(s.Semibold),
+						s.TextColor(paperSky.TextAccent),
+						s.Background(paperSky.AccentSoft),
+						s.Padding(2, 6),
+						s.Radius(paperSky.RadiusControl),
+						s.NoShrink(true),
+					)
+				}
 				mygoui.Spacer()
 				if inst.LastRunAt != nil && *inst.LastRunAt != "" {
 					mygoui.Text(formatCompactTimestamp(*inst.LastRunAt)).Style(
@@ -373,16 +392,22 @@ func renderPluginsDetailPane(ctrl *inboxController, pc *pluginsController) {
 				func() string {
 					es := pc.editState.Get()
 					inst := pc.SelectedInstance()
+					_ = pc.officialCatalog.Get()
 					if es == nil || inst == nil {
 						return ""
 					}
-					return fmt.Sprintf("%s|%s|%v|%v|%s|%s",
+					upgradeSHA := ""
+					if up, ok := pc.svc.AvailableOfficialUpgrade(*inst); ok {
+						upgradeSHA = up.ArtifactSHA256
+					}
+					return fmt.Sprintf("%s|%s|%v|%v|%s|%s|%s",
 						es.RevisionKey,
 						inst.Status,
 						inst.Enabled,
 						inst.Paused,
 						stringPtrValue(inst.LastRunAt),
 						stringPtrValue(inst.LastErrorSummary),
+						upgradeSHA,
 					)
 				},
 				func(key string) {
@@ -578,6 +603,51 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 									reason = "脱敏校验摘要：" + sanitizeUserVisibleSummary(*inst.LastErrorSummary)
 								}
 								mygoui.Text(reason).Style(
+									s.Width(s.Fill),
+									s.FontSize(12),
+									s.TextColor(paperSky.TextSecondary),
+								)
+							})
+					}
+
+					// 2b. Official Catalog Upgrade Banner when a newer SHA-256 exists in OfficialCatalog
+					if upgradeItem, hasUpgrade := pc.svc.AvailableOfficialUpgrade(inst); hasUpgrade {
+						targetUpgrade := upgradeItem
+						currentInst := inst
+						mygoui.Column().
+							Label("plugin-official-upgrade-banner").
+							Style(
+								s.Width(s.Fill),
+								s.Padding(14, 16),
+								s.Gap(8),
+								s.Radius(paperSky.RadiusSurface),
+								s.Background(paperSky.AccentSoft),
+								s.BorderWidth(1),
+								s.BorderColor(paperSky.BorderSubtle),
+							).
+							Children(func() {
+								mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+									mygoui.Text("官方目录有更新版本").Style(
+										s.Grow(1),
+										s.Width(0),
+										s.FontSize(14),
+										s.FontWeight(s.Bold),
+										s.TextColor(paperSky.TextAccent),
+									)
+									mygoui.Button("审阅升级").
+										Label("plugin-official-upgrade-btn").
+										Style(primaryCompactButtonStyle()).
+										OnClick(func() { pc.OpenOfficialUpgradePreview(currentInst) })
+								})
+								verSummary := fmt.Sprintf("可升级至 %s v%s（SHA-256: %s）。", targetUpgrade.Name, targetUpgrade.Version, shortDigest(targetUpgrade.ArtifactSHA256))
+								if es.Manifest != nil && es.Manifest.Version != "" {
+									verSummary = fmt.Sprintf("当前版本 v%s → 官方目录新版本 v%s（SHA-256: %s）。", es.Manifest.Version, targetUpgrade.Version, shortDigest(targetUpgrade.ArtifactSHA256))
+								}
+								if targetUpgrade.Summary != "" {
+									verSummary += " " + targetUpgrade.Summary
+								}
+								verSummary += " 升级需人工审阅新旧权限差异，确认后原子切换并保留原配置、凭据与暂停状态。"
+								mygoui.Text(verSummary).Style(
 									s.Width(s.Fill),
 									s.FontSize(12),
 									s.TextColor(paperSky.TextSecondary),
@@ -890,7 +960,7 @@ func renderSchemaConfigField(
 			cb := mygoui.Checkbox(boolSig, cbLabel).Label(labelPrefix)
 			cb.Style(s.Width(s.Fill), s.FontSize(13), s.TextColor(paperSky.TextPrimary))
 			if onChanged != nil {
-				cb.OnClick(onChanged)
+				cb.OnChange(onChanged)
 			}
 			if spec.Description != "" {
 				mygoui.Text(spec.Description).Style(s.FontSize(12), s.TextColor(paperSky.TextMuted))
@@ -910,6 +980,14 @@ func renderSchemaConfigField(
 			)
 			if spec.DerivesHost {
 				mygoui.Text("派生访问域名").Style(
+					s.FontSize(12),
+					s.TextColor(paperSky.TextAccent),
+					s.Background(paperSky.AccentSoft),
+					s.Padding(0, 6),
+					s.Radius(4),
+				)
+			} else if spec.DerivesAuth {
+				mygoui.Text("派生凭据路径").Style(
 					s.FontSize(12),
 					s.TextColor(paperSky.TextAccent),
 					s.Background(paperSky.AccentSoft),
@@ -1050,6 +1128,153 @@ func renderTargetDeliveryStrategyEditor(
 			})
 		})
 	})
+}
+
+func renderOfficialPluginCatalogSection(pc *pluginsController, compact bool) {
+	padV := float32(16)
+	padH := float32(16)
+	bg := paperSky.SurfaceCanvas
+	if compact {
+		padV = 10
+		padH = 10
+		bg = paperSky.SurfaceElevated
+	}
+
+	mygoui.Column().
+		Label("official-plugin-catalog").
+		Style(
+			s.Width(s.Fill),
+			s.Padding(padV, padH),
+			s.Gap(10),
+			s.Radius(paperSky.RadiusSurface),
+			s.Background(bg),
+			s.BorderWidth(1),
+			s.BorderColor(paperSky.BorderSubtle),
+		).
+		Children(func() {
+			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+				mygoui.Text("官方插件目录").Style(
+					s.FontSize(14),
+					s.FontWeight(s.Semibold),
+					s.TextColor(paperSky.TextPrimary),
+				)
+				mygoui.Text("零特权 · 需静态审查").Style(
+					s.FontSize(11),
+					s.FontWeight(s.Medium),
+					s.TextColor(paperSky.TextAccent),
+					s.Background(paperSky.AccentSoft),
+					s.Padding(2, 6),
+					s.Radius(paperSky.RadiusControl),
+					s.NoShrink(true),
+				)
+			})
+
+			mygoui.DynamicOn(
+				func() string {
+					items := pc.officialCatalog.Get()
+					var b strings.Builder
+					for _, it := range items {
+						b.WriteString(it.ID)
+						b.WriteByte(':')
+						b.WriteString(it.ArtifactSHA256)
+						b.WriteByte(';')
+					}
+					return b.String()
+				},
+				func(_ string) {
+					items := pc.officialCatalog.Peek()
+					if len(items) == 0 {
+						mygoui.Text("当前版本官方插件目录暂无可导入条目。PostPerch 绝不预装任何插件，您可随时通过本地单文件入口导入插件。").Style(
+							s.Width(s.Fill),
+							s.FontSize(12),
+							s.TextColor(paperSky.TextMuted),
+						)
+						return
+					}
+
+					mygoui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+						for _, rawItem := range items {
+							item := rawItem
+							renderOfficialCatalogItemCard(pc, item, compact)
+						}
+					})
+				},
+			)
+		})
+}
+
+func renderOfficialCatalogItemCard(pc *pluginsController, item official.CatalogItem, compact bool) {
+	itemID := item.ID
+	cardBg := paperSky.SurfaceElevated
+	if compact {
+		cardBg = paperSky.SurfaceCanvas
+	}
+
+	mygoui.Column().
+		Label("official-catalog-item-"+itemID).
+		Style(
+			s.Width(s.Fill),
+			s.Padding(12, 12),
+			s.Gap(8),
+			s.Radius(paperSky.RadiusSurface),
+			s.Background(cardBg),
+			s.BorderWidth(1),
+			s.BorderColor(paperSky.BorderSubtle),
+		).
+		Children(func() {
+			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
+				mygoui.Text(item.Name).Style(
+					s.FontSize(14),
+					s.FontWeight(s.Semibold),
+					s.TextColor(paperSky.TextPrimary),
+				)
+				if item.Version != "" {
+					mygoui.Text("v"+item.Version).Style(
+						s.FontSize(12),
+						s.FontFeatures("tnum"),
+						s.TextColor(paperSky.TextMuted),
+					)
+				}
+				renderPluginRoleBadge(domain.PluginKind(item.Role))
+				if !compact {
+					mygoui.Spacer()
+					mygoui.Button("审查并导入").
+						Label("official-catalog-import-" + itemID).
+						Style(primaryCompactButtonStyle()).
+						OnClick(func() { pc.OpenOfficialCatalogImport(itemID) })
+				}
+			})
+
+			if item.Summary != "" {
+				mygoui.Text(item.Summary).Style(
+					s.Width(s.Fill),
+					s.FontSize(12),
+					s.TextColor(paperSky.TextSecondary),
+				)
+			}
+
+			if compact {
+				mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+					mygoui.Text(shortDigest(item.ArtifactSHA256)).Style(
+						s.FontSize(11),
+						s.FontFeatures("tnum"),
+						s.TextColor(paperSky.TextMuted),
+					)
+					mygoui.Spacer()
+					mygoui.Button("审查并导入").
+						Label("official-catalog-import-" + itemID).
+						Style(primaryCompactButtonStyle()).
+						OnClick(func() { pc.OpenOfficialCatalogImport(itemID) })
+				})
+			} else {
+				mygoui.Text(fmt.Sprintf("插件标识：%s · 制品 SHA-256：%s", item.ID, shortDigest(item.ArtifactSHA256))).Style(
+					s.Width(s.Fill),
+					s.FontSize(11),
+					s.FontFeatures("tnum"),
+					s.TextColor(paperSky.TextMuted),
+				)
+			}
+		})
 }
 
 func renderPluginFeedbackBanners(pc *pluginsController) {

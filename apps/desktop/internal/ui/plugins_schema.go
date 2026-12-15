@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
 )
@@ -36,7 +38,12 @@ type configFieldSpec struct {
 	Required    bool
 	Enum        []string
 	Default     any
+	Minimum     *float64
+	Maximum     *float64
+	MinItems    *int
+	MaxItems    *int
 	DerivesHost bool
+	DerivesAuth bool
 }
 
 type jsonSchemaDoc struct {
@@ -52,12 +59,47 @@ type jsonSchemaPropDoc struct {
 	Format      string            `json:"format"`
 	Enum        []json.RawMessage `json:"enum"`
 	Default     any               `json:"default"`
+	Minimum     *float64          `json:"minimum"`
+	Maximum     *float64          `json:"maximum"`
+	MinItems    *int              `json:"minItems"`
+	MaxItems    *int              `json:"maxItems"`
 	Items       *struct {
 		Type string `json:"type"`
 	} `json:"items"`
 }
 
+func collectAuthDerivedConfigKeys(m *plugins.Manifest) []string {
+	if m == nil || len(m.Permissions.AuthBindings) == 0 {
+		return nil
+	}
+	var keys []string
+	for _, b := range m.Permissions.AuthBindings {
+		if k := strings.TrimSpace(b.FromConfigKey); k != "" && !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+		if k := strings.TrimSpace(b.RepoConfigKey); k != "" && !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+func parseConfigSchemaForManifest(m *plugins.Manifest) []configFieldSpec {
+	if m == nil {
+		return nil
+	}
+	return parseConfigSchemaWithAuthKeys(
+		m.ConfigSchema,
+		m.Permissions.Network.DeriveHostsFromConfig,
+		collectAuthDerivedConfigKeys(m),
+	)
+}
+
 func parseConfigSchema(raw json.RawMessage, deriveKeys []string) []configFieldSpec {
+	return parseConfigSchemaWithAuthKeys(raw, deriveKeys, nil)
+}
+
+func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, authDeriveKeys []string) []configFieldSpec {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -76,11 +118,16 @@ func parseConfigSchema(raw json.RawMessage, deriveKeys []string) []configFieldSp
 	for _, k := range deriveKeys {
 		deriveSet[k] = struct{}{}
 	}
+	authDeriveSet := make(map[string]struct{}, len(authDeriveKeys))
+	for _, k := range authDeriveKeys {
+		authDeriveSet[k] = struct{}{}
+	}
 
 	specs := make([]configFieldSpec, 0, len(doc.Properties))
 	for key, prop := range doc.Properties {
 		_, req := reqSet[key]
 		_, derives := deriveSet[key]
+		_, derivesAuth := authDeriveSet[key]
 		label := strings.TrimSpace(prop.Title)
 		if label == "" {
 			label = key
@@ -109,7 +156,12 @@ func parseConfigSchema(raw json.RawMessage, deriveKeys []string) []configFieldSp
 			Required:    req,
 			Enum:        enumOpts,
 			Default:     prop.Default,
+			Minimum:     cloneFloat64Ptr(prop.Minimum),
+			Maximum:     cloneFloat64Ptr(prop.Maximum),
+			MinItems:    cloneIntPtr(prop.MinItems),
+			MaxItems:    cloneIntPtr(prop.MaxItems),
 			DerivesHost: derives,
+			DerivesAuth: derivesAuth,
 		})
 	}
 
@@ -120,6 +172,22 @@ func parseConfigSchema(raw json.RawMessage, deriveKeys []string) []configFieldSp
 		return specs[i].Key < specs[j].Key
 	})
 	return specs
+}
+
+func cloneFloat64Ptr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func cloneIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
 }
 
 func resolveConfigFieldType(prop jsonSchemaPropDoc) configFieldType {
@@ -275,6 +343,12 @@ func parseDraftToConfigMap(
 			if err != nil {
 				return nil, fmt.Errorf("「%s」必须为合法整数", sp.Label)
 			}
+			if sp.Minimum != nil && float64(n) < *sp.Minimum {
+				return nil, fmt.Errorf("「%s」不能小于 %s", sp.Label, formatSchemaBound(*sp.Minimum))
+			}
+			if sp.Maximum != nil && float64(n) > *sp.Maximum {
+				return nil, fmt.Errorf("「%s」不能大于 %s", sp.Label, formatSchemaBound(*sp.Maximum))
+			}
 			out[sp.Key] = n
 		case configFieldNumber:
 			raw := strings.TrimSpace(strVals[sp.Key])
@@ -286,8 +360,14 @@ func parseDraftToConfigMap(
 				continue
 			}
 			f, err := strconv.ParseFloat(raw, 64)
-			if err != nil {
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 				return nil, fmt.Errorf("「%s」必须为合法数字", sp.Label)
+			}
+			if sp.Minimum != nil && f < *sp.Minimum {
+				return nil, fmt.Errorf("「%s」不能小于 %s", sp.Label, formatSchemaBound(*sp.Minimum))
+			}
+			if sp.Maximum != nil && f > *sp.Maximum {
+				return nil, fmt.Errorf("「%s」不能大于 %s", sp.Label, formatSchemaBound(*sp.Maximum))
 			}
 			out[sp.Key] = f
 		case configFieldStringArray:
@@ -295,22 +375,32 @@ func parseDraftToConfigMap(
 			lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 			items := make([]string, 0, len(lines))
 			for _, line := range lines {
-				if line == "" {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" {
 					continue
 				}
 				if sp.DerivesHost || sp.Format == "uri" || sp.Format == "url" {
-					if err := validateConfigURLValue(sp.Label, line); err != nil {
+					if err := validateConfigURLValue(sp.Label, trimmed); err != nil {
 						return nil, err
 					}
 				}
-				items = append(items, line)
+				items = append(items, trimmed)
 			}
 			if len(items) == 0 {
+				if sp.MinItems != nil && *sp.MinItems > 0 {
+					return nil, fmt.Errorf("「%s」至少需要填写 %d 项", sp.Label, *sp.MinItems)
+				}
 				if sp.Required {
 					return nil, fmt.Errorf("请至少填写一项「%s」", sp.Label)
 				}
 				delete(out, sp.Key)
 				continue
+			}
+			if sp.MinItems != nil && len(items) < *sp.MinItems {
+				return nil, fmt.Errorf("「%s」至少需要填写 %d 项", sp.Label, *sp.MinItems)
+			}
+			if sp.MaxItems != nil && len(items) > *sp.MaxItems {
+				return nil, fmt.Errorf("「%s」最多允许填写 %d 项", sp.Label, *sp.MaxItems)
 			}
 			out[sp.Key] = items
 		case configFieldJSON:
@@ -347,6 +437,13 @@ func parseDraftToConfigMap(
 	return out, nil
 }
 
+func formatSchemaBound(v float64) string {
+	if v == math.Trunc(v) {
+		return strconv.FormatInt(int64(v), 10)
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
 func validateConfigURLValue(label, raw string) error {
 	if raw != strings.TrimSpace(raw) {
 		return fmt.Errorf("「%s」地址首尾不能包含空白字符", label)
@@ -358,11 +455,162 @@ func validateConfigURLValue(label, raw string) error {
 	return nil
 }
 
+// buildDraftConfigForDerivedPreview extracts draft values needed for live derived-target
+// preview in the install review modal even while unrelated required fields are still empty.
+func buildDraftConfigForDerivedPreview(
+	specs []configFieldSpec,
+	strVals map[string]string,
+	boolVals map[string]bool,
+) map[string]any {
+	out := make(map[string]any, len(specs))
+	for _, sp := range specs {
+		switch sp.Type {
+		case configFieldBoolean:
+			out[sp.Key] = boolVals[sp.Key]
+		case configFieldStringArray:
+			raw := strVals[sp.Key]
+			lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+			items := make([]string, 0, len(lines))
+			for _, line := range lines {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" {
+					continue
+				}
+				items = append(items, trimmed)
+			}
+			if len(items) > 0 {
+				out[sp.Key] = items
+			}
+		case configFieldInteger:
+			raw := strings.TrimSpace(strVals[sp.Key])
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				out[sp.Key] = n
+			}
+		case configFieldNumber:
+			raw := strings.TrimSpace(strVals[sp.Key])
+			if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				out[sp.Key] = f
+			}
+		case configFieldJSON:
+			raw := strings.TrimSpace(strVals[sp.Key])
+			if raw != "" {
+				var parsed any
+				if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+					out[sp.Key] = parsed
+				}
+			}
+		default:
+			if v := strings.TrimSpace(strVals[sp.Key]); v != "" {
+				out[sp.Key] = v
+			}
+		}
+	}
+	return out
+}
+
+type runtimeLimitDisplayItem struct {
+	Label string
+	Value string
+}
+
+func effectiveManifestLimits(limits plugins.ManifestLimits) (runTimeout time.Duration, maxRespBytes int64, memLimitBytes int64, maxReturnBytes int) {
+	runTimeout = plugins.DefaultRunTimeout
+	if limits.RunTimeoutMS > 0 {
+		d := time.Duration(limits.RunTimeoutMS) * time.Millisecond
+		if d > plugins.MaxRunTimeout {
+			d = plugins.MaxRunTimeout
+		}
+		runTimeout = d
+	}
+	maxRespBytes = plugins.DefaultMaxResponseBytes
+	if limits.MaxResponseBytes > 0 {
+		v := limits.MaxResponseBytes
+		if v > plugins.MaxResponseBytesCeiling {
+			v = plugins.MaxResponseBytesCeiling
+		}
+		maxRespBytes = v
+	}
+	memLimitBytes = plugins.DefaultMemoryLimitBytes
+	if limits.MemoryLimitBytes > 0 {
+		v := limits.MemoryLimitBytes
+		if v > plugins.MaxMemoryLimitBytes {
+			v = plugins.MaxMemoryLimitBytes
+		}
+		memLimitBytes = v
+	}
+	maxReturnBytes = plugins.DefaultMaxReturnBytes
+	if limits.MaxReturnBytes > 0 {
+		v := limits.MaxReturnBytes
+		if v > plugins.MaxReturnBytesCeiling {
+			v = plugins.MaxReturnBytesCeiling
+		}
+		maxReturnBytes = v
+	}
+	return runTimeout, maxRespBytes, memLimitBytes, maxReturnBytes
+}
+
+// formatNonDefaultRuntimeLimits returns human-readable items for every effective runtime budget
+// in limits that differs from host defaults (PR-M6-1a F2).
+func formatNonDefaultRuntimeLimits(limits plugins.ManifestLimits) []runtimeLimitDisplayItem {
+	runTimeout, maxRespBytes, memLimitBytes, maxReturnBytes := effectiveManifestLimits(limits)
+	var items []runtimeLimitDisplayItem
+	if runTimeout != plugins.DefaultRunTimeout {
+		items = append(items, runtimeLimitDisplayItem{
+			Label: "单次运行超时",
+			Value: fmt.Sprintf("%s（默认 %s）", formatLimitDuration(runTimeout), formatLimitDuration(plugins.DefaultRunTimeout)),
+		})
+	}
+	if maxRespBytes != plugins.DefaultMaxResponseBytes {
+		items = append(items, runtimeLimitDisplayItem{
+			Label: "单次响应体上限",
+			Value: fmt.Sprintf("%s（默认 %s）", formatLimitBytes(maxRespBytes), formatLimitBytes(plugins.DefaultMaxResponseBytes)),
+		})
+	}
+	if memLimitBytes != plugins.DefaultMemoryLimitBytes {
+		items = append(items, runtimeLimitDisplayItem{
+			Label: "沙箱内存上限",
+			Value: fmt.Sprintf("%s（默认 %s）", formatLimitBytes(memLimitBytes), formatLimitBytes(plugins.DefaultMemoryLimitBytes)),
+		})
+	}
+	if maxReturnBytes != plugins.DefaultMaxReturnBytes {
+		items = append(items, runtimeLimitDisplayItem{
+			Label: "单次返回值上限",
+			Value: fmt.Sprintf("%s（默认 %s）", formatLimitBytes(int64(maxReturnBytes)), formatLimitBytes(int64(plugins.DefaultMaxReturnBytes))),
+		})
+	}
+	return items
+}
+
+func formatLimitDuration(d time.Duration) string {
+	if d%time.Second == 0 {
+		return fmt.Sprintf("%d 秒", d/time.Second)
+	}
+	return fmt.Sprintf("%d ms", d.Milliseconds())
+}
+
+func formatLimitBytes(n int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * 1024
+	)
+	switch {
+	case n >= mib && n%mib == 0:
+		return fmt.Sprintf("%d MiB", n/mib)
+	case n >= mib:
+		return fmt.Sprintf("%.2f MiB", float64(n)/float64(mib))
+	case n >= kib && n%kib == 0:
+		return fmt.Sprintf("%d KiB", n/kib)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
 type derivedTargetsDiff struct {
-	NewHosts         []string
-	NewLoopbackAddrs []string
-	NewAuthEndpoints []string
-	NeedsApproval    bool
+	NewHosts           []string
+	NewLoopbackAddrs   []string
+	NewAuthEndpoints   []string
+	NewAuthBindingKeys []string
+	NeedsApproval      bool
 }
 
 // computeDerivedTargetsDiff inspects whether nextCfg derives any host, exact loopback ip:port,
@@ -409,24 +657,24 @@ func computeDerivedTargetsDiff(
 		}
 	}
 	for _, b := range derivedBindings {
-		if _, ok := approvedAuthKeys[canonicalAuthBindingKey(b)]; !ok {
-			pathPart := "/"
-			if len(b.ExactPaths) > 0 {
-				pathPart = b.ExactPaths[0]
-			}
-			diff.NewAuthEndpoints = append(diff.NewAuthEndpoints, fmt.Sprintf("%s://%s:%s%s", b.Scheme, b.Host, b.Port, pathPart))
+		key := canonicalAuthBindingKey(b)
+		if _, ok := approvedAuthKeys[key]; !ok {
+			diff.NewAuthEndpoints = append(diff.NewAuthEndpoints, formatDerivedAuthEndpointSummary(b))
+			diff.NewAuthBindingKeys = append(diff.NewAuthBindingKeys, key)
 		}
 	}
 	slices.Sort(diff.NewHosts)
 	slices.Sort(diff.NewLoopbackAddrs)
 	slices.Sort(diff.NewAuthEndpoints)
-	diff.NeedsApproval = len(diff.NewHosts) > 0 || len(diff.NewLoopbackAddrs) > 0 || len(diff.NewAuthEndpoints) > 0
+	slices.Sort(diff.NewAuthBindingKeys)
+	diff.NeedsApproval = len(diff.NewHosts) > 0 || len(diff.NewLoopbackAddrs) > 0 || len(diff.NewAuthEndpoints) > 0 || len(diff.NewAuthBindingKeys) > 0
 	return diff, nil
 }
 
 // Fingerprint produces a collision-free canonical key for the exact set of newly derived
-// hosts, loopback ip:port targets, and derived auth endpoints so approval checkboxes stay
-// strictly bound to the reviewed snapshot (R3).
+// hosts, loopback ip:port targets, and full normalized derived auth bindings (ExactPaths,
+// PathPrefixes, Methods, SecretRef, Optional, RequirePublicOnly, etc.) so approval checkboxes
+// stay strictly bound to the reviewed snapshot (R3).
 func (d derivedTargetsDiff) Fingerprint() string {
 	if !d.NeedsApproval {
 		return ""
@@ -444,13 +692,55 @@ func (d derivedTargetsDiff) Fingerprint() string {
 	writeList(&b, "h", d.NewHosts)
 	writeList(&b, "l", d.NewLoopbackAddrs)
 	writeList(&b, "a", d.NewAuthEndpoints)
+	writeList(&b, "k", d.NewAuthBindingKeys)
 	return b.String()
+}
+
+func formatDerivedAuthEndpointSummary(b plugins.AuthBinding) string {
+	n := normalizeBindingForDisplay(b)
+	var pathDesc []string
+	if len(n.ExactPaths) > 0 {
+		pathDesc = append(pathDesc, "精确="+strings.Join(n.ExactPaths, ","))
+	}
+	if len(n.PathPrefixes) > 0 {
+		pathDesc = append(pathDesc, "前缀="+strings.Join(n.PathPrefixes, ","))
+	}
+	if len(pathDesc) == 0 {
+		pathDesc = append(pathDesc, "/")
+	}
+	secretDesc := n.SecretRef
+	if n.Optional {
+		secretDesc += "(可选)"
+	}
+	summary := fmt.Sprintf("%s %s://%s:%s [%s] 凭据=%s",
+		strings.Join(n.Methods, "/"),
+		n.Scheme,
+		n.Host,
+		n.Port,
+		strings.Join(pathDesc, "; "),
+		secretDesc,
+	)
+	if n.RequirePublicOnly {
+		summary += " [仅公开仓]"
+	}
+	return summary
 }
 
 func normalizeBindingForDisplay(b plugins.AuthBinding) plugins.AuthBinding {
 	out := b
 	out.SecretRef = strings.TrimSpace(out.SecretRef)
 	out.FromConfigKey = strings.TrimSpace(out.FromConfigKey)
+	out.RepoConfigKey = strings.TrimSpace(out.RepoConfigKey)
+	repoStreams := make([]string, 0, len(out.RepoStreams))
+	for _, st := range out.RepoStreams {
+		st = strings.ToLower(strings.TrimSpace(st))
+		if st != "" && !slices.Contains(repoStreams, st) {
+			repoStreams = append(repoStreams, st)
+		}
+	}
+	slices.Sort(repoStreams)
+	out.RepoStreams = repoStreams
+
 	out.Scheme = strings.ToLower(strings.TrimSpace(out.Scheme))
 	out.Host = strings.ToLower(strings.TrimSpace(out.Host))
 	out.Port = strings.TrimSpace(out.Port)
@@ -505,8 +795,9 @@ func normalizeBindingForDisplay(b plugins.AuthBinding) plugins.AuthBinding {
 }
 
 // canonicalAuthBindingKey encodes EVERY field of a normalized 5-tuple AuthBinding
-// (secret, target/from_config_key, scheme, host, port, methods, exact_paths, disallow_query_on_exact,
-// path_prefixes, allowed_query_params, header_name, header_template) without ambiguity (R2).
+// (secret, from_config_key, repo_config_key, repo_streams, optional, require_public_only,
+// scheme, host, port, methods, exact_paths, disallow_query_on_exact, path_prefixes,
+// allowed_query_params, header_name, header_template) without ambiguity (R2).
 func canonicalAuthBindingKey(b plugins.AuthBinding) string {
 	n := normalizeBindingForDisplay(b)
 	raw, err := json.Marshal(n)
@@ -521,13 +812,19 @@ func canonicalAuthBindingKey(b plugins.AuthBinding) string {
 func formatAuthBindingDetail(b plugins.AuthBinding) string {
 	n := normalizeBindingForDisplay(b)
 	var target string
-	if n.FromConfigKey != "" {
+	switch {
+	case n.FromConfigKey != "":
 		target = fmt.Sprintf("配置派生(%s)", n.FromConfigKey)
-	} else {
+	case n.RepoConfigKey != "":
+		target = fmt.Sprintf("%s://%s:%s（仓库配置派生：%s）", n.Scheme, n.Host, n.Port, n.RepoConfigKey)
+	default:
 		target = fmt.Sprintf("%s://%s:%s", n.Scheme, n.Host, n.Port)
 	}
 
 	var pathParts []string
+	if len(n.RepoStreams) > 0 {
+		pathParts = append(pathParts, "仓库流白名单="+strings.Join(n.RepoStreams, ", "))
+	}
 	if len(n.ExactPaths) > 0 {
 		pDesc := "精确路径=" + strings.Join(n.ExactPaths, ", ")
 		if n.DisallowQueryExact {
@@ -550,10 +847,18 @@ func formatAuthBindingDetail(b plugins.AuthBinding) string {
 		queryParts = append(queryParts, "精确路径禁止查询参数")
 	}
 
+	secretPart := fmt.Sprintf("凭据=%s", n.SecretRef)
+	if n.Optional {
+		secretPart += "（可选，未配置时匿名访问）"
+	}
+
 	parts := []string{
-		fmt.Sprintf("凭据=%s", n.SecretRef),
+		secretPart,
 		fmt.Sprintf("目标=%s", target),
 		fmt.Sprintf("方法=%s", strings.Join(n.Methods, "/")),
+	}
+	if n.RequirePublicOnly {
+		parts = append(parts, "可见性约束=仅限公开仓库")
 	}
 	parts = append(parts, pathParts...)
 	parts = append(parts, queryParts...)

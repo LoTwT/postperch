@@ -778,7 +778,8 @@ func (s *SQLiteStore) PluginInstanceUpdateConfigAndTargets(
 }
 
 // PluginInstanceUpdateApproval atomically replaces the approved SHA-256, manifest snapshot,
-// approval record, optional display_name/artifact_path/config_json, and clears reapproval_required.
+// approval record, optional config_json, optional newArtifactPath (when non-empty), and clears
+// reapproval_required inside one BEGIN IMMEDIATE transaction.
 func (s *SQLiteStore) PluginInstanceUpdateApproval(
 	ctx context.Context,
 	instanceID string,
@@ -786,6 +787,7 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 	approvedManifestJSON json.RawMessage,
 	approvalRecordJSON json.RawMessage,
 	configJSON json.RawMessage,
+	newArtifactPath string,
 ) (domain.PluginInstance, error) {
 	if strings.TrimSpace(instanceID) == "" {
 		return domain.PluginInstance{}, domain.InvalidArgument("instance_id must be a non-empty string")
@@ -804,6 +806,10 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 			return domain.PluginInstance{}, domain.InvalidArgument("config_json must be a JSON object")
 		}
 	}
+	trimmedArtifactPath := strings.TrimSpace(newArtifactPath)
+	if trimmedArtifactPath != "" && strings.ContainsRune(trimmedArtifactPath, 0) {
+		return domain.PluginInstance{}, domain.InvalidArgument("artifact_path must not contain NUL")
+	}
 
 	var updated domain.PluginInstance
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
@@ -821,6 +827,10 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 			return fmt.Errorf("load plugin instance %q: %w", instanceID, err)
 		}
 
+		nextArtifactPath := cur.ArtifactPath
+		if trimmedArtifactPath != "" {
+			nextArtifactPath = trimmedArtifactPath
+		}
 		nextConfig := cur.ConfigJSON
 		if len(configJSON) > 0 {
 			nextConfig = append(json.RawMessage(nil), configJSON...)
@@ -831,7 +841,8 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 		_, err = wtx.conn.ExecContext(
 			ctx,
 			`UPDATE plugin_instances
-			 SET approved_sha256 = ?,
+			 SET artifact_path = ?,
+			     approved_sha256 = ?,
 			     approved_manifest_json = ?,
 			     approval_record_json = ?,
 			     config_json = ?,
@@ -839,6 +850,7 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 			     last_error_summary = NULL,
 			     updated_at = ?
 			 WHERE instance_id = ?`,
+			nextArtifactPath,
 			approvedSHA256,
 			string(approvedManifestJSON),
 			string(approvalRecordJSON),
@@ -852,6 +864,7 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 		}
 
 		updated = cur.Clone()
+		updated.ArtifactPath = nextArtifactPath
 		updated.ApprovedSHA256 = approvedSHA256
 		updated.ApprovedManifestJSON = append(json.RawMessage(nil), approvedManifestJSON...)
 		updated.ApprovalRecordJSON = append(json.RawMessage(nil), approvalRecordJSON...)

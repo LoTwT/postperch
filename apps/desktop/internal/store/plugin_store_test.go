@@ -79,12 +79,35 @@ func TestPluginInstanceCRUDAndCleanup(t *testing.T) {
 		json.RawMessage(`{"id":"postperch.canary-source","role":"source","version":"1.0.1"}`),
 		json.RawMessage(`{"plugin_id":"postperch.canary-source","artifact_hash":"bbb"}`),
 		json.RawMessage(`{"feed_url":"http://127.0.0.1:9999/feed-v2"}`),
+		"",
 	)
 	if err != nil {
 		t.Fatalf("PluginInstanceUpdateApproval: %v", err)
 	}
-	if reapproved.Status != domain.PluginStatusIdle || reapproved.LastErrorSummary != nil {
-		t.Fatalf("expected idle & cleared error after reapproval, got %+v", reapproved)
+	if reapproved.Status != domain.PluginStatusIdle || reapproved.LastErrorSummary != nil || reapproved.ArtifactPath != created.ArtifactPath {
+		t.Fatalf("expected idle, cleared error & preserved artifact_path after in-place reapproval, got %+v", reapproved)
+	}
+
+	// Atomically switch artifact_path during upgrade approval while preserving enabled/paused state.
+	clk.Advance(time.Minute)
+	upgradedPath := "/tmp/catalog/postperch.canary-source/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/canary-source.ts"
+	upgraded, err := st.PluginInstanceUpdateApproval(
+		ctx,
+		created.InstanceID,
+		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		json.RawMessage(`{"id":"postperch.canary-source","role":"source","version":"2.0.0"}`),
+		json.RawMessage(`{"plugin_id":"postperch.canary-source","artifact_hash":"ccc"}`),
+		nil,
+		upgradedPath,
+	)
+	if err != nil {
+		t.Fatalf("PluginInstanceUpdateApproval upgrade path: %v", err)
+	}
+	if upgraded.ArtifactPath != upgradedPath || upgraded.ApprovedSHA256 != "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" {
+		t.Fatalf("expected atomic artifact_path upgrade, got %+v", upgraded)
+	}
+	if string(upgraded.ConfigJSON) != string(reapproved.ConfigJSON) {
+		t.Fatalf("expected config preserved on nil configJSON, got %s vs %s", upgraded.ConfigJSON, reapproved.ConfigJSON)
 	}
 
 	// Seed KV and checkpoint, then delete instance and verify cascade cleanup.

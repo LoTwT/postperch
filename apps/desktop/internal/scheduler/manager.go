@@ -19,6 +19,7 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/LoTwT/postperch/apps/desktop/internal/service"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
+	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 )
 
 const (
@@ -65,8 +66,12 @@ type InstallPluginInput struct {
 
 // ReauthorizePluginInput re-authorizes an installed plugin instance against the exact
 // artifact SHA-256 and manifest hash the user reviewed in PreviewArtifact (R7).
+// When NewArtifactPath is non-empty, ReauthorizePlugin atomically switches artifact_path
+// to the new content-addressed artifact while strictly enforcing manifest.ID == inst.PluginID
+// and manifest.Role == inst.Kind.
 type ReauthorizePluginInput struct {
 	InstanceID             string `json:"instance_id"`
+	NewArtifactPath        string `json:"new_artifact_path,omitempty"`
 	ExpectedArtifactSHA256 string `json:"expected_artifact_sha256"`
 	ExpectedManifestHash   string `json:"expected_manifest_hash"`
 	ManifestPath           string `json:"manifest_path,omitempty"`
@@ -114,6 +119,8 @@ type ManagerOptions struct {
 	TimerScheduler     service.TimerScheduler
 	Resolver           plugins.IPResolver
 	BaseTransport      http.RoundTripper
+	CatalogRootDir     string
+	OfficialCatalog    *official.Catalog
 	LeaseTTL           time.Duration
 	DiagnosticCapacity int
 
@@ -146,16 +153,18 @@ type activeProbe struct {
 // Manager coordinates plugin authorization governance, SHA-256 execution gating,
 // bounded diagnostics (F17), Source scheduling, and host-managed Target delivery execution.
 type Manager struct {
-	store         *store.SQLiteStore
-	eventBus      *service.ResourceEventBus
-	secProvider   *SecretsStoreProvider
-	kvStore       *SQLiteKVStore
-	committer     *SQLiteBatchCommitter
-	clock         domain.Clock
-	idGen         domain.IDGenerator
-	resolver      plugins.IPResolver
-	baseTransport http.RoundTripper
-	diagCap       int
+	store           *store.SQLiteStore
+	eventBus        *service.ResourceEventBus
+	secProvider     *SecretsStoreProvider
+	kvStore         *SQLiteKVStore
+	committer       *SQLiteBatchCommitter
+	clock           domain.Clock
+	idGen           domain.IDGenerator
+	resolver        plugins.IPResolver
+	baseTransport   http.RoundTripper
+	catalogStore    *CatalogStore
+	officialCatalog *official.Catalog
+	diagCap         int
 
 	sourceScheduler *SourceScheduler
 	targetRunner    *TargetRunner
@@ -198,26 +207,36 @@ func NewManager(opts ManagerOptions) *Manager {
 	if diagCap <= 0 {
 		diagCap = defaultDiagnosticCapacity
 	}
+	cat := opts.OfficialCatalog
+	if cat == nil {
+		cat = official.OfficialCatalog()
+	}
+	var catStore *CatalogStore
+	if strings.TrimSpace(opts.CatalogRootDir) != "" {
+		catStore = NewCatalogStore(opts.CatalogRootDir)
+	}
 
 	m := &Manager{
-		store:          opts.Store,
-		eventBus:       opts.EventBus,
-		secProvider:    NewSecretsStoreProvider(opts.Secrets),
-		kvStore:        NewSQLiteKVStore(opts.Store),
-		committer:      NewSQLiteBatchCommitter(opts.Store),
-		clock:          clock,
-		idGen:          idGen,
-		resolver:       opts.Resolver,
-		baseTransport:  opts.BaseTransport,
-		diagCap:        diagCap,
-		lifecycleLocks: make(map[string]*sync.Mutex),
-		sandboxes:      make(map[string]*plugins.Sandbox),
-		sandboxKey:     make(map[string]string),
-		secretGen:      make(map[string]uint64),
-		instanceGen:    make(map[string]uint64),
-		mutating:       make(map[string]int),
-		activeProbes:   make(map[string]map[uint64]*activeProbe),
-		diags:          make(map[string]*instanceDiagnostics),
+		store:           opts.Store,
+		eventBus:        opts.EventBus,
+		secProvider:     NewSecretsStoreProvider(opts.Secrets),
+		kvStore:         NewSQLiteKVStore(opts.Store),
+		committer:       NewSQLiteBatchCommitter(opts.Store),
+		clock:           clock,
+		idGen:           idGen,
+		resolver:        opts.Resolver,
+		baseTransport:   opts.BaseTransport,
+		catalogStore:    catStore,
+		officialCatalog: cat,
+		diagCap:         diagCap,
+		lifecycleLocks:  make(map[string]*sync.Mutex),
+		sandboxes:       make(map[string]*plugins.Sandbox),
+		sandboxKey:      make(map[string]string),
+		secretGen:       make(map[string]uint64),
+		instanceGen:     make(map[string]uint64),
+		mutating:        make(map[string]int),
+		activeProbes:    make(map[string]map[uint64]*activeProbe),
+		diags:           make(map[string]*instanceDiagnostics),
 	}
 
 	m.sourceScheduler = newSourceScheduler(m, SourceSchedulerOptions{
@@ -267,6 +286,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	if err := m.sourceScheduler.Start(ctx); err != nil {
 		return err
 	}
+	_, _ = m.GCCatalogArtifacts(ctx)
 	return nil
 }
 
@@ -580,7 +600,14 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 		}
 		redactor, redactorErr := m.buildInstanceRedactor(ctx, inst)
 
-		_, artifactBytes, manifest, err := loadArtifactAndManifestStatic(inst.ArtifactPath, in.ManifestPath)
+		targetArtifactPath := inst.ArtifactPath
+		switchingArtifact := false
+		if trimmedNew := strings.TrimSpace(in.NewArtifactPath); trimmedNew != "" {
+			targetArtifactPath = trimmedNew
+			switchingArtifact = true
+		}
+
+		absArtifact, artifactBytes, manifest, err := loadArtifactAndManifestStatic(targetArtifactPath, in.ManifestPath)
 		if err != nil {
 			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, err)
 		}
@@ -597,6 +624,11 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 		if !strings.EqualFold(actualManifestHash, expectedManifestHash) {
 			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr,
 				fmt.Errorf("%w: %w: expected manifest hash %s, got %s", plugins.ErrApprovalRequired, plugins.ErrPermissionExpanded, expectedManifestHash, actualManifestHash),
+			)
+		}
+		if manifest.ID != inst.PluginID {
+			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr,
+				fmt.Errorf("%w: plugin id changed from %q to %q", plugins.ErrPermissionExpanded, inst.PluginID, manifest.ID),
 			)
 		}
 		if string(manifest.Role) != string(inst.Kind) {
@@ -629,6 +661,10 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 			return domain.PluginInstance{}, err
 		}
 
+		newPathToStore := ""
+		if switchingArtifact {
+			newPathToStore = absArtifact
+		}
 		saved, err := m.store.PluginInstanceUpdateApproval(
 			ctx,
 			inst.InstanceID,
@@ -636,6 +672,7 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 			manifestJSON,
 			approvalJSON,
 			nil,
+			newPathToStore,
 		)
 		if err != nil {
 			return domain.PluginInstance{}, err
@@ -646,6 +683,8 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
+
+	_, _ = m.GCCatalogArtifacts(ctx)
 
 	if updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused {
 		m.sourceScheduler.ScheduleInstance(updated.InstanceID)
@@ -984,8 +1023,70 @@ func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error 
 	for _, targetID := range deletedTargets {
 		m.targetRunner.WakeTarget(targetID)
 	}
+	_, _ = m.GCCatalogArtifacts(ctx)
 	m.notifyChange()
 	return nil
+}
+
+// ListOfficialCatalog returns a read-only snapshot of available official catalog plugins.
+func (m *Manager) ListOfficialCatalog() []official.CatalogItem {
+	if m == nil || m.officialCatalog == nil {
+		return []official.CatalogItem{}
+	}
+	return m.officialCatalog.List()
+}
+
+// MaterializeOfficialPlugin atomically writes the requested official catalog plugin into the
+// immutable content-addressed catalog directory and returns its absolute artifact path.
+// It NEVER installs or authorizes the plugin; callers must still run PreviewArtifact and Install/Reauthorize.
+func (m *Manager) MaterializeOfficialPlugin(pluginID string) (string, error) {
+	if m == nil || m.catalogStore == nil {
+		return "", ErrCatalogStoreUnavailable
+	}
+	if m.officialCatalog == nil {
+		return "", fmt.Errorf("%w: %q", official.ErrCatalogItemNotFound, pluginID)
+	}
+	item, ok := m.officialCatalog.Get(pluginID)
+	if !ok {
+		return "", fmt.Errorf("%w: %q", official.ErrCatalogItemNotFound, pluginID)
+	}
+	return m.catalogStore.Materialize(item)
+}
+
+// AvailableOfficialUpgrade checks whether the official catalog provides a newer artifact SHA-256
+// for the given installed plugin instance (matching both PluginID and Role/Kind).
+func (m *Manager) AvailableOfficialUpgrade(inst domain.PluginInstance) (official.CatalogItem, bool) {
+	if m == nil || m.officialCatalog == nil {
+		return official.CatalogItem{}, false
+	}
+	item, ok := m.officialCatalog.Get(inst.PluginID)
+	if !ok {
+		return official.CatalogItem{}, false
+	}
+	if string(item.Role) != string(inst.Kind) {
+		return official.CatalogItem{}, false
+	}
+	if strings.EqualFold(strings.TrimSpace(item.ArtifactSHA256), strings.TrimSpace(inst.ApprovedSHA256)) {
+		return official.CatalogItem{}, false
+	}
+	return item, true
+}
+
+// GCCatalogArtifacts performs reference-counted garbage collection on <data_dir>/plugins/catalog/,
+// removing only version directories not referenced by any plugin_instances row and not equal to
+// the current catalog's latest SHA-256.
+func (m *Manager) GCCatalogArtifacts(ctx context.Context) (CatalogGCResult, error) {
+	if m == nil || m.catalogStore == nil || m.store == nil {
+		return CatalogGCResult{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	instances, err := m.store.PluginInstanceList(ctx, nil)
+	if err != nil {
+		return CatalogGCResult{}, fmt.Errorf("list plugin instances for catalog GC: %w", err)
+	}
+	return m.catalogStore.GC(instances, m.officialCatalog)
 }
 
 // ListPlugins lists installed plugin instances, optionally filtered by kind.
