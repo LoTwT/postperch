@@ -31,6 +31,8 @@ var (
 	ErrReturnTooLarge            = errors.New("plugins: return value exceeds max byte limit")
 	ErrInputTooLarge             = errors.New("plugins: input value exceeds max byte limit")
 	ErrSecretNotAuthorized       = errors.New("plugins: secret reference not authorized")
+	ErrSecretNotFound            = errors.New("plugins: secret not configured")
+	ErrRedactionUnavailable      = errors.New("plugins: secret backend unavailable for redaction")
 	ErrUnsupportedRoleCapability = errors.New("plugins: capability not available for plugin role")
 	ErrPromiseUnsettled          = errors.New("plugins: exported async hook returned an unsettled promise")
 

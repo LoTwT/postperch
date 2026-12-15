@@ -68,15 +68,18 @@ func scanPluginInstance(scanner rowScanner) (domain.PluginInstance, error) {
 	return inst, nil
 }
 
+const installReservationKVKey = "__postperch_install_reservation__"
+
 // PluginInstanceReserveInstall executes Phase 1 of two-phase plugin installation (R5):
 // atomically reserves instance_id as an unpublished disabled placeholder row in plugin_instances
-// WITHOUT creating any active target_configs row, so concurrent callers cannot enqueue deliveries
-// against an unfinished install while secrets are still being written.
+// bound to a unique non-reusable reservationToken WITHOUT creating any active target_configs row,
+// so concurrent callers cannot enqueue deliveries against an unfinished install and a failed
+// install's rollback can never clobber a newer installation of the same instance_id.
 func (s *SQLiteStore) PluginInstanceReserveInstall(
 	ctx context.Context,
 	inst domain.PluginInstance,
 	targetIn *domain.TargetConfigCreateInput,
-) (domain.PluginInstance, error) {
+) (domain.PluginInstance, string, error) {
 	if inst.InstanceID == "" {
 		inst.InstanceID = s.idGen.NextID()
 	}
@@ -88,7 +91,7 @@ func (s *SQLiteStore) PluginInstanceReserveInstall(
 	placeholder.Paused = false
 	placeholder.Status = domain.PluginStatusDisabled
 	if err := domain.ValidatePluginInstance(placeholder); err != nil {
-		return domain.PluginInstance{}, err
+		return domain.PluginInstance{}, "", err
 	}
 
 	var validatedTarget *domain.ValidatedTargetConfigCreateInput
@@ -97,11 +100,12 @@ func (s *SQLiteStore) PluginInstanceReserveInstall(
 		cp.PluginInstanceID = placeholder.InstanceID
 		vt, err := domain.ValidateTargetConfigCreateInput(cp)
 		if err != nil {
-			return domain.PluginInstance{}, err
+			return domain.PluginInstance{}, "", err
 		}
 		validatedTarget = &vt
 	}
 
+	reservationToken := s.idGen.NextID()
 	var reserved domain.PluginInstance
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		var existingID string
@@ -150,6 +154,9 @@ func (s *SQLiteStore) PluginInstanceReserveInstall(
 		if err != nil {
 			return fmt.Errorf("reserve plugin instance %q: %w", placeholder.InstanceID, err)
 		}
+		if err := s.upsertPluginKVTx(ctx, wtx.conn, placeholder.InstanceID, installReservationKVKey, reservationToken, nowISO); err != nil {
+			return fmt.Errorf("record install reservation token for %q: %w", placeholder.InstanceID, err)
+		}
 
 		reserved = placeholder.Clone()
 		reserved.CreatedAt = nowISO
@@ -157,23 +164,27 @@ func (s *SQLiteStore) PluginInstanceReserveInstall(
 		return nil
 	})
 	if err != nil {
-		return domain.PluginInstance{}, err
+		return domain.PluginInstance{}, "", err
 	}
-	return reserved, nil
+	return reserved, reservationToken, nil
 }
 
 // PluginInstanceActivateWithTarget executes Phase 2 of two-phase plugin installation (R5):
-// after all secrets are persisted, atomically publishes the bound target_configs row (if any)
-// and activates plugin_instances to its desired enabled/paused state in ONE BEGIN IMMEDIATE tx.
+// verifies ownership via reservationToken, removes the temporary reservation marker, atomically
+// publishes the bound target_configs row (if any), and activates plugin_instances in ONE BEGIN IMMEDIATE tx.
 func (s *SQLiteStore) PluginInstanceActivateWithTarget(
 	ctx context.Context,
 	instanceID string,
+	reservationToken string,
 	enabled bool,
 	paused bool,
 	targetIn *domain.TargetConfigCreateInput,
 ) (domain.PluginInstance, *domain.TargetConfig, error) {
 	if strings.TrimSpace(instanceID) == "" {
 		return domain.PluginInstance{}, nil, domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+	if strings.TrimSpace(reservationToken) == "" {
+		return domain.PluginInstance{}, nil, domain.InvalidArgument("reservation_token must be a non-empty string")
 	}
 
 	var validatedTarget *domain.ValidatedTargetConfigCreateInput
@@ -205,8 +216,20 @@ func (s *SQLiteStore) PluginInstanceActivateWithTarget(
 		if err != nil {
 			return fmt.Errorf("load reserved plugin instance %q: %w", instanceID, err)
 		}
+		if err := verifyInstallReservationTokenTx(ctx, wtx.conn, instanceID, reservationToken); err != nil {
+			return err
+		}
 
 		nowISO := domain.FormatUTC(s.clock.Now())
+
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			"DELETE FROM plugin_kv WHERE instance_id = ? AND key = ?",
+			instanceID,
+			installReservationKVKey,
+		); err != nil {
+			return fmt.Errorf("clear install reservation token for %q: %w", instanceID, err)
+		}
 
 		if validatedTarget != nil {
 			if existing, found, err := queryActiveTargetConfigTx(ctx, wtx.conn, validatedTarget.TargetID); err != nil {
@@ -279,6 +302,57 @@ func (s *SQLiteStore) PluginInstanceActivateWithTarget(
 		return domain.PluginInstance{}, nil, err
 	}
 	return activated, createdTarget, nil
+}
+
+// PluginInstanceRollbackReserved removes ONLY the exact placeholder plugin_instances row owned by
+// reservationToken (R5). If the placeholder was already uninstalled or replaced by a newer install,
+// returns domain.ErrCodeConflict without modifying or deleting the current row.
+func (s *SQLiteStore) PluginInstanceRollbackReserved(
+	ctx context.Context,
+	instanceID string,
+	reservationToken string,
+) error {
+	if strings.TrimSpace(instanceID) == "" {
+		return domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+	if strings.TrimSpace(reservationToken) == "" {
+		return domain.InvalidArgument("reservation_token must be a non-empty string")
+	}
+	return s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		if err := verifyInstallReservationTokenTx(ctx, wtx.conn, instanceID, reservationToken); err != nil {
+			return err
+		}
+		if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM plugin_instances WHERE instance_id = ?", instanceID); err != nil {
+			return fmt.Errorf("rollback reserved plugin instance %q: %w", instanceID, err)
+		}
+		if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM plugin_kv WHERE instance_id = ?", instanceID); err != nil {
+			return fmt.Errorf("rollback reserved plugin_kv %q: %w", instanceID, err)
+		}
+		if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM source_checkpoints WHERE instance_id = ?", instanceID); err != nil {
+			return fmt.Errorf("rollback reserved source_checkpoints %q: %w", instanceID, err)
+		}
+		return nil
+	})
+}
+
+func verifyInstallReservationTokenTx(ctx context.Context, conn *sql.Conn, instanceID, reservationToken string) error {
+	var storedToken string
+	err := conn.QueryRowContext(
+		ctx,
+		"SELECT value FROM plugin_kv WHERE instance_id = ? AND key = ?",
+		instanceID,
+		installReservationKVKey,
+	).Scan(&storedToken)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Conflict(fmt.Sprintf("install reservation for %q no longer exists or was superseded", instanceID))
+	}
+	if err != nil {
+		return fmt.Errorf("verify install reservation token for %q: %w", instanceID, err)
+	}
+	if storedToken != reservationToken {
+		return domain.Conflict(fmt.Sprintf("install reservation token mismatch for %q", instanceID))
+	}
+	return nil
 }
 
 // PluginInstanceCreate persists a newly authorized plugin instance.

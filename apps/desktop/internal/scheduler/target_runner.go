@@ -312,7 +312,7 @@ func (r *TargetRunner) drainTarget(w *targetWorker) {
 
 		// Pre-claim artifact SHA-256 verification gate: never claim deliveries for a tampered artifact.
 		deliverTimeout := r.DeliverTimeout()
-		if _, _, _, _, _, gateErr := r.manager.verifyInstanceArtifact(r.inflightCtx, inst.InstanceID); gateErr != nil {
+		if _, _, _, _, _, _, gateErr := r.manager.verifyInstanceArtifact(r.inflightCtx, inst.InstanceID); gateErr != nil {
 			return
 		}
 
@@ -493,7 +493,7 @@ func (r *TargetRunner) handleDeliverError(
 	nowISO string,
 ) time.Duration {
 	phase, mayHaveSent := plugins.ClassifyNetworkError(callErr)
-	msg := redactAndTruncateError(redactor, callErr, maxErrorSummaryBytes)
+	msg := safeRedactSummary(redactor, nil, callErr, maxErrorSummaryBytes)
 
 	var netErr *plugins.NetworkError
 	isNetErr := errors.As(callErr, &netErr) ||

@@ -303,6 +303,7 @@ type failingSecretsStore struct {
 	*memSecretsStore
 	failOnKeySubstring string
 	getErr             error
+	onGet              func(key string) error
 	onSet              func(key string) error
 	setCalls           []string
 	deleteCalls        []string
@@ -312,7 +313,13 @@ type failingSecretsStore struct {
 func (f *failingSecretsStore) Get(key string) ([]byte, error) {
 	f.mu.Lock()
 	gErr := f.getErr
+	hook := f.onGet
 	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(key); err != nil {
+			return nil, err
+		}
+	}
 	if gErr != nil {
 		return nil, gErr
 	}
@@ -1507,47 +1514,59 @@ export async function sync() { return { committed: 0 }; }
 			}
 			defer releaseLock()
 
-			// Start mutation; it enters beginInstanceMutation, cancels probe #1, then stalls on SQLite lock.
+			// Start mutation; revoking mutations (disable/pause/uninstall) enter beginInstanceMutation
+			// immediately before stalling on the SQLite lock, whereas reconfigure (N2) waits to
+			// invalidate until DB commit succeeds so invalid updates never kill valid live runs.
 			mutateErrCh := make(chan error, 1)
 			go func() {
 				mutateErrCh <- tc.mutate(ctx, mgr, inst.InstanceID, srv.URL+"/alt")
 			}()
 
-			// Wait deterministically until mgr.mutating[inst.InstanceID] > 0.
-			deadline := time.Now().Add(3 * time.Second)
-			for {
-				mgr.mu.Lock()
-				mutCount := mgr.mutating[inst.InstanceID]
-				mgr.mu.Unlock()
-				if mutCount > 0 {
-					break
-				}
-				if time.Now().After(deadline) {
-					releaseLock()
-					close(releaseFirst)
-					t.Fatalf("timed out waiting for mutation barrier on %s", tc.name)
-				}
-				time.Sleep(2 * time.Millisecond)
-			}
-
-			// Launch probe #2 WHILE mutation is stalled pre-commit: MUST be rejected by mutation barrier (zero escape!).
 			probe2ErrCh := make(chan error, 1)
-			go func() {
-				_, pErr := mgr.TestPluginConnection(ctx, inst.InstanceID)
-				probe2ErrCh <- pErr
-			}()
+			if tc.name != "reconfigure" {
+				// Wait deterministically until mgr.mutating[inst.InstanceID] > 0.
+				deadline := time.Now().Add(3 * time.Second)
+				for {
+					mgr.mu.Lock()
+					mutCount := mgr.mutating[inst.InstanceID]
+					mgr.mu.Unlock()
+					if mutCount > 0 {
+						break
+					}
+					if time.Now().After(deadline) {
+						releaseLock()
+						close(releaseFirst)
+						t.Fatalf("timed out waiting for mutation barrier on %s", tc.name)
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
 
-			select {
-			case p2Err := <-probe2ErrCh:
-				if !errors.Is(p2Err, plugins.ErrRunExpired) {
+				// Launch probe #2 WHILE mutation is stalled pre-commit: MUST be rejected by mutation barrier (zero escape!).
+				go func() {
+					_, pErr := mgr.TestPluginConnection(ctx, inst.InstanceID)
+					probe2ErrCh <- pErr
+				}()
+
+				select {
+				case p2Err := <-probe2ErrCh:
+					if !errors.Is(p2Err, plugins.ErrRunExpired) {
+						releaseLock()
+						close(releaseFirst)
+						t.Fatalf("R8 violation: probe #2 during stalled %s expected ErrRunExpired, got %v", tc.name, p2Err)
+					}
+				case <-time.After(3 * time.Second):
 					releaseLock()
 					close(releaseFirst)
-					t.Fatalf("R8 violation: probe #2 during stalled %s expected ErrRunExpired, got %v", tc.name, p2Err)
+					t.Fatalf("R8 violation: probe #2 escaped mutation barrier during stalled %s", tc.name)
 				}
-			case <-time.After(3 * time.Second):
-				releaseLock()
-				close(releaseFirst)
-				t.Fatalf("R8 violation: probe #2 escaped mutation barrier during stalled %s", tc.name)
+			} else {
+				// Give reconfigure a moment to block on SQLite lock, then launch probe #2 alongside probe #1.
+				time.Sleep(25 * time.Millisecond)
+				go func() {
+					_, pErr := mgr.TestPluginConnection(ctx, inst.InstanceID)
+					probe2ErrCh <- pErr
+				}()
+				time.Sleep(25 * time.Millisecond)
 			}
 
 			// Release SQLite write lock so mutation commits cleanly, then release /step1.
@@ -1571,6 +1590,16 @@ export async function sync() { return { committed: 0 }; }
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatalf("timed out waiting for aborted probe #1 after %s", tc.name)
+			}
+			if tc.name == "reconfigure" {
+				select {
+				case p2Err := <-probe2ErrCh:
+					if p2Err == nil {
+						t.Fatalf("R8 violation: probe #2 succeeded after reconfigure")
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("timed out waiting for aborted probe #2 after reconfigure")
+				}
 			}
 
 			if got := secondHits.Load(); got != 0 {
@@ -1660,6 +1689,479 @@ func TestN1NoBackgroundWorkersBeforeStart(t *testing.T) {
 	delivered := waitForDeliveryStatus(t, st, delOut.Delivery.ID, domain.DeliveryStatusDelivered)
 	if delivered.Status != domain.DeliveryStatusDelivered || webhookHits.Load() != 1 {
 		t.Fatalf("expected delivery to succeed after Start(): status=%q hits=%d", delivered.Status, webhookHits.Load())
+	}
+}
+
+// TestR5ConcurrentUninstallAndReinstallCannotClobberNewInstanceOrSecrets reproduces Astra's
+// Round 3 R5 probe: block install #1 on its 2nd secret write -> attempt concurrent Uninstall +
+// fresh Install for the same instance_id -> release install #1 with failure -> verify per-instance
+// lifecycle serialization and reservation ownership tokens prevent any deletion of the new
+// instance, its secrets, or active targets.
+func TestR5ConcurrentUninstallAndReinstallCannotClobberNewInstanceOrSecrets(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "r5-reinstall.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	defer detach()
+
+	inFirstInstallSecondSecret := make(chan struct{}, 1)
+	releaseFirstInstall := make(chan struct{})
+	var firstTokenWriteHit atomic.Bool
+
+	failSec := &failingSecretsStore{
+		memSecretsStore: newMemSecretsStore(),
+		onSet: func(key string) error {
+			// Sorted refs for canary-target: ["hmac_secret", "webhook_token"].
+			// Block & fail ONLY the first attempt's webhook_token write; let reinstall succeed!
+			if strings.Contains(key, "inst-r5-race") && strings.Contains(key, "webhook_token") && firstTokenWriteHit.CompareAndSwap(false, true) {
+				select {
+				case inFirstInstallSecondSecret <- struct{}{}:
+				default:
+				}
+				<-releaseFirstInstall
+				return errors.New("simulated keychain outage on install #1")
+			}
+			return nil
+		},
+	}
+
+	mgr := NewManager(ManagerOptions{Store: st, EventBus: bus, Secrets: failSec})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	defer mgr.Close(ctx)
+
+	targetPath := canaryPath(t, "canary-target.ts")
+	preview, err := mgr.PreviewArtifact(targetPath, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+
+	oldToken := randomSecret(t)
+	oldHMAC := randomSecret(t)
+	newToken := randomSecret(t)
+	newHMAC := randomSecret(t)
+
+	install1ErrCh := make(chan error, 1)
+	go func() {
+		_, iErr := mgr.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID:             "inst-r5-race",
+			ArtifactPath:           targetPath,
+			ExpectedArtifactSHA256: preview.ArtifactSHA256,
+			ExpectedManifestHash:   preview.ManifestHash,
+			Config:                 map[string]any{"webhook_url": "http://127.0.0.1:42101/old"},
+			Secrets:                map[string]string{"webhook_token": oldToken, "hmac_secret": oldHMAC},
+			TargetID:               "tgt-r5-race",
+			TargetIdempotency:      domain.TargetIdempotencyDeliveryID,
+			TargetMaxAttempts:      2,
+		})
+		install1ErrCh <- iErr
+	}()
+
+	select {
+	case <-inFirstInstallSecondSecret:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for install #1 to reach 2nd secret write")
+	}
+
+	// Launch concurrent uninstall + fresh reinstall while install #1 is stalled.
+	reinstallDone := make(chan error, 1)
+	go func() {
+		_ = mgr.UninstallPlugin(ctx, "inst-r5-race")
+		_, i2Err := mgr.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID:             "inst-r5-race",
+			ArtifactPath:           targetPath,
+			ExpectedArtifactSHA256: preview.ArtifactSHA256,
+			ExpectedManifestHash:   preview.ManifestHash,
+			Config:                 map[string]any{"webhook_url": "http://127.0.0.1:42102/new"},
+			Secrets:                map[string]string{"webhook_token": newToken, "hmac_secret": newHMAC},
+			TargetID:               "tgt-r5-race",
+			TargetIdempotency:      domain.TargetIdempotencyDeliveryID,
+			TargetMaxAttempts:      3,
+		})
+		reinstallDone <- i2Err
+	}()
+
+	// Verify reinstall is serialized behind install #1 (must NOT overtake while install #1 holds lifecycle lock).
+	select {
+	case rErr := <-reinstallDone:
+		close(releaseFirstInstall)
+		t.Fatalf("R5 violation: concurrent reinstall overtook in-flight install #1 (err=%v)", rErr)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Now release install #1 to fail & roll back.
+	close(releaseFirstInstall)
+
+	select {
+	case i1Err := <-install1ErrCh:
+		if i1Err == nil {
+			t.Fatalf("expected install #1 to fail")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for install #1")
+	}
+
+	select {
+	case rErr := <-reinstallDone:
+		if rErr != nil {
+			t.Fatalf("expected fresh reinstall #2 to succeed cleanly after install #1 rolled back, got %v", rErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for reinstall #2")
+	}
+
+	// Assert the new instance, its target, and its secrets are 100% intact!
+	inst, err := mgr.GetPlugin(ctx, "inst-r5-race")
+	if err != nil {
+		t.Fatalf("R5 violation: new instance missing after install #1 rollback: %v", err)
+	}
+	if !strings.Contains(string(inst.ConfigJSON), "42102/new") {
+		t.Fatalf("expected new instance config, got %s", string(inst.ConfigJSON))
+	}
+	tc, err := st.TargetConfigGet(ctx, "tgt-r5-race")
+	if err != nil || tc.MaxAttempts != 3 {
+		t.Fatalf("R5 violation: new target_configs missing or wrong: (%+v, %v)", tc, err)
+	}
+	prov := NewSecretsStoreProvider(failSec)
+	if got, err := prov.GetSecret(ctx, "inst-r5-race", "webhook_token"); err != nil || got != newToken {
+		t.Fatalf("R5 violation: new webhook_token clobbered: (%q, %v)", got, err)
+	}
+	if got, err := prov.GetSecret(ctx, "inst-r5-race", "hmac_secret"); err != nil || got != newHMAC {
+		t.Fatalf("R5 violation: new hmac_secret clobbered: (%q, %v)", got, err)
+	}
+
+	// Part 2: Store-level reservation ownership token directly blocks stale rollback/activation
+	// even if an out-of-band delete+reinstall replaced the placeholder row.
+	_, oldResToken, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+		InstanceID:           "inst-r5-token-check",
+		PluginID:             inst.PluginID,
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Old Placeholder",
+		ArtifactPath:         inst.ArtifactPath,
+		ApprovedSHA256:       inst.ApprovedSHA256,
+		ApprovedManifestJSON: inst.ApprovedManifestJSON,
+		ApprovalRecordJSON:   inst.ApprovalRecordJSON,
+		ConfigJSON:           inst.ConfigJSON,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ReserveInstall #1: %v", err)
+	}
+	if err := st.PluginInstanceDelete(ctx, "inst-r5-token-check"); err != nil {
+		t.Fatalf("out-of-band delete: %v", err)
+	}
+	_, newResToken, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+		InstanceID:           "inst-r5-token-check",
+		PluginID:             inst.PluginID,
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "New Instance",
+		ArtifactPath:         inst.ArtifactPath,
+		ApprovedSHA256:       inst.ApprovedSHA256,
+		ApprovedManifestJSON: inst.ApprovedManifestJSON,
+		ApprovalRecordJSON:   inst.ApprovalRecordJSON,
+		ConfigJSON:           inst.ConfigJSON,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ReserveInstall #2: %v", err)
+	}
+	if _, _, err := st.PluginInstanceActivateWithTarget(ctx, "inst-r5-token-check", newResToken, true, false, nil); err != nil {
+		t.Fatalf("Activate #2: %v", err)
+	}
+	if err := st.PluginInstanceRollbackReserved(ctx, "inst-r5-token-check", oldResToken); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("R5 violation: stale reservation token rollback must return conflict, got %v", err)
+	}
+	if _, _, err := st.PluginInstanceActivateWithTarget(ctx, "inst-r5-token-check", oldResToken, true, false, nil); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("R5 violation: stale reservation token activate must return conflict, got %v", err)
+	}
+	stillThere, err := st.PluginInstanceGet(ctx, "inst-r5-token-check")
+	if err != nil || stillThere.DisplayName != "New Instance" || !stillThere.Enabled {
+		t.Fatalf("R5 violation: newer instance damaged by stale rollback: (%+v, %v)", stillThere, err)
+	}
+}
+
+// TestR6MidFlightSecretBackendOutageAfterInitialReadFailsClosedZeroLeak reproduces Astra's
+// Round 3 R6 counterexample: initial buildInstanceRedactor read succeeds, then the subsequent
+// sandbox preRegisterSecrets read (either in NewSandbox or Sandbox.Call) encounters a backend
+// outage while JS would throw an error containing the random secret -> MUST fail closed BEFORE
+// executing JS with zero plaintext leak across API errors, diagnostics, SQLite, and error_json.
+func TestR6MidFlightSecretBackendOutageAfterInitialReadFailsClosedZeroLeak(t *testing.T) {
+	ctx := context.Background()
+
+	// Fail on 2nd secret Get (inside NewSandbox) and on 3rd secret Get (inside Sandbox.Call).
+	for _, failAtCall := range []int32{2, 3} {
+		t.Run(fmt.Sprintf("fail_at_secret_read_%d", failAtCall), func(t *testing.T) {
+			st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "r6-midflight.sqlite")})
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			bus := service.NewResourceEventBus()
+			detach := bus.AttachStore(st)
+			defer detach()
+
+			var readCounter atomic.Int32
+			var failEnabled atomic.Bool
+			failSec := &failingSecretsStore{
+				memSecretsStore: newMemSecretsStore(),
+				onGet: func(key string) error {
+					if !failEnabled.Load() {
+						return nil
+					}
+					n := readCounter.Add(1)
+					if n >= failAtCall {
+						return errors.New("simulated mid-flight keychain failure")
+					}
+					return nil
+				},
+			}
+
+			mgr := NewManager(ManagerOptions{Store: st, EventBus: bus, Secrets: failSec})
+			if err := mgr.Start(ctx); err != nil {
+				t.Fatalf("mgr.Start: %v", err)
+			}
+			defer mgr.Close(ctx)
+
+			srcSecret := randomSecret(t)
+			srcFile := filepath.Join(t.TempDir(), "src-r6-mid.ts")
+			srcCode := fmt.Sprintf(`/* @postperch-manifest
+{"schema_version":1,"id":"postperch.r6-mid-src","name":"R6 Mid Src","version":"1.0.0","role":"source","entry_lang":"ts","permissions":{"network":{},"secrets":["api_token"]}}
+*/
+export async function testConnection() { throw new Error("js leaked %s"); }
+export async function sync() { throw new Error("js leaked %s"); }
+`, srcSecret, srcSecret)
+			if err := os.WriteFile(srcFile, []byte(srcCode), 0o600); err != nil {
+				t.Fatalf("write src plugin: %v", err)
+			}
+			srcInst := mustPreviewAndInstall(t, mgr, InstallPluginInput{
+				InstanceID:   "r6-mid-src",
+				ArtifactPath: srcFile,
+				Secrets:      map[string]string{"api_token": srcSecret},
+			})
+
+			tgtSecret := randomSecret(t)
+			tgtFile := filepath.Join(t.TempDir(), "tgt-r6-mid.ts")
+			tgtCode := fmt.Sprintf(`/* @postperch-manifest
+{"schema_version":1,"id":"postperch.r6-mid-tgt","name":"R6 Mid Tgt","version":"1.0.0","role":"target","entry_lang":"ts","permissions":{"network":{},"secrets":["webhook_token"]}}
+*/
+export async function deliver() { throw new Error("js target leaked %s"); }
+`, tgtSecret)
+			if err := os.WriteFile(tgtFile, []byte(tgtCode), 0o600); err != nil {
+				t.Fatalf("write tgt plugin: %v", err)
+			}
+			tgtInst := mustPreviewAndInstall(t, mgr, InstallPluginInput{
+				InstanceID:        "r6-mid-tgt",
+				ArtifactPath:      tgtFile,
+				Secrets:           map[string]string{"webhook_token": tgtSecret},
+				Paused:            true,
+				TargetID:          "r6-mid-target",
+				TargetIdempotency: domain.TargetIdempotencyDeliveryID,
+				TargetMaxAttempts: 1,
+			})
+
+			// 1. TestPluginConnection: 1st read (buildInstanceRedactor) succeeds, failAtCall fails!
+			readCounter.Store(0)
+			failEnabled.Store(true)
+			_, tcErr := mgr.TestPluginConnection(ctx, srcInst.InstanceID)
+			if !errors.Is(tcErr, plugins.ErrRedactionUnavailable) {
+				t.Fatalf("expected ErrRedactionUnavailable on TestPluginConnection, got %v", tcErr)
+			}
+			if strings.Contains(tcErr.Error(), srcSecret) {
+				t.Fatalf("R6 violation: secret leaked in TestPluginConnection error: %s", tcErr.Error())
+			}
+
+			// 2. SyncNow: reset readCounter so 1st read succeeds and failAtCall fails!
+			readCounter.Store(0)
+			_, syncErr := mgr.SyncNow(ctx, srcInst.InstanceID)
+			if !errors.Is(syncErr, plugins.ErrRedactionUnavailable) {
+				t.Fatalf("expected ErrRedactionUnavailable on SyncNow, got %v", syncErr)
+			}
+			if strings.Contains(syncErr.Error(), srcSecret) {
+				t.Fatalf("R6 violation: secret leaked in SyncNow error: %s", syncErr.Error())
+			}
+			reloadedSrc, err := mgr.GetPlugin(ctx, srcInst.InstanceID)
+			if err != nil {
+				t.Fatalf("GetPlugin(src): %v", err)
+			}
+			if reloadedSrc.LastErrorSummary != nil && strings.Contains(*reloadedSrc.LastErrorSummary, srcSecret) {
+				t.Fatalf("R6 violation: secret leaked in src last_error_summary: %s", *reloadedSrc.LastErrorSummary)
+			}
+			for _, rec := range mgr.GetDiagnostics(srcInst.InstanceID).Runs {
+				if strings.Contains(rec.ErrorSummary, srcSecret) {
+					t.Fatalf("R6 violation: secret leaked in src diagnostics: %+v", rec)
+				}
+			}
+
+			// 3. Target Runner deliver path: claim while paused, then execute processClaimedDelivery.
+			failEnabled.Store(false)
+			msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+				SourceID: "s1", ExternalID: fmt.Sprintf("r6-mid-%d", failAtCall), Kind: "article", Title: "R6 Mid", Content: "Body", ContentType: domain.ContentTypePlain,
+			})
+			if err != nil {
+				t.Fatalf("MessageCreate: %v", err)
+			}
+			delOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+				MessageID: msgOut.Message.ID,
+				TargetID:  "r6-mid-target",
+				RequestID: fmt.Sprintf("req-r6-mid-%d", failAtCall),
+			})
+			if err != nil {
+				t.Fatalf("DeliveryCreate: %v", err)
+			}
+			claimOut, err := st.DeliveryClaim(ctx, domain.DeliveryClaimInput{TargetID: "r6-mid-target"})
+			if err != nil || claimOut.Delivery == nil {
+				t.Fatalf("DeliveryClaim: %v", err)
+			}
+
+			readCounter.Store(0)
+			failEnabled.Store(true)
+			mgr.TargetRunner().processClaimedDelivery(*claimOut.Delivery, *claimOut.Message, tgtInst.InstanceID, mgr.TargetRunner().DeliverTimeout())
+			failEnabled.Store(false)
+
+			gotDel, err := st.DeliveryGet(ctx, delOut.Delivery.ID)
+			if err != nil {
+				t.Fatalf("DeliveryGet: %v", err)
+			}
+			if strings.Contains(string(gotDel.ErrorJSON), tgtSecret) {
+				t.Fatalf("R6 violation: secret leaked in deliveries.error_json: %s", string(gotDel.ErrorJSON))
+			}
+			if !strings.Contains(string(gotDel.ErrorJSON), safeRedactionUnavailableSummary) {
+				t.Fatalf("expected fixed safe summary in deliveries.error_json, got %s", string(gotDel.ErrorJSON))
+			}
+			reloadedTgt, err := mgr.GetPlugin(ctx, tgtInst.InstanceID)
+			if err != nil {
+				t.Fatalf("GetPlugin(tgt): %v", err)
+			}
+			if reloadedTgt.LastErrorSummary != nil && strings.Contains(*reloadedTgt.LastErrorSummary, tgtSecret) {
+				t.Fatalf("R6 violation: secret leaked in target last_error_summary: %s", *reloadedTgt.LastErrorSummary)
+			}
+			for _, rec := range mgr.GetDiagnostics(tgtInst.InstanceID).Runs {
+				if strings.Contains(rec.ErrorSummary, tgtSecret) {
+					t.Fatalf("R6 violation: secret leaked in target diagnostics: %+v", rec)
+				}
+			}
+		})
+	}
+}
+
+// TestR8SyncNowBlockedDuringSecretReadAbortsAfterDisableWithZeroHTTPHits reproduces Astra's
+// Round 3 R8 counterexample: SyncNow reads enabled=true and blocks during buildInstanceRedactor's
+// secret read -> SetPluginEnabled(false) completes -> secret read unblocks -> loadVerifiedSandbox
+// detects generation change and aborts with ErrRunExpired and 0 outbound HTTP requests.
+func TestR8SyncNowBlockedDuringSecretReadAbortsAfterDisableWithZeroHTTPHits(t *testing.T) {
+	ctx := context.Background()
+	var syncHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		syncHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer srv.Close()
+
+	inSecretRead := make(chan struct{}, 1)
+	releaseSecretRead := make(chan struct{})
+	var blockOnce atomic.Bool
+	var armed atomic.Bool
+
+	failSec := &failingSecretsStore{
+		memSecretsStore: newMemSecretsStore(),
+		onGet: func(key string) error {
+			if armed.Load() && strings.Contains(key, "r8-sync-disable") && blockOnce.CompareAndSwap(false, true) {
+				select {
+				case inSecretRead <- struct{}{}:
+				default:
+				}
+				<-releaseSecretRead
+			}
+			return nil
+		},
+	}
+
+	st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "r8-sync-disable.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	defer detach()
+	mgr := NewManager(ManagerOptions{Store: st, EventBus: bus, Secrets: failSec})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	defer mgr.Close(ctx)
+
+	pluginFile := filepath.Join(t.TempDir(), "r8-sync.ts")
+	src := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r8-sync",
+  "name": "R8 Sync",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_loopback_config": true
+    },
+    "secrets": ["api_token"]
+  }
+}
+*/
+export async function sync() {
+  const url = host.config.get("feed_url") as string;
+  host.http.request({ url });
+  return { committed: 0 };
+}
+`
+	if err := os.WriteFile(pluginFile, []byte(src), 0o600); err != nil {
+		t.Fatalf("write sync plugin: %v", err)
+	}
+
+	inst := mustPreviewAndInstall(t, mgr, InstallPluginInput{
+		InstanceID:   "r8-sync-disable",
+		ArtifactPath: pluginFile,
+		Config:       map[string]any{"feed_url": srv.URL + "/feed"},
+		Secrets:      map[string]string{"api_token": randomSecret(t)},
+	})
+
+	armed.Store(true)
+	syncErrCh := make(chan error, 1)
+	go func() {
+		_, sErr := mgr.SyncNow(ctx, inst.InstanceID)
+		syncErrCh <- sErr
+	}()
+
+	select {
+	case <-inSecretRead:
+	case <-time.After(3 * time.Second):
+		close(releaseSecretRead)
+		t.Fatalf("timed out waiting for SyncNow to enter secret read")
+	}
+
+	// Disable the plugin and wait for Disable to return BEFORE unblocking SyncNow's secret read.
+	if _, err := mgr.SetPluginEnabled(ctx, inst.InstanceID, false); err != nil {
+		close(releaseSecretRead)
+		t.Fatalf("SetPluginEnabled(false): %v", err)
+	}
+
+	close(releaseSecretRead)
+
+	select {
+	case sErr := <-syncErrCh:
+		if !errors.Is(sErr, plugins.ErrRunExpired) {
+			t.Fatalf("R8 violation: expected ErrRunExpired after Disable during SyncNow verification, got %v", sErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for SyncNow after Disable")
+	}
+
+	if got := syncHits.Load(); got != 0 {
+		t.Fatalf("R8 violation: disabled Source plugin emitted %d HTTP requests after Disable returned, want 0", got)
 	}
 }
 

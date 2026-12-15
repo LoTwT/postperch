@@ -393,7 +393,8 @@ func (s *SourceScheduler) executeLocked(
 		s.mu.Unlock()
 
 		backoff := clampDelay(computeExpBackoff(s.initBackoff, s.maxBackoff, consecErrs), s.minDelay, s.maxDelay)
-		redactedErr := redactAndTruncateError(sb.Redactor(), callErr, maxErrorSummaryBytes)
+		callErr = safeRedactError(sb.Redactor(), nil, callErr)
+		redactedErr := safeRedactSummary(sb.Redactor(), nil, callErr, maxErrorSummaryBytes)
 
 		var nextRunPtr *string
 		if inst.Enabled && !inst.Paused && s.isActive() {

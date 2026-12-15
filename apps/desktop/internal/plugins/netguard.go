@@ -29,7 +29,7 @@ type MapSecretProvider map[string]string
 func (m MapSecretProvider) GetSecret(_ context.Context, _, secretRef string) (string, error) {
 	v, ok := m[secretRef]
 	if !ok {
-		return "", fmt.Errorf("%w: secret %q not found", ErrSecretNotAuthorized, secretRef)
+		return "", fmt.Errorf("%w: %w: secret %q not found", ErrSecretNotAuthorized, ErrSecretNotFound, secretRef)
 	}
 	return v, nil
 }
