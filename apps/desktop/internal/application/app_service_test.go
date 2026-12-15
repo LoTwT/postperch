@@ -1,0 +1,632 @@
+package application
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
+	"github.com/LoTwT/postperch/apps/desktop/internal/service"
+	"github.com/LoTwT/postperch/apps/desktop/internal/store"
+)
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock(t time.Time) *fakeClock {
+	return &fakeClock{now: t.UTC()}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+type fakeTimerHandle struct {
+	mu      sync.Mutex
+	stopped bool
+}
+
+func (h *fakeTimerHandle) Stop() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped {
+		return false
+	}
+	h.stopped = true
+	return true
+}
+
+type fakeScheduler struct {
+	mu      sync.Mutex
+	armed   int
+	handles []*fakeTimerHandle
+}
+
+func (s *fakeScheduler) AfterFunc(_ time.Duration, _ func()) service.TimerHandle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.armed++
+	h := &fakeTimerHandle{}
+	s.handles = append(s.handles, h)
+	return h
+}
+
+func (s *fakeScheduler) allStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range s.handles {
+		h.mu.Lock()
+		stopped := h.stopped
+		h.mu.Unlock()
+		if !stopped {
+			return false
+		}
+	}
+	return true
+}
+
+type fakePower struct {
+	mu                sync.Mutex
+	resumeListeners   []func()
+	keepRunningCount  int
+	keepRunningActive int
+	lastReason        string
+	onRelease         func()
+}
+
+func (p *fakePower) OnResume(fn func()) func() {
+	p.mu.Lock()
+	idx := len(p.resumeListeners)
+	p.resumeListeners = append(p.resumeListeners, fn)
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		if idx < len(p.resumeListeners) {
+			p.resumeListeners[idx] = nil
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (p *fakePower) TriggerResume() {
+	p.mu.Lock()
+	fns := append([]func(){}, p.resumeListeners...)
+	p.mu.Unlock()
+	for _, fn := range fns {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+func (p *fakePower) KeepRunning(reason string) func() {
+	p.mu.Lock()
+	p.keepRunningCount++
+	p.keepRunningActive++
+	p.lastReason = reason
+	p.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			p.keepRunningActive--
+			cb := p.onRelease
+			p.mu.Unlock()
+			if cb != nil {
+				cb()
+			}
+		})
+	}
+}
+
+type fakeAutostart struct {
+	enabled       bool
+	openedAtLogin bool
+}
+
+func (a *fakeAutostart) IsEnabled() (bool, error) { return a.enabled, nil }
+func (a *fakeAutostart) SetEnabled(v bool) error  { a.enabled = v; return nil }
+func (a *fakeAutostart) WasOpenedAtLogin() bool   { return a.openedAtLogin }
+
+type memKeychain struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
+
+func (m *memKeychain) Get(key string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.data[key]
+	if !ok {
+		return nil, secrets.ErrSecretNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (m *memKeychain) Set(key string, value []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.data == nil {
+		m.data = map[string][]byte{}
+	}
+	m.data[key] = append([]byte(nil), value...)
+	return nil
+}
+
+func (m *memKeychain) Delete(key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data, key)
+	return nil
+}
+
+func TestResolveDataPathsIsolatesProdAndDev(t *testing.T) {
+	base := t.TempDir()
+	prodFlag := false
+	devFlag := true
+
+	prodPaths, err := ResolveDataPaths(PathOptions{
+		IsDev:      &prodFlag,
+		IsDevBuild: &prodFlag,
+		IsPackaged: func() bool { return false },
+		AppDataDir: func() (string, error) { return base, nil },
+	})
+	if err != nil {
+		t.Fatalf("ResolveDataPaths prod: %v", err)
+	}
+	devPaths, err := ResolveDataPaths(PathOptions{
+		IsDev:      &devFlag,
+		IsDevBuild: &prodFlag,
+		IsPackaged: func() bool { return false },
+		AppDataDir: func() (string, error) { return base, nil },
+	})
+	if err != nil {
+		t.Fatalf("ResolveDataPaths dev: %v", err)
+	}
+
+	if prodPaths.DataDir == devPaths.DataDir {
+		t.Fatalf("prod and dev data dirs must differ: both %q", prodPaths.DataDir)
+	}
+	if filepath.Base(prodPaths.DataDir) != buildinfo.ProductionAppName {
+		t.Fatalf("prod dir base = %q, want %q", filepath.Base(prodPaths.DataDir), buildinfo.ProductionAppName)
+	}
+	if filepath.Base(devPaths.DataDir) != buildinfo.DevAppName {
+		t.Fatalf("dev dir base = %q, want %q", filepath.Base(devPaths.DataDir), buildinfo.DevAppName)
+	}
+
+	packagedProdDir := filepath.Join(base, buildinfo.ProductionAppName)
+	pkgProdPaths, err := ResolveDataPaths(PathOptions{
+		IsDev:       &prodFlag,
+		IsDevBuild:  &prodFlag,
+		IsPackaged:  func() bool { return true },
+		UserDataDir: func() (string, error) { return packagedProdDir, nil },
+	})
+	if err != nil {
+		t.Fatalf("ResolveDataPaths packaged prod: %v", err)
+	}
+	if pkgProdPaths.DataDir != packagedProdDir {
+		t.Fatalf("packaged prod DataDir = %q, want %q", pkgProdPaths.DataDir, packagedProdDir)
+	}
+
+	// R1: A packaged `-tags postperch_dev` build whose bundle still reports the production
+	// UserDataDir MUST be isolated away from the production data directory.
+	pkgDevBuildPaths, err := ResolveDataPaths(PathOptions{
+		IsDev:       &prodFlag, // simulates mygo.IsDev() == false in `mygo build`
+		IsDevBuild:  &devFlag,  // simulates `-tags postperch_dev`
+		IsPackaged:  func() bool { return true },
+		UserDataDir: func() (string, error) { return packagedProdDir, nil },
+	})
+	if err != nil {
+		t.Fatalf("ResolveDataPaths packaged dev build: %v", err)
+	}
+	if pkgDevBuildPaths.DataDir == packagedProdDir {
+		t.Fatalf("packaged postperch_dev build must not reuse production DataDir %q", packagedProdDir)
+	}
+	if filepath.Base(pkgDevBuildPaths.DataDir) != buildinfo.DevAppName {
+		t.Fatalf("packaged postperch_dev DataDir base = %q, want %q", filepath.Base(pkgDevBuildPaths.DataDir), buildinfo.DevAppName)
+	}
+	if !pkgDevBuildPaths.IsDev {
+		t.Fatalf("expected IsDev=true for packaged postperch_dev build")
+	}
+
+	// `mygo dev` already appends " Dev" to PathUserData; keep it without doubling the suffix.
+	packagedMyGoDevDir := filepath.Join(base, buildinfo.DevAppName)
+	pkgMyGoDevPaths, err := ResolveDataPaths(PathOptions{
+		IsDev:       &devFlag,
+		IsDevBuild:  &prodFlag,
+		IsPackaged:  func() bool { return true },
+		UserDataDir: func() (string, error) { return packagedMyGoDevDir, nil },
+	})
+	if err != nil {
+		t.Fatalf("ResolveDataPaths packaged mygo dev: %v", err)
+	}
+	if pkgMyGoDevPaths.DataDir != packagedMyGoDevDir {
+		t.Fatalf("packaged mygo dev DataDir = %q, want %q", pkgMyGoDevPaths.DataDir, packagedMyGoDevDir)
+	}
+}
+
+type strictSMAppServiceBackend struct {
+	enabled          bool
+	requiresApproval bool
+	openedAtLogin    bool
+	registerCalls    int
+	unregisterCalls  int
+	nextErr          error
+}
+
+// OpenAtLogin matches macOS SMAppService semantics: true only when enabled, false for both
+// unregistered and RequiresApproval pending states.
+func (b *strictSMAppServiceBackend) OpenAtLogin() bool      { return b.enabled }
+func (b *strictSMAppServiceBackend) WasOpenedAtLogin() bool { return b.openedAtLogin }
+func (b *strictSMAppServiceBackend) SetOpenAtLogin(open bool) error {
+	if open {
+		b.registerCalls++
+	} else {
+		b.unregisterCalls++
+	}
+	if b.nextErr != nil {
+		err := b.nextErr
+		b.nextErr = nil
+		return err
+	}
+	if open {
+		if b.enabled {
+			return errors.New("kSMErrorAlreadyRegistered")
+		}
+		b.enabled = true
+		b.requiresApproval = false
+		return nil
+	}
+	// Matches MyGo's darwin unregister behavior: clears both enabled and RequiresApproval
+	// registrations and is idempotent when already unregistered.
+	b.enabled = false
+	b.requiresApproval = false
+	return nil
+}
+
+func TestMyGoAutostartManagerIdempotencyAndErrorPropagation(t *testing.T) {
+	backend := &strictSMAppServiceBackend{openedAtLogin: true}
+	mgr := NewAutostartManager(backend)
+
+	if !mgr.WasOpenedAtLogin() {
+		t.Fatalf("expected WasOpenedAtLogin=true")
+	}
+
+	// Repeated disable while already unregistered succeeds idempotently.
+	if err := mgr.SetEnabled(false); err != nil {
+		t.Fatalf("initial SetEnabled(false) failed: %v", err)
+	}
+	if err := mgr.SetEnabled(false); err != nil {
+		t.Fatalf("repeated SetEnabled(false) failed: %v", err)
+	}
+	if backend.unregisterCalls != 2 {
+		t.Fatalf("expected disable to always delegate to backend, got %d calls", backend.unregisterCalls)
+	}
+
+	// First enable registers once; second enable is idempotent and avoids kSMErrorAlreadyRegistered.
+	if err := mgr.SetEnabled(true); err != nil {
+		t.Fatalf("first SetEnabled(true) failed: %v", err)
+	}
+	if err := mgr.SetEnabled(true); err != nil {
+		t.Fatalf("repeated SetEnabled(true) must be idempotent, got: %v", err)
+	}
+	if backend.registerCalls != 1 {
+		t.Fatalf("expected 1 backend register call across repeated enable, got %d", backend.registerCalls)
+	}
+	if enabled, err := mgr.IsEnabled(); err != nil || !enabled {
+		t.Fatalf("IsEnabled = (%v, %v), want (true, nil)", enabled, err)
+	}
+
+	// Disable clears enabled registration.
+	if err := mgr.SetEnabled(false); err != nil {
+		t.Fatalf("SetEnabled(false) failed: %v", err)
+	}
+	if enabled, err := mgr.IsEnabled(); err != nil || enabled {
+		t.Fatalf("IsEnabled after disable = (%v, %v), want (false, nil)", enabled, err)
+	}
+
+	// R3: When SMAppService is in RequiresApproval (OpenAtLogin() == false, pending registration
+	// present), SetEnabled(false) MUST still call backend.SetOpenAtLogin(false) to clear it.
+	backend.requiresApproval = true
+	prevUnregisters := backend.unregisterCalls
+	if enabled, err := mgr.IsEnabled(); err != nil || enabled {
+		t.Fatalf("RequiresApproval state should report OpenAtLogin=false, got (%v, %v)", enabled, err)
+	}
+	if err := mgr.SetEnabled(false); err != nil {
+		t.Fatalf("SetEnabled(false) in RequiresApproval state failed: %v", err)
+	}
+	if backend.unregisterCalls != prevUnregisters+1 {
+		t.Fatalf("expected SetEnabled(false) in RequiresApproval state to invoke backend unregister")
+	}
+	if backend.requiresApproval {
+		t.Fatalf("expected pending RequiresApproval registration to be cleared")
+	}
+
+	// Real OS errors (e.g. requires user approval in System Settings) must propagate verbatim.
+	wantApprovalErr := errors.New("login item requires user approval in System Settings")
+	backend.nextErr = wantApprovalErr
+	if err := mgr.SetEnabled(true); !errors.Is(err, wantApprovalErr) {
+		t.Fatalf("SetEnabled(true) err = %v, want %v", err, wantApprovalErr)
+	}
+	if enabled, err := mgr.IsEnabled(); err != nil || enabled {
+		t.Fatalf("IsEnabled after failed registration = (%v, %v), want (false, nil)", enabled, err)
+	}
+}
+
+func TestAppServiceSingleInstanceProtectsWALAndForwardsActivation(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	guard1 := NewFileSingleInstanceGuard(filepath.Join(dataDir, lockFileName))
+	power1 := &fakePower{}
+	autostart1 := &fakeAutostart{}
+
+	svc1, err := NewAppService(ctx, Options{
+		Paths:          PathOptions{DataDir: dataDir},
+		SingleInstance: guard1,
+		SecretsOptions: secrets.Options{Keychain: &memKeychain{}},
+		Power:          power1,
+		Autostart:      autostart1,
+		TimerScheduler: &fakeScheduler{},
+	})
+	if err != nil {
+		t.Fatalf("NewAppService first instance failed: %v", err)
+	}
+
+	var activatedArgs []string
+	var activatedDir string
+	svc1.OnSecondInstance(func(args []string, workingDir string) {
+		activatedArgs = append([]string(nil), args...)
+		activatedDir = workingDir
+	})
+
+	// Seed a message in SQLite WAL before second launch attempt.
+	created, err := svc1.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-1",
+		ExternalID:  "item-1",
+		Kind:        "article",
+		Title:       "First Instance Message",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage on instance 1: %v", err)
+	}
+
+	// Second instance targeting the same DataDir must fail with ErrAlreadyRunning before touching SQLite.
+	_, err = NewAppService(ctx, Options{
+		Paths:          PathOptions{DataDir: dataDir},
+		SecretsOptions: secrets.Options{Keychain: &memKeychain{}},
+		Power:          &fakePower{},
+		Autostart:      &fakeAutostart{},
+		TimerScheduler: &fakeScheduler{},
+	})
+	if !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("second instance error = %v, want ErrAlreadyRunning", err)
+	}
+
+	// Forwarding second-instance signal triggers registered activation callback.
+	guard1.NotifySecondInstance([]string{"--focus"}, "/tmp")
+	if len(activatedArgs) != 1 || activatedArgs[0] != "--focus" || activatedDir != "/tmp" {
+		t.Fatalf("unexpected second-instance activation payload: args=%v dir=%q", activatedArgs, activatedDir)
+	}
+
+	// Verify instance 1's SQLite WAL remains intact and writable.
+	if _, err := svc1.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-1",
+		ExternalID:  "item-2",
+		Kind:        "article",
+		Title:       "Second Message After Rejected Launch",
+		Content:     "Still healthy",
+		ContentType: domain.ContentTypePlain,
+	}); err != nil {
+		t.Fatalf("instance 1 write after second-instance rejection failed: %v", err)
+	}
+
+	// Autostart manager pass-through.
+	if err := svc1.Autostart().SetEnabled(true); err != nil {
+		t.Fatalf("Autostart.SetEnabled: %v", err)
+	}
+	if enabled, err := svc1.Autostart().IsEnabled(); err != nil || !enabled {
+		t.Fatalf("Autostart.IsEnabled = (%v, %v), want (true, nil)", enabled, err)
+	}
+
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("svc1.Close: %v", err)
+	}
+
+	// After clean Close(), a subsequent instance can acquire the lock and read persisted messages.
+	svc2, err := NewAppService(ctx, Options{
+		Paths:          PathOptions{DataDir: dataDir},
+		SecretsOptions: secrets.Options{Keychain: &memKeychain{}},
+		Power:          &fakePower{},
+		Autostart:      &fakeAutostart{},
+		TimerScheduler: &fakeScheduler{},
+	})
+	if err != nil {
+		t.Fatalf("NewAppService after Close failed: %v", err)
+	}
+	defer func() { _ = svc2.Close() }()
+
+	list, err := svc2.ListMessages(ctx, domain.MessageListInput{})
+	if err != nil {
+		t.Fatalf("ListMessages after reopen: %v", err)
+	}
+	if len(list.Messages) != 2 {
+		t.Fatalf("expected 2 persisted messages after reopen, got %d", len(list.Messages))
+	}
+	if _, err := svc2.GetMessage(ctx, created.Message.ID); err != nil {
+		t.Fatalf("GetMessage(%q) after reopen: %v", created.Message.ID, err)
+	}
+}
+
+func TestAppServiceStartupLeaseRecoveryPowerResumeKeepRunningAndGracefulClose(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, databaseFileName)
+	clock := newFakeClock(time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC))
+
+	// Pre-seed SQLite with a claimed delivery whose lease will be expired on AppService startup.
+	seedStore, err := store.Open(ctx, store.Options{
+		DBPath:   dbPath,
+		Clock:    clock,
+		LeaseTTL: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("seed store.Open: %v", err)
+	}
+	msgOut, err := seedStore.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-1",
+		ExternalID:  "ext-1",
+		Kind:        "event",
+		Title:       "Lease Recovery Test",
+		Content:     "Body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("seed MessageCreate: %v", err)
+	}
+	if _, err := seedStore.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+		TargetID:            "webhook-1",
+		PluginInstanceID:    "plugin-1",
+		DestinationMetaJSON: json.RawMessage(`{}`),
+		Idempotency:         domain.TargetIdempotencyDeliveryID,
+		MaxAttempts:         3,
+	}); err != nil {
+		t.Fatalf("seed TargetConfigCreate: %v", err)
+	}
+	delOut, err := seedStore.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: msgOut.Message.ID,
+		TargetID:  "webhook-1",
+		RequestID: "req-startup-1",
+	})
+	if err != nil {
+		t.Fatalf("seed DeliveryCreate: %v", err)
+	}
+	claimed, err := seedStore.DeliveryClaim(ctx, domain.DeliveryClaimInput{
+		TargetID: "webhook-1",
+		LeaseTTL: 10 * time.Second,
+	})
+	if err != nil || claimed.Delivery == nil {
+		t.Fatalf("seed DeliveryClaim: %v", err)
+	}
+	if err := seedStore.Close(); err != nil {
+		t.Fatalf("seed store.Close: %v", err)
+	}
+
+	// Advance clock past lease expiry before AppService boots.
+	clock.Advance(15 * time.Second)
+
+	power := &fakePower{}
+	sched := &fakeScheduler{}
+	var order []string
+	var orderMu sync.Mutex
+	record := func(step string) {
+		orderMu.Lock()
+		order = append(order, step)
+		orderMu.Unlock()
+	}
+	power.onRelease = func() { record("keep_running_released") }
+
+	svc, err := NewAppService(ctx, Options{
+		Paths:          PathOptions{DataDir: dataDir},
+		Clock:          clock,
+		LeaseTTL:       10 * time.Second,
+		TimerScheduler: sched,
+		SecretsOptions: secrets.Options{Keychain: &memKeychain{}},
+		Power:          power,
+		Autostart:      &fakeAutostart{},
+	})
+	if err != nil {
+		t.Fatalf("NewAppService: %v", err)
+	}
+
+	// 1. Verify KeepRunning acquired on startup.
+	if power.keepRunningCount != 1 || power.keepRunningActive != 1 {
+		t.Fatalf("expected active KeepRunning=1, got count=%d active=%d", power.keepRunningCount, power.keepRunningActive)
+	}
+
+	// 2. Verify startup immediately recovered the expired delivery back to pending (delivery_id, attempt 1 < 3).
+	d1, err := svc.Store().DeliveryGet(ctx, delOut.Delivery.ID)
+	if err != nil {
+		t.Fatalf("DeliveryGet after startup recovery: %v", err)
+	}
+	if d1.Status != domain.DeliveryStatusPending {
+		t.Fatalf("status after startup recovery = %q, want %q", d1.Status, domain.DeliveryStatusPending)
+	}
+
+	// 3. Re-claim the delivery, advance clock past its new lease, register resume hooks (one panicking, one healthy),
+	//    and simulate Power.OnResume.
+	claimed2, err := svc.Store().DeliveryClaim(ctx, domain.DeliveryClaimInput{
+		TargetID: "webhook-1",
+		LeaseTTL: 10 * time.Second,
+	})
+	if err != nil || claimed2.Delivery == nil {
+		t.Fatalf("second DeliveryClaim: %v", err)
+	}
+	var extraResumeCalls atomic.Int32
+	svc.RegisterResumeHook(func() { panic("boom in plugin resume hook") })
+	svc.RegisterResumeHook(func() { extraResumeCalls.Add(1) })
+
+	clock.Advance(12 * time.Second)
+	power.TriggerResume()
+
+	if extraResumeCalls.Load() != 1 {
+		t.Fatalf("expected healthy resume hook to run once despite panicking peer, got %d", extraResumeCalls.Load())
+	}
+	d2, err := svc.Store().DeliveryGet(ctx, delOut.Delivery.ID)
+	if err != nil {
+		t.Fatalf("DeliveryGet after OnResume: %v", err)
+	}
+	if d2.Status != domain.DeliveryStatusPending || d2.AttemptCount != 2 {
+		t.Fatalf("after OnResume delivery = (status=%q, attempts=%d), want (pending, 2)", d2.Status, d2.AttemptCount)
+	}
+
+	// 4. Register LIFO shutdown hooks and an async event listener to verify graceful teardown order and idempotency.
+	svc.RegisterShutdownHook(func(context.Context) { record("shutdown_1") })
+	svc.RegisterShutdownHook(func(context.Context) { record("shutdown_2") })
+
+	if err := svc.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	// Second Close is a safe no-op.
+	if err := svc.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	if power.keepRunningActive != 0 {
+		t.Fatalf("KeepRunning was not released on Close (active=%d)", power.keepRunningActive)
+	}
+	if !sched.allStopped() {
+		t.Fatalf("expected all armed lease timers to be stopped on Close")
+	}
+	wantOrder := []string{"shutdown_2", "shutdown_1", "keep_running_released"}
+	if len(order) != len(wantOrder) {
+		t.Fatalf("shutdown order = %v, want %v", order, wantOrder)
+	}
+	for i := range wantOrder {
+		if order[i] != wantOrder[i] {
+			t.Fatalf("shutdown order[%d] = %q, want %q (full=%v)", i, order[i], wantOrder[i], order)
+		}
+	}
+
+	// Triggering resume after Close must not panic or touch closed store.
+	power.TriggerResume()
+}
