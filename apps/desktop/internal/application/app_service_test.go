@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +16,7 @@ import (
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/LoTwT/postperch/apps/desktop/internal/service"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
@@ -629,4 +634,108 @@ func TestAppServiceStartupLeaseRecoveryPowerResumeKeepRunningAndGracefulClose(t 
 
 	// Triggering resume after Close must not panic or touch closed store.
 	power.TriggerResume()
+}
+
+func TestAppServiceMCPLifecycleDefaultDisabledAndGracefulClose(t *testing.T) {
+	ctx := context.Background()
+	svc, err := NewAppService(ctx, Options{
+		BuildInfo: &buildinfo.Info{
+			ProductVersion: "0.0.1-dev.0",
+			ShortVersion:   "0.0.1",
+			CommitSHA:      "test",
+			Injected:       true,
+		},
+		Paths:          PathOptions{DataDir: t.TempDir()},
+		SecretsOptions: secrets.Options{Keychain: &memKeychain{}},
+		Power:          NoopPowerController{},
+		Autostart:      &fakeAutostart{},
+	})
+	if err != nil {
+		t.Fatalf("NewAppService: %v", err)
+	}
+
+	// Default disabled: zero TCP port bound, core inbox still works.
+	if st := svc.MCPStatus(); st.Enabled || st.Endpoint != "" || st.Port != 0 {
+		t.Fatalf("expected MCP disabled by default, got %+v", st)
+	}
+	if svc.MCPEndpoint() != "" {
+		t.Fatalf("expected empty MCPEndpoint by default")
+	}
+
+	var statusHistory []bool
+	var historyMu sync.Mutex
+	unsubStatus := svc.OnMCPStatusChange(func(s mcpserver.Status) {
+		historyMu.Lock()
+		statusHistory = append(statusHistory, s.Enabled)
+		historyMu.Unlock()
+	})
+	defer unsubStatus()
+
+	enabledStatus, err := svc.EnableMCP(ctx, mcpserver.EnableOptions{Host: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("EnableMCP: %v", err)
+	}
+	if !enabledStatus.Enabled || enabledStatus.Port <= 0 || svc.MCPEndpoint() != enabledStatus.Endpoint {
+		t.Fatalf("unexpected enabled MCP status: %+v", enabledStatus)
+	}
+
+	tok1, err := svc.MCP().Token()
+	if err != nil || tok1 == "" {
+		t.Fatalf("expected persisted token on EnableMCP: err=%v", err)
+	}
+	tok2, err := svc.RotateMCPToken(ctx)
+	if err != nil || tok2 == "" || tok2 == tok1 {
+		t.Fatalf("RotateMCPToken failed: err=%v", err)
+	}
+
+	baseBusSubs := svc.EventBus().SubscriptionCount()
+
+	// Open an MCP session & resource subscription before closing AppService.
+	initReq, _ := http.NewRequest(http.MethodPost, enabledStatus.Endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"app-test","version":"1.0"}}}`))
+	initReq.Header.Set("Authorization", "Bearer "+tok2)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(initReq)
+	if err != nil || initResp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize MCP via AppService failed: resp=%v err=%v", initResp, err)
+	}
+	sid := initResp.Header.Get("Mcp-Session-Id")
+	_ = initResp.Body.Close()
+
+	subReq, _ := http.NewRequest(http.MethodPost, enabledStatus.Endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"postperch://inbox"}}`))
+	subReq.Header.Set("Authorization", "Bearer "+tok2)
+	subReq.Header.Set("Mcp-Session-Id", sid)
+	subReq.Header.Set("Content-Type", "application/json")
+	subReq.Header.Set("Accept", "application/json, text/event-stream")
+	subResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(subReq)
+	if err != nil || subResp.StatusCode != http.StatusOK {
+		t.Fatalf("subscribe MCP via AppService failed: resp=%v err=%v", subResp, err)
+	}
+	_ = subResp.Body.Close()
+
+	if svc.MCP().ActiveSubscriptions() != 1 || svc.EventBus().SubscriptionCount() != baseBusSubs+1 {
+		t.Fatalf("expected 1 MCP subscription (+%d baseline bus subs) before AppService.Close, got mcp=%d bus=%d", baseBusSubs, svc.MCP().ActiveSubscriptions(), svc.EventBus().SubscriptionCount())
+	}
+
+	boundAddr := fmt.Sprintf("127.0.0.1:%d", enabledStatus.Port)
+	if err := svc.Close(); err != nil {
+		t.Fatalf("AppService.Close: %v", err)
+	}
+
+	if svc.MCPStatus().Enabled {
+		t.Fatalf("expected MCP disabled after AppService.Close")
+	}
+	if svc.MCP().ActiveSubscriptions() != 0 || svc.EventBus().SubscriptionCount() != 0 {
+		t.Fatalf("expected zero subscriptions after AppService.Close")
+	}
+	if conn, dialErr := net.DialTimeout("tcp", boundAddr, 200*time.Millisecond); dialErr == nil {
+		_ = conn.Close()
+		t.Fatalf("expected TCP listener closed after AppService.Close")
+	}
+
+	historyMu.Lock()
+	defer historyMu.Unlock()
+	if len(statusHistory) < 2 || !statusHistory[0] || statusHistory[len(statusHistory)-1] {
+		t.Fatalf("expected MCP status transitions true -> ... -> false, got %v", statusHistory)
+	}
 }

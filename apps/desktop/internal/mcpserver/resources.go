@@ -1,0 +1,226 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/service"
+	"github.com/LoTwT/postperch/apps/desktop/internal/store"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type resourceWatermarkPayload struct {
+	URI       string `json:"uri"`
+	LatestSeq int64  `json:"latest_seq"`
+}
+
+func isWhitelistedResourceURI(uri string) bool {
+	return uri == domain.ResourceURIEvents || uri == domain.ResourceURIInbox
+}
+
+func registerWhitelistedResources(server *mcp.Server, st *store.SQLiteStore) {
+	readWatermark := func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		uri := req.Params.URI
+		if !isWhitelistedResourceURI(uri) {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		latestSeq, err := st.GetResourceWatermark(ctx, uri)
+		if err != nil {
+			return nil, fmt.Errorf("mcpserver: read watermark %q: %w", uri, err)
+		}
+		encoded, err := json.Marshal(resourceWatermarkPayload{
+			URI:       uri,
+			LatestSeq: latestSeq,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("mcpserver: marshal watermark %q: %w", uri, err)
+		}
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{
+				{
+					URI:      uri,
+					MIMEType: "application/json",
+					Text:     string(encoded),
+				},
+			},
+		}, nil
+	}
+
+	server.AddResource(&mcp.Resource{
+		URI:         domain.ResourceURIEvents,
+		Name:        "events",
+		Description: "Global PostPerch event watermark.",
+		MIMEType:    "application/json",
+	}, readWatermark)
+
+	server.AddResource(&mcp.Resource{
+		URI:         domain.ResourceURIInbox,
+		Name:        "inbox",
+		Description: "Message inbox event watermark (message.*).",
+		MIMEType:    "application/json",
+	}, readWatermark)
+}
+
+// subscriptionRegistry tracks per-session resource subscriptions and maintains ref-counted
+// subscriptions on ResourceEventBus so that:
+//   - Only whitelisted URIs can be subscribed.
+//   - Multiple sessions subscribed to the same URI share one EventBus handle (no duplicate notifies).
+//   - Unsubscribing, closing a session, abnormal SSE disconnect, token rotation, or server disable
+//     immediately releases all unused EventBus handles with zero leaks.
+type subscriptionRegistry struct {
+	mu          sync.Mutex
+	closed      bool
+	eventBus    *service.ResourceEventBus
+	onUpdate    func(uri string)
+	sessionSubs map[string]map[string]struct{} // sessionID -> set[uri]
+	uriSessions map[string]map[string]struct{} // uri -> set[sessionID]
+	uriUnsubs   map[string]func()              // uri -> ResourceEventBus unsubscribe
+}
+
+func newSubscriptionRegistry(eventBus *service.ResourceEventBus, onUpdate func(uri string)) *subscriptionRegistry {
+	return &subscriptionRegistry{
+		eventBus:    eventBus,
+		onUpdate:    onUpdate,
+		sessionSubs: make(map[string]map[string]struct{}),
+		uriSessions: make(map[string]map[string]struct{}),
+		uriUnsubs:   make(map[string]func()),
+	}
+}
+
+func (r *subscriptionRegistry) Subscribe(sessionID, uri string) error {
+	if !isWhitelistedResourceURI(uri) {
+		return mcp.ResourceNotFoundError(uri)
+	}
+	if sessionID == "" {
+		return mcp.ErrSessionMissing
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return mcp.ErrConnectionClosed
+	}
+
+	uris := r.sessionSubs[sessionID]
+	if uris == nil {
+		uris = make(map[string]struct{})
+		r.sessionSubs[sessionID] = uris
+	}
+	if _, already := uris[uri]; already {
+		return nil
+	}
+	uris[uri] = struct{}{}
+
+	sessions := r.uriSessions[uri]
+	if sessions == nil {
+		sessions = make(map[string]struct{})
+		r.uriSessions[uri] = sessions
+	}
+	sessions[sessionID] = struct{}{}
+
+	if _, attached := r.uriUnsubs[uri]; !attached && r.eventBus != nil {
+		r.uriUnsubs[uri] = r.eventBus.SubscribeAsync(uri, r.onUpdate)
+	}
+	return nil
+}
+
+func (r *subscriptionRegistry) Unsubscribe(sessionID, uri string) error {
+	if !isWhitelistedResourceURI(uri) {
+		return mcp.ResourceNotFoundError(uri)
+	}
+	if sessionID == "" {
+		return mcp.ErrSessionMissing
+	}
+
+	var unsub func()
+	r.mu.Lock()
+	if uris, ok := r.sessionSubs[sessionID]; ok {
+		delete(uris, uri)
+		if len(uris) == 0 {
+			delete(r.sessionSubs, sessionID)
+		}
+	}
+	if sessions, ok := r.uriSessions[uri]; ok {
+		delete(sessions, sessionID)
+		if len(sessions) == 0 {
+			delete(r.uriSessions, uri)
+			unsub = r.uriUnsubs[uri]
+			delete(r.uriUnsubs, uri)
+		}
+	}
+	r.mu.Unlock()
+
+	if unsub != nil {
+		unsub()
+	}
+	return nil
+}
+
+func (r *subscriptionRegistry) CleanupSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+
+	var toUnsub []func()
+	r.mu.Lock()
+	uris, ok := r.sessionSubs[sessionID]
+	if ok {
+		delete(r.sessionSubs, sessionID)
+		for uri := range uris {
+			sessions := r.uriSessions[uri]
+			delete(sessions, sessionID)
+			if len(sessions) == 0 {
+				delete(r.uriSessions, uri)
+				if fn := r.uriUnsubs[uri]; fn != nil {
+					toUnsub = append(toUnsub, fn)
+					delete(r.uriUnsubs, uri)
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	for _, fn := range toUnsub {
+		fn()
+	}
+}
+
+func (r *subscriptionRegistry) ClearAll() {
+	var toUnsub []func()
+	r.mu.Lock()
+	r.closed = true
+	for uri, fn := range r.uriUnsubs {
+		if fn != nil {
+			toUnsub = append(toUnsub, fn)
+		}
+		delete(r.uriUnsubs, uri)
+	}
+	r.sessionSubs = make(map[string]map[string]struct{})
+	r.uriSessions = make(map[string]map[string]struct{})
+	r.mu.Unlock()
+
+	for _, fn := range toUnsub {
+		fn()
+	}
+}
+
+// ActiveSubscriptions returns the total number of active (session, uri) subscriptions.
+func (r *subscriptionRegistry) ActiveSubscriptions() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	total := 0
+	for _, uris := range r.sessionSubs {
+		total += len(uris)
+	}
+	return total
+}
+
+// BusSubscriptionCount returns the number of active ResourceEventBus handles held.
+func (r *subscriptionRegistry) BusSubscriptionCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.uriUnsubs)
+}

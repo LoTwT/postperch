@@ -4,20 +4,49 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	mygoui "github.com/egoist/mygo/ui"
 )
 
-type stubKeychain struct{}
+type stubKeychain struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
 
-func (stubKeychain) Get(string) ([]byte, error) { return nil, secrets.ErrSecretNotFound }
-func (stubKeychain) Set(string, []byte) error   { return nil }
-func (stubKeychain) Delete(string) error        { return nil }
+func (k *stubKeychain) Get(key string) ([]byte, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	v, ok := k.data[key]
+	if !ok {
+		return nil, secrets.ErrSecretNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (k *stubKeychain) Set(key string, value []byte) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.data == nil {
+		k.data = make(map[string][]byte)
+	}
+	k.data[key] = append([]byte(nil), value...)
+	return nil
+}
+
+func (k *stubKeychain) Delete(key string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.data, key)
+	return nil
+}
 
 type stubAutostart struct{}
 
@@ -35,7 +64,7 @@ func newTestAppService(t *testing.T, rootVersion string) *application.AppService
 			Injected:       true,
 		},
 		Paths:          application.PathOptions{DataDir: t.TempDir()},
-		SecretsOptions: secrets.Options{Keychain: stubKeychain{}},
+		SecretsOptions: secrets.Options{Keychain: &stubKeychain{}},
 		Power:          application.NoopPowerController{},
 		Autostart:      stubAutostart{},
 	})
@@ -215,6 +244,58 @@ func TestMainViewCapturesEventsCommittedDuringInitialLoadWindow(t *testing.T) {
 	}
 	if !tt.HasExactText("已载入 2 条") {
 		t.Fatalf("expected both messages loaded ('已载入 2 条'), got texts: %v", tt.Texts())
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestMainViewAndTrayReflectExternalMCPStatus(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppService(t, "0.0.1-dev.0")
+
+	tt := mygoui.NewTester(NewMainView(svc), 960, 640)
+	if !tt.HasExactText("外部 MCP：已关闭") {
+		t.Fatalf("expected initial MCP disabled status badge, got texts: %v", tt.Texts())
+	}
+
+	disabledStatus := svc.MCPStatus()
+	if got := FormatTrayMCPStatus(disabledStatus); got != "外部 MCP：已关闭" {
+		t.Fatalf("FormatTrayMCPStatus(disabled) = %q", got)
+	}
+	if got := FormatTrayToolTip(disabledStatus); got != "PostPerch · 外部 MCP 已关闭" {
+		t.Fatalf("FormatTrayToolTip(disabled) = %q", got)
+	}
+
+	enabledStatus, err := svc.EnableMCP(ctx, mcpserver.EnableOptions{Host: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("EnableMCP: %v", err)
+	}
+	tt.Frame()
+
+	if !tt.HasExactText("外部 MCP：已开启") {
+		t.Fatalf("expected reactive MCP enabled status badge, got texts: %v", tt.Texts())
+	}
+	tok, err := svc.MCP().Token()
+	if err != nil {
+		t.Fatalf("MCP.Token: %v", err)
+	}
+	trayLabel := FormatTrayMCPStatus(enabledStatus)
+	if !strings.Contains(trayLabel, "外部 MCP：已开启") || !strings.Contains(trayLabel, enabledStatus.Endpoint) {
+		t.Fatalf("unexpected enabled tray label: %q", trayLabel)
+	}
+	if strings.Contains(trayLabel, tok) {
+		t.Fatalf("tray label must never contain plaintext bearer token")
+	}
+	if got := FormatTrayToolTip(enabledStatus); got != "PostPerch · 外部 MCP 已开启" {
+		t.Fatalf("FormatTrayToolTip(enabled) = %q", got)
+	}
+
+	if err := svc.DisableMCP(ctx); err != nil {
+		t.Fatalf("DisableMCP: %v", err)
+	}
+	tt.Frame()
+
+	if !tt.HasExactText("外部 MCP：已关闭") {
+		t.Fatalf("expected reactive MCP disabled status badge after DisableMCP, got texts: %v", tt.Texts())
 	}
 	assertReactiveHygiene(t, tt)
 }
