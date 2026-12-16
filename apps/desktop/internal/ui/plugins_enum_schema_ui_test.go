@@ -460,3 +460,101 @@ func TestPluginEnumSegmentedSelectorInstallDetailUpgradeAndViewportFit(t *testin
 	assertNoForbiddenInternalCopy(t, ttNew)
 	assertReactiveHygiene(t, ttNew)
 }
+
+// R5 regression: JSON Schema string enum MUST strictly accept only JSON string tokens (discarding
+// null/numbers/bools/objects/arrays while preserving explicitly declared ""), and MUST mark an
+// enum array with zero valid string options ([] or [null, 123]) as invalid instead of degrading
+// into an unrestricted text field.
+func TestPluginSchemaEnumNullAndEmptyOptionWhitelistR5(t *testing.T) {
+	t.Parallel()
+
+	// 1. [null, "open"]: null MUST NOT decode into "" to bypass required whitelist!
+	schemaNullAndOpen := json.RawMessage(`{
+		"type": "object",
+		"required": ["state"],
+		"properties": {
+			"state": {
+				"type": "string",
+				"title": "状态",
+				"enum": [null, "open"]
+			}
+		}
+	}`)
+	specsNull := parseConfigSchema(schemaNullAndOpen, nil)
+	if len(specsNull) != 1 || specsNull[0].Type != configFieldEnum || specsNull[0].InvalidEnum || !slices.Equal(specsNull[0].Enum, []string{"open"}) {
+		t.Fatalf("[null, \"open\"] parsed unexpectedly: %+v", specsNull)
+	}
+	if _, err := parseDraftToConfigMap(specsNull, map[string]string{"state": ""}, nil, nil); err == nil {
+		t.Fatalf("[null, \"open\"] must reject empty string \"\" on required field")
+	}
+	if _, err := parseDraftToConfigMap(specsNull, map[string]string{"state": "closed"}, nil, nil); err == nil {
+		t.Fatalf("[null, \"open\"] must reject non-whitelisted value \"closed\"")
+	}
+	cfgOpen, err := parseDraftToConfigMap(specsNull, map[string]string{"state": "open"}, nil, nil)
+	if err != nil || cfgOpen["state"] != "open" {
+		t.Fatalf("[null, \"open\"] should accept \"open\", got cfg=%+v err=%v", cfgOpen, err)
+	}
+
+	// 2. ["", "open"]: explicitly declared "" MUST remain valid!
+	schemaExplicitEmpty := json.RawMessage(`{
+		"type": "object",
+		"required": ["state"],
+		"properties": {
+			"state": {
+				"type": "string",
+				"title": "允许空值状态",
+				"enum": ["", "open"],
+				"default": "open"
+			}
+		}
+	}`)
+	specsEmpty := parseConfigSchema(schemaExplicitEmpty, nil)
+	if len(specsEmpty) != 1 || specsEmpty[0].Type != configFieldEnum || specsEmpty[0].InvalidEnum || !slices.Equal(specsEmpty[0].Enum, []string{"", "open"}) {
+		t.Fatalf("[\"\", \"open\"] parsed unexpectedly: %+v", specsEmpty)
+	}
+	cfgEmptyVal, err := parseDraftToConfigMap(specsEmpty, map[string]string{"state": ""}, nil, nil)
+	if err != nil {
+		t.Fatalf("[\"\", \"open\"] must accept explicit empty string \"\", got err: %v", err)
+	}
+	if val, exists := cfgEmptyVal["state"]; !exists || val != "" {
+		t.Fatalf("[\"\", \"open\"] should persist explicit empty string \"\", got exists=%v val=%#v", exists, val)
+	}
+	if _, err := parseDraftToConfigMap(specsEmpty, map[string]string{"state": "bad"}, nil, nil); err == nil {
+		t.Fatalf("[\"\", \"open\"] must still reject non-whitelisted value \"bad\"")
+	}
+
+	// 3. [null, 123] and []: zero valid string options -> MUST be marked InvalidEnum & reject submission (never degrade to text input)!
+	for _, tc := range []struct {
+		name    string
+		enumRaw string
+	}{
+		{name: "null_and_number", enumRaw: `[null, 123]`},
+		{name: "empty_array", enumRaw: `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"broken_enum": {
+						"type": "string",
+						"title": "无效枚举",
+						"enum": ` + tc.enumRaw + `
+					}
+				}
+			}`)
+			specs := parseConfigSchema(raw, nil)
+			if len(specs) != 1 {
+				t.Fatalf("%s: expected 1 spec, got %d", tc.name, len(specs))
+			}
+			sp := specs[0]
+			if sp.Type != configFieldEnum || !sp.InvalidEnum || len(sp.Enum) != 0 {
+				t.Fatalf("%s: expected configFieldEnum with InvalidEnum=true & 0 options, got %+v", tc.name, sp)
+			}
+			for _, candidate := range []string{"", "open", "anything"} {
+				if _, err := parseDraftToConfigMap(specs, map[string]string{"broken_enum": candidate}, nil, nil); err == nil || !strings.Contains(err.Error(), "枚举配置无效") {
+					t.Fatalf("%s: submitting %q must fail with invalid-enum error, got %v", tc.name, candidate, err)
+				}
+			}
+		})
+	}
+}

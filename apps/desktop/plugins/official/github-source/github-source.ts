@@ -265,6 +265,7 @@ interface IssuesResume {
   prev_pass_ids: number[] | null;
   has_later: boolean;
   max_updated_at: string | null;
+  initial_base_count?: number;
 }
 
 interface PullsResume {
@@ -734,6 +735,14 @@ function readEnumConfig(key: string, allowed: string[], defaultVal: string): str
   return defaultVal;
 }
 
+function newNullProtoMap(): Record<string, boolean> {
+  return Object.create(null) as Record<string, boolean>;
+}
+
+function hasOwnTrue(map: Record<string, boolean>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(map, key) && map[key] === true;
+}
+
 function readLowerStringArrayConfig(key: string): string[] {
   const raw = host.config.get(key);
   const items: string[] = [];
@@ -751,12 +760,13 @@ function readLowerStringArrayConfig(key: string): string[] {
       }
     }
   }
-  const seen: Record<string, boolean> = {};
+  const seen = newNullProtoMap();
   const out: string[] = [];
   for (let i = 0; i < items.length; i++) {
-    if (!seen[items[i]]) {
-      seen[items[i]] = true;
-      out.push(items[i]);
+    const entry = items[i];
+    if (!hasOwnTrue(seen, entry)) {
+      seen[entry] = true;
+      out.push(entry);
     }
   }
   return out;
@@ -859,6 +869,7 @@ function cloneResume(r: StreamResume | null): StreamResume | null {
       prev_pass_ids: r.prev_pass_ids ? r.prev_pass_ids.slice() : null,
       has_later: r.has_later,
       max_updated_at: r.max_updated_at,
+      initial_base_count: typeof r.initial_base_count === "number" ? r.initial_base_count : 0,
     };
   }
   if (r.kind === "pulls") {
@@ -1014,6 +1025,10 @@ function normalizeStreamState(raw: unknown, defaultEpoch: number): StreamState {
         prev_pass_ids: prevPassIds,
         has_later: Boolean(r["has_later"]),
         max_updated_at: typeof r["max_updated_at"] === "string" ? (r["max_updated_at"] as string) : null,
+        initial_base_count:
+          typeof r["initial_base_count"] === "number" && Number.isFinite(r["initial_base_count"])
+            ? Math.max(0, Math.floor(r["initial_base_count"] as number))
+            : 0,
       };
     } else if (r["kind"] === "pulls" && typeof r["stop_before"] === "string") {
       resume = {
@@ -1580,7 +1595,7 @@ function validateSafeGitHubHtmlURL(raw: unknown, canonicalRepo: string, fallback
 
 function extractGitHubLabels(rawLabels: unknown): string[] {
   if (!Array.isArray(rawLabels)) return [];
-  const seen: Record<string, boolean> = {};
+  const seen = newNullProtoMap();
   const out: string[] = [];
   for (let i = 0; i < rawLabels.length && out.length < MAX_LABEL_COUNT; i++) {
     const entry = rawLabels[i];
@@ -1590,7 +1605,7 @@ function extractGitHubLabels(rawLabels: unknown): string[] {
     } else if (entry && typeof entry === "object") {
       name = truncateCodePoints(sanitizeInline((entry as Record<string, unknown>)["name"]), MAX_LABEL_CHARS, "…");
     }
-    if (name && !seen[name]) {
+    if (name && !hasOwnTrue(seen, name)) {
       seen[name] = true;
       out.push(name);
     }
@@ -1609,7 +1624,7 @@ function isBotAccount(rawUser: unknown): boolean {
 }
 
 function extractRawLowerLabelSet(rawLabels: unknown): Record<string, boolean> {
-  const out: Record<string, boolean> = {};
+  const out = newNullProtoMap();
   if (!Array.isArray(rawLabels)) return out;
   for (let i = 0; i < rawLabels.length; i++) {
     const entry = rawLabels[i];
@@ -1634,7 +1649,7 @@ function sortedLowerLabelKeys(labelSet: Record<string, boolean>): string[] {
 
 function hasExcludedLabel(labelSet: Record<string, boolean>, excludeLabels: string[]): boolean {
   for (let i = 0; i < excludeLabels.length; i++) {
-    if (labelSet[excludeLabels[i]]) return true;
+    if (hasOwnTrue(labelSet, excludeLabels[i])) return true;
   }
   return false;
 }
@@ -1642,7 +1657,7 @@ function hasExcludedLabel(labelSet: Record<string, boolean>, excludeLabels: stri
 function matchesIncludeLabels(labelSet: Record<string, boolean>, includeLabels: string[]): boolean {
   if (includeLabels.length === 0) return true;
   for (let i = 0; i < includeLabels.length; i++) {
-    if (labelSet[includeLabels[i]]) return true;
+    if (hasOwnTrue(labelSet, includeLabels[i])) return true;
   }
   return false;
 }
@@ -1665,6 +1680,14 @@ function computeCappedHistoryFloor(
     return maxISO(historyFloorISO, nextWatermark) || historyFloorISO;
   }
   return maxISO(historyFloorISO, formatISOSeconds(wmMs + 1000)) || historyFloorISO;
+}
+
+function computeIncrementalScanFloorMs(wmMs: number, historyFloorMs: number): number {
+  const overlapped = wmMs - OVERLAP_MS;
+  // Keep watermark's own second inside the scan window even when history_floor was raised to wm + 1s
+  // after a same-second initial-cap cutoff, so tracked items changing within watermark's second are caught.
+  const effectiveFloor = historyFloorMs > wmMs ? wmMs : historyFloorMs;
+  return overlapped > effectiveFloor ? overlapped : effectiveFloor;
 }
 
 function extractReviewers(
@@ -2084,7 +2107,13 @@ function syncIssuesStream(
 
   let workResume: IssuesResume;
   let scanAnchorISO = initSt.scan_anchor;
-  if (initSt.resume && initSt.resume.kind === "issues") {
+  const hasLegacyAscInitialResume =
+    initSt.watermark === null &&
+    initSt.resume !== null &&
+    initSt.resume.kind === "issues" &&
+    initSt.resume.direction !== "desc";
+
+  if (initSt.resume && initSt.resume.kind === "issues" && !hasLegacyAscInitialResume) {
     workResume = cloneResume(initSt.resume) as IssuesResume;
     const dir: "asc" | "desc" = workResume.direction === "desc" ? "desc" : "asc";
     workResume.direction = dir;
@@ -2093,6 +2122,12 @@ function syncIssuesStream(
       workResume.next_url = buildIssuesPage1URL(canonicalRepo, Number.isFinite(lsMs) ? lsMs : historyFloorMs, dir);
     }
   } else if (initSt.watermark === null) {
+    if (hasLegacyAscInitialResume) {
+      host.log(
+        "info",
+        "github-source resetting legacy v1.0.0 asc initial issues resume to v1.1.0 desc baseline on " + canonicalRepo
+      );
+    }
     // Initial baseline scan: fetch newest first (direction=desc) up to max_initial_items_per_stream.
     const logicalSinceISO = historyFloorISO;
     scanAnchorISO = logicalSinceISO;
@@ -2108,13 +2143,13 @@ function syncIssuesStream(
       prev_pass_ids: null,
       has_later: false,
       max_updated_at: null,
+      initial_base_count: Object.keys(initSt.items).length,
     };
   } else {
     let logicalSinceMs = historyFloorMs;
     const wmMs = parseISOMs(initSt.watermark);
     if (Number.isFinite(wmMs)) {
-      const overlapped = wmMs - OVERLAP_MS;
-      logicalSinceMs = overlapped > historyFloorMs ? overlapped : historyFloorMs;
+      logicalSinceMs = computeIncrementalScanFloorMs(wmMs, historyFloorMs);
     }
     const logicalSinceISO = formatISOSeconds(logicalSinceMs);
     scanAnchorISO = logicalSinceISO;
@@ -2130,6 +2165,7 @@ function syncIssuesStream(
       prev_pass_ids: null,
       has_later: false,
       max_updated_at: null,
+      initial_base_count: 0,
     };
   }
 
@@ -2161,8 +2197,11 @@ function syncIssuesStream(
     }
 
     const committedSt = run.committedCheckpoint.repos[canonicalRepo].issues;
-    const isInitialScan = committedSt.watermark === null;
-    const existingItemCount = isInitialScan ? Object.keys(committedSt.items).length : 0;
+    const isInitialScan = committedSt.watermark === null && isInitialDesc;
+    const initialBaseCount = typeof workResume.initial_base_count === "number" ? workResume.initial_base_count : 0;
+    const existingItemCount = isInitialScan
+      ? Math.max(0, Object.keys(committedSt.items).length - initialBaseCount)
+      : 0;
     let newInitialMatched = 0;
     let reachedInitialCap = false;
     let reachedHistoryFloor = false;
@@ -2209,12 +2248,9 @@ function syncIssuesStream(
       }
       workResume.max_updated_at = maxISO(workResume.max_updated_at, updatedISO);
 
-      if (updatedMs < historyFloorMs) {
-        if (isInitialDesc) {
-          reachedHistoryFloor = true;
-          break;
-        }
-        continue;
+      if (isInitialDesc && updatedMs < historyFloorMs) {
+        reachedHistoryFloor = true;
+        break;
       }
       if (item["pull_request"] != null) {
         continue;
@@ -2242,6 +2278,7 @@ function syncIssuesStream(
       const prev = committedSt.items[itemKey];
 
       if (!prev) {
+        if (updatedMs < historyFloorMs) continue;
         if (isBot) continue;
         if (cfg.issue_state === "open" && closed) continue;
         if (!passesLabelFilter(labelSet, cfg)) continue;
@@ -2386,17 +2423,15 @@ function syncIssuesStream(
       }
     }
 
-    let linkRes: NextLinkResult = { kind: "none" };
-    if (!reachedInitialCap && !reachedHistoryFloor && !(isInitialDesc && rawItems.length === 0)) {
-      linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
-        stream: "issues",
-        expectedSinceISO,
-        expectedDirection: reqDir,
-      });
-      if (linkRes.kind === "invalid") {
-        host.log("warn", "github-source rejected invalid issues pagination link on " + canonicalRepo + ": " + linkRes.reason);
-        throw new Error("invalid pagination link (issues): " + linkRes.reason);
-      }
+    // R6: ALWAYS validate Link: rel="next" on the response BEFORE committing or stopping on initial cap!
+    const linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
+      stream: "issues",
+      expectedSinceISO,
+      expectedDirection: reqDir,
+    });
+    if (linkRes.kind === "invalid") {
+      host.log("warn", "github-source rejected invalid issues pagination link on " + canonicalRepo + ": " + linkRes.reason);
+      throw new Error("invalid pagination link (issues): " + linkRes.reason);
     }
 
     workResume.page_count += 1;
@@ -2597,8 +2632,7 @@ function syncPullsStream(
     if (initSt.watermark) {
       const wmMs = parseISOMs(initSt.watermark);
       if (Number.isFinite(wmMs)) {
-        const overlapped = wmMs - OVERLAP_MS;
-        stopBeforeMs = overlapped > historyFloorMs ? overlapped : historyFloorMs;
+        stopBeforeMs = computeIncrementalScanFloorMs(wmMs, historyFloorMs);
       }
     }
     const stopBeforeISO = formatISOSeconds(stopBeforeMs);
@@ -2696,6 +2730,7 @@ function syncPullsStream(
       let resolvedPrevLs = "";
 
       if (!prev) {
+        if (updatedMs < historyFloorMs) continue;
         if (isBot) continue;
         if (draft && !cfg.include_draft_prs) continue;
         if (cfg.pr_state === "open" && closed) continue;
@@ -2879,15 +2914,13 @@ function syncPullsStream(
       }
     }
 
-    let linkRes: NextLinkResult = { kind: "none" };
-    if (!reachedStopBefore && !reachedInitialCap) {
-      linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
-        stream: "pulls",
-      });
-      if (linkRes.kind === "invalid") {
-        host.log("warn", "github-source rejected invalid pulls pagination link on " + canonicalRepo + ": " + linkRes.reason);
-        throw new Error("invalid pagination link (pulls): " + linkRes.reason);
-      }
+    // R6: ALWAYS validate Link: rel="next" on the response BEFORE committing or stopping on initial cap!
+    const linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
+      stream: "pulls",
+    });
+    if (linkRes.kind === "invalid") {
+      host.log("warn", "github-source rejected invalid pulls pagination link on " + canonicalRepo + ": " + linkRes.reason);
+      throw new Error("invalid pagination link (pulls): " + linkRes.reason);
     }
 
     pagesThisRun += 1;
@@ -2987,8 +3020,7 @@ function syncReleasesStream(
     if (initSt.watermark) {
       const wmMs = parseISOMs(initSt.watermark);
       if (Number.isFinite(wmMs)) {
-        const overlapped = wmMs - OVERLAP_MS;
-        stopBeforeMs = overlapped > historyFloorMs ? overlapped : historyFloorMs;
+        stopBeforeMs = computeIncrementalScanFloorMs(wmMs, historyFloorMs);
       }
     }
     const stopBeforeISO = formatISOSeconds(stopBeforeMs);
@@ -3062,13 +3094,18 @@ function syncReleasesStream(
       const effectiveISO = formatISOSeconds(effectiveMs);
       const eventTsSec = Math.floor(effectiveMs / 1000);
 
+      const itemKey = String(relId);
+      const prev = committedSt.items[itemKey];
+
       validCount += 1;
       if (effectiveMs < stopBeforeMs) {
-        continue;
+        if (!prev) {
+          continue;
+        }
+      } else {
+        allValidOlderThanStopBefore = false;
+        nextCandidateWM = maxISO(nextCandidateWM, effectiveISO);
       }
-
-      allValidOlderThanStopBefore = false;
-      nextCandidateWM = maxISO(nextCandidateWM, effectiveISO);
 
       const tagName = truncateCodePoints(sanitizeInline(rel["tag_name"]), MAX_TAG_CHARS, "…");
       const releaseName = truncateCodePoints(sanitizeInline(rel["name"]), MAX_RELEASE_NAME_CHARS, "…");
@@ -3078,13 +3115,12 @@ function syncReleasesStream(
         t: tagName,
       });
       const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
-      const itemKey = String(relId);
-      const prev = committedSt.items[itemKey];
       const closed = !isPrerelease;
       const currentLs = isPrerelease ? "p" : "s";
       const isBot = cfg.ignore_bots && isBotAccount(rel["author"]);
 
       if (!prev) {
+        if (effectiveMs < historyFloorMs) continue;
         if (isBot) continue;
       } else {
         if (prev.h === snapHash12) {
@@ -3186,15 +3222,13 @@ function syncReleasesStream(
 
     const wholePageOlder = validCount > 0 && allValidOlderThanStopBefore;
     const emptyRawPage = rawItems.length === 0;
-    let linkRes: NextLinkResult = { kind: "none" };
-    if (!wholePageOlder && !emptyRawPage && !reachedInitialCap) {
-      linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
-        stream: "releases",
-      });
-      if (linkRes.kind === "invalid") {
-        host.log("warn", "github-source rejected invalid releases pagination link on " + canonicalRepo + ": " + linkRes.reason);
-        throw new Error("invalid pagination link (releases): " + linkRes.reason);
-      }
+    // R6: ALWAYS validate Link: rel="next" on the response BEFORE committing or stopping on initial cap!
+    const linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
+      stream: "releases",
+    });
+    if (linkRes.kind === "invalid") {
+      host.log("warn", "github-source rejected invalid releases pagination link on " + canonicalRepo + ": " + linkRes.reason);
+      throw new Error("invalid pagination link (releases): " + linkRes.reason);
     }
 
     pagesThisRun += 1;

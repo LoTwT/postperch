@@ -1191,3 +1191,511 @@ export async function sync() { return { committed: 0, next_delay_ms: 300000 }; }
 		t.Fatalf("Round 2 post-upgrade expected 3 lifecycle updates (close #10, reopen #11, ready PR #21), got %d", s2.Committed)
 	}
 }
+
+// R1 regression: After initial scan hits max_initial_items_per_stream=1 at timestamp T1,
+// same-second lifecycle transitions on already-tracked items (Issue close, PR close, Release
+// prerelease->stable with unchanged published_at=T1) MUST all be detected (3 messages) while
+// untracked same-second historical items remain excluded (0 backfill).
+func TestOfficialGitHubSourceV110R1SameSecondLifecycleAfterInitialCap(t *testing.T) {
+	ctx := context.Background()
+	t1 := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Minute)
+	t1ISO := t1.Format(time.RFC3339)
+
+	var (
+		mu    sync.Mutex
+		round = 1
+	)
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		mu.Lock()
+		r := round
+		mu.Unlock()
+
+		switch req.URL.Path {
+		case "/repos/org/r1samesec":
+			return makeMockGHResp(req, 200, `{"id":96001,"full_name":"org/r1samesec","private":false}`, hdrs), nil
+
+		case "/repos/org/r1samesec/issues":
+			state10 := "open"
+			reason10 := any(nil)
+			if r == 2 {
+				state10 = "closed"
+				reason10 = "completed"
+			}
+			// Round 1 (desc) returns #10 first, #9 second (both at T1).
+			// Round 2 (asc) returns #9, #10 (both at exact same T1).
+			items := []map[string]any{
+				{
+					"number": 10, "state": state10, "state_reason": reason10, "title": "Tracked Issue #10",
+					"updated_at": t1ISO, "html_url": "https://github.com/org/r1samesec/issues/10",
+					"user": map[string]any{"login": "alice", "type": "User"},
+				},
+				{
+					"number": 9, "state": "open", "state_reason": nil, "title": "Untracked Older Same-Sec Issue #9",
+					"updated_at": t1ISO, "html_url": "https://github.com/org/r1samesec/issues/9",
+					"user": map[string]any{"login": "alice", "type": "User"},
+				},
+			}
+			if r == 2 {
+				items[0], items[1] = items[1], items[0]
+			}
+			b, _ := json.Marshal(items)
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+
+		case "/repos/org/r1samesec/pulls":
+			state20 := "open"
+			if r == 2 {
+				state20 = "closed"
+			}
+			b, _ := json.Marshal([]map[string]any{
+				{
+					"number": 20, "state": state20, "draft": false, "merged_at": nil, "title": "Tracked PR #20",
+					"updated_at": t1ISO, "html_url": "https://github.com/org/r1samesec/pull/20",
+					"user": map[string]any{"login": "bob", "type": "User"},
+				},
+				{
+					"number": 19, "state": "open", "draft": false, "merged_at": nil, "title": "Untracked Same-Sec PR #19",
+					"updated_at": t1ISO, "html_url": "https://github.com/org/r1samesec/pull/19",
+					"user": map[string]any{"login": "bob", "type": "User"},
+				},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+
+		case "/repos/org/r1samesec/releases":
+			isPre30 := r == 1
+			tag30 := "v1.0.0-rc.1"
+			if r == 2 {
+				tag30 = "v1.0.0"
+			}
+			b, _ := json.Marshal([]map[string]any{
+				{
+					"id": 30, "tag_name": tag30, "name": tag30, "draft": false, "prerelease": isPre30,
+					"published_at": t1ISO, "created_at": t1ISO,
+					"html_url": "https://github.com/org/r1samesec/releases/tag/" + tag30,
+				},
+				{
+					"id": 29, "tag_name": "v0.9.9", "name": "v0.9.9", "draft": false, "prerelease": false,
+					"published_at": t1ISO, "created_at": t1ISO,
+					"html_url": "https://github.com/org/r1samesec/releases/tag/v0.9.9",
+				},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+
+		default:
+			return makeMockGHResp(req, 404, `{}`, hdrs), nil
+		}
+	})
+
+	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+		"repos":                        []string{"org/r1samesec"},
+		"include_issues":               true,
+		"include_pull_requests":        true,
+		"include_releases":             true,
+		"include_prereleases":          true,
+		"max_initial_items_per_stream": 1,
+	}, nil)
+
+	// Round 1: ingests exactly 1 per stream (#10, #20, rel 30).
+	s1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil || s1.Committed != 3 {
+		t.Fatalf("Round 1 expected 3 committed (1 per stream), got s=%+v err=%v", s1, err)
+	}
+
+	// Round 2: same-second Issue #10 close, PR #20 close, Release 30 promotion -> MUST commit exactly 3 (0 backfills!).
+	mu.Lock()
+	round = 2
+	mu.Unlock()
+	s2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("Round 2 failed: %v", err)
+	}
+	if s2.Committed != 3 {
+		t.Fatalf("Round 2 expected 3 same-second lifecycle updates (and 0 backfills), got %d", s2.Committed)
+	}
+
+	msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
+	if len(msgs) != 6 {
+		t.Fatalf("expected 6 total messages (3 initial + 3 same-second transitions), got %d", len(msgs))
+	}
+	var ids []string
+	for _, m := range msgs {
+		ids = append(ids, m.ExternalID)
+	}
+	joined := strings.Join(ids, "\n")
+	for _, forbidden := range []string{":issue:9:", ":pr:19:", ":release:29:"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("untracked same-second historical item %q was backfilled:\n%s", forbidden, joined)
+		}
+	}
+	t1Sec := t1.Unix()
+	for _, want := range []string{
+		fmt.Sprintf(":issue:10:e1:u%d:k1:", t1Sec),
+		fmt.Sprintf(":pr:20:e1:u%d:k1:", t1Sec),
+		fmt.Sprintf(":release:30:e1:u%d:k1:", t1Sec),
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected same-second transition %q in:\n%s", want, joined)
+		}
+	}
+}
+
+// R2 regression: A v1.0.0 checkpoint with watermark==null and an incomplete asc issues resume
+// (missing direction field, next_url pointing to asc page 2, plus previously committed items)
+// MUST reset to a clean v1.1.0 direction=desc baseline scan on upgrade so the newest item (#102)
+// is ingested without missing it or duplicating already-committed older items (#100).
+func TestOfficialGitHubSourceV110R2LegacyIncompleteAscIssuesResumeResetsToDesc(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t0 := now.Add(-40 * time.Minute)
+	t1 := now.Add(-20 * time.Minute)
+	t2 := now.Add(-5 * time.Minute)
+	t0ISO := t0.Format(time.RFC3339)
+	t1ISO := t1.Format(time.RFC3339)
+	t2ISO := t2.Format(time.RFC3339)
+
+	var (
+		mu      sync.Mutex
+		reqURLs []string
+		reqDirs []string
+	)
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		switch req.URL.Path {
+		case "/repos/org/r2legacy":
+			return makeMockGHResp(req, 200, `{"id":96002,"full_name":"org/r2legacy","private":false}`, hdrs), nil
+		case "/repos/org/r2legacy/issues":
+			mu.Lock()
+			reqURLs = append(reqURLs, req.URL.String())
+			reqDirs = append(reqDirs, req.URL.Query().Get("direction"))
+			mu.Unlock()
+			// Newest-first (desc): #102 (t2), #101 (t1), #100 (t0, already in legacy items).
+			b, _ := json.Marshal([]map[string]any{
+				{"number": 102, "state": "open", "title": "Newest #102", "updated_at": t2ISO, "html_url": "https://github.com/org/r2legacy/issues/102"},
+				{"number": 101, "state": "open", "title": "Older #101", "updated_at": t1ISO, "html_url": "https://github.com/org/r2legacy/issues/101"},
+				{"number": 100, "state": "open", "title": "Already Committed #100", "updated_at": t0ISO, "html_url": "https://github.com/org/r2legacy/issues/100"},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		default:
+			return makeMockGHResp(req, 200, `[]`, hdrs), nil
+		}
+	})
+
+	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+		"repos":                        []string{"org/r2legacy"},
+		"include_issues":               true,
+		"include_pull_requests":        false,
+		"include_releases":             false,
+		"max_initial_items_per_stream": 1,
+	}, nil)
+
+	// Inject v1.0.0 checkpoint: watermark=null, legacy asc resume (no direction field, page=2), items={"100": ...}.
+	floorISO := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	sinceISO := now.Add(-24*time.Hour - time.Second).Format(time.RFC3339)
+	legacyCP := map[string]any{
+		"schema_version":     1,
+		"next_repo_index":    0,
+		"sweep_remaining":    0,
+		"sweep_pending":      []string{},
+		"sweep_done_streams": map[string]any{},
+		"sweep_failed_all":   false,
+		"repos": map[string]any{
+			"org/r2legacy": map[string]any{
+				"repo_id":              96002,
+				"full_name":            "org/r2legacy",
+				"baseline_epoch":       1,
+				"backoff_until":        0,
+				"consecutive_failures": 0,
+				"issues": map[string]any{
+					"watermark":           nil,
+					"candidate_watermark": t0ISO,
+					"resume": map[string]any{
+						"kind":              "issues",
+						"logical_since":     floorISO,
+						"next_url":          fmt.Sprintf("https://api.github.com/repositories/96002/issues?state=all&sort=updated&direction=asc&per_page=100&since=%s&page=2", url.QueryEscape(sinceISO)),
+						"page_count":        1,
+						"anchor_pages":      0,
+						"pass_ids":          []int{},
+						"pass_ids_overflow": false,
+						"prev_pass_ids":     nil,
+						"has_later":         true,
+						"max_updated_at":    t0ISO,
+					},
+					"history_floor":  floorISO,
+					"scan_anchor":    floorISO,
+					"baseline_epoch": 1,
+					"items": map[string]any{
+						"100": map[string]any{
+							"h": sha256Hex12(`{"k":"issue","s":"open","r":""}`),
+							"t": t0.UnixMilli(),
+							"c": false,
+							"u": t0.Unix(),
+							"k": 0,
+						},
+					},
+				},
+				"pulls":    map[string]any{"watermark": nil, "resume": nil, "baseline_epoch": 1, "items": map[string]any{}},
+				"releases": map[string]any{"watermark": nil, "resume": nil, "baseline_epoch": 1, "items": map[string]any{}},
+			},
+		},
+	}
+	rawCP, _ := json.Marshal(legacyCP)
+	if _, err := h.store.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
+		InstanceID:     inst.InstanceID,
+		CheckpointJSON: rawCP,
+		HasCheckpoint:  true,
+	}); err != nil {
+		t.Fatalf("seed legacy asc resume checkpoint: %v", err)
+	}
+
+	s1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("SyncNow after legacy asc resume failed: %v", err)
+	}
+	if s1.Committed != 1 {
+		t.Fatalf("expected exactly 1 newly ingested newest issue (#102), got %d", s1.Committed)
+	}
+
+	mu.Lock()
+	if len(reqDirs) != 1 || reqDirs[0] != "desc" || strings.Contains(reqURLs[0], "page=2") {
+		t.Fatalf("expected clean reset to page-1 direction=desc baseline scan, got dirs=%v urls=%v", reqDirs, reqURLs)
+	}
+	mu.Unlock()
+
+	msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
+	if len(msgs) != 1 || !strings.Contains(msgs[0].ExternalID, ":issue:102:") {
+		t.Fatalf("expected ONLY newest #102 to be ingested, got %+v", msgs)
+	}
+
+	cpAfter, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+	var docAfter map[string]any
+	_ = json.Unmarshal(cpAfter.CheckpointJSON, &docAfter)
+	issAfter := docAfter["repos"].(map[string]any)["org/r2legacy"].(map[string]any)["issues"].(map[string]any)
+	if issAfter["resume"] != nil {
+		t.Fatalf("expected resume cleared after desc baseline completion, got %+v", issAfter["resume"])
+	}
+	if issAfter["watermark"] != t2ISO {
+		t.Fatalf("expected watermark advanced to newest #102 timestamp %q, got %v", t2ISO, issAfter["watermark"])
+	}
+	itemsAfter := issAfter["items"].(map[string]any)
+	if itemsAfter["100"] == nil || itemsAfter["102"] == nil {
+		t.Fatalf("expected both preserved #100 and newly ingested #102 in items, got %+v", itemsAfter)
+	}
+}
+
+// R3 regression: Hitting max_initial_items_per_stream=1 MUST STILL validate Link: rel="next"
+// across all three streams (Issues, PRs, Releases); an invalid/drifted Link header MUST abort
+// the stream with Committed=0 and MUST NOT advance watermark.
+func TestOfficialGitHubSourceV110R3InitialCapStillRejectsInvalidNextLinkAllStreams(t *testing.T) {
+	ctx := context.Background()
+	nowISO := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute).Format(time.RFC3339)
+
+	cases := []struct {
+		name      string
+		stream    string
+		badLinkFn func(sinceVal string) string
+		cfg       map[string]any
+	}{
+		{
+			name:   "issues_initial_cap_rejects_drifted_asc_link",
+			stream: "issues",
+			badLinkFn: func(sinceVal string) string {
+				return fmt.Sprintf(
+					`<https://api.github.com/repositories/96003/issues?state=all&sort=updated&direction=asc&per_page=100&since=%s&page=2>; rel="next"`,
+					url.QueryEscape(sinceVal),
+				)
+			},
+			cfg: map[string]any{
+				"repos":                        []string{"org/r3link"},
+				"include_issues":               true,
+				"include_pull_requests":        false,
+				"include_releases":             false,
+				"max_initial_items_per_stream": 1,
+			},
+		},
+		{
+			name:   "pulls_initial_cap_rejects_drifted_asc_link",
+			stream: "pulls",
+			badLinkFn: func(_ string) string {
+				return `<https://api.github.com/repositories/96003/pulls?state=all&sort=updated&direction=asc&per_page=100&page=2>; rel="next"`
+			},
+			cfg: map[string]any{
+				"repos":                        []string{"org/r3link"},
+				"include_issues":               false,
+				"include_pull_requests":        true,
+				"include_releases":             false,
+				"max_initial_items_per_stream": 1,
+			},
+		},
+		{
+			name:   "releases_initial_cap_rejects_unexpected_filter_param_link",
+			stream: "releases",
+			badLinkFn: func(_ string) string {
+				return `<https://api.github.com/repositories/96003/releases?per_page=100&state=all&page=2>; rel="next"`
+			},
+			cfg: map[string]any{
+				"repos":                        []string{"org/r3link"},
+				"include_issues":               false,
+				"include_pull_requests":        false,
+				"include_releases":             true,
+				"max_initial_items_per_stream": 1,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+				switch req.URL.Path {
+				case "/repos/org/r3link":
+					return makeMockGHResp(req, 200, `{"id":96003,"full_name":"org/r3link","private":false}`, hdrs), nil
+				case "/repos/org/r3link/issues":
+					hdrs["Link"] = tc.badLinkFn(req.URL.Query().Get("since"))
+					b, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "open", "title": "Issue 1", "updated_at": nowISO, "html_url": "https://github.com/org/r3link/issues/1"},
+					})
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				case "/repos/org/r3link/pulls":
+					hdrs["Link"] = tc.badLinkFn("")
+					b, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "open", "draft": false, "title": "PR 1", "updated_at": nowISO, "html_url": "https://github.com/org/r3link/pull/1"},
+					})
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				case "/repos/org/r3link/releases":
+					hdrs["Link"] = tc.badLinkFn("")
+					b, _ := json.Marshal([]map[string]any{
+						{"id": 101, "tag_name": "v1.0.0", "name": "v1.0.0", "draft": false, "prerelease": false, "published_at": nowISO, "created_at": nowISO, "html_url": "https://github.com/org/r3link/releases/tag/v1.0.0"},
+					})
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				default:
+					return makeMockGHResp(req, 404, `{}`, hdrs), nil
+				}
+			})
+
+			h, inst := installRealOfficialGitHubSource(t, transport, tc.cfg, nil)
+			if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err == nil {
+				t.Fatalf("%s: expected invalid pagination link rejection even when initial cap reached", tc.name)
+			}
+			if msgs := listAllSourceMessages(t, h.store, inst.InstanceID); len(msgs) != 0 {
+				t.Fatalf("%s: expected 0 committed messages on invalid Link, got %d", tc.name, len(msgs))
+			}
+			if cp, found, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID); err == nil && found {
+				var doc map[string]any
+				_ = json.Unmarshal(cp.CheckpointJSON, &doc)
+				if repos, ok := doc["repos"].(map[string]any); ok {
+					if r, ok := repos["org/r3link"].(map[string]any); ok {
+						if st, ok := r[tc.stream].(map[string]any); ok && st["watermark"] != nil {
+							t.Fatalf("%s: watermark MUST NOT advance on invalid Link, got %v", tc.name, st["watermark"])
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// R4 regression: Valid GitHub label names colliding with Object.prototype keys
+// ("constructor", "__proto__", "toString", "hasOwnProperty") MUST work accurately
+// in both include_labels and exclude_labels without false matches or dropped filters.
+func TestOfficialGitHubSourceV110R4ObjectPrototypeLabelNamesSafe(t *testing.T) {
+	ctx := context.Background()
+	nowISO := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute).Format(time.RFC3339)
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		switch req.URL.Path {
+		case "/repos/org/protolbl":
+			return makeMockGHResp(req, 200, `{"id":96004,"full_name":"org/protolbl","private":false}`, hdrs), nil
+		case "/repos/org/protolbl/issues":
+			b, _ := json.Marshal([]map[string]any{
+				{
+					"number": 1, "state": "open", "title": "Unlabeled issue MUST NOT pass include_labels",
+					"updated_at": nowISO, "html_url": "https://github.com/org/protolbl/issues/1",
+					"labels": []map[string]any{},
+				},
+				{
+					"number": 2, "state": "open", "title": "Has constructor label",
+					"updated_at": nowISO, "html_url": "https://github.com/org/protolbl/issues/2",
+					"labels": []map[string]any{{"name": "constructor"}},
+				},
+				{
+					"number": 3, "state": "open", "title": "Has toString label",
+					"updated_at": nowISO, "html_url": "https://github.com/org/protolbl/issues/3",
+					"labels": []map[string]any{{"name": "toString"}},
+				},
+				{
+					"number": 4, "state": "open", "title": "Has hasOwnProperty label",
+					"updated_at": nowISO, "html_url": "https://github.com/org/protolbl/issues/4",
+					"labels": []map[string]any{{"name": "hasOwnProperty"}},
+				},
+				{
+					"number": 5, "state": "open", "title": "Has constructor + __proto__ -> excluded wins",
+					"updated_at": nowISO, "html_url": "https://github.com/org/protolbl/issues/5",
+					"labels": []map[string]any{{"name": "constructor"}, {"name": "__proto__"}},
+				},
+				{
+					"number": 6, "state": "open", "title": "Has constructor + valueOf -> excluded wins",
+					"updated_at": nowISO, "html_url": "https://github.com/org/protolbl/issues/6",
+					"labels": []map[string]any{{"name": "constructor"}, {"name": "valueOf"}},
+				},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		default:
+			return makeMockGHResp(req, 200, `[]`, hdrs), nil
+		}
+	})
+
+	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+		"repos":                 []string{"org/protolbl"},
+		"include_issues":        true,
+		"include_pull_requests": false,
+		"include_releases":      false,
+		"include_labels":        []string{"constructor", "toString", "hasOwnProperty"},
+		"exclude_labels":        []string{"__proto__", "valueOf"},
+	}, nil)
+
+	sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("SyncNow proto labels failed: %v", err)
+	}
+	if sum.Committed != 3 {
+		t.Fatalf("expected 3 committed (#2 constructor, #3 toString, #4 hasOwnProperty), got %d", sum.Committed)
+	}
+
+	msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
+	var ids []string
+	for _, m := range msgs {
+		ids = append(ids, m.ExternalID)
+	}
+	joined := strings.Join(ids, "\n")
+	for _, want := range []string{":issue:2:", ":issue:3:", ":issue:4:"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected prototype-named label issue %q in:\n%s", want, joined)
+		}
+	}
+	for _, forbidden := range []string{":issue:1:", ":issue:5:", ":issue:6:"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("filtered issue %q should NOT have passed:\n%s", forbidden, joined)
+		}
+	}
+
+	// Verify __proto__ also works cleanly as an include_labels entry (not just exclude_labels).
+	h2, inst2 := installRealOfficialGitHubSource(t, transport, map[string]any{
+		"repos":                 []string{"org/protolbl"},
+		"include_issues":        true,
+		"include_pull_requests": false,
+		"include_releases":      false,
+		"include_labels":        []string{"__proto__"},
+	}, nil)
+	sum2, err := h2.mgr.SyncNow(ctx, inst2.InstanceID)
+	if err != nil {
+		t.Fatalf("SyncNow include_labels=[__proto__] failed: %v", err)
+	}
+	if sum2.Committed != 1 {
+		t.Fatalf("expected 1 committed (#5 with __proto__ label), got %d", sum2.Committed)
+	}
+	msgs2 := listAllSourceMessages(t, h2.store, inst2.InstanceID)
+	if len(msgs2) != 1 || !strings.Contains(msgs2[0].ExternalID, ":issue:5:") {
+		t.Fatalf("expected ONLY #5 for include_labels=[__proto__], got %+v", msgs2)
+	}
+}

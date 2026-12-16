@@ -1046,6 +1046,19 @@ func renderSchemaConfigField(
 
 		switch spec.Type {
 		case configFieldEnum:
+			if spec.InvalidEnum || len(spec.Enum) == 0 {
+				mygoui.Text("该字段的枚举定义无效（无可用字符串选项），无法保存配置").
+					Label(labelPrefix).
+					Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.TextColor(paperSky.DangerFg),
+						s.Background(paperSky.DangerBg),
+						s.Padding(6, 10),
+						s.Radius(paperSky.RadiusControl),
+					)
+				break
+			}
 			mygoui.Row().
 				Label(labelPrefix).
 				Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(8)).
