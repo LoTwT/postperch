@@ -54,10 +54,11 @@
   - 每条指纹结构为 `{ h, t, c, u, k }`（不存正文与明文评审人列表），其中 `h` 为关键状态快照的 12 位 SHA-256 哈希，`t` 为最近观测时间戳（用于淘汰排序），`c` 为关闭/稳定状态标记，`u` 为上次入库时的上游规范事件时间戳秒数（Issue/PR 取 `updated_at`，缺省回落 `created_at`；Release 取 `published_at || created_at`，换算为 Unix 秒整数），`k` 为同一秒 `u` 内的变迁序号（初值 `0`）；
   - 驻留期间若 `snapHash12 === prev.h` 则跳过入库并保留原 `(u, k)`（仅刷新 `t`），维持 100% 评论噪音抑制；若状态变化且 `eventTsSec === prev.u` 则递增 `k = prev.k + 1`，否则新时间戳重置 `k = 0`；
   - 单流上限 `300` 条、整实例总上限 `3000` 条，超限时优先淘汰 `c === true` 且 `t` 最旧的条目并记录 `warn` 诊断日志。
-- **确定性防吞变且零重复的 `external_id`**：`github:<repo_id>:<issue|pr|release>:<num_or_id>:e<epoch>:u<eventTsSec>:k<sameSecSeq>:<snapHash12>`。条目不在 `items` 中（首次发现或容量淘汰后再现）时统一以 `k = 0` 生成：
-  - **淘汰后不变重扫零重复**：301 条不变开放 PR 或整实例 3000 条淘汰后的不变条目跨轮重扫时，`u`、`k=0` 与 `snapHash12` 完全一致，由 SQLite 100% 去重（0 条重复消息）；
+- **确定性防吞变 `external_id` 与有界缓存边界**：`github:<repo_id>:<issue|pr|release>:<num_or_id>:e<epoch>:u<eventTsSec>:k<sameSecSeq>:<snapHash12>`。在单流 `300` 条、整实例 `3000` 条指纹驻留期内，严格保证评论零噪音与同秒多变迁不冲突；条目不在 `items` 中（首次发现或容量淘汰后再现）时统一以 `k = 0` 生成：
+  - **常规淘汰后不变重扫零重复**：301 条不变开放 PR 或整实例 3000 条淘汰后的常规不变条目跨轮重扫时，`u`、`k=0` 与 `snapHash12` 完全一致，由 SQLite 100% 去重（0 条重复消息）；
   - **自然淘汰后真实重开不吞变**：PR/Issue 经历「打开(`T1`) → 关闭(`T2`) → 自然淘汰 → 重新打开(`T3 != T1`)」时，上游 `updated_at` 推进使 `u<T3>:k0:<H_open>` 与首次 `u<T1>:k0:<H_open>` 严格不同，正常入库不被静默吞并；
-  - **驻留期同秒 A→B→A 与失败回滚幂等**：驻留期同秒变迁由 `k`（`0→1→2`）严格区分；候选 checkpoint 失败回滚后重放生成的 `(u, k, h)` 完全确定，100% 幂等。
+  - **驻留期同秒 A→B→A 与失败回滚幂等**：驻留期同秒变迁由 `k`（`0→1→2`）严格区分；候选 checkpoint 失败回滚后重放生成的 `(u, k, h)` 完全确定，100% 幂等；
+  - **有界缓存极端淘汰组合的保守去重边界**：受限于有界指纹容量（`300`/流、`3000`/实例），若极罕见情况下某条目在被淘汰前经历了同秒 `k > 0` 变迁或评论推进 `updated_at`，且被淘汰后仍落在重叠窗口内被重扫，重新生成的 `k = 0` 或新 `u` 可能产生至多 `1` 条保守重复消息（策略取舍：宁可在极端淘汰组合下保守重复，绝不静默丢消息）。
 - **消息正文、外部字段有界化与零标签污染**：
   - `content_type: "text/markdown"`（桌面端以「Markdown（纯文本安全视图）」渲染），由结构化头部（仓库、类型与编号/Tag、状态与触发原因、作者、GitHub 原仓标签、评审人、原文链接）+ `---` + 按 UTF-8 码点安全截断的正文组成（总字节 `<= max_content_bytes`）；
   - 所有不可信外部字段（`title`、`author`、`tag_name`、Release `name`、单条/总计 `github_labels` 与 `requested_reviewers`、`original_url`）均实施有界截断，并由最终单条硬上限兜底确保序列化后绝不超过 `1.5 MiB`；
@@ -74,7 +75,7 @@
 - **软超时、仓内已完成流追踪与逻辑全量扫描公平轮转**：
   - 在 checkpoint 维护 `next_repo_index`、`sweep_pending`（当前逻辑扫描剩余待完成仓队列）、`sweep_done_streams`（当前逻辑扫描中各未完成仓已完成且无挂起 `resume` 的流集合）、`sweep_remaining` 与 `sweep_failed_all` 追踪每轮逻辑扫描进度；单轮耗时触达 `22s` 或请求数触达预算（PAT 模式 `60` 次、匿名模式检测到 `X-RateLimit-Limit <= 100` 自动收紧至 `16` 次）时，将中途让出的未完成仓轮转至队列尾部并落盘 `sweep_pending` 与 `sweep_done_streams`，返回 `next_delay_ms: 10000`（10 秒）；
   - 后续轮次恢复未完成仓时，仍强制执行无 ETag 的 `GET /repos/<o>/<r>` 公开性元数据预检，随后**跳过 `sweep_done_streams` 中该仓在本轮逻辑扫描已完成的流**，优先继续带 `resume` 的未完成流及尚未执行的后置流（如 `releases`），彻底避免后置流饥饿；该仓所有当前启用流完成后从 `sweep_pending` 移除并清理对应 `sweep_done_streams`，新一轮逻辑扫描开始时清零；
-  - 禁用存在挂起 `resume` 断点的流（或移除仓库）时，历史 `resume` 仍保留于 checkpoint 中供重新启用后无缝续跑，但禁用期间完全不计入 `hasPendingWork` 与仓内完成判定，确保当前所有启用流完成逻辑扫描后立即恢复配置的正常 `poll_interval_seconds`（如 `300s`），绝不永久停留在 `10s`。
+  - **禁用流 vs 移除仓库的断点语义**：禁用存在挂起 `resume` 断点的流时，保留该流的历史 `resume` 断点于 checkpoint 中供重新启用后无缝续跑，禁用期间完全不计入 `hasPendingWork` 与仓内完成判定，确保当前所有启用流完成逻辑扫描后立即恢复配置的正常 `poll_interval_seconds`（如 `300s`），绝不永久停留在 `10s`；而从配置中**移除仓库**后，不保证保留已移除仓库的历史断点与状态（`loadCheckpoint()` 仅按当前配置仓库重建状态，并在下次成功提交 checkpoint 时自动清理已移除仓库的历史状态）。
 - **限流与多仓故障隔离**：
   - 检测到 `429` 或 `403` 主/次级限流（`X-RateLimit-Remaining: 0` + `X-RateLimit-Reset`、`Retry-After` 或响应体 `secondary rate limit`，缺头保底 `60s`）时立即停止后续请求，保留已提交分段，记录 `warn` 日志并**正常返回 `{ committed, deduplicated, revision, retry_after_ms }`**（不 `throw`）；
   - 单仓 `401` / `404` / 私有拒收 / `5xx` 均记录仓级诊断与短退避并继续尝试后续仓库（不因首仓 `401` 短路阻断其他健康仓，也不因前 N 仓耗尽预算而未尝试尾仓就误报全败）；仅当整轮逻辑扫描遍历完所有配置仓库且全部失败时，先安全落盘单仓退避/轮转进度再 `throw`。
