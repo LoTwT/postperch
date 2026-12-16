@@ -145,6 +145,7 @@ interface PluginConfig {
 
 interface ItemFingerprint {
   s: number;
+  g: number;
   h: string;
   t: number;
   c: boolean;
@@ -157,6 +158,7 @@ interface IssuesResume {
   page_count: number;
   anchor_pages: number;
   pass_ids: number[];
+  pass_ids_overflow: boolean;
   prev_pass_ids: number[] | null;
   has_later: boolean;
   max_updated_at: string | null;
@@ -187,6 +189,7 @@ interface StreamState {
   history_floor: string | null;
   scan_anchor: string | null;
   baseline_epoch: number;
+  evict_gen: number;
   items: Record<string, ItemFingerprint>;
 }
 
@@ -204,6 +207,9 @@ interface RepoState {
 interface CheckpointState {
   schema_version: number;
   next_repo_index: number;
+  sweep_remaining: number;
+  sweep_pending: string[];
+  sweep_failed_all: boolean;
   repos: Record<string, RepoState>;
 }
 
@@ -236,6 +242,11 @@ interface RateLimitSignal {
   reason: string;
 }
 
+interface RepoBackoffOverlay {
+  backoff_until: number;
+  consecutive_failures: number;
+}
+
 interface RunState {
   startMs: number;
   nowMs: number;
@@ -245,12 +256,37 @@ interface RunState {
   currentRev: number;
   totalCommitted: number;
   totalDeduplicated: number;
-  checkpointDirty: boolean;
+  commitAborted: boolean;
   rateLimited: RateLimitSignal | null;
   budgetYielded: boolean;
   hasMoreWork: boolean;
   diagErrors: string[];
-  checkpoint: CheckpointState;
+  // committedCheckpoint mirrors the exact latest state committed to SQLite;
+  // NEVER mutated in-place before host.commitBatch succeeds.
+  committedCheckpoint: CheckpointState;
+  // Pending per-repo failure backoffs to fold into the next candidate checkpoint commit.
+  pendingBackoffs: Record<string, RepoBackoffOverlay>;
+}
+
+interface NextLinkNone {
+  kind: "none";
+}
+
+interface NextLinkValid {
+  kind: "valid";
+  url: string;
+}
+
+interface NextLinkInvalid {
+  kind: "invalid";
+  reason: string;
+}
+
+type NextLinkResult = NextLinkNone | NextLinkValid | NextLinkInvalid;
+
+interface PaginationExpectation {
+  stream: "issues" | "pulls" | "releases";
+  expectedSinceISO?: string;
 }
 
 const API_BASE = "https://api.github.com";
@@ -272,11 +308,20 @@ const MAX_REQUESTS_AUTHED = 60;
 const MAX_REQUESTS_ANON = 16;
 
 const MAX_BATCH_COUNT = 50;
-const MAX_BATCH_BYTES = 1572864; // 1.5 MiB
+const MAX_BATCH_BYTES = 1572864; // 1.5 MiB exact serialized JSON array cap
 const MAX_PASS_IDS = 2000;
 const MAX_ITEMS_PER_STREAM = 300;
 const MAX_ITEMS_TOTAL = 3000;
+
 const MAX_TITLE_CHARS = 240;
+const MAX_AUTHOR_CHARS = 64;
+const MAX_TAG_CHARS = 128;
+const MAX_RELEASE_NAME_CHARS = 200;
+const MAX_LABEL_COUNT = 30;
+const MAX_LABEL_CHARS = 64;
+const MAX_REVIEWER_COUNT = 30;
+const MAX_REVIEWER_CHARS = 64;
+const MAX_URL_BYTES = 2048;
 
 const ALLOWED_QUERY_PARAMS: Record<string, boolean> = {
   state: true,
@@ -330,7 +375,7 @@ function utf8ByteLength(str: string): number {
       }
     }
     if (isHighSurrogate(c1) || isLowSurrogate(c1)) {
-      total += 3; // replacement U+FFFD
+      total += 3;
       i += 1;
       continue;
     }
@@ -620,7 +665,7 @@ function loadConfig(): PluginConfig {
   };
 }
 
-// --- Checkpoint State Management ---
+// --- Checkpoint State Management & Deep Cloning ---
 
 function emptyStreamState(epoch: number): StreamState {
   return {
@@ -630,6 +675,7 @@ function emptyStreamState(epoch: number): StreamState {
     history_floor: null,
     scan_anchor: null,
     baseline_epoch: epoch,
+    evict_gen: 0,
     items: {},
   };
 }
@@ -647,6 +693,87 @@ function emptyRepoState(): RepoState {
   };
 }
 
+function cloneResume(r: StreamResume | null): StreamResume | null {
+  if (!r) return null;
+  if (r.kind === "issues") {
+    return {
+      kind: "issues",
+      logical_since: r.logical_since,
+      next_url: r.next_url,
+      page_count: r.page_count,
+      anchor_pages: r.anchor_pages,
+      pass_ids: r.pass_ids.slice(),
+      pass_ids_overflow: r.pass_ids_overflow,
+      prev_pass_ids: r.prev_pass_ids ? r.prev_pass_ids.slice() : null,
+      has_later: r.has_later,
+      max_updated_at: r.max_updated_at,
+    };
+  }
+  if (r.kind === "pulls") {
+    return {
+      kind: "pulls",
+      stop_before: r.stop_before,
+      candidate_watermark: r.candidate_watermark,
+      next_url: r.next_url,
+      page_count: r.page_count,
+    };
+  }
+  return {
+    kind: "releases",
+    stop_before: r.stop_before,
+    candidate_watermark: r.candidate_watermark,
+    next_url: r.next_url,
+    page_count: r.page_count,
+  };
+}
+
+function cloneStreamState(st: StreamState): StreamState {
+  const itemsCopy: Record<string, ItemFingerprint> = {};
+  const keys = Object.keys(st.items);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const fp = st.items[k];
+    itemsCopy[k] = { s: fp.s, g: fp.g, h: fp.h, t: fp.t, c: fp.c };
+  }
+  return {
+    watermark: st.watermark,
+    candidate_watermark: st.candidate_watermark,
+    resume: cloneResume(st.resume),
+    history_floor: st.history_floor,
+    scan_anchor: st.scan_anchor,
+    baseline_epoch: st.baseline_epoch,
+    evict_gen: st.evict_gen,
+    items: itemsCopy,
+  };
+}
+
+function cloneCheckpoint(cp: CheckpointState): CheckpointState {
+  const reposCopy: Record<string, RepoState> = {};
+  const keys = Object.keys(cp.repos);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const rs = cp.repos[k];
+    reposCopy[k] = {
+      repo_id: rs.repo_id,
+      full_name: rs.full_name,
+      baseline_epoch: rs.baseline_epoch,
+      backoff_until: rs.backoff_until,
+      consecutive_failures: rs.consecutive_failures,
+      issues: cloneStreamState(rs.issues),
+      pulls: cloneStreamState(rs.pulls),
+      releases: cloneStreamState(rs.releases),
+    };
+  }
+  return {
+    schema_version: cp.schema_version,
+    next_repo_index: cp.next_repo_index,
+    sweep_remaining: cp.sweep_remaining,
+    sweep_pending: cp.sweep_pending.slice(),
+    sweep_failed_all: cp.sweep_failed_all,
+    repos: reposCopy,
+  };
+}
+
 function normalizeItemsMap(raw: unknown): Record<string, ItemFingerprint> {
   const out: Record<string, ItemFingerprint> = {};
   if (!raw || typeof raw !== "object") return out;
@@ -656,12 +783,22 @@ function normalizeItemsMap(raw: unknown): Record<string, ItemFingerprint> {
     const k = keys[i];
     const entry = obj[k] as Record<string, unknown> | null;
     if (!entry || typeof entry !== "object") continue;
-    const s = typeof entry["s"] === "number" && Number.isFinite(entry["s"]) && entry["s"] >= 1 ? Math.floor(entry["s"] as number) : 1;
+    const s =
+      typeof entry["s"] === "number" && Number.isFinite(entry["s"]) && (entry["s"] as number) >= 1
+        ? Math.floor(entry["s"] as number)
+        : 1;
+    const g =
+      typeof entry["g"] === "number" && Number.isFinite(entry["g"]) && (entry["g"] as number) >= 0
+        ? Math.floor(entry["g"] as number)
+        : 0;
     const h = typeof entry["h"] === "string" ? (entry["h"] as string) : "";
-    const t = typeof entry["t"] === "number" && Number.isFinite(entry["t"]) ? Math.floor(entry["t"] as number) : 0;
+    const t =
+      typeof entry["t"] === "number" && Number.isFinite(entry["t"])
+        ? Math.floor(entry["t"] as number)
+        : 0;
     const c = Boolean(entry["c"]);
     if (h) {
-      out[k] = { s, h, t, c };
+      out[k] = { s, g, h, t, c };
     }
   }
   return out;
@@ -673,9 +810,18 @@ function normalizeStreamState(raw: unknown, defaultEpoch: number): StreamState {
   }
   const obj = raw as Record<string, unknown>;
   const epoch =
-    typeof obj["baseline_epoch"] === "number" && Number.isFinite(obj["baseline_epoch"]) && (obj["baseline_epoch"] as number) >= 1
+    typeof obj["baseline_epoch"] === "number" &&
+    Number.isFinite(obj["baseline_epoch"]) &&
+    (obj["baseline_epoch"] as number) >= 1
       ? Math.floor(obj["baseline_epoch"] as number)
       : defaultEpoch;
+  const evictGen =
+    typeof obj["evict_gen"] === "number" &&
+    Number.isFinite(obj["evict_gen"]) &&
+    (obj["evict_gen"] as number) >= 0
+      ? Math.floor(obj["evict_gen"] as number)
+      : 0;
+
   let resume: StreamResume | null = null;
   if (obj["resume"] && typeof obj["resume"] === "object") {
     const r = obj["resume"] as Record<string, unknown>;
@@ -702,6 +848,7 @@ function normalizeStreamState(raw: unknown, defaultEpoch: number): StreamState {
         page_count: typeof r["page_count"] === "number" ? Math.max(0, Math.floor(r["page_count"] as number)) : 0,
         anchor_pages: typeof r["anchor_pages"] === "number" ? Math.max(0, Math.floor(r["anchor_pages"] as number)) : 0,
         pass_ids: passIds,
+        pass_ids_overflow: Boolean(r["pass_ids_overflow"]),
         prev_pass_ids: prevPassIds,
         has_later: Boolean(r["has_later"]),
         max_updated_at: typeof r["max_updated_at"] === "string" ? (r["max_updated_at"] as string) : null,
@@ -731,6 +878,7 @@ function normalizeStreamState(raw: unknown, defaultEpoch: number): StreamState {
     history_floor: typeof obj["history_floor"] === "string" ? (obj["history_floor"] as string) : null,
     scan_anchor: typeof obj["scan_anchor"] === "string" ? (obj["scan_anchor"] as string) : null,
     baseline_epoch: epoch,
+    evict_gen: evictGen,
     items: normalizeItemsMap(obj["items"]),
   };
 }
@@ -739,13 +887,33 @@ function loadCheckpoint(raw: unknown, configuredRepos: string[]): CheckpointStat
   const cp: CheckpointState = {
     schema_version: 1,
     next_repo_index: 0,
+    sweep_remaining: 0,
+    sweep_pending: [],
+    sweep_failed_all: false,
     repos: {},
   };
+  const cfgSet: Record<string, boolean> = {};
+  for (let i = 0; i < configuredRepos.length; i++) {
+    cfgSet[configuredRepos[i]] = true;
+  }
   if (raw && typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
     if (typeof obj["next_repo_index"] === "number" && Number.isFinite(obj["next_repo_index"])) {
       cp.next_repo_index = Math.max(0, Math.floor(obj["next_repo_index"] as number));
     }
+    if (Array.isArray(obj["sweep_pending"])) {
+      const seenPending: Record<string, boolean> = {};
+      for (let i = 0; i < (obj["sweep_pending"] as unknown[]).length; i++) {
+        const entry = (obj["sweep_pending"] as unknown[])[i];
+        if (typeof entry === "string" && cfgSet[entry] && !seenPending[entry]) {
+          seenPending[entry] = true;
+          cp.sweep_pending.push(entry);
+        }
+      }
+    }
+    cp.sweep_remaining = cp.sweep_pending.length;
+    cp.sweep_failed_all = cp.sweep_pending.length > 0 && Boolean(obj["sweep_failed_all"]);
+
     const rawRepos = obj["repos"] as Record<string, unknown> | null;
     if (rawRepos && typeof rawRepos === "object") {
       for (let i = 0; i < configuredRepos.length; i++) {
@@ -756,16 +924,27 @@ function loadCheckpoint(raw: unknown, configuredRepos: string[]): CheckpointStat
           continue;
         }
         const epoch =
-          typeof entry["baseline_epoch"] === "number" && Number.isFinite(entry["baseline_epoch"]) && (entry["baseline_epoch"] as number) >= 1
+          typeof entry["baseline_epoch"] === "number" &&
+          Number.isFinite(entry["baseline_epoch"]) &&
+          (entry["baseline_epoch"] as number) >= 1
             ? Math.floor(entry["baseline_epoch"] as number)
             : 1;
         cp.repos[key] = {
-          repo_id: typeof entry["repo_id"] === "number" && Number.isFinite(entry["repo_id"]) && (entry["repo_id"] as number) > 0 ? Math.floor(entry["repo_id"] as number) : null,
+          repo_id:
+            typeof entry["repo_id"] === "number" &&
+            Number.isFinite(entry["repo_id"]) &&
+            (entry["repo_id"] as number) > 0
+              ? Math.floor(entry["repo_id"] as number)
+              : null,
           full_name: typeof entry["full_name"] === "string" ? (entry["full_name"] as string) : null,
           baseline_epoch: epoch,
-          backoff_until: typeof entry["backoff_until"] === "number" && Number.isFinite(entry["backoff_until"]) ? Math.floor(entry["backoff_until"] as number) : 0,
+          backoff_until:
+            typeof entry["backoff_until"] === "number" && Number.isFinite(entry["backoff_until"])
+              ? Math.floor(entry["backoff_until"] as number)
+              : 0,
           consecutive_failures:
-            typeof entry["consecutive_failures"] === "number" && Number.isFinite(entry["consecutive_failures"])
+            typeof entry["consecutive_failures"] === "number" &&
+            Number.isFinite(entry["consecutive_failures"])
               ? Math.max(0, Math.floor(entry["consecutive_failures"] as number))
               : 0,
           issues: normalizeStreamState(entry["issues"], epoch),
@@ -785,11 +964,25 @@ function loadCheckpoint(raw: unknown, configuredRepos: string[]): CheckpointStat
     cp.next_repo_index = cp.next_repo_index % configuredRepos.length;
   } else {
     cp.next_repo_index = 0;
+    cp.sweep_pending = [];
+    cp.sweep_remaining = 0;
+    cp.sweep_failed_all = false;
   }
   return cp;
 }
 
-// --- Fingerprint Capacity & Eviction (300/stream, 3000/instance) ---
+function anyStreamHasActiveResume(cp: CheckpointState): boolean {
+  const keys = Object.keys(cp.repos);
+  for (let i = 0; i < keys.length; i++) {
+    const r = cp.repos[keys[i]];
+    if (r.issues.resume !== null || r.pulls.resume !== null || r.releases.resume !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// --- Fingerprint Capacity & Eviction (300/stream, 3000/instance) + evict_gen ---
 
 interface EvictCandidate {
   repoKey: string;
@@ -806,6 +999,10 @@ function compareEvictOrder(a: EvictCandidate, b: EvictCandidate): number {
   if (a.ts !== b.ts) {
     return a.ts - b.ts; // oldest t evicted first
   }
+  if (a.repoKey < b.repoKey) return -1;
+  if (a.repoKey > b.repoKey) return 1;
+  if (a.streamName < b.streamName) return -1;
+  if (a.streamName > b.streamName) return 1;
   if (a.itemKey < b.itemKey) return -1;
   if (a.itemKey > b.itemKey) return 1;
   return 0;
@@ -842,13 +1039,19 @@ function evictStreamMap(
 function enforceItemCaps(cp: CheckpointState): void {
   const repoKeys = Object.keys(cp.repos);
   const streams: Array<"issues" | "pulls" | "releases"> = ["issues", "pulls", "releases"];
+  const evictedStreams: Record<string, boolean> = {};
   let evictedPerStream = 0;
+
   for (let r = 0; r < repoKeys.length; r++) {
     const rk = repoKeys[r];
     const rs = cp.repos[rk];
     for (let s = 0; s < streams.length; s++) {
       const sn = streams[s];
-      evictedPerStream += evictStreamMap(rk, sn, rs[sn].items, MAX_ITEMS_PER_STREAM);
+      const removed = evictStreamMap(rk, sn, rs[sn].items, MAX_ITEMS_PER_STREAM);
+      if (removed > 0) {
+        evictedPerStream += removed;
+        evictedStreams[rk + "\0" + sn] = true;
+      }
     }
   }
 
@@ -881,7 +1084,17 @@ function enforceItemCaps(cp: CheckpointState): void {
     for (let i = 0; i < evictedTotal; i++) {
       const c = all[i];
       delete cp.repos[c.repoKey][c.streamName].items[c.itemKey];
+      evictedStreams[c.repoKey + "\0" + c.streamName] = true;
     }
+  }
+
+  // Increment monotonic evict_gen for every stream that had >= 1 item evicted.
+  const affectedKeys = Object.keys(evictedStreams);
+  for (let i = 0; i < affectedKeys.length; i++) {
+    const sep = affectedKeys[i].indexOf("\0");
+    const rk = affectedKeys[i].slice(0, sep);
+    const sn = affectedKeys[i].slice(sep + 1) as "issues" | "pulls" | "releases";
+    cp.repos[rk][sn].evict_gen += 1;
   }
 
   if (evictedPerStream > 0 || evictedTotal > 0) {
@@ -890,12 +1103,14 @@ function enforceItemCaps(cp: CheckpointState): void {
       "github-source checkpoint fingerprint cap reached: evicted_per_stream=" +
         evictedPerStream +
         " evicted_global=" +
-        evictedTotal
+        evictedTotal +
+        " affected_streams=" +
+        affectedKeys.length
     );
   }
 }
 
-// --- URL, Link Pagination & Rate-Limit Helpers ---
+// --- URL, Strict 3-State Link Pagination & Rate-Limit Helpers ---
 
 function getHeaderCI(headers: Record<string, string> | undefined, name: string): string {
   if (!headers) return "";
@@ -993,44 +1208,143 @@ function hasUnsafePathToken(rawPath: string): boolean {
   );
 }
 
+function safeDecodeQueryComponent(raw: string): { ok: boolean; value: string } {
+  try {
+    return { ok: true, value: decodeURIComponent(raw.replace(/\+/g, " ")) };
+  } catch (_e) {
+    return { ok: false, value: "" };
+  }
+}
+
 function validateNextPaginationURL(
   rawUrl: string,
   currentUrl: string,
   canonicalRepo: string,
   repoId: number,
-  stream: "issues" | "pulls" | "releases"
-): string | null {
+  expect: PaginationExpectation
+): NextLinkResult {
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed === currentUrl) return null;
-  if (!trimmed.startsWith("https://api.github.com/")) return null;
-  if (trimmed.indexOf("#") >= 0 || trimmed.indexOf("@") >= 0) return null;
+  if (!trimmed) {
+    return { kind: "invalid", reason: "empty next pagination URL" };
+  }
+  if (trimmed === currentUrl) {
+    return { kind: "invalid", reason: "next pagination URL points to current URL (self-loop)" };
+  }
+  if (!trimmed.startsWith("https://api.github.com/")) {
+    return { kind: "invalid", reason: "next pagination URL origin is not https://api.github.com" };
+  }
+  if (trimmed.indexOf("#") >= 0 || trimmed.indexOf("@") >= 0 || /[\r\n\t\x00\s]/.test(trimmed)) {
+    return { kind: "invalid", reason: "next pagination URL contains forbidden fragment, userinfo, or whitespace" };
+  }
 
   const rest = trimmed.slice("https://api.github.com".length);
   const qIdx = rest.indexOf("?");
   const rawPath = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
   const rawQuery = qIdx >= 0 ? rest.slice(qIdx + 1) : "";
 
-  if (hasUnsafePathToken(rawPath)) return null;
+  if (hasUnsafePathToken(rawPath)) {
+    return { kind: "invalid", reason: "next pagination URL path contains unsafe segment" };
+  }
   const lowerPath = rawPath.toLowerCase();
-  const expectedRepoPath = "/repos/" + canonicalRepo + "/" + stream;
-  const expectedIdPath = "/repositories/" + repoId + "/" + stream;
+  const expectedRepoPath = "/repos/" + canonicalRepo + "/" + expect.stream;
+  const expectedIdPath = "/repositories/" + repoId + "/" + expect.stream;
   if (lowerPath !== expectedRepoPath && lowerPath !== expectedIdPath) {
-    return null;
+    return { kind: "invalid", reason: "next pagination URL path does not match active repo/stream" };
+  }
+  if (rawQuery === "") {
+    return { kind: "invalid", reason: "next pagination URL missing query parameters" };
   }
 
-  if (rawQuery !== "") {
-    const pairs = rawQuery.split("&");
-    for (let i = 0; i < pairs.length; i++) {
-      const pair = pairs[i];
-      if (!pair) continue;
-      const eq = pair.indexOf("=");
-      const key = eq >= 0 ? pair.slice(0, eq) : pair;
-      if (!ALLOWED_QUERY_PARAMS[key]) {
-        return null;
-      }
+  const params: Record<string, string> = {};
+  const pairs = rawQuery.split("&");
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    if (!pair) continue;
+    const eq = pair.indexOf("=");
+    if (eq <= 0) {
+      return { kind: "invalid", reason: "malformed query parameter in next pagination URL" };
+    }
+    const rawKey = pair.slice(0, eq);
+    const rawVal = pair.slice(eq + 1);
+    if (!ALLOWED_QUERY_PARAMS[rawKey]) {
+      return { kind: "invalid", reason: "disallowed query parameter: " + rawKey };
+    }
+    const decoded = safeDecodeQueryComponent(rawVal);
+    if (!decoded.ok) {
+      return { kind: "invalid", reason: "invalid percent-encoding for parameter: " + rawKey };
+    }
+    if (Object.prototype.hasOwnProperty.call(params, rawKey)) {
+      return { kind: "invalid", reason: "duplicate query parameter: " + rawKey };
+    }
+    params[rawKey] = decoded.value;
+  }
+
+  // Must carry an actual pagination cursor or valid positive integer page number.
+  const hasPage = typeof params["page"] === "string" && params["page"] !== "";
+  const hasAfter = typeof params["after"] === "string" && params["after"] !== "";
+  const hasBefore = typeof params["before"] === "string" && params["before"] !== "";
+  const hasCursor = typeof params["cursor"] === "string" && params["cursor"] !== "";
+  if (!hasPage && !hasAfter && !hasBefore && !hasCursor) {
+    return { kind: "invalid", reason: "next pagination URL missing page/after/before/cursor parameter" };
+  }
+  if (hasPage) {
+    if (!/^[1-9][0-9]*$/.test(params["page"])) {
+      return { kind: "invalid", reason: "invalid page parameter: " + params["page"] };
     }
   }
-  return trimmed;
+
+  // Strict stream semantic consistency check.
+  if (params["per_page"] !== String(PER_PAGE)) {
+    return { kind: "invalid", reason: "per_page drifted from " + PER_PAGE };
+  }
+
+  if (expect.stream === "issues") {
+    if (params["state"] !== "all") {
+      return { kind: "invalid", reason: "issues state drifted from all" };
+    }
+    if (params["sort"] !== "updated") {
+      return { kind: "invalid", reason: "issues sort drifted from updated" };
+    }
+    if (params["direction"] !== "asc") {
+      return { kind: "invalid", reason: "issues direction drifted from asc" };
+    }
+    if (!expect.expectedSinceISO) {
+      return { kind: "invalid", reason: "issues expected since missing" };
+    }
+    if (typeof params["since"] !== "string" || params["since"] === "") {
+      return { kind: "invalid", reason: "issues next pagination URL missing since parameter" };
+    }
+    const gotSinceMs = parseISOMs(params["since"]);
+    const wantSinceMs = parseISOMs(expect.expectedSinceISO);
+    if (!Number.isFinite(gotSinceMs) || gotSinceMs !== wantSinceMs) {
+      return { kind: "invalid", reason: "issues since parameter drifted from active scan anchor" };
+    }
+  } else if (expect.stream === "pulls") {
+    if (params["state"] !== "all") {
+      return { kind: "invalid", reason: "pulls state drifted from all" };
+    }
+    if (params["sort"] !== "updated") {
+      return { kind: "invalid", reason: "pulls sort drifted from updated" };
+    }
+    if (params["direction"] !== "desc") {
+      return { kind: "invalid", reason: "pulls direction drifted from desc" };
+    }
+    if (Object.prototype.hasOwnProperty.call(params, "since")) {
+      return { kind: "invalid", reason: "unexpected since parameter on pulls pagination URL" };
+    }
+  } else {
+    // releases
+    if (
+      Object.prototype.hasOwnProperty.call(params, "state") ||
+      Object.prototype.hasOwnProperty.call(params, "sort") ||
+      Object.prototype.hasOwnProperty.call(params, "direction") ||
+      Object.prototype.hasOwnProperty.call(params, "since")
+    ) {
+      return { kind: "invalid", reason: "unexpected filter parameter on releases pagination URL" };
+    }
+  }
+
+  return { kind: "valid", url: trimmed };
 }
 
 function parseNextLink(
@@ -1038,32 +1352,31 @@ function parseNextLink(
   currentUrl: string,
   canonicalRepo: string,
   repoId: number,
-  stream: "issues" | "pulls" | "releases"
-): string | null {
-  if (!linkHeader) return null;
+  expect: PaginationExpectation
+): NextLinkResult {
+  if (!linkHeader || linkHeader.trim() === "") {
+    return { kind: "none" };
+  }
   const parts = linkHeader.split(",");
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i].trim();
-    const match = part.match(/^<([^>]+)>(.*)$/);
-    if (!match) continue;
-    const urlStr = match[1];
-    const params = match[2];
-    if (/;\s*rel\s*=\s*"?next"?/i.test(params)) {
-      const validated = validateNextPaginationURL(urlStr, currentUrl, canonicalRepo, repoId, stream);
-      if (!validated) {
-        host.log("warn", "github-source rejected unsafe next pagination link for " + canonicalRepo + "/" + stream);
-        return null;
+    if (!part) continue;
+    if (/;\s*rel\s*=\s*"?next"?(?:\s*;|\s*$)/i.test(part)) {
+      const match = part.match(/^<([^>]+)>(.*)$/);
+      if (!match) {
+        return { kind: "invalid", reason: "malformed rel=next Link header entry" };
       }
-      return validated;
+      return validateNextPaginationURL(match[1], currentUrl, canonicalRepo, repoId, expect);
     }
   }
-  return null;
+  return { kind: "none" };
 }
 
 function validateSafeGitHubHtmlURL(raw: unknown, canonicalRepo: string, fallbackUrl: string): string {
   if (typeof raw !== "string") return fallbackUrl;
   const trimmed = raw.trim();
   if (!trimmed || /[\r\n\t\x00\s]/.test(trimmed)) return fallbackUrl;
+  if (utf8ByteLength(trimmed) > MAX_URL_BYTES) return fallbackUrl;
   if (!trimmed.startsWith("https://github.com/")) return fallbackUrl;
   if (trimmed.indexOf("@") >= 0) return fallbackUrl;
   const pathPart = trimmed.slice("https://github.com/".length);
@@ -1074,19 +1387,19 @@ function validateSafeGitHubHtmlURL(raw: unknown, canonicalRepo: string, fallback
   return trimmed;
 }
 
-// --- Message Formatting ---
+// --- Message Formatting & Exact JSON Byte Budgeting ---
 
 function extractGitHubLabels(rawLabels: unknown): string[] {
   if (!Array.isArray(rawLabels)) return [];
   const seen: Record<string, boolean> = {};
   const out: string[] = [];
-  for (let i = 0; i < rawLabels.length; i++) {
+  for (let i = 0; i < rawLabels.length && out.length < MAX_LABEL_COUNT; i++) {
     const entry = rawLabels[i];
     let name = "";
     if (typeof entry === "string") {
-      name = sanitizeInline(entry);
+      name = truncateCodePoints(sanitizeInline(entry), MAX_LABEL_CHARS, "…");
     } else if (entry && typeof entry === "object") {
-      name = sanitizeInline((entry as Record<string, unknown>)["name"]);
+      name = truncateCodePoints(sanitizeInline((entry as Record<string, unknown>)["name"]), MAX_LABEL_CHARS, "…");
     }
     if (name && !seen[name]) {
       seen[name] = true;
@@ -1096,13 +1409,16 @@ function extractGitHubLabels(rawLabels: unknown): string[] {
   return out;
 }
 
-function extractReviewers(rawReviewers: unknown, rawTeams: unknown): { reviewers: string[]; teams: string[]; display: string[] } {
+function extractReviewers(
+  rawReviewers: unknown,
+  rawTeams: unknown
+): { reviewers: string[]; teams: string[]; display: string[] } {
   const revSeen: Record<string, boolean> = {};
   const reviewers: string[] = [];
   if (Array.isArray(rawReviewers)) {
     for (let i = 0; i < rawReviewers.length; i++) {
       const entry = rawReviewers[i] as Record<string, unknown> | null;
-      const login = entry ? sanitizeInline(entry["login"]).toLowerCase() : "";
+      const login = entry ? truncateCodePoints(sanitizeInline(entry["login"]).toLowerCase(), MAX_REVIEWER_CHARS, "") : "";
       if (login && !revSeen[login]) {
         revSeen[login] = true;
         reviewers.push(login);
@@ -1116,7 +1432,9 @@ function extractReviewers(rawReviewers: unknown, rawTeams: unknown): { reviewers
   if (Array.isArray(rawTeams)) {
     for (let i = 0; i < rawTeams.length; i++) {
       const entry = rawTeams[i] as Record<string, unknown> | null;
-      const slug = entry ? sanitizeInline(entry["slug"] || entry["name"]).toLowerCase() : "";
+      const slug = entry
+        ? truncateCodePoints(sanitizeInline(entry["slug"] || entry["name"]).toLowerCase(), MAX_REVIEWER_CHARS, "")
+        : "";
       if (slug && !teamSeen[slug]) {
         teamSeen[slug] = true;
         teams.push(slug);
@@ -1126,10 +1444,10 @@ function extractReviewers(rawReviewers: unknown, rawTeams: unknown): { reviewers
   teams.sort();
 
   const display: string[] = [];
-  for (let i = 0; i < reviewers.length; i++) {
+  for (let i = 0; i < reviewers.length && display.length < MAX_REVIEWER_COUNT; i++) {
     display.push("@" + reviewers[i]);
   }
-  for (let i = 0; i < teams.length; i++) {
+  for (let i = 0; i < teams.length && display.length < MAX_REVIEWER_COUNT; i++) {
     display.push("team:" + teams[i]);
   }
   return { reviewers, teams, display };
@@ -1189,47 +1507,145 @@ function buildMessageContent(params: {
   return full;
 }
 
-function estimateMessageBytes(msg: OutgoingMessage): number {
-  return (
-    utf8ByteLength(msg.external_id) +
-    utf8ByteLength(msg.kind) +
-    utf8ByteLength(msg.title) +
-    utf8ByteLength(msg.content) +
-    utf8ByteLength(msg.original_url) +
-    utf8ByteLength(msg.occurred_at) +
-    utf8ByteLength(JSON.stringify(msg.metadata)) +
-    128
-  );
+// Compute exact UTF-8 serialized JSON byte length matching Go json.Marshal
+// (including Go's HTML-safe escaping of '<', '>', '&' -> \u003c/\u003e/\u0026 (+5 B each)
+// and U+2028/U+2029 -> \u2028/\u2029 (+3 B each)).
+function serializedMsgBytes(msg: OutgoingMessage): number {
+  const jsonStr = JSON.stringify(msg);
+  let total = utf8ByteLength(jsonStr);
+  for (let i = 0; i < jsonStr.length; i++) {
+    const c = jsonStr.charCodeAt(i);
+    if (c === 0x3c || c === 0x3e || c === 0x26) {
+      total += 5;
+    } else if (c === 0x2028 || c === 0x2029) {
+      total += 3;
+    }
+  }
+  return total;
 }
 
-// --- Segmented Atomic Batch Commit & CAS ---
+function ensureMessageFitsBatchCap(msg: OutgoingMessage): OutgoingMessage {
+  const singleCap = MAX_BATCH_BYTES - 2; // room for surrounding '[' and ']'
+  if (serializedMsgBytes(msg) <= singleCap) {
+    return msg;
+  }
+  // Fallback 1: reduce metadata to minimal safe structural fields.
+  const trimmedMeta: Record<string, unknown> = {
+    provider: msg.metadata["provider"],
+    repo_id: msg.metadata["repo_id"],
+    repo: msg.metadata["repo"],
+    stream: msg.metadata["stream"],
+    baseline_epoch: msg.metadata["baseline_epoch"],
+    seq: msg.metadata["seq"],
+  };
+  let cur: OutgoingMessage = {
+    external_id: msg.external_id,
+    kind: msg.kind,
+    title: truncateCodePoints(msg.title, MAX_TITLE_CHARS, "…"),
+    content: msg.content,
+    content_type: msg.content_type,
+    occurred_at: msg.occurred_at,
+    original_url: msg.original_url,
+    metadata: trimmedMeta,
+  };
+  let bytes = serializedMsgBytes(cur);
+  if (bytes <= singleCap) {
+    return cur;
+  }
+  // Fallback 2: iteratively shrink content until serialized JSON fits strictly within singleCap.
+  let targetContentBytes = Math.floor(utf8ByteLength(cur.content) * (singleCap / bytes)) - 256;
+  while (bytes > singleCap && targetContentBytes > 0) {
+    cur = {
+      external_id: cur.external_id,
+      kind: cur.kind,
+      title: cur.title,
+      content: truncateUtf8Bytes(cur.content, targetContentBytes, "\n…（正文已按批量上限截断）"),
+      content_type: cur.content_type,
+      occurred_at: cur.occurred_at,
+      original_url: cur.original_url,
+      metadata: cur.metadata,
+    };
+    bytes = serializedMsgBytes(cur);
+    targetContentBytes = Math.floor(targetContentBytes * 0.75);
+  }
+  if (bytes > singleCap) {
+    cur = {
+      external_id: cur.external_id,
+      kind: cur.kind,
+      title: truncateCodePoints(cur.title, 120, "…"),
+      content: "",
+      content_type: cur.content_type,
+      occurred_at: cur.occurred_at,
+      original_url: cur.original_url,
+      metadata: { provider: "github" },
+    };
+  }
+  return cur;
+}
+
+// --- Segmented Atomic Batch Commit & Immutable Committed Checkpoint ---
 
 function isCASConflictError(err: unknown): boolean {
-  const msg = String(err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err).toLowerCase();
+  const msg = String(
+    err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err
+  ).toLowerCase();
   return msg.indexOf("revision mismatch") >= 0 || msg.indexOf("conflict") >= 0;
 }
 
 function isRunExpiredError(err: unknown): boolean {
-  const msg = String(err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err).toLowerCase();
-  return msg.indexOf("run context expired") >= 0 || msg.indexOf("generation superseded") >= 0 || msg.indexOf("instance is disabled") >= 0 || msg.indexOf("instance is closed") >= 0;
+  const msg = String(
+    err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err
+  ).toLowerCase();
+  return (
+    msg.indexOf("run context expired") >= 0 ||
+    msg.indexOf("generation superseded") >= 0 ||
+    msg.indexOf("instance is disabled") >= 0 ||
+    msg.indexOf("instance is closed") >= 0
+  );
 }
 
-function commitBatchSegment(run: RunState, messages: OutgoingMessage[], cpSnapshot: CheckpointState): void {
-  enforceItemCaps(cpSnapshot);
+function applyPendingBackoffs(cp: CheckpointState, pending: Record<string, RepoBackoffOverlay>): void {
+  const keys = Object.keys(pending);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (cp.repos[k]) {
+      cp.repos[k].backoff_until = pending[k].backoff_until;
+      cp.repos[k].consecutive_failures = pending[k].consecutive_failures;
+    }
+  }
+}
+
+function commitBatchSegment(run: RunState, messages: OutgoingMessage[], candidateCP: CheckpointState): void {
+  applyPendingBackoffs(candidateCP, run.pendingBackoffs);
+  enforceItemCaps(candidateCP);
   try {
-    const res = host.commitBatch(messages, cpSnapshot, {
+    const res = host.commitBatch(messages, candidateCP, {
       expected_revision: run.currentRev,
     }) as CommitBatchResult;
+    // ONLY replace committedCheckpoint AFTER host.commitBatch succeeds!
+    run.committedCheckpoint = candidateCP;
+    run.pendingBackoffs = {};
     run.currentRev = res.revision;
     run.totalCommitted += res.committed;
     run.totalDeduplicated += res.deduplicated || 0;
-    run.checkpointDirty = false;
   } catch (err) {
+    run.commitAborted = true;
     if (isCASConflictError(err)) {
       host.log("warn", "github-source commitBatch CAS conflict at revision=" + run.currentRev + "; aborting run");
+    } else {
+      host.log("error", "github-source commitBatch failed at revision=" + run.currentRev + "; aborting run");
     }
     throw err;
   }
+}
+
+function applyRepoMetaToCandidate(cp: CheckpointState, repoKey: string, meta: GitHubRepoMeta, epoch: number): void {
+  const rs = cp.repos[repoKey];
+  rs.repo_id = meta.id;
+  rs.full_name = meta.full_name;
+  rs.baseline_epoch = epoch;
+  rs.consecutive_failures = 0;
+  rs.backoff_until = 0;
 }
 
 function commitPageUpdates(
@@ -1237,62 +1653,67 @@ function commitPageUpdates(
   repoKey: string,
   streamName: "issues" | "pulls" | "releases",
   updates: PendingItemUpdate[],
-  applyPostPageState: () => void
+  applyPreSplitState: (cp: CheckpointState) => void,
+  applyPostPageState: (cp: CheckpointState) => void
 ): void {
-  const streamState = run.checkpoint.repos[repoKey][streamName];
-  const prevWatermark = streamState.watermark;
-  const prevHasResume = streamState.resume !== null;
-
-  let hasMessages = false;
-  for (let i = 0; i < updates.length; i++) {
-    if (updates[i].message !== null) {
-      hasMessages = true;
-      break;
-    }
-  }
-
-  if (!hasMessages) {
-    for (let i = 0; i < updates.length; i++) {
-      streamState.items[updates[i].key] = updates[i].fp;
-    }
-    applyPostPageState();
-    run.checkpointDirty = true;
-    const stateChanged =
-      streamState.watermark !== prevWatermark ||
-      streamState.resume !== null ||
-      prevHasResume;
-    if (stateChanged) {
-      commitBatchSegment(run, [], run.checkpoint);
-    }
-    return;
-  }
-
   let batchMsgs: OutgoingMessage[] = [];
-  let batchBytes = 0;
+  let batchUpdates: PendingItemUpdate[] = [];
+  let batchJsonBytes = 2; // "[]"
 
   for (let i = 0; i < updates.length; i++) {
     const upd = updates[i];
     if (upd.message !== null) {
-      const msgBytes = estimateMessageBytes(upd.message);
+      const safeMsg = ensureMessageFitsBatchCap(upd.message);
+      const msgBytes = serializedMsgBytes(safeMsg);
+      const addedBytes = (batchMsgs.length === 0 ? 0 : 1) + msgBytes;
+
       if (
         batchMsgs.length > 0 &&
-        (batchMsgs.length >= MAX_BATCH_COUNT || batchBytes + msgBytes > MAX_BATCH_BYTES)
+        (batchMsgs.length >= MAX_BATCH_COUNT || batchJsonBytes + addedBytes > MAX_BATCH_BYTES)
       ) {
-        // Flush intermediate batch BEFORE advancing post-page stream watermark/resume
-        commitBatchSegment(run, batchMsgs, run.checkpoint);
+        // Intermediate sub-batch: commit ONLY these messages & their fingerprints,
+        // keeping resume pointing to the CURRENT page (NEVER next page or advanced watermark!).
+        const midCand = cloneCheckpoint(run.committedCheckpoint);
+        applyPreSplitState(midCand);
+        const midItems = midCand.repos[repoKey][streamName].items;
+        for (let j = 0; j < batchUpdates.length; j++) {
+          midItems[batchUpdates[j].key] = batchUpdates[j].fp;
+        }
+        commitBatchSegment(run, batchMsgs, midCand);
         batchMsgs = [];
-        batchBytes = 0;
+        batchUpdates = [];
+        batchJsonBytes = 2;
       }
-      batchMsgs.push(upd.message);
-      batchBytes += msgBytes;
+
+      batchMsgs.push(safeMsg);
+      batchUpdates.push(upd);
+      batchJsonBytes += (batchMsgs.length === 1 ? 0 : 1) + msgBytes;
+    } else {
+      batchUpdates.push(upd);
     }
-    streamState.items[upd.key] = upd.fp;
   }
 
-  // Apply post-page stream watermark/resume atomically with the final sub-batch of this page
-  applyPostPageState();
-  run.checkpointDirty = true;
-  commitBatchSegment(run, batchMsgs, run.checkpoint);
+  // Final sub-batch of this page: atomically persist remaining fingerprints + post-page state transition.
+  const prevStream = run.committedCheckpoint.repos[repoKey][streamName];
+  const finalCand = cloneCheckpoint(run.committedCheckpoint);
+  const finalItems = finalCand.repos[repoKey][streamName].items;
+  for (let j = 0; j < batchUpdates.length; j++) {
+    finalItems[batchUpdates[j].key] = batchUpdates[j].fp;
+  }
+  applyPostPageState(finalCand);
+  const nextStream = finalCand.repos[repoKey][streamName];
+
+  const mustCommit =
+    batchMsgs.length > 0 ||
+    nextStream.watermark !== prevStream.watermark ||
+    nextStream.history_floor !== prevStream.history_floor ||
+    nextStream.resume !== null ||
+    prevStream.resume !== null ||
+    finalCand.repos[repoKey].repo_id !== run.committedCheckpoint.repos[repoKey].repo_id;
+
+  if (mustCommit) {
+    commitBatchSegment(run, batchMsgs, finalCand);
+  }
 }
 
 // --- Budget & HTTP Execution ---
@@ -1378,43 +1799,41 @@ function syncIssuesStream(
   run: RunState,
   cfg: PluginConfig,
   canonicalRepo: string,
-  meta: GitHubRepoMeta
+  meta: GitHubRepoMeta,
+  epoch: number
 ): void {
-  const repoState = run.checkpoint.repos[canonicalRepo];
-  const st = repoState.issues;
-  const epoch = repoState.baseline_epoch;
-  st.baseline_epoch = epoch;
+  const initSt = run.committedCheckpoint.repos[canonicalRepo].issues;
+  const historyFloorISO =
+    initSt.history_floor || formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
+  const historyFloorMs = parseISOMs(historyFloorISO);
 
-  if (!st.history_floor) {
-    st.history_floor = formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
-  }
-  const historyFloorMs = parseISOMs(st.history_floor);
-
-  let resume: IssuesResume;
-  if (st.resume && st.resume.kind === "issues") {
-    resume = st.resume;
-    if (!resume.next_url) {
-      const lsMs = parseISOMs(resume.logical_since);
-      resume.next_url = buildIssuesPage1URL(canonicalRepo, Number.isFinite(lsMs) ? lsMs : historyFloorMs);
+  let workResume: IssuesResume;
+  let scanAnchorISO = initSt.scan_anchor;
+  if (initSt.resume && initSt.resume.kind === "issues") {
+    workResume = cloneResume(initSt.resume) as IssuesResume;
+    if (!workResume.next_url) {
+      const lsMs = parseISOMs(workResume.logical_since);
+      workResume.next_url = buildIssuesPage1URL(canonicalRepo, Number.isFinite(lsMs) ? lsMs : historyFloorMs);
     }
   } else {
     let logicalSinceMs = historyFloorMs;
-    if (st.watermark) {
-      const wmMs = parseISOMs(st.watermark);
+    if (initSt.watermark) {
+      const wmMs = parseISOMs(initSt.watermark);
       if (Number.isFinite(wmMs)) {
         const overlapped = wmMs - OVERLAP_MS;
         logicalSinceMs = overlapped > historyFloorMs ? overlapped : historyFloorMs;
       }
     }
     const logicalSinceISO = formatISOSeconds(logicalSinceMs);
-    st.scan_anchor = logicalSinceISO;
-    resume = {
+    scanAnchorISO = logicalSinceISO;
+    workResume = {
       kind: "issues",
       logical_since: logicalSinceISO,
       next_url: buildIssuesPage1URL(canonicalRepo, logicalSinceMs),
       page_count: 0,
       anchor_pages: 0,
       pass_ids: [],
+      pass_ids_overflow: false,
       prev_pass_ids: null,
       has_later: false,
       max_updated_at: null,
@@ -1429,7 +1848,8 @@ function syncIssuesStream(
       return;
     }
 
-    const reqUrl = resume.next_url as string;
+    const reqUrl = workResume.next_url as string;
+    const pageStartResume = cloneResume(workResume) as IssuesResume;
     const resp = doGitHubGet(run, reqUrl);
     const rl = detectRateLimit(resp, Date.now());
     if (rl) {
@@ -1445,9 +1865,15 @@ function syncIssuesStream(
       throw new Error("issues response is not an array");
     }
 
-    const logicalSinceMs = parseISOMs(resume.logical_since);
+    const committedSt = run.committedCheckpoint.repos[canonicalRepo].issues;
+    const logicalSinceMs = parseISOMs(workResume.logical_since);
+    const expectedSinceISO = formatISOSeconds(logicalSinceMs - 1000);
     const nowSec = Math.floor(Date.now() / 1000);
     const updates: PendingItemUpdate[] = [];
+    const seenPassIds: Record<number, boolean> = {};
+    for (let i = 0; i < workResume.pass_ids.length; i++) {
+      seenPassIds[workResume.pass_ids[i]] = true;
+    }
     let pageHadAnchorItem = false;
 
     for (let i = 0; i < rawItems.length; i++) {
@@ -1461,40 +1887,45 @@ function syncIssuesStream(
 
       if (updatedMs <= logicalSinceMs) {
         pageHadAnchorItem = true;
-        if (resume.pass_ids.length < MAX_PASS_IDS) {
-          resume.pass_ids.push(num);
+        if (!seenPassIds[num]) {
+          if (workResume.pass_ids.length < MAX_PASS_IDS) {
+            seenPassIds[num] = true;
+            workResume.pass_ids.push(num);
+          } else if (!workResume.pass_ids_overflow) {
+            workResume.pass_ids_overflow = true;
+            host.log("warn", "github-source issues pass_ids reached cap (" + MAX_PASS_IDS + ") on " + canonicalRepo);
+          }
         }
       } else {
-        resume.has_later = true;
+        workResume.has_later = true;
       }
-      resume.max_updated_at = maxISO(resume.max_updated_at, updatedISO);
+      workResume.max_updated_at = maxISO(workResume.max_updated_at, updatedISO);
 
-      // Exclude PR items returned by GitHub's /issues endpoint
       if (item["pull_request"] != null) {
         continue;
       }
-      // Ignore buffer-prefix items strictly older than history_floor
       if (updatedMs < historyFloorMs) {
         continue;
       }
 
-      const state = sanitizeInline(item["state"]).toLowerCase() || "open";
-      const stateReason = sanitizeInline(item["state_reason"]).toLowerCase();
+      const state = truncateCodePoints(sanitizeInline(item["state"]).toLowerCase(), 32, "") || "open";
+      const stateReason = truncateCodePoints(sanitizeInline(item["state_reason"]).toLowerCase(), 32, "");
       const canonicalSnap = JSON.stringify({ k: "issue", s: state, r: stateReason });
       const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
       const itemKey = String(num);
-      const prev = st.items[itemKey];
+      const prev = committedSt.items[itemKey];
       const closed = state === "closed";
 
       if (prev && prev.h === snapHash12) {
         updates.push({
           key: itemKey,
-          fp: { s: prev.s, h: prev.h, t: nowSec, c: closed },
+          fp: { s: prev.s, g: prev.g, h: prev.h, t: nowSec, c: closed },
           message: null,
         });
         continue;
       }
 
+      const itemGen = prev ? prev.g : committedSt.evict_gen;
       const nextSeq = prev ? prev.s + 1 : 1;
       let reasonText = "新 Issue";
       if (prev) {
@@ -1518,7 +1949,7 @@ function syncIssuesStream(
       );
 
       const userObj = item["user"] as Record<string, unknown> | null;
-      const author = userObj ? sanitizeInline(userObj["login"]) : "";
+      const author = userObj ? truncateCodePoints(sanitizeInline(userObj["login"]), MAX_AUTHOR_CHARS, "…") : "";
       const ghLabels = extractGitHubLabels(item["labels"]);
       const fallbackUrl = "https://github.com/" + meta.full_name + "/issues/" + num;
       const originalUrl = validateSafeGitHubHtmlURL(item["html_url"], canonicalRepo, fallbackUrl);
@@ -1537,11 +1968,11 @@ function syncIssuesStream(
       });
 
       const externalId =
-        "github:" + meta.id + ":issue:" + num + ":e" + epoch + ":s" + nextSeq + ":" + snapHash12;
+        "github:" + meta.id + ":issue:" + num + ":e" + epoch + ":g" + itemGen + ":s" + nextSeq + ":" + snapHash12;
 
       updates.push({
         key: itemKey,
-        fp: { s: nextSeq, h: snapHash12, t: nowSec, c: closed },
+        fp: { s: nextSeq, g: itemGen, h: snapHash12, t: nowSec, c: closed },
         message: {
           external_id: externalId,
           kind: "github.issue",
@@ -1561,65 +1992,87 @@ function syncIssuesStream(
             author: author || null,
             github_labels: ghLabels,
             baseline_epoch: epoch,
+            evict_gen: itemGen,
             seq: nextSeq,
           },
         },
       });
     }
 
-    const nextUrl = parseNextLink(
-      getHeaderCI(resp.headers, "link"),
-      reqUrl,
-      canonicalRepo,
-      meta.id,
-      "issues"
-    );
-    resume.page_count += 1;
+    const linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
+      stream: "issues",
+      expectedSinceISO,
+    });
+    if (linkRes.kind === "invalid") {
+      host.log("warn", "github-source rejected invalid issues pagination link on " + canonicalRepo + ": " + linkRes.reason);
+      throw new Error("invalid pagination link (issues): " + linkRes.reason);
+    }
+
+    workResume.page_count += 1;
     if (pageHadAnchorItem) {
-      resume.anchor_pages += 1;
+      workResume.anchor_pages += 1;
     }
     pagesThisRun += 1;
 
-    if (nextUrl) {
-      resume.next_url = nextUrl;
-      commitPageUpdates(run, canonicalRepo, "issues", updates, () => {
-        st.candidate_watermark = resume.max_updated_at;
-        st.resume = resume;
+    const applyPreSplit = (cp: CheckpointState): void => {
+      applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+      const st = cp.repos[canonicalRepo].issues;
+      st.baseline_epoch = epoch;
+      st.history_floor = historyFloorISO;
+      st.scan_anchor = scanAnchorISO;
+      st.resume = cloneResume(pageStartResume);
+    };
+
+    if (linkRes.kind === "valid") {
+      const nextResume = cloneResume(workResume) as IssuesResume;
+      nextResume.next_url = linkRes.url;
+      commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+        applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+        const st = cp.repos[canonicalRepo].issues;
+        st.baseline_epoch = epoch;
+        st.history_floor = historyFloorISO;
+        st.scan_anchor = scanAnchorISO;
+        st.candidate_watermark = nextResume.max_updated_at;
+        st.resume = cloneResume(nextResume);
       });
+      workResume = nextResume;
       continue;
     }
 
-    // Reached end of pagination for this pass
-    const multiPageAnchor = resume.anchor_pages > 1;
+    // Reached end of pagination for this pass (linkRes.kind === "none")
+    const multiPageAnchor = workResume.anchor_pages > 1;
     if (multiPageAnchor) {
-      const currentPassIds = sortedUniqueNumbers(resume.pass_ids);
+      const currentPassIds = sortedUniqueNumbers(workResume.pass_ids);
       const converged =
-        resume.prev_pass_ids !== null &&
-        numberArraysEqual(currentPassIds, resume.prev_pass_ids);
+        workResume.prev_pass_ids !== null && numberArraysEqual(currentPassIds, workResume.prev_pass_ids);
 
-      if (!converged && currentPassIds.length < MAX_PASS_IDS) {
-        // Need verification pass to guarantee no left-shift loss at same-second boundary
+      if (!converged && !workResume.pass_ids_overflow) {
         const verifyResume: IssuesResume = {
           kind: "issues",
-          logical_since: resume.logical_since,
+          logical_since: workResume.logical_since,
           next_url: buildIssuesPage1URL(canonicalRepo, logicalSinceMs),
           page_count: 0,
           anchor_pages: 0,
           pass_ids: [],
+          pass_ids_overflow: false,
           prev_pass_ids: currentPassIds,
           has_later: false,
           max_updated_at: null,
         };
-        commitPageUpdates(run, canonicalRepo, "issues", updates, () => {
-          st.candidate_watermark = resume.max_updated_at;
-          st.resume = verifyResume;
+        commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+          applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+          const st = cp.repos[canonicalRepo].issues;
+          st.baseline_epoch = epoch;
+          st.history_floor = historyFloorISO;
+          st.scan_anchor = scanAnchorISO;
+          st.candidate_watermark = workResume.max_updated_at;
+          st.resume = cloneResume(verifyResume);
         });
-        resume = verifyResume;
+        workResume = verifyResume;
         continue;
       }
 
-      if (resume.has_later) {
-        // Converged on anchor second and later items exist: advance logical anchor by +1s safely
+      if (workResume.has_later) {
         const nextAnchorISO = formatISOSeconds(logicalSinceMs + 1000);
         const reanchorResume: IssuesResume = {
           kind: "issues",
@@ -1628,23 +2081,37 @@ function syncIssuesStream(
           page_count: 0,
           anchor_pages: 0,
           pass_ids: [],
+          pass_ids_overflow: false,
           prev_pass_ids: null,
           has_later: false,
           max_updated_at: null,
         };
-        commitPageUpdates(run, canonicalRepo, "issues", updates, () => {
+        scanAnchorISO = nextAnchorISO;
+        commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+          applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+          const st = cp.repos[canonicalRepo].issues;
+          st.baseline_epoch = epoch;
+          st.history_floor = historyFloorISO;
           st.scan_anchor = nextAnchorISO;
-          st.candidate_watermark = resume.max_updated_at;
-          st.resume = reanchorResume;
+          st.candidate_watermark = workResume.max_updated_at;
+          st.resume = cloneResume(reanchorResume);
         });
-        resume = reanchorResume;
+        workResume = reanchorResume;
         continue;
       }
     }
 
     // Complete! Advance watermark and clear resume.
-    const nextWatermark = maxISO(st.watermark, resume.max_updated_at || resume.logical_since);
-    commitPageUpdates(run, canonicalRepo, "issues", updates, () => {
+    const nextWatermark = maxISO(
+      run.committedCheckpoint.repos[canonicalRepo].issues.watermark,
+      workResume.max_updated_at || workResume.logical_since
+    );
+    commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+      applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+      const st = cp.repos[canonicalRepo].issues;
+      st.baseline_epoch = epoch;
+      st.history_floor = historyFloorISO;
+      st.scan_anchor = scanAnchorISO;
       st.watermark = nextWatermark;
       st.candidate_watermark = null;
       st.resume = null;
@@ -1652,8 +2119,7 @@ function syncIssuesStream(
     return;
   }
 
-  // Hit MAX_PAGES_PER_STREAM while resume still active
-  if (st.resume !== null) {
+  if (run.committedCheckpoint.repos[canonicalRepo].issues.resume !== null) {
     run.hasMoreWork = true;
   }
 }
@@ -1674,33 +2140,30 @@ function syncPullsStream(
   run: RunState,
   cfg: PluginConfig,
   canonicalRepo: string,
-  meta: GitHubRepoMeta
+  meta: GitHubRepoMeta,
+  epoch: number
 ): void {
-  const repoState = run.checkpoint.repos[canonicalRepo];
-  const st = repoState.pulls;
-  const epoch = repoState.baseline_epoch;
-  st.baseline_epoch = epoch;
+  const initSt = run.committedCheckpoint.repos[canonicalRepo].pulls;
+  const historyFloorISO =
+    initSt.history_floor || formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
+  const historyFloorMs = parseISOMs(historyFloorISO);
 
-  if (!st.history_floor) {
-    st.history_floor = formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
-  }
-  const historyFloorMs = parseISOMs(st.history_floor);
-
-  let resume: PullsResume;
-  if (st.resume && st.resume.kind === "pulls" && st.resume.next_url) {
-    resume = st.resume;
+  let workResume: PullsResume;
+  let scanAnchorISO = initSt.scan_anchor;
+  if (initSt.resume && initSt.resume.kind === "pulls" && initSt.resume.next_url) {
+    workResume = cloneResume(initSt.resume) as PullsResume;
   } else {
     let stopBeforeMs = historyFloorMs;
-    if (st.watermark) {
-      const wmMs = parseISOMs(st.watermark);
+    if (initSt.watermark) {
+      const wmMs = parseISOMs(initSt.watermark);
       if (Number.isFinite(wmMs)) {
         const overlapped = wmMs - OVERLAP_MS;
         stopBeforeMs = overlapped > historyFloorMs ? overlapped : historyFloorMs;
       }
     }
     const stopBeforeISO = formatISOSeconds(stopBeforeMs);
-    st.scan_anchor = stopBeforeISO;
-    resume = {
+    scanAnchorISO = stopBeforeISO;
+    workResume = {
       kind: "pulls",
       stop_before: stopBeforeISO,
       candidate_watermark: null,
@@ -1717,7 +2180,8 @@ function syncPullsStream(
       return;
     }
 
-    const reqUrl = resume.next_url as string;
+    const reqUrl = workResume.next_url as string;
+    const pageStartResume = cloneResume(workResume) as PullsResume;
     const resp = doGitHubGet(run, reqUrl);
     const rl = detectRateLimit(resp, Date.now());
     if (rl) {
@@ -1733,10 +2197,12 @@ function syncPullsStream(
       throw new Error("pulls response is not an array");
     }
 
-    const stopBeforeMs = parseISOMs(resume.stop_before);
+    const committedSt = run.committedCheckpoint.repos[canonicalRepo].pulls;
+    const stopBeforeMs = parseISOMs(workResume.stop_before);
     const nowSec = Math.floor(Date.now() / 1000);
     const updates: PendingItemUpdate[] = [];
     let reachedStopBefore = false;
+    let nextCandidateWM = workResume.candidate_watermark;
 
     for (let i = 0; i < rawItems.length; i++) {
       const pr = rawItems[i] as Record<string, unknown> | null;
@@ -1747,14 +2213,14 @@ function syncPullsStream(
       if (!Number.isFinite(updatedMs)) continue;
       const updatedISO = formatISOSeconds(updatedMs);
 
-      resume.candidate_watermark = maxISO(resume.candidate_watermark, updatedISO);
+      nextCandidateWM = maxISO(nextCandidateWM, updatedISO);
 
       if (updatedMs < stopBeforeMs) {
         reachedStopBefore = true;
         break;
       }
 
-      const state = sanitizeInline(pr["state"]).toLowerCase() || "open";
+      const state = truncateCodePoints(sanitizeInline(pr["state"]).toLowerCase(), 32, "") || "open";
       const draft = Boolean(pr["draft"]);
       const merged = Boolean(pr["merged_at"]);
       const revInfo = extractReviewers(pr["requested_reviewers"], pr["requested_teams"]);
@@ -1769,18 +2235,19 @@ function syncPullsStream(
       });
       const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
       const itemKey = String(num);
-      const prev = st.items[itemKey];
+      const prev = committedSt.items[itemKey];
       const closed = state === "closed" || merged;
 
       if (prev && prev.h === snapHash12) {
         updates.push({
           key: itemKey,
-          fp: { s: prev.s, h: prev.h, t: nowSec, c: closed },
+          fp: { s: prev.s, g: prev.g, h: prev.h, t: nowSec, c: closed },
           message: null,
         });
         continue;
       }
 
+      const itemGen = prev ? prev.g : committedSt.evict_gen;
       const nextSeq = prev ? prev.s + 1 : 1;
       const effectiveStatus = merged ? "merged" : closed ? "closed" : draft ? "draft" : "open";
       let reasonText = draft ? "新草稿 PR" : "新 PR";
@@ -1810,7 +2277,7 @@ function syncPullsStream(
       );
 
       const userObj = pr["user"] as Record<string, unknown> | null;
-      const author = userObj ? sanitizeInline(userObj["login"]) : "";
+      const author = userObj ? truncateCodePoints(sanitizeInline(userObj["login"]), MAX_AUTHOR_CHARS, "…") : "";
       const ghLabels = extractGitHubLabels(pr["labels"]);
       const fallbackUrl = "https://github.com/" + meta.full_name + "/pull/" + num;
       const originalUrl = validateSafeGitHubHtmlURL(pr["html_url"], canonicalRepo, fallbackUrl);
@@ -1829,11 +2296,11 @@ function syncPullsStream(
       });
 
       const externalId =
-        "github:" + meta.id + ":pr:" + num + ":e" + epoch + ":s" + nextSeq + ":" + snapHash12;
+        "github:" + meta.id + ":pr:" + num + ":e" + epoch + ":g" + itemGen + ":s" + nextSeq + ":" + snapHash12;
 
       updates.push({
         key: itemKey,
-        fp: { s: nextSeq, h: snapHash12, t: nowSec, c: closed },
+        fp: { s: nextSeq, g: itemGen, h: snapHash12, t: nowSec, c: closed },
         message: {
           external_id: externalId,
           kind: "github.pull_request",
@@ -1856,21 +2323,50 @@ function syncPullsStream(
             github_labels: ghLabels,
             requested_reviewers: revInfo.display,
             baseline_epoch: epoch,
+            evict_gen: itemGen,
             seq: nextSeq,
           },
         },
       });
     }
 
-    const nextUrl = reachedStopBefore
-      ? null
-      : parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, "pulls");
-    resume.page_count += 1;
+    let linkRes: NextLinkResult = { kind: "none" };
+    if (!reachedStopBefore) {
+      linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
+        stream: "pulls",
+      });
+      if (linkRes.kind === "invalid") {
+        host.log("warn", "github-source rejected invalid pulls pagination link on " + canonicalRepo + ": " + linkRes.reason);
+        throw new Error("invalid pagination link (pulls): " + linkRes.reason);
+      }
+    }
+
     pagesThisRun += 1;
 
-    if (reachedStopBefore || !nextUrl) {
-      const nextWatermark = maxISO(st.watermark, resume.candidate_watermark || resume.stop_before);
-      commitPageUpdates(run, canonicalRepo, "pulls", updates, () => {
+    const applyPreSplit = (cp: CheckpointState): void => {
+      applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+      const st = cp.repos[canonicalRepo].pulls;
+      st.baseline_epoch = epoch;
+      st.history_floor = historyFloorISO;
+      st.scan_anchor = scanAnchorISO;
+      // Preserve current page URL (pageStartResume) so any mid-page failure resumes THIS page!
+      const stayResume = cloneResume(pageStartResume) as PullsResume;
+      stayResume.candidate_watermark = nextCandidateWM;
+      st.candidate_watermark = nextCandidateWM;
+      st.resume = stayResume;
+    };
+
+    if (reachedStopBefore || linkRes.kind === "none") {
+      const nextWatermark = maxISO(
+        run.committedCheckpoint.repos[canonicalRepo].pulls.watermark,
+        nextCandidateWM || workResume.stop_before
+      );
+      commitPageUpdates(run, canonicalRepo, "pulls", updates, applyPreSplit, (cp) => {
+        applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+        const st = cp.repos[canonicalRepo].pulls;
+        st.baseline_epoch = epoch;
+        st.history_floor = historyFloorISO;
+        st.scan_anchor = scanAnchorISO;
         st.watermark = nextWatermark;
         st.candidate_watermark = null;
         st.resume = null;
@@ -1878,14 +2374,26 @@ function syncPullsStream(
       return;
     }
 
-    resume.next_url = nextUrl;
-    commitPageUpdates(run, canonicalRepo, "pulls", updates, () => {
-      st.candidate_watermark = resume.candidate_watermark;
-      st.resume = resume;
+    const nextResume: PullsResume = {
+      kind: "pulls",
+      stop_before: workResume.stop_before,
+      candidate_watermark: nextCandidateWM,
+      next_url: linkRes.url,
+      page_count: workResume.page_count + 1,
+    };
+    commitPageUpdates(run, canonicalRepo, "pulls", updates, applyPreSplit, (cp) => {
+      applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+      const st = cp.repos[canonicalRepo].pulls;
+      st.baseline_epoch = epoch;
+      st.history_floor = historyFloorISO;
+      st.scan_anchor = scanAnchorISO;
+      st.candidate_watermark = nextCandidateWM;
+      st.resume = cloneResume(nextResume);
     });
+    workResume = nextResume;
   }
 
-  if (st.resume !== null) {
+  if (run.committedCheckpoint.repos[canonicalRepo].pulls.resume !== null) {
     run.hasMoreWork = true;
   }
 }
@@ -1910,33 +2418,30 @@ function syncReleasesStream(
   run: RunState,
   cfg: PluginConfig,
   canonicalRepo: string,
-  meta: GitHubRepoMeta
+  meta: GitHubRepoMeta,
+  epoch: number
 ): void {
-  const repoState = run.checkpoint.repos[canonicalRepo];
-  const st = repoState.releases;
-  const epoch = repoState.baseline_epoch;
-  st.baseline_epoch = epoch;
+  const initSt = run.committedCheckpoint.repos[canonicalRepo].releases;
+  const historyFloorISO =
+    initSt.history_floor || formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
+  const historyFloorMs = parseISOMs(historyFloorISO);
 
-  if (!st.history_floor) {
-    st.history_floor = formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
-  }
-  const historyFloorMs = parseISOMs(st.history_floor);
-
-  let resume: ReleasesResume;
-  if (st.resume && st.resume.kind === "releases" && st.resume.next_url) {
-    resume = st.resume;
+  let workResume: ReleasesResume;
+  let scanAnchorISO = initSt.scan_anchor;
+  if (initSt.resume && initSt.resume.kind === "releases" && initSt.resume.next_url) {
+    workResume = cloneResume(initSt.resume) as ReleasesResume;
   } else {
     let stopBeforeMs = historyFloorMs;
-    if (st.watermark) {
-      const wmMs = parseISOMs(st.watermark);
+    if (initSt.watermark) {
+      const wmMs = parseISOMs(initSt.watermark);
       if (Number.isFinite(wmMs)) {
         const overlapped = wmMs - OVERLAP_MS;
         stopBeforeMs = overlapped > historyFloorMs ? overlapped : historyFloorMs;
       }
     }
     const stopBeforeISO = formatISOSeconds(stopBeforeMs);
-    st.scan_anchor = stopBeforeISO;
-    resume = {
+    scanAnchorISO = stopBeforeISO;
+    workResume = {
       kind: "releases",
       stop_before: stopBeforeISO,
       candidate_watermark: null,
@@ -1953,7 +2458,8 @@ function syncReleasesStream(
       return;
     }
 
-    const reqUrl = resume.next_url as string;
+    const reqUrl = workResume.next_url as string;
+    const pageStartResume = cloneResume(workResume) as ReleasesResume;
     const resp = doGitHubGet(run, reqUrl);
     const rl = detectRateLimit(resp, Date.now());
     if (rl) {
@@ -1969,9 +2475,11 @@ function syncReleasesStream(
       throw new Error("releases response is not an array");
     }
 
-    const stopBeforeMs = parseISOMs(resume.stop_before);
+    const committedSt = run.committedCheckpoint.repos[canonicalRepo].releases;
+    const stopBeforeMs = parseISOMs(workResume.stop_before);
     const nowSec = Math.floor(Date.now() / 1000);
     const updates: PendingItemUpdate[] = [];
+    let nextCandidateWM = workResume.candidate_watermark;
 
     let validCount = 0;
     let allValidOlderThanStopBefore = true;
@@ -1983,7 +2491,6 @@ function syncReleasesStream(
       const relId = rel["id"];
       if (typeof relId !== "number" || !Number.isInteger(relId) || relId <= 0) continue;
 
-      // Always filter drafts; filter prereleases unless include_prereleases is true
       if (rel["draft"] === true) continue;
       const isPrerelease = rel["prerelease"] === true;
       if (!cfg.include_prereleases && isPrerelease) continue;
@@ -1998,15 +2505,14 @@ function syncReleasesStream(
 
       validCount += 1;
       if (effectiveMs < stopBeforeMs) {
-        // Non-monotonic /releases: do NOT break early; inspect rest of page
         continue;
       }
 
       allValidOlderThanStopBefore = false;
-      resume.candidate_watermark = maxISO(resume.candidate_watermark, effectiveISO);
+      nextCandidateWM = maxISO(nextCandidateWM, effectiveISO);
 
-      const tagName = sanitizeInline(rel["tag_name"]);
-      const releaseName = sanitizeInline(rel["name"]);
+      const tagName = truncateCodePoints(sanitizeInline(rel["tag_name"]), MAX_TAG_CHARS, "…");
+      const releaseName = truncateCodePoints(sanitizeInline(rel["name"]), MAX_RELEASE_NAME_CHARS, "…");
       const canonicalSnap = JSON.stringify({
         k: "release",
         p: isPrerelease,
@@ -2014,18 +2520,19 @@ function syncReleasesStream(
       });
       const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
       const itemKey = String(relId);
-      const prev = st.items[itemKey];
-      const closed = !isPrerelease; // stable releases have higher eviction priority when cap is reached
+      const prev = committedSt.items[itemKey];
+      const closed = !isPrerelease;
 
       if (prev && prev.h === snapHash12) {
         updates.push({
           key: itemKey,
-          fp: { s: prev.s, h: prev.h, t: nowSec, c: closed },
+          fp: { s: prev.s, g: prev.g, h: prev.h, t: nowSec, c: closed },
           message: null,
         });
         continue;
       }
 
+      const itemGen = prev ? prev.g : committedSt.evict_gen;
       const nextSeq = prev ? prev.s + 1 : 1;
       const statusText = isPrerelease ? "prerelease" : "stable";
       let reasonText = isPrerelease ? "新预发布版本" : "新正式发布";
@@ -2045,7 +2552,7 @@ function syncReleasesStream(
       );
 
       const authorObj = rel["author"] as Record<string, unknown> | null;
-      const author = authorObj ? sanitizeInline(authorObj["login"]) : "";
+      const author = authorObj ? truncateCodePoints(sanitizeInline(authorObj["login"]), MAX_AUTHOR_CHARS, "…") : "";
       const fallbackUrl = tagName
         ? "https://github.com/" + meta.full_name + "/releases/tag/" + encodeURIComponent(tagName)
         : "https://github.com/" + meta.full_name + "/releases";
@@ -2065,11 +2572,11 @@ function syncReleasesStream(
       });
 
       const externalId =
-        "github:" + meta.id + ":release:" + relId + ":e" + epoch + ":s" + nextSeq + ":" + snapHash12;
+        "github:" + meta.id + ":release:" + relId + ":e" + epoch + ":g" + itemGen + ":s" + nextSeq + ":" + snapHash12;
 
       updates.push({
         key: itemKey,
-        fp: { s: nextSeq, h: snapHash12, t: nowSec, c: closed },
+        fp: { s: nextSeq, g: itemGen, h: snapHash12, t: nowSec, c: closed },
         message: {
           external_id: externalId,
           kind: "github.release",
@@ -2089,6 +2596,7 @@ function syncReleasesStream(
             prerelease: isPrerelease,
             author: author || null,
             baseline_epoch: epoch,
+            evict_gen: itemGen,
             seq: nextSeq,
           },
         },
@@ -2097,17 +2605,42 @@ function syncReleasesStream(
 
     const wholePageOlder = validCount > 0 && allValidOlderThanStopBefore;
     const emptyRawPage = rawItems.length === 0;
-    const nextUrl =
-      wholePageOlder || emptyRawPage
-        ? null
-        : parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, "releases");
+    let linkRes: NextLinkResult = { kind: "none" };
+    if (!wholePageOlder && !emptyRawPage) {
+      linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
+        stream: "releases",
+      });
+      if (linkRes.kind === "invalid") {
+        host.log("warn", "github-source rejected invalid releases pagination link on " + canonicalRepo + ": " + linkRes.reason);
+        throw new Error("invalid pagination link (releases): " + linkRes.reason);
+      }
+    }
 
-    resume.page_count += 1;
     pagesThisRun += 1;
 
-    if (wholePageOlder || emptyRawPage || !nextUrl) {
-      const nextWatermark = maxISO(st.watermark, resume.candidate_watermark || resume.stop_before);
-      commitPageUpdates(run, canonicalRepo, "releases", updates, () => {
+    const applyPreSplit = (cp: CheckpointState): void => {
+      applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+      const st = cp.repos[canonicalRepo].releases;
+      st.baseline_epoch = epoch;
+      st.history_floor = historyFloorISO;
+      st.scan_anchor = scanAnchorISO;
+      const stayResume = cloneResume(pageStartResume) as ReleasesResume;
+      stayResume.candidate_watermark = nextCandidateWM;
+      st.candidate_watermark = nextCandidateWM;
+      st.resume = stayResume;
+    };
+
+    if (wholePageOlder || emptyRawPage || linkRes.kind === "none") {
+      const nextWatermark = maxISO(
+        run.committedCheckpoint.repos[canonicalRepo].releases.watermark,
+        nextCandidateWM || workResume.stop_before
+      );
+      commitPageUpdates(run, canonicalRepo, "releases", updates, applyPreSplit, (cp) => {
+        applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+        const st = cp.repos[canonicalRepo].releases;
+        st.baseline_epoch = epoch;
+        st.history_floor = historyFloorISO;
+        st.scan_anchor = scanAnchorISO;
         st.watermark = nextWatermark;
         st.candidate_watermark = null;
         st.resume = null;
@@ -2115,14 +2648,26 @@ function syncReleasesStream(
       return;
     }
 
-    resume.next_url = nextUrl;
-    commitPageUpdates(run, canonicalRepo, "releases", updates, () => {
-      st.candidate_watermark = resume.candidate_watermark;
-      st.resume = resume;
+    const nextResume: ReleasesResume = {
+      kind: "releases",
+      stop_before: workResume.stop_before,
+      candidate_watermark: nextCandidateWM,
+      next_url: linkRes.url,
+      page_count: workResume.page_count + 1,
+    };
+    commitPageUpdates(run, canonicalRepo, "releases", updates, applyPreSplit, (cp) => {
+      applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
+      const st = cp.repos[canonicalRepo].releases;
+      st.baseline_epoch = epoch;
+      st.history_floor = historyFloorISO;
+      st.scan_anchor = scanAnchorISO;
+      st.candidate_watermark = nextCandidateWM;
+      st.resume = cloneResume(nextResume);
     });
+    workResume = nextResume;
   }
 
-  if (st.resume !== null) {
+  if (run.committedCheckpoint.repos[canonicalRepo].releases.resume !== null) {
     run.hasMoreWork = true;
   }
 }
@@ -2237,7 +2782,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   const initialRev = ctx && typeof ctx.revision === "number" && ctx.revision >= 0 ? Math.floor(ctx.revision) : 0;
   const trigger = ctx && typeof ctx.trigger === "string" ? ctx.trigger : "scheduled";
 
-  const cp = loadCheckpoint(ctx ? ctx.checkpoint : null, cfg.repos);
+  const initialCP = loadCheckpoint(ctx ? ctx.checkpoint : null, cfg.repos);
   const run: RunState = {
     startMs,
     nowMs: startMs,
@@ -2247,37 +2792,51 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     currentRev: initialRev,
     totalCommitted: 0,
     totalDeduplicated: 0,
-    checkpointDirty: false,
+    commitAborted: false,
     rateLimited: null,
     budgetYielded: false,
     hasMoreWork: false,
     diagErrors: [],
-    checkpoint: cp,
+    committedCheckpoint: initialCP,
+    pendingBackoffs: {},
   };
 
   const repoCount = cfg.repos.length;
-  const startIdx = cp.next_repo_index % repoCount;
-  let healthyRepos = 0;
-  let failedRepos = 0;
+  const repoIndexMap: Record<string, number> = {};
+  for (let i = 0; i < repoCount; i++) {
+    repoIndexMap[cfg.repos[i]] = i;
+  }
+  const startIdx = initialCP.next_repo_index % repoCount;
+  const resumingSweep = initialCP.sweep_pending.length > 0;
+  const sweepQueue: string[] = [];
+  if (resumingSweep) {
+    for (let i = 0; i < initialCP.sweep_pending.length; i++) {
+      sweepQueue.push(initialCP.sweep_pending[i]);
+    }
+  } else {
+    for (let offset = 0; offset < repoCount; offset++) {
+      sweepQueue.push(cfg.repos[(startIdx + offset) % repoCount]);
+    }
+  }
+  let sweepHadHealthy = resumingSweep ? !initialCP.sweep_failed_all : false;
+
+  let healthyReposThisRun = 0;
+  let failedReposThisRun = 0;
   let skippedBackoffRepos = 0;
   let lastFatalErr: unknown = null;
-  let authFailedAll = false;
 
-  for (let offset = 0; offset < repoCount; offset++) {
-    const idx = (startIdx + offset) % repoCount;
-    const canonicalRepo = cfg.repos[idx];
-    const repoState = cp.repos[canonicalRepo];
-
+  while (sweepQueue.length > 0) {
     if (isBudgetExhausted(run)) {
-      cp.next_repo_index = idx;
-      run.checkpointDirty = true;
       run.budgetYielded = true;
       run.hasMoreWork = true;
       break;
     }
 
-    if (trigger !== "manual" && repoState.backoff_until > Date.now()) {
+    const canonicalRepo = sweepQueue[0];
+    const committedRepoState = run.committedCheckpoint.repos[canonicalRepo];
+    if (trigger !== "manual" && committedRepoState.backoff_until > Date.now()) {
       skippedBackoffRepos += 1;
+      sweepQueue.shift();
       continue;
     }
 
@@ -2287,67 +2846,74 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       const metaResp = doGitHubGet(run, API_BASE + "/repos/" + canonicalRepo);
       const rl = detectRateLimit(metaResp, Date.now());
       if (rl) {
-        cp.next_repo_index = idx;
-        run.checkpointDirty = true;
         run.rateLimited = rl;
         break;
       }
       if (metaResp.status === 401) {
+        // Single-repo 401: record failure & backoff, do NOT short-circuit remaining healthy repos!
         const authErr = new Error("GitHub 认证失败（HTTP 401），请检查或更新 PAT");
-        run.diagErrors.push(canonicalRepo + ": HTTP 401");
-        host.log("error", "github-source auth failed (401) on " + canonicalRepo);
+        failedReposThisRun += 1;
         lastFatalErr = authErr;
-        failedRepos += 1;
-        authFailedAll = true;
-        break;
+        const nextFails = committedRepoState.consecutive_failures + 1;
+        const backoffMs = Math.min(30 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(5, nextFails - 1)));
+        run.pendingBackoffs[canonicalRepo] = {
+          consecutive_failures: nextFails,
+          backoff_until: Date.now() + backoffMs,
+        };
+        run.diagErrors.push(canonicalRepo + ": HTTP 401");
+        host.log("warn", "github-source auth failed (401) on " + canonicalRepo);
+        sweepQueue.shift();
+        continue;
       }
       meta = parseRepoMeta(metaResp, canonicalRepo);
     } catch (err) {
-      if (isCASConflictError(err) || isRunExpiredError(err)) {
+      if (run.commitAborted || isCASConflictError(err) || isRunExpiredError(err)) {
         throw err;
       }
       const errMsg = String(err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err);
-      failedRepos += 1;
+      failedReposThisRun += 1;
       lastFatalErr = err;
-      repoState.consecutive_failures += 1;
-      const backoffMs = Math.min(30 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(5, repoState.consecutive_failures - 1)));
-      repoState.backoff_until = Date.now() + backoffMs;
-      run.checkpointDirty = true;
+      const nextFails = committedRepoState.consecutive_failures + 1;
+      const backoffMs = Math.min(30 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(5, nextFails - 1)));
+      run.pendingBackoffs[canonicalRepo] = {
+        consecutive_failures: nextFails,
+        backoff_until: Date.now() + backoffMs,
+      };
       run.diagErrors.push(canonicalRepo + ": " + errMsg);
       host.log("warn", "github-source skipping repo " + canonicalRepo + " after preflight failure: " + errMsg);
+      sweepQueue.shift();
       continue;
     }
 
-    // Handle repo identity (repo_id) reset if repository was recreated
-    if (repoState.repo_id !== null && repoState.repo_id !== meta.id) {
+    // Handle repo identity (repo_id) reset atomically on a candidate checkpoint
+    let effectiveEpoch = committedRepoState.baseline_epoch >= 1 ? committedRepoState.baseline_epoch : 1;
+    if (committedRepoState.repo_id !== null && committedRepoState.repo_id !== meta.id) {
       host.log(
         "warn",
         "github-source repo_id changed for " +
           canonicalRepo +
           " (" +
-          repoState.repo_id +
+          committedRepoState.repo_id +
           " -> " +
           meta.id +
           "); resetting stream baselines"
       );
-      repoState.repo_id = meta.id;
-      repoState.full_name = meta.full_name;
-      repoState.baseline_epoch = 1;
-      repoState.issues = emptyStreamState(1);
-      repoState.pulls = emptyStreamState(1);
-      repoState.releases = emptyStreamState(1);
-      run.checkpointDirty = true;
-    } else {
-      repoState.repo_id = meta.id;
-      repoState.full_name = meta.full_name;
-      if (repoState.baseline_epoch < 1) {
-        repoState.baseline_epoch = 1;
-      }
+      effectiveEpoch = 1;
+      const resetCand = cloneCheckpoint(run.committedCheckpoint);
+      const resetRS = resetCand.repos[canonicalRepo];
+      resetRS.repo_id = meta.id;
+      resetRS.full_name = meta.full_name;
+      resetRS.baseline_epoch = 1;
+      resetRS.consecutive_failures = 0;
+      resetRS.backoff_until = 0;
+      resetRS.issues = emptyStreamState(1);
+      resetRS.pulls = emptyStreamState(1);
+      resetRS.releases = emptyStreamState(1);
+      commitBatchSegment(run, [], resetCand);
     }
-    repoState.consecutive_failures = 0;
-    repoState.backoff_until = 0;
 
     // Step 2: Run enabled streams sequentially with stream-level error isolation
+    // (commitBatch persistence failures ALWAYS abort immediately via run.commitAborted!)
     const enabledStreams: Array<"issues" | "pulls" | "releases"> = [];
     if (cfg.include_issues) enabledStreams.push("issues");
     if (cfg.include_pull_requests) enabledStreams.push("pulls");
@@ -2361,18 +2927,18 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       const streamName = enabledStreams[s];
       try {
         if (streamName === "issues") {
-          syncIssuesStream(run, cfg, canonicalRepo, meta);
+          syncIssuesStream(run, cfg, canonicalRepo, meta, effectiveEpoch);
         } else if (streamName === "pulls") {
-          syncPullsStream(run, cfg, canonicalRepo, meta);
+          syncPullsStream(run, cfg, canonicalRepo, meta, effectiveEpoch);
         } else {
-          syncReleasesStream(run, cfg, canonicalRepo, meta);
+          syncReleasesStream(run, cfg, canonicalRepo, meta, effectiveEpoch);
         }
         if (run.rateLimited || run.budgetYielded) {
           break;
         }
         streamSuccesses += 1;
       } catch (err) {
-        if (isCASConflictError(err) || isRunExpiredError(err)) {
+        if (run.commitAborted || isCASConflictError(err) || isRunExpiredError(err)) {
           throw err;
         }
         const errMsg = String(err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err);
@@ -2383,39 +2949,61 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       }
     }
 
-    if (run.rateLimited) {
-      cp.next_repo_index = (idx + 1) % repoCount;
-      run.checkpointDirty = true;
-      break;
-    }
-
-    if (run.budgetYielded) {
-      cp.next_repo_index = (idx + 1) % repoCount;
-      run.checkpointDirty = true;
+    if (run.rateLimited || run.budgetYielded) {
+      if (streamSuccesses > 0) {
+        sweepHadHealthy = true;
+      }
+      // Rotate this unfinished repo to the back of sweepQueue so tail repos get a fair turn
+      // while guaranteeing this repo finishes its remaining streams before the logical sweep ends!
+      sweepQueue.shift();
+      sweepQueue.push(canonicalRepo);
       break;
     }
 
     if (enabledStreams.length === 0 || streamSuccesses > 0) {
-      healthyRepos += 1;
+      healthyReposThisRun += 1;
+      sweepHadHealthy = true;
     } else if (streamFailures > 0) {
-      failedRepos += 1;
+      failedReposThisRun += 1;
       lastFatalErr = lastStreamErr;
-      repoState.consecutive_failures += 1;
-      const backoffMs = Math.min(30 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(5, repoState.consecutive_failures - 1)));
-      repoState.backoff_until = Date.now() + backoffMs;
-      run.checkpointDirty = true;
+      const nextFails = run.committedCheckpoint.repos[canonicalRepo].consecutive_failures + 1;
+      const backoffMs = Math.min(30 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(5, nextFails - 1)));
+      run.pendingBackoffs[canonicalRepo] = {
+        consecutive_failures: nextFails,
+        backoff_until: Date.now() + backoffMs,
+      };
     }
 
-    // Advance round-robin cursor past this repo
-    cp.next_repo_index = (idx + 1) % repoCount;
-    run.checkpointDirty = true;
+    sweepQueue.shift();
   }
 
-  // Case 1: Rate limited — commit remaining checkpoint state and return normally with retry_after_ms
-  if (run.rateLimited) {
-    if (run.checkpointDirty) {
-      commitBatchSegment(run, [], cp);
+  const nextRepoIndex =
+    sweepQueue.length > 0 && typeof repoIndexMap[sweepQueue[0]] === "number"
+      ? repoIndexMap[sweepQueue[0]]
+      : 0;
+
+  const persistControlCheckpoint = (finalQueue: string[], finalFailedAll: boolean): void => {
+    const ctrlCand = cloneCheckpoint(run.committedCheckpoint);
+    ctrlCand.next_repo_index = nextRepoIndex % repoCount;
+    ctrlCand.sweep_pending = finalQueue.slice();
+    ctrlCand.sweep_remaining = finalQueue.length;
+    ctrlCand.sweep_failed_all = finalFailedAll;
+    const prevPendingJSON = JSON.stringify(run.committedCheckpoint.sweep_pending);
+    const nextPendingJSON = JSON.stringify(ctrlCand.sweep_pending);
+    const needsControlCommit =
+      Object.keys(run.pendingBackoffs).length > 0 ||
+      ctrlCand.next_repo_index !== run.committedCheckpoint.next_repo_index ||
+      ctrlCand.sweep_remaining !== run.committedCheckpoint.sweep_remaining ||
+      ctrlCand.sweep_failed_all !== run.committedCheckpoint.sweep_failed_all ||
+      prevPendingJSON !== nextPendingJSON;
+    if (needsControlCommit) {
+      commitBatchSegment(run, [], ctrlCand);
     }
+  };
+
+  // Case 1: Rate limited — commit remaining control state and return normally with retry_after_ms.
+  if (run.rateLimited) {
+    persistControlCheckpoint(sweepQueue, !sweepHadHealthy);
     host.log(
       "warn",
       "github-source rate limited (" +
@@ -2440,26 +3028,31 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     return rlOut;
   }
 
-  // Case 2: All attempted repositories failed (including 401 PAT failure) — throw so UI reflects error state
-  if (healthyRepos === 0 && failedRepos > 0) {
-    if (authFailedAll && lastFatalErr) {
+  // Case 2: Entire logical sweep completed AND every configured repo failed -> persist backoffs then throw!
+  if (sweepQueue.length === 0 && !sweepHadHealthy && failedReposThisRun > 0) {
+    persistControlCheckpoint([], false);
+    if (failedReposThisRun === 1 && repoCount === 1 && lastFatalErr) {
       throw lastFatalErr;
     }
-    if (failedRepos === 1 && lastFatalErr) {
+    if (lastFatalErr && run.diagErrors.length === 1) {
       throw lastFatalErr;
     }
     throw new Error("github-source 全部配置仓库同步失败：" + run.diagErrors.join("; "));
   }
 
-  // Persist final checkpoint pointer / backoff updates if dirty
-  if (run.checkpointDirty) {
-    commitBatchSegment(run, [], cp);
-  }
+  // Case 3: Partial or full sweep succeeded (or yielded with unattempted/unfinished repos remaining).
+  const finalRemaining = sweepQueue.length;
+  const finalFailedAll = finalRemaining > 0 ? !sweepHadHealthy : false;
+  persistControlCheckpoint(sweepQueue, finalFailedAll);
 
-  const nextDelayMs =
-    run.budgetYielded || run.hasMoreWork
-      ? SHORT_RESUME_DELAY_MS
-      : cfg.poll_interval_seconds * 1000;
+  const hasPendingWork =
+    finalRemaining > 0 ||
+    run.budgetYielded ||
+    run.hasMoreWork ||
+    anyStreamHasActiveResume(run.committedCheckpoint);
+  const nextDelayMs = hasPendingWork
+    ? SHORT_RESUME_DELAY_MS
+    : cfg.poll_interval_seconds * 1000;
 
   if (run.budgetYielded) {
     host.log(
@@ -2469,7 +3062,9 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
         "/" +
         run.requestBudget +
         " next_repo_index=" +
-        cp.next_repo_index +
+        (nextRepoIndex % repoCount) +
+        " sweep_remaining=" +
+        finalRemaining +
         " next_delay_ms=" +
         nextDelayMs
     );
@@ -2477,11 +3072,13 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     host.log(
       "info",
       "github-source sync complete: repos_ok=" +
-        healthyRepos +
+        healthyReposThisRun +
         " repos_failed=" +
-        failedRepos +
+        failedReposThisRun +
         " repos_backoff=" +
         skippedBackoffRepos +
+        " sweep_remaining=" +
+        finalRemaining +
         " committed=" +
         run.totalCommitted +
         " deduplicated=" +

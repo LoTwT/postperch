@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,8 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
 	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 )
+
+const exactMaxBatchJSONBytes = 1572864 // 1.5 MiB
 
 func makeMockGHResp(req *http.Request, status int, body string, headers map[string]string) *http.Response {
 	h := make(http.Header)
@@ -70,6 +73,135 @@ func installRealOfficialGitHubSource(
 		t.Fatalf("InstallPlugin(postperch.github-source): %v", err)
 	}
 	return h, inst
+}
+
+type observedCommit struct {
+	CallIndex      int
+	MsgCount       int
+	MessagesJSONSz int
+	CheckpointJSON json.RawMessage
+	Result         plugins.BatchCommitResult
+	Err            error
+}
+
+// observingFaultCommitter wraps the real SQLiteBatchCommitter to inspect every commitBatch call's
+// exact message count, real json.Marshal byte size, and checkpoint payload, and optionally inject
+// deterministic persistence failures without altering production code.
+type observingFaultCommitter struct {
+	inner     *SQLiteBatchCommitter
+	mu        sync.Mutex
+	calls     []observedCommit
+	beforeReq func(callIndex int, req plugins.BatchCommitRequest) error
+}
+
+func (c *observingFaultCommitter) CommitBatch(ctx context.Context, req plugins.BatchCommitRequest) (plugins.BatchCommitResult, error) {
+	rawMsgs, marshalErr := json.Marshal(req.Messages)
+	if marshalErr != nil {
+		return plugins.BatchCommitResult{}, marshalErr
+	}
+	c.mu.Lock()
+	idx := len(c.calls) + 1
+	hook := c.beforeReq
+	c.mu.Unlock()
+
+	var err error
+	var res plugins.BatchCommitResult
+	if hook != nil {
+		err = hook(idx, req)
+	}
+	if err == nil {
+		res, err = c.inner.CommitBatch(ctx, req)
+	}
+
+	c.mu.Lock()
+	c.calls = append(c.calls, observedCommit{
+		CallIndex:      idx,
+		MsgCount:       len(req.Messages),
+		MessagesJSONSz: len(rawMsgs),
+		CheckpointJSON: append(json.RawMessage(nil), req.Checkpoint...),
+		Result:         res,
+		Err:            err,
+	})
+	c.mu.Unlock()
+	return res, err
+}
+
+func (c *observingFaultCommitter) snapshot() []observedCommit {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]observedCommit, len(c.calls))
+	copy(out, c.calls)
+	return out
+}
+
+func buildRealOfficialGitHubSandbox(
+	t *testing.T,
+	st *store.SQLiteStore,
+	instanceID string,
+	cfg map[string]any,
+	secMap map[string]string,
+	transport http.RoundTripper,
+	committer plugins.BatchCommitter,
+) *plugins.Sandbox {
+	t.Helper()
+	item, ok := official.OfficialCatalog().Get("postperch.github-source")
+	if !ok {
+		t.Fatalf("official catalog missing postperch.github-source")
+	}
+	approval, err := plugins.NewApprovalRecord(&item.Manifest, item.SourceBytes, cfg, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewApprovalRecord: %v", err)
+	}
+	var secProv plugins.SecretProvider = plugins.MapSecretProvider{}
+	if len(secMap) > 0 {
+		secProv = plugins.MapSecretProvider(secMap)
+	}
+	sb, err := plugins.NewSandbox(plugins.SandboxOptions{
+		InstanceID:     instanceID,
+		Manifest:       &item.Manifest,
+		Source:         item.SourceBytes,
+		Approval:       approval,
+		Config:         cfg,
+		KVStore:        NewSQLiteKVStore(st),
+		BatchCommitter: committer,
+		SecretProvider: secProv,
+		BaseTransport:  transport,
+	})
+	if err != nil {
+		t.Fatalf("NewSandbox(github-source.ts): %v", err)
+	}
+	t.Cleanup(sb.Close)
+	return sb
+}
+
+func callOfficialSyncDirect(
+	t *testing.T,
+	st *store.SQLiteStore,
+	sb *plugins.Sandbox,
+	instanceID string,
+) (map[string]any, error) {
+	t.Helper()
+	var cpVal any
+	var cpRev int64
+	if cp, found, err := st.SourceCheckpointGet(context.Background(), instanceID); err != nil {
+		t.Fatalf("SourceCheckpointGet: %v", err)
+	} else if found {
+		cpRev = cp.Revision
+		if len(cp.CheckpointJSON) > 0 {
+			_ = json.Unmarshal(cp.CheckpointJSON, &cpVal)
+		}
+	}
+	raw, err := sb.Call(context.Background(), "sync", map[string]any{
+		"instance_id": instanceID,
+		"checkpoint":  cpVal,
+		"revision":    cpRev,
+		"trigger":     "manual",
+	})
+	if err != nil {
+		return nil, err
+	}
+	m, _ := raw.(map[string]any)
+	return m, nil
 }
 
 func listAllSourceMessages(t *testing.T, st *store.SQLiteStore, sourceID string) []domain.Message {
@@ -141,7 +273,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 		case "/repos/lotwt/postperch/issues":
 			switch r {
 			case 1:
-				// Issue #10 (with CJK/emoji long body + GitHub labels + unsafe html_url), plus PR #11 (must be filtered!).
 				items := []map[string]any{
 					{
 						"number":       10,
@@ -150,7 +281,7 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 						"title":        "支持 GitHub Releases 增量同步",
 						"body":         longEmojiBody,
 						"updated_at":   t1,
-						"html_url":     "javascript:alert(1)", // unsafe -> must fall back to canonical https://github.com/LoTwT/PostPerch/issues/10
+						"html_url":     "javascript:alert(1)",
 						"user":         map[string]any{"login": "alice"},
 						"labels":       []map[string]any{{"name": "bug"}, {"name": "priority/high"}},
 					},
@@ -166,7 +297,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 				b, _ := json.Marshal(items)
 				return makeMockGHResp(req, 200, string(b), hdrs), nil
 			case 2:
-				// Issue #10 comment-only updated_at bump (same state -> must NOT emit message!), then closed in round 3.
 				items := []map[string]any{
 					{
 						"number":       10,
@@ -183,7 +313,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 				b, _ := json.Marshal(items)
 				return makeMockGHResp(req, 200, string(b), hdrs), nil
 			case 3:
-				// Issue #10 closed (completed).
 				items := []map[string]any{
 					{
 						"number":       10,
@@ -200,7 +329,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 				b, _ := json.Marshal(items)
 				return makeMockGHResp(req, 200, string(b), hdrs), nil
 			default:
-				// Round 4: Issue #10 reopened (A -> B -> A must create a new message with seq=3!).
 				items := []map[string]any{
 					{
 						"number":       10,
@@ -240,7 +368,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 				b, _ := json.Marshal(items)
 				return makeMockGHResp(req, 200, string(b), hdrs), nil
 			case 2:
-				// Same PR, reviewer order flipped only -> NO noise message!
 				items := []map[string]any{
 					{
 						"number":              20,
@@ -259,7 +386,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 				b, _ := json.Marshal(items)
 				return makeMockGHResp(req, 200, string(b), hdrs), nil
 			default:
-				// Merged PR
 				items := []map[string]any{
 					{
 						"number":              20,
@@ -282,7 +408,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 		case "/repos/lotwt/postperch/releases":
 			items := []map[string]any{
 				{
-					// Draft release -> always filtered
 					"id":           9001,
 					"tag_name":     "v0.0.1-draft",
 					"name":         "Draft Release",
@@ -294,7 +419,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 					"body":         "draft",
 				},
 				{
-					// Stable release whose name == tag_name (must NOT duplicate v0.9.0 in title!)
 					"id":           9002,
 					"tag_name":     "v0.9.0",
 					"name":         "v0.9.0",
@@ -307,7 +431,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 					"body":         "Stable release notes",
 				},
 				{
-					// Prerelease (filtered when include_prereleases=false; promoted to stable in round 4)
 					"id":           9003,
 					"tag_name":     relTag,
 					"name":         "Release Candidate 1",
@@ -336,7 +459,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 		"max_content_bytes":     1024,
 	}, nil)
 
-	// Round 1: expects 3 messages (Issue #10, PR #20, Stable Release 9002). Draft 9001, Prerelease 9003, and PR #11 in /issues filtered.
 	sum1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 	if err != nil {
 		t.Fatalf("Round 1 SyncNow: %v", err)
@@ -358,7 +480,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 	var issueMsg, prMsg, relMsg *domain.Message
 	for i := range msgs1 {
 		m := &msgs1[i]
-		// Zero PostPerch triage label pollution!
 		if len(m.Labels) != 0 {
 			t.Fatalf("message %s polluted PostPerch triage labels: %v", m.ExternalID, m.Labels)
 		}
@@ -380,7 +501,6 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 	if issueMsg == nil || prMsg == nil || relMsg == nil {
 		t.Fatalf("expected issue, pr, and release messages, got issue=%v pr=%v rel=%v", issueMsg != nil, prMsg != nil, relMsg != nil)
 	}
-	// Verify unsafe html_url fell back to canonical https://github.com/LoTwT/PostPerch/issues/10
 	if issueMsg.OriginalURL == nil || *issueMsg.OriginalURL != "https://github.com/LoTwT/PostPerch/issues/10" {
 		t.Fatalf("unsafe html_url did not fall back safely: %v", issueMsg.OriginalURL)
 	}
@@ -390,15 +510,13 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 	if !strings.Contains(prMsg.Content, "评审人: @carol, team:core-reviewers") {
 		t.Fatalf("PR content missing reviewers in structured header:\n%s", prMsg.Content)
 	}
-	// Verify release title does NOT repeat tag_name when name == tag_name
 	if strings.Contains(relMsg.Title, "v0.9.0 — v0.9.0") || !strings.Contains(relMsg.Title, "v0.9.0") {
 		t.Fatalf("release title duplicated or lost tag_name: %q", relMsg.Title)
 	}
-	if !strings.HasPrefix(relMsg.ExternalID, "github:10001:release:9002:e1:s1:") {
-		t.Fatalf("release external_id not bound to numeric release.id: %q", relMsg.ExternalID)
+	if !strings.HasPrefix(relMsg.ExternalID, "github:10001:release:9002:e1:g0:s1:") {
+		t.Fatalf("release external_id not bound to numeric release.id + evict_gen: %q", relMsg.ExternalID)
 	}
 
-	// Verify checkpoint does NOT store plaintext reviewers or body text!
 	cp, found, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
 	if err != nil || !found {
 		t.Fatalf("SourceCheckpointGet: found=%v err=%v", found, err)
@@ -444,10 +562,10 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 		t.Fatalf("Round 3 SyncNow: %v", err)
 	}
 	if sum3.Committed != 3 {
-		t.Fatalf("Round 3 committed = %d, want 3 (issue closed, pr merged, prerelease 9003)", sum3.Committed)
+		t.Fatalf("Round 3 committed = %d, want 3", sum3.Committed)
 	}
 
-	// Round 4: Issue #10 reopened (A->B->A, seq=3) AND Release 9003 promoted to stable with updated tag v1.0.0 (same release.id=9003 -> seq=2!)
+	// Round 4: Issue #10 reopened (A->B->A, g0:s3) AND Release 9003 promoted to stable (g0:s2)
 	mu.Lock()
 	round = 4
 	releaseIsPrerel = false
@@ -458,7 +576,7 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 		t.Fatalf("Round 4 SyncNow: %v", err)
 	}
 	if sum4.Committed != 2 {
-		t.Fatalf("Round 4 committed = %d, want 2 (issue reopened + release promoted)", sum4.Committed)
+		t.Fatalf("Round 4 committed = %d, want 2", sum4.Committed)
 	}
 
 	allMsgs := listAllSourceMessages(t, h.store, inst.InstanceID)
@@ -467,18 +585,18 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 	}
 	var foundReopened, foundPromoted bool
 	for _, m := range allMsgs {
-		if strings.HasPrefix(m.ExternalID, "github:10001:issue:10:e1:s3:") {
+		if strings.HasPrefix(m.ExternalID, "github:10001:issue:10:e1:g0:s3:") {
 			foundReopened = true
 		}
-		if strings.HasPrefix(m.ExternalID, "github:10001:release:9003:e1:s2:") && strings.Contains(m.Content, "预发布转为正式版") {
+		if strings.HasPrefix(m.ExternalID, "github:10001:release:9003:e1:g0:s2:") && strings.Contains(m.Content, "预发布转为正式版") {
 			foundPromoted = true
 		}
 	}
 	if !foundReopened {
-		t.Fatalf("missing A->B->A reopened issue message with seq=3")
+		t.Fatalf("missing A->B->A reopened issue message with g0:s3")
 	}
 	if !foundPromoted {
-		t.Fatalf("missing promoted release message bound to release.id=9003 seq=2")
+		t.Fatalf("missing promoted release message bound to release.id=9003 g0:s2")
 	}
 	mu.Lock()
 	if metaHits != 4 {
@@ -490,13 +608,15 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
-	anchorSec := now.Add(-2 * time.Hour).Format(time.RFC3339)
 	laterSec := now.Add(-1 * time.Hour).Format(time.RFC3339)
 	oldRelSec := now.Add(-72 * time.Hour).Format(time.RFC3339)
 	recentRelSec := now.Add(-30 * time.Minute).Format(time.RFC3339)
 
 	var (
 		mu                sync.Mutex
+		firstAnchorSince  string
+		anchorPassCount   int
+		reanchorPassCount int
 		issueSinceQueries []string
 		derivedPathsHit   []string
 	)
@@ -520,34 +640,56 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 
 		case "/repos/octo/state-test/issues", "/repositories/20002/issues":
 			page := q.Get("page")
+			sinceVal := q.Get("since")
+			mu.Lock()
+			if firstAnchorSince == "" && sinceVal != "" {
+				firstAnchorSince = sinceVal
+			}
+			anchorSince := firstAnchorSince
+			mu.Unlock()
+
+			// Place same-second anchor items EXACTLY at logical_since (= anchorSince + 1s = history_floor!)
+			// so updatedMs <= logicalSinceMs genuinely spans 2 pages and exercises the real 2-pass anchor dedup!
+			anchorSinceTime, _ := time.Parse(time.RFC3339, anchorSince)
+			logicalAnchorTime := anchorSinceTime.Add(time.Second)
+			logicalAnchorISO := logicalAnchorTime.Format(time.RFC3339)
+
 			if page == "" || page == "1" {
-				sinceVal := q.Get("since")
 				mu.Lock()
 				issueSinceQueries = append(issueSinceQueries, sinceVal)
+				if sinceVal == anchorSince {
+					anchorPassCount++
+				} else {
+					reanchorPassCount++
+				}
 				mu.Unlock()
-				// If re-anchored past anchorSec, return only later issue #3 on single page.
-				if parsed, err := time.Parse(time.RFC3339, sinceVal); err == nil && !parsed.Before(now.Add(-2*time.Hour)) {
+
+				// Re-anchored pass (since >= logicalAnchorTime): return only later issue #3 on single page.
+				if parsed, err := time.Parse(time.RFC3339, sinceVal); err == nil && !parsed.Before(logicalAnchorTime) {
 					body, _ := json.Marshal([]map[string]any{
 						{"number": 3, "state": "open", "title": "Later Issue", "updated_at": laterSec, "html_url": "https://github.com/octo/state-test/issues/3"},
 					})
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
 				}
-				// Multi-page same-second burst: page 1 has issue #1 at anchorSec, Link -> /repositories/20002/issues?page=2
-				hdrs["Link"] = `<https://api.github.com/repositories/20002/issues?state=all&sort=updated&direction=asc&per_page=100&page=2>; rel="next"`
+
+				// Multi-page same-second anchor burst with matching since param in Link header (R6).
+				hdrs["Link"] = fmt.Sprintf(
+					`<https://api.github.com/repositories/20002/issues?state=all&sort=updated&direction=asc&per_page=100&since=%s&page=2>; rel="next"`,
+					url.QueryEscape(sinceVal),
+				)
 				body, _ := json.Marshal([]map[string]any{
-					{"number": 1, "state": "open", "title": "Same-sec #1", "updated_at": anchorSec, "html_url": "https://github.com/octo/state-test/issues/1"},
+					{"number": 1, "state": "open", "title": "Same-sec #1", "updated_at": logicalAnchorISO, "html_url": "https://github.com/octo/state-test/issues/1"},
 				})
 				return makeMockGHResp(req, 200, string(body), hdrs), nil
 			}
-			// Page 2 has issue #2 at same anchorSec plus later issue #3.
+			// Page 2: second item at the exact same logical_since second + later item #3.
 			body, _ := json.Marshal([]map[string]any{
-				{"number": 2, "state": "open", "title": "Same-sec #2", "updated_at": anchorSec, "html_url": "https://github.com/octo/state-test/issues/2"},
+				{"number": 2, "state": "open", "title": "Same-sec #2", "updated_at": logicalAnchorISO, "html_url": "https://github.com/octo/state-test/issues/2"},
 				{"number": 3, "state": "open", "title": "Later Issue", "updated_at": laterSec, "html_url": "https://github.com/octo/state-test/issues/3"},
 			})
 			return makeMockGHResp(req, 200, string(body), hdrs), nil
 
 		case "/repos/octo/state-test/pulls", "/repositories/20002/pulls":
-			// 7 pages of descending PRs (> MAX_PAGES_PER_STREAM = 5) so Run 1 must stop at page 5 with resume != nil & watermark == nil!
 			pageNum := 1
 			if p := q.Get("page"); p != "" {
 				pageNum, _ = strconv.Atoi(p)
@@ -558,7 +700,6 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 				prUpdated = now.Add(-time.Duration(pageNum*10) * time.Minute).Format(time.RFC3339)
 				hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/20002/pulls?state=all&sort=updated&direction=desc&per_page=100&page=%d>; rel="next"`, pageNum+1)
 			} else {
-				// Page 7 is strictly older than 24h history_floor -> triggers stop_before termination!
 				prUpdated = now.Add(-48 * time.Hour).Format(time.RFC3339)
 			}
 			body, _ := json.Marshal([]map[string]any{
@@ -576,8 +717,6 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 		case "/repos/octo/state-test/releases", "/repositories/20002/releases":
 			page := q.Get("page")
 			if page == "" || page == "1" {
-				// Non-monotonic page 1: first item is OLD (< stop_before), second item is RECENT (>= stop_before)!
-				// Must NOT stop on first old item; must ingest second item and follow Link to page 2!
 				hdrs["Link"] = `<https://api.github.com/repositories/20002/releases?per_page=100&page=2>; rel="next"`
 				body, _ := json.Marshal([]map[string]any{
 					{
@@ -603,7 +742,6 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 				})
 				return makeMockGHResp(req, 200, string(body), hdrs), nil
 			}
-			// Page 2: ALL valid releases are older than stop_before -> MUST stop here without requesting page 3!
 			hdrs["Link"] = `<https://api.github.com/repositories/20002/releases?per_page=100&page=3>; rel="next"`
 			body, _ := json.Marshal([]map[string]any{
 				{
@@ -629,15 +767,29 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 		"initial_lookback_hours": 24,
 	}, nil)
 
-	// Run 1: Issues completes via derived /repositories/20002/issues, Releases completes via non-monotonic page 1 + whole-page-old page 2,
-	// while PRs hits MAX_PAGES_PER_STREAM=5 and leaves resume != nil with watermark == nil!
+	// Run 1: Issues runs 2 anchor passes (2+2=4 pages) + re-anchor pass (1 page = 5 pages total!) and completes;
+	// PRs hits MAX_PAGES_PER_STREAM=5 with resume != nil & watermark == nil; Releases completes via whole-page-old page 2.
 	sum1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 	if err != nil {
 		t.Fatalf("Run 1 SyncNow: %v", err)
 	}
 	if sum1.NextDelay != 10*time.Second {
-		t.Fatalf("expected short resume delay 10s when page budget hit, got %v", sum1.NextDelay)
+		t.Fatalf("expected short resume delay 10s when PR page budget hit, got %v", sum1.NextDelay)
 	}
+
+	mu.Lock()
+	if anchorPassCount != 2 {
+		t.Fatalf("expected true 2-pass same-second anchor verification (anchorPassCount=2), got %d", anchorPassCount)
+	}
+	if reanchorPassCount < 1 {
+		t.Fatalf("expected re-anchor (+1s) pass after anchor convergence, got %d", reanchorPassCount)
+	}
+	for _, dp := range derivedPathsHit {
+		if strings.Contains(dp, "/releases") && strings.Contains(dp, "page=3") {
+			t.Fatalf("releases should have stopped after whole-page-old page 2, but requested %s", dp)
+		}
+	}
+	mu.Unlock()
 
 	cp1, found, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
 	if err != nil || !found {
@@ -652,32 +804,20 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 	if pulls1["watermark"] != nil {
 		t.Fatalf("pulls watermark must NOT advance while resume is active, got %v", pulls1["watermark"])
 	}
-	if pulls1["resume"] == nil {
-		t.Fatalf("pulls resume must be persisted when hitting page budget")
-	}
-	if pulls1["candidate_watermark"] == nil {
-		t.Fatalf("pulls candidate_watermark must be persisted from page 1")
+	if pulls1["resume"] == nil || pulls1["candidate_watermark"] == nil {
+		t.Fatalf("pulls resume and candidate_watermark must be persisted when hitting page budget")
 	}
 	candWM := pulls1["candidate_watermark"].(string)
 
-	// Verify page 3 of releases was NEVER requested (stopped on whole-page-old page 2).
-	mu.Lock()
-	for _, dp := range derivedPathsHit {
-		if strings.Contains(dp, "/releases") && strings.Contains(dp, "page=3") {
-			t.Fatalf("releases should have stopped after whole-page-old page 2, but requested %s", dp)
-		}
-	}
-	if len(issueSinceQueries) == 0 {
-		t.Fatalf("expected issues since queries recorded")
-	}
-	// Verify initial since = history_floor - 1s!
+	// Verify initial issues since = history_floor - 1s!
 	issues1 := repo1["issues"].(map[string]any)
 	histFloor, _ := time.Parse(time.RFC3339, issues1["history_floor"].(string))
+	mu.Lock()
 	firstSince, _ := time.Parse(time.RFC3339, issueSinceQueries[0])
+	mu.Unlock()
 	if histFloor.Sub(firstSince) != time.Second {
 		t.Fatalf("expected first issues since (%s) = history_floor (%s) - 1s", firstSince, histFloor)
 	}
-	mu.Unlock()
 
 	// Run 2: PRs resumes from page 6 -> page 7 (< stop_before) -> advances watermark to candWM & clears resume!
 	sum2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
@@ -705,7 +845,6 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 		t.Fatalf("pulls watermark = %v, want candidate_watermark %q", pulls2["watermark"], candWM)
 	}
 
-	// Verify all 3 issues (1,2,3), 6 recent PRs (99..94), and 1 recent release (502) were ingested.
 	allMsgs := listAllSourceMessages(t, h.store, inst.InstanceID)
 	counts := map[string]int{}
 	for _, m := range allMsgs {
@@ -716,13 +855,131 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 	}
 }
 
+func TestOfficialGitHubSourcePassIDsCap2000(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, nil)
+	obs := &observingFaultCommitter{inner: NewSQLiteBatchCommitter(h.store)}
+
+	// Serve 2100 PR-flagged items at <= logical_since across 3 pages (700/page) so pass_ids hits the
+	// 2000 hard cap cleanly without triggering 2100 issue inserts; verify pass_ids never exceeds 2000
+	// and overflow protection finishes cleanly without looping.
+	var anchorSince string
+	var mu sync.Mutex
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/octo/passcap":
+			return makeMockGHResp(req, 200, `{"id":20999,"full_name":"octo/passcap","private":false}`, nil), nil
+		case "/repos/octo/passcap/issues", "/repositories/20999/issues":
+			q := req.URL.Query()
+			sinceVal := q.Get("since")
+			mu.Lock()
+			if anchorSince == "" {
+				anchorSince = sinceVal
+			}
+			as := anchorSince
+			mu.Unlock()
+			anchorTime, _ := time.Parse(time.RFC3339, as)
+			itemISO := anchorTime.Add(time.Second).Format(time.RFC3339)
+
+			pageNum := 1
+			if p := q.Get("page"); p != "" {
+				pageNum, _ = strconv.Atoi(p)
+			}
+			hdrs := map[string]string{}
+			if pageNum < 4 {
+				hdrs["Link"] = fmt.Sprintf(
+					`<https://api.github.com/repositories/20999/issues?state=all&sort=updated&direction=asc&per_page=100&since=%s&page=%d>; rel="next"`,
+					url.QueryEscape(sinceVal),
+					pageNum+1,
+				)
+			}
+			items := make([]map[string]any, 700)
+			base := (pageNum - 1) * 700
+			for i := 0; i < 700; i++ {
+				items[i] = map[string]any{
+					"number":       base + i + 1,
+					"state":        "open",
+					"title":        "PR slot for pass_ids cap",
+					"updated_at":   itemISO,
+					"pull_request": map[string]any{"url": "https://api.github.com/repos/octo/passcap/pulls/1"},
+				}
+			}
+			b, _ := json.Marshal(items)
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		default:
+			return makeMockGHResp(req, 200, `[]`, nil), nil
+		}
+	})
+
+	cfg := map[string]any{
+		"repos":                 []string{"octo/passcap"},
+		"include_issues":        true,
+		"include_pull_requests": false,
+		"include_releases":      false,
+	}
+	sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-passcap", cfg, nil, transport, obs)
+	res, err := callOfficialSyncDirect(t, h.store, sb, "inst-passcap")
+	if err != nil {
+		t.Fatalf("pass_ids cap sync failed: %v", err)
+	}
+	if int(extractNumber(res["next_delay_ms"])) != 300000 {
+		t.Fatalf("expected scan to complete cleanly after overflow protection, got res=%+v", res)
+	}
+
+	var sawMax2000, sawOverflow bool
+	for _, c := range obs.snapshot() {
+		var doc map[string]any
+		if err := json.Unmarshal(c.CheckpointJSON, &doc); err != nil {
+			continue
+		}
+		reposMap, _ := doc["repos"].(map[string]any)
+		if reposMap == nil {
+			continue
+		}
+		rMap, _ := reposMap["octo/passcap"].(map[string]any)
+		if rMap == nil {
+			continue
+		}
+		issMap, _ := rMap["issues"].(map[string]any)
+		if issMap == nil {
+			continue
+		}
+		if resObj, ok := issMap["resume"].(map[string]any); ok && resObj != nil {
+			if pids, ok := resObj["pass_ids"].([]any); ok {
+				if len(pids) > 2000 {
+					t.Fatalf("pass_ids exceeded 2000 cap: got %d", len(pids))
+				}
+				if len(pids) == 2000 {
+					sawMax2000 = true
+				}
+			}
+			if ov, ok := resObj["pass_ids_overflow"].(bool); ok && ov {
+				sawOverflow = true
+			}
+		}
+	}
+	if !sawMax2000 || !sawOverflow {
+		t.Fatalf("expected persisted resume to hit exact 2000 cap with pass_ids_overflow=true, got sawMax2000=%v sawOverflow=%v", sawMax2000, sawOverflow)
+	}
+	cp, found, err := h.store.SourceCheckpointGet(ctx, "inst-passcap")
+	if err != nil || !found {
+		t.Fatalf("expected checkpoint after pass_ids cap test, found=%v err=%v", found, err)
+	}
+	var finalDoc map[string]any
+	_ = json.Unmarshal(cp.CheckpointJSON, &finalDoc)
+	issFinal := finalDoc["repos"].(map[string]any)["octo/passcap"].(map[string]any)["issues"].(map[string]any)
+	if issFinal["resume"] != nil || issFinal["watermark"] == nil {
+		t.Fatalf("expected issues stream to finish cleanly after pass_ids overflow cap, got %+v", issFinal)
+	}
+}
+
 func TestOfficialGitHubSourcePublicRepoGateRedirectsAndTransitions(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
 
 	var (
 		mu            sync.Mutex
-		mode          = "public" // "public" | "private" | "redirect"
+		mode          = "public" // "public" | "private" | "redirect" | "uncond304"
 		streamHits    int
 		redirectedHit int
 	)
@@ -743,6 +1000,8 @@ func TestOfficialGitHubSourcePublicRepoGateRedirectsAndTransitions(t *testing.T)
 				return makeMockGHResp(req, 200, `{"id":30003,"full_name":"octo/gate","private":true}`, nil), nil
 			case "redirect":
 				return makeMockGHResp(req, 302, ``, map[string]string{"Location": "https://api.github.com/evil/redirect-target"}), nil
+			case "uncond304":
+				return makeMockGHResp(req, 304, ``, nil), nil
 			default:
 				return makeMockGHResp(req, 200, `{"id":30003,"full_name":"octo/gate","private":false}`, nil), nil
 			}
@@ -800,7 +1059,22 @@ func TestOfficialGitHubSourcePublicRepoGateRedirectsAndTransitions(t *testing.T)
 	}
 	mu.Unlock()
 
-	// 4. Private -> Public recovery on next run succeeds!
+	// 4. Unconditional 304 on public-only metadata preflight MUST be rejected with 0 stream hits (R7)!
+	mu.Lock()
+	mode = "uncond304"
+	streamHits = 0
+	mu.Unlock()
+	_, err = h.mgr.SyncNow(ctx, inst.InstanceID)
+	if !errors.Is(err, plugins.ErrRedirectBlocked) {
+		t.Fatalf("unconditional 304 on public metadata must fail with ErrRedirectBlocked, got %v", err)
+	}
+	mu.Lock()
+	if streamHits != 0 {
+		t.Fatalf("unconditional 304 must produce 0 stream hits, got %d", streamHits)
+	}
+	mu.Unlock()
+
+	// 5. Private -> Public recovery on next run succeeds!
 	mu.Lock()
 	mode = "public"
 	streamHits = 0
@@ -908,11 +1182,14 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 	ctx := context.Background()
 	nowISO := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
 
-	t.Run("anonymous_budget_fair_round_robin_no_starvation", func(t *testing.T) {
+	// R5 Scenario C: 6 healthy anonymous repos finish full logical sweep in 2 runs and RESTORE 300s poll interval!
+	t.Run("scenario_c_anonymous_6_repos_completes_logical_sweep_and_restores_300s", func(t *testing.T) {
 		repos := []string{"org/r1", "org/r2", "org/r3", "org/r4", "org/r5", "org/r6"}
 		var (
-			mu         sync.Mutex
-			syncedMeta = map[string]int{}
+			mu          sync.Mutex
+			run2HitList []string
+			inRun2      bool
+			syncedMeta  = map[string]int{}
 		)
 		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			anonHdrs := map[string]string{
@@ -923,6 +1200,9 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 				if req.URL.Path == "/repos/"+r {
 					mu.Lock()
 					syncedMeta[r]++
+					if inRun2 {
+						run2HitList = append(run2HitList, r)
+					}
 					mu.Unlock()
 					return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":%q,"private":false}`, 5000+i, r), anonHdrs), nil
 				}
@@ -938,19 +1218,19 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 
 		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{"repos": repos}, nil)
 
-		// Each repo uses 4 requests (meta + 3 streams); anon budget = 16 -> Run 1 covers 4 repos, yields with short 10s delay.
+		// Run 1: covers r1..r4 (16 reqs), persists next_repo_index=4 & sweep_remaining=2, returns short 10s delay.
 		sum1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 		if err != nil {
 			t.Fatalf("Round 1 SyncNow: %v", err)
 		}
-		if sum1.Committed != 4 {
-			t.Fatalf("Round 1 under anon budget expected 4 repos committed, got %d", sum1.Committed)
-		}
-		if sum1.NextDelay != 10*time.Second {
-			t.Fatalf("Round 1 budget yield expected 10s short delay, got %v", sum1.NextDelay)
+		if sum1.Committed != 4 || sum1.NextDelay != 10*time.Second {
+			t.Fatalf("Round 1 expected committed=4 next_delay=10s, got committed=%d delay=%v", sum1.Committed, sum1.NextDelay)
 		}
 
-		// Run 2 picks up from next_repo_index=4 and syncs r5 & r6 cleanly (zero starvation!).
+		// Run 2: scans ONLY remaining r5 & r6 (does NOT re-scan r1..r4!) and restores configured 300s poll interval!
+		mu.Lock()
+		inRun2 = true
+		mu.Unlock()
 		sum2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 		if err != nil {
 			t.Fatalf("Round 2 SyncNow: %v", err)
@@ -958,21 +1238,113 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 		if sum2.Committed != 2 {
 			t.Fatalf("Round 2 should commit remaining 2 tail repos (r5, r6), got %d", sum2.Committed)
 		}
+		if sum2.NextDelay != 300*time.Second {
+			t.Fatalf("Round 2 finishing logical sweep MUST restore 300s poll interval, got %v", sum2.NextDelay)
+		}
 		mu.Lock()
+		if len(run2HitList) != 2 || run2HitList[0] != "org/r5" || run2HitList[1] != "org/r6" {
+			t.Fatalf("Round 2 must scan ONLY [org/r5, org/r6], got %v", run2HitList)
+		}
 		for _, r := range repos {
-			if syncedMeta[r] == 0 {
-				t.Fatalf("repo %s was starved and never synced", r)
+			if syncedMeta[r] != 1 {
+				t.Fatalf("repo %s expected exactly 1 metadata hit across 2-run sweep, got %d", r, syncedMeta[r])
 			}
 		}
 		mu.Unlock()
 	})
 
-	t.Run("partial_failure_isolation_and_all_fail_401_throws", func(t *testing.T) {
-		var mode = "partial"
+	// R5 Scenario A: 17 repos under anonymous budget (16 reqs/run) where first 16 return 404 and 17th is healthy ->
+	// Run 1 MUST persist next_repo_index=16, sweep_remaining=1 and return 10s (NOT throw & starve repo 17!);
+	// Run 2 MUST sync repo 17 cleanly!
+	t.Run("scenario_a_16_failed_repos_exhaust_budget_without_starving_17th_healthy_repo", func(t *testing.T) {
+		repos := make([]string, 17)
+		for i := 0; i < 17; i++ {
+			repos[i] = fmt.Sprintf("org/repo-%02d", i+1)
+		}
 		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if mode == "401" {
+			anonHdrs := map[string]string{
+				"X-RateLimit-Limit":     "60",
+				"X-RateLimit-Remaining": "40",
+			}
+			if req.URL.Path == "/repos/org/repo-17" {
+				return makeMockGHResp(req, 200, `{"id":5170,"full_name":"org/repo-17","private":false}`, anonHdrs), nil
+			}
+			if req.URL.Path == "/repos/org/repo-17/issues" {
+				body, _ := json.Marshal([]map[string]any{
+					{"number": 17, "state": "open", "title": "Healthy 17th repo issue", "updated_at": nowISO, "html_url": "https://github.com/org/repo-17/issues/17"},
+				})
+				return makeMockGHResp(req, 200, string(body), anonHdrs), nil
+			}
+			if strings.HasPrefix(req.URL.Path, "/repos/org/repo-17/") {
+				return makeMockGHResp(req, 200, `[]`, anonHdrs), nil
+			}
+			return makeMockGHResp(req, 404, `{"message":"Not Found"}`, anonHdrs), nil
+		})
+
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{"repos": repos}, nil)
+
+		sum1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("Run 1 with unattempted 17th repo remaining must yield cleanly instead of throwing/starving, got err: %v", err)
+		}
+		if sum1.NextDelay != 10*time.Second {
+			t.Fatalf("Run 1 expected 10s short resume delay to probe 17th repo, got %v", sum1.NextDelay)
+		}
+
+		sum2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("Run 2 syncing healthy 17th repo failed: %v", err)
+		}
+		if sum2.Committed != 1 {
+			t.Fatalf("Run 2 expected 1 committed message from healthy 17th repo, got %d", sum2.Committed)
+		}
+		if sum2.NextDelay != 300*time.Second {
+			t.Fatalf("Run 2 finishing logical sweep expected 300s poll delay, got %v", sum2.NextDelay)
+		}
+	})
+
+	// R5 Scenario B: First repo returns 401, second repo is healthy -> MUST NOT short-circuit!
+	// Only when ALL configured repos fail (including all 401) should sync throw.
+	t.Run("scenario_b_single_repo_401_does_not_block_healthy_repo_all_401_throws", func(t *testing.T) {
+		mode := "first401"
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if mode == "all401" {
 				return makeMockGHResp(req, 401, `{"message":"Bad credentials"}`, nil), nil
 			}
+			switch req.URL.Path {
+			case "/repos/org/bad401":
+				return makeMockGHResp(req, 401, `{"message":"Bad credentials"}`, nil), nil
+			case "/repos/org/healthy":
+				return makeMockGHResp(req, 200, `{"id":6002,"full_name":"org/healthy","private":false}`, nil), nil
+			case "/repos/org/healthy/issues":
+				body, _ := json.Marshal([]map[string]any{
+					{"number": 42, "state": "open", "title": "Healthy repo after 401", "updated_at": nowISO, "html_url": "https://github.com/org/healthy/issues/42"},
+				})
+				return makeMockGHResp(req, 200, string(body), nil), nil
+			default:
+				return makeMockGHResp(req, 200, `[]`, nil), nil
+			}
+		})
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos": []string{"org/bad401", "org/healthy"},
+		}, nil)
+
+		sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("single-repo 401 must NOT short-circuit healthy second repo, got err: %v", err)
+		}
+		if sum.Committed != 1 {
+			t.Fatalf("expected 1 committed message from healthy repo, got %d", sum.Committed)
+		}
+
+		mode = "all401"
+		if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err == nil {
+			t.Fatalf("all-repo 401 failure MUST throw error")
+		}
+	})
+
+	t.Run("partial_failure_isolation_404_500_healthy", func(t *testing.T) {
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			switch req.URL.Path {
 			case "/repos/org/bad404":
 				return makeMockGHResp(req, 404, `{"message":"Not Found"}`, nil), nil
@@ -993,7 +1365,6 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 			"repos": []string{"org/bad404", "org/bad500", "org/good"},
 		}, nil)
 
-		// Partial failure: healthy repo succeeds -> returns normally with committed=1.
 		sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 		if err != nil {
 			t.Fatalf("partial failure should not throw when healthy repo succeeded: %v", err)
@@ -1001,27 +1372,490 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 		if sum.Committed != 1 {
 			t.Fatalf("expected 1 committed message from healthy repo, got %d", sum.Committed)
 		}
+	})
+}
 
-		// All repos fail with 401 -> MUST throw so UI marks instance error!
-		mode = "401"
-		if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err == nil {
-			t.Fatalf("401 auth failure across all repos MUST throw error")
+// R1 · P0 regression: Page 2 has 51 PRs (splits into 50 + 1) and Link -> Page 3.
+// Inject persistence failure on Page 2's 2nd sub-batch (item #51) AFTER sub-batch 1 (50 items) committed!
+// Next run MUST resume Page 2 (NOT skip to Page 3!), ingest item #51 with zero loss, then finish Page 3.
+func TestOfficialGitHubSourceR1MidPageSplitFailureNoDataLoss(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	h := newTestHarness(t, nil)
+
+	var (
+		mu          sync.Mutex
+		injectFault = true
+	)
+	obs := &observingFaultCommitter{
+		inner: NewSQLiteBatchCommitter(h.store),
+		beforeReq: func(callIndex int, req plugins.BatchCommitRequest) error {
+			mu.Lock()
+			fail := injectFault && callIndex == 3 // Call 1 = Page 1 (1 PR), Call 2 = Page 2 sub-batch 1 (50 PRs), Call 3 = Page 2 sub-batch 2 (1 PR)
+			mu.Unlock()
+			if fail {
+				return errors.New("simulated mid-page tail sub-batch failure")
+			}
+			return nil
+		},
+	}
+
+	page2URL := "https://api.github.com/repositories/7101/pulls?state=all&sort=updated&direction=desc&per_page=100&page=2"
+	page3URL := "https://api.github.com/repositories/7101/pulls?state=all&sort=updated&direction=desc&per_page=100&page=3"
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/org/r1split":
+			return makeMockGHResp(req, 200, `{"id":7101,"full_name":"org/r1split","private":false}`, nil), nil
+		case "/repos/org/r1split/pulls", "/repositories/7101/pulls":
+			page := req.URL.Query().Get("page")
+			switch page {
+			case "", "1":
+				body, _ := json.Marshal([]map[string]any{
+					{"number": 200, "state": "open", "draft": false, "title": "Page 1 PR", "updated_at": now.Add(-1 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/r1split/pull/200"},
+				})
+				return makeMockGHResp(req, 200, string(body), map[string]string{
+					"Link": fmt.Sprintf(`<%s>; rel="next"`, page2URL),
+				}), nil
+			case "2":
+				// 51 PRs on Page 2 (numbers 199..149) -> splits into sub-batch 1 (50) + sub-batch 2 (1)!
+				items := make([]map[string]any, 51)
+				for i := 0; i < 51; i++ {
+					num := 199 - i
+					items[i] = map[string]any{
+						"number":     num,
+						"state":      "open",
+						"draft":      false,
+						"title":      fmt.Sprintf("Page 2 PR #%d", num),
+						"updated_at": now.Add(-2 * time.Minute).Format(time.RFC3339),
+						"html_url":   fmt.Sprintf("https://github.com/org/r1split/pull/%d", num),
+					}
+				}
+				body, _ := json.Marshal(items)
+				return makeMockGHResp(req, 200, string(body), map[string]string{
+					"Link": fmt.Sprintf(`<%s>; rel="next"`, page3URL),
+				}), nil
+			default:
+				// Page 3 has 1 PR (#148)
+				body, _ := json.Marshal([]map[string]any{
+					{"number": 148, "state": "open", "draft": false, "title": "Page 3 PR", "updated_at": now.Add(-3 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/r1split/pull/148"},
+				})
+				return makeMockGHResp(req, 200, string(body), nil), nil
+			}
+		default:
+			return makeMockGHResp(req, 200, `[]`, nil), nil
+		}
+	})
+
+	cfg := map[string]any{
+		"repos":                 []string{"org/r1split"},
+		"include_issues":        false,
+		"include_pull_requests": true,
+		"include_releases":      false,
+	}
+	sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-r1", cfg, nil, transport, obs)
+
+	// Run 1: fails on Call #3 (Page 2 tail sub-batch).
+	if _, err := callOfficialSyncDirect(t, h.store, sb, "inst-r1"); err == nil {
+		t.Fatalf("Run 1 expected injected mid-page sub-batch failure, got nil")
+	}
+
+	// Verify persisted checkpoint after Run 1 STILL points resume.next_url to Page 2 (NOT Page 3!) & watermark == nil!
+	cpMid, found, err := h.store.SourceCheckpointGet(ctx, "inst-r1")
+	if err != nil || !found {
+		t.Fatalf("SourceCheckpointGet after Run 1: found=%v err=%v", found, err)
+	}
+	var docMid map[string]any
+	_ = json.Unmarshal(cpMid.CheckpointJSON, &docMid)
+	pullsMid := docMid["repos"].(map[string]any)["org/r1split"].(map[string]any)["pulls"].(map[string]any)
+	if pullsMid["watermark"] != nil {
+		t.Fatalf("watermark must NOT advance after mid-page failure, got %v", pullsMid["watermark"])
+	}
+	resMid := pullsMid["resume"].(map[string]any)
+	if resMid["next_url"] != page2URL {
+		t.Fatalf("mid-page sub-batch checkpoint MUST stay on Page 2 (%q), got %q", page2URL, resMid["next_url"])
+	}
+	msgsAfterRun1 := listAllSourceMessages(t, h.store, "inst-r1")
+	if len(msgsAfterRun1) != 51 { // 1 from Page 1 + 50 from Page 2 sub-batch 1
+		t.Fatalf("expected 51 messages committed before failure, got %d", len(msgsAfterRun1))
+	}
+
+	// Run 2: clear fault -> resumes Page 2, ingests missing PR #149 (51st item on Page 2), then ingests Page 3 PR #148!
+	mu.Lock()
+	injectFault = false
+	mu.Unlock()
+	res2, err := callOfficialSyncDirect(t, h.store, sb, "inst-r1")
+	if err != nil {
+		t.Fatalf("Run 2 recovery failed: %v", err)
+	}
+	if int(extractNumber(res2["committed"])) != 2 {
+		t.Fatalf("Run 2 expected 2 remaining messages (#149 from Page 2 + #148 from Page 3), got %+v", res2)
+	}
+
+	allMsgs := listAllSourceMessages(t, h.store, "inst-r1")
+	if len(allMsgs) != 53 {
+		t.Fatalf("expected all 53 PRs (200..148) with zero loss, got %d", len(allMsgs))
+	}
+	found149 := false
+	for _, m := range allMsgs {
+		if strings.Contains(m.ExternalID, ":pr:149:") {
+			found149 = true
+			break
+		}
+	}
+	if !found149 {
+		t.Fatalf("Page 2 tail PR #149 was permanently lost!")
+	}
+}
+
+// R2 · P0 regression: Ordinary commitBatch persistence failure must immediately abort the run
+// without leaking uncommitted fingerprints or watermark via another stream or trailing control commit.
+func TestOfficialGitHubSourceR2CommitFailureDoesNotLeakUncommittedState(t *testing.T) {
+	ctx := context.Background()
+	nowISO := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+	h := newTestHarness(t, nil)
+
+	var (
+		mu          sync.Mutex
+		failCommits = true
+		pullsHit    int
+	)
+	obs := &observingFaultCommitter{
+		inner: NewSQLiteBatchCommitter(h.store),
+		beforeReq: func(_ int, _ plugins.BatchCommitRequest) error {
+			mu.Lock()
+			fail := failCommits
+			mu.Unlock()
+			if fail {
+				return errors.New("sqlite persistence write failed (simulated)")
+			}
+			return nil
+		},
+	}
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/org/r2commit":
+			return makeMockGHResp(req, 200, `{"id":7201,"full_name":"org/r2commit","private":false}`, nil), nil
+		case "/repos/org/r2commit/issues":
+			body, _ := json.Marshal([]map[string]any{
+				{"number": 1, "state": "open", "title": "Issue 1", "updated_at": nowISO, "html_url": "https://github.com/org/r2commit/issues/1"},
+				{"number": 2, "state": "open", "title": "Issue 2", "updated_at": nowISO, "html_url": "https://github.com/org/r2commit/issues/2"},
+			})
+			return makeMockGHResp(req, 200, string(body), nil), nil
+		case "/repos/org/r2commit/pulls":
+			mu.Lock()
+			pullsHit++
+			mu.Unlock()
+			body, _ := json.Marshal([]map[string]any{
+				{"number": 9, "state": "open", "draft": false, "title": "PR 9", "updated_at": nowISO, "html_url": "https://github.com/org/r2commit/pull/9"},
+			})
+			return makeMockGHResp(req, 200, string(body), nil), nil
+		default:
+			return makeMockGHResp(req, 200, `[]`, nil), nil
+		}
+	})
+
+	cfg := map[string]any{
+		"repos":                 []string{"org/r2commit"},
+		"include_issues":        true,
+		"include_pull_requests": true,
+		"include_releases":      false,
+	}
+	sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-r2", cfg, nil, transport, obs)
+
+	// Run 1: Issues commitBatch fails -> MUST abort immediately (0 hits to pulls, 0 commits persisted!).
+	if _, err := callOfficialSyncDirect(t, h.store, sb, "inst-r2"); err == nil {
+		t.Fatalf("Run 1 expected persistence error, got nil")
+	}
+	mu.Lock()
+	if pullsHit != 0 {
+		t.Fatalf("commitBatch failure must abort immediately without running subsequent streams, got pullsHit=%d", pullsHit)
+	}
+	mu.Unlock()
+	if len(obs.snapshot()) != 1 {
+		t.Fatalf("expected exactly 1 failed commitBatch attempt (no trailing empty commit!), got %d", len(obs.snapshot()))
+	}
+	if _, found, err := h.store.SourceCheckpointGet(ctx, "inst-r2"); err != nil || found {
+		t.Fatalf("failed commitBatch must leave 0 checkpoint rows, found=%v err=%v", found, err)
+	}
+	if msgs := listAllSourceMessages(t, h.store, "inst-r2"); len(msgs) != 0 {
+		t.Fatalf("failed commitBatch must leave 0 messages, got %d", len(msgs))
+	}
+
+	// Run 2: clear persistence failure -> all 3 messages (2 issues + 1 PR) ingest cleanly!
+	mu.Lock()
+	failCommits = false
+	mu.Unlock()
+	res2, err := callOfficialSyncDirect(t, h.store, sb, "inst-r2")
+	if err != nil {
+		t.Fatalf("Run 2 recovery failed: %v", err)
+	}
+	if int(extractNumber(res2["committed"])) != 3 {
+		t.Fatalf("Run 2 expected 3 committed messages (zero lost), got %+v", res2)
+	}
+}
+
+// R3 · P0 regression: Natural eviction (ZERO manual checkpoint tampering!) for BOTH
+// single-stream 300 cap (PR #1 open -> closed -> evicted by 300 open PRs -> reopened) AND
+// global 3000 cap across multiple repos/streams.
+func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("natural_single_stream_300_cap_open_close_evict_reopen", func(t *testing.T) {
+		round := 1
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/repos/org/natevict":
+				return makeMockGHResp(req, 200, `{"id":7301,"full_name":"org/natevict","private":false}`, nil), nil
+			case "/repos/org/natevict/pulls", "/repositories/7301/pulls":
+				switch round {
+				case 1:
+					// Round 1: PR #1 open
+					body, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "open", "draft": false, "title": "PR #1", "updated_at": now.Add(-30 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
+					})
+					return makeMockGHResp(req, 200, string(body), nil), nil
+				case 2:
+					// Round 2: PR #1 closed
+					body, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "closed", "draft": false, "title": "PR #1", "updated_at": now.Add(-20 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
+					})
+					return makeMockGHResp(req, 200, string(body), nil), nil
+				case 3:
+					// Round 3: 300 other OPEN PRs (#2..#301) across 3 pages (100/page) -> naturally evicts closed PR #1!
+					pageNum := 1
+					if p := req.URL.Query().Get("page"); p != "" {
+						pageNum, _ = strconv.Atoi(p)
+					}
+					hdrs := map[string]string{}
+					if pageNum < 3 {
+						hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/7301/pulls?state=all&sort=updated&direction=desc&per_page=100&page=%d>; rel="next"`, pageNum+1)
+					}
+					items := make([]map[string]any, 100)
+					startNum := 301 - (pageNum-1)*100
+					for i := 0; i < 100; i++ {
+						num := startNum - i
+						items[i] = map[string]any{
+							"number":     num,
+							"state":      "open",
+							"draft":      false,
+							"title":      fmt.Sprintf("Open PR #%d", num),
+							"updated_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
+							"html_url":   fmt.Sprintf("https://github.com/org/natevict/pull/%d", num),
+						}
+					}
+					body, _ := json.Marshal(items)
+					return makeMockGHResp(req, 200, string(body), hdrs), nil
+				default:
+					// Round 4: PR #1 REOPENED with IDENTICAL state snapshot as Round 1!
+					body, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "open", "draft": false, "title": "PR #1", "updated_at": now.Add(-1 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
+					})
+					return makeMockGHResp(req, 200, string(body), nil), nil
+				}
+			default:
+				return makeMockGHResp(req, 200, `[]`, nil), nil
+			}
+		})
+
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos":                 []string{"org/natevict"},
+			"include_issues":        false,
+			"include_pull_requests": true,
+			"include_releases":      false,
+		}, nil)
+
+		// Round 1: PR #1 open
+		s1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s1.Committed != 1 {
+			t.Fatalf("Round 1 failed: s=%+v err=%v", s1, err)
+		}
+		// Round 2: PR #1 closed
+		round = 2
+		s2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s2.Committed != 1 {
+			t.Fatalf("Round 2 failed: s=%+v err=%v", s2, err)
+		}
+		// Round 3: 300 other open PRs naturally evict closed PR #1 and bump evict_gen > 0!
+		round = 3
+		s3, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s3.Committed != 300 {
+			t.Fatalf("Round 3 failed: s=%+v err=%v", s3, err)
+		}
+		cp3, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+		var doc3 map[string]any
+		_ = json.Unmarshal(cp3.CheckpointJSON, &doc3)
+		pulls3 := doc3["repos"].(map[string]any)["org/natevict"].(map[string]any)["pulls"].(map[string]any)
+		if int(extractNumber(pulls3["evict_gen"])) < 1 {
+			t.Fatalf("expected pulls.evict_gen >= 1 after natural eviction, got %v", pulls3["evict_gen"])
+		}
+		items3 := pulls3["items"].(map[string]any)
+		if len(items3) != 300 {
+			t.Fatalf("expected exactly 300 items after cap enforcement, got %d", len(items3))
+		}
+		if _, stillThere := items3["1"]; stillThere {
+			t.Fatalf("closed PR #1 should have been naturally evicted by 300 open PRs")
+		}
+
+		// Round 4: PR #1 reopened (identical open snapshot hash to Round 1!) -> MUST commit (g1 != g0), zero silent dedup!
+		round = 4
+		s4, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("Round 4 reopen failed: %v", err)
+		}
+		if s4.Committed != 1 || s4.Deduplicated != 0 {
+			t.Fatalf("Round 4 naturally-evicted PR reopen MUST NOT be swallowed: committed=%d deduplicated=%d", s4.Committed, s4.Deduplicated)
+		}
+	})
+
+	t.Run("natural_global_3000_cap_across_repos_and_streams", func(t *testing.T) {
+		// 4 repos x 3 streams = 12 streams; each stream receives 260 items (total 3120 > 3000 global cap,
+		// while every individual stream stays <= 300!) -> triggers global 3000 cap eviction and bumps evict_gen!
+		repos := []string{"org/g1", "org/g2", "org/g3", "org/g4"}
+		reopenFirst := false
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4800"}
+			for rIdx, r := range repos {
+				repoID := 7400 + rIdx
+				if req.URL.Path == "/repos/"+r {
+					return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":%q,"private":false}`, repoID, r), hdrs), nil
+				}
+				if req.URL.Path == "/repos/"+r+"/issues" || req.URL.Path == fmt.Sprintf("/repositories/%d/issues", repoID) {
+					if reopenFirst {
+						if rIdx == 0 {
+							body, _ := json.Marshal([]map[string]any{
+								{"number": 1, "state": "open", "title": "Reopened after global eviction", "updated_at": now.Format(time.RFC3339), "html_url": "https://github.com/" + r + "/issues/1"},
+							})
+							return makeMockGHResp(req, 200, string(body), hdrs), nil
+						}
+						return makeMockGHResp(req, 200, `[]`, hdrs), nil
+					}
+					items := make([]map[string]any, 260)
+					state := "open"
+					if rIdx == 0 {
+						state = "closed" // repo g1 issues are closed -> evicted first when global 3000 cap hits!
+					}
+					for i := 0; i < 260; i++ {
+						items[i] = map[string]any{
+							"number":     i + 1,
+							"state":      state,
+							"title":      fmt.Sprintf("Issue %d", i+1),
+							"updated_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
+							"html_url":   fmt.Sprintf("https://github.com/%s/issues/%d", r, i+1),
+						}
+					}
+					body, _ := json.Marshal(items)
+					return makeMockGHResp(req, 200, string(body), hdrs), nil
+				}
+				if req.URL.Path == "/repos/"+r+"/pulls" || req.URL.Path == fmt.Sprintf("/repositories/%d/pulls", repoID) {
+					if reopenFirst {
+						return makeMockGHResp(req, 200, `[]`, hdrs), nil
+					}
+					items := make([]map[string]any, 260)
+					for i := 0; i < 260; i++ {
+						items[i] = map[string]any{
+							"number":     i + 1,
+							"state":      "open",
+							"draft":      false,
+							"title":      fmt.Sprintf("PR %d", i+1),
+							"updated_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
+							"html_url":   fmt.Sprintf("https://github.com/%s/pull/%d", r, i+1),
+						}
+					}
+					body, _ := json.Marshal(items)
+					return makeMockGHResp(req, 200, string(body), hdrs), nil
+				}
+				if req.URL.Path == "/repos/"+r+"/releases" || req.URL.Path == fmt.Sprintf("/repositories/%d/releases", repoID) {
+					if reopenFirst {
+						return makeMockGHResp(req, 200, `[]`, hdrs), nil
+					}
+					items := make([]map[string]any, 260)
+					for i := 0; i < 260; i++ {
+						items[i] = map[string]any{
+							"id":           rIdx*10000 + i + 1,
+							"tag_name":     fmt.Sprintf("v0.%d.%d", rIdx, i+1),
+							"name":         fmt.Sprintf("v0.%d.%d", rIdx, i+1),
+							"draft":        false,
+							"prerelease":   true, // prerelease => c=false (lower eviction priority than closed g1 issues)
+							"published_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
+							"created_at":   now.Add(-10 * time.Minute).Format(time.RFC3339),
+							"html_url":     fmt.Sprintf("https://github.com/%s/releases/tag/v0.%d.%d", r, rIdx, i+1),
+						}
+					}
+					body, _ := json.Marshal(items)
+					return makeMockGHResp(req, 200, string(body), hdrs), nil
+				}
+			}
+			return makeMockGHResp(req, 404, `{}`, hdrs), nil
+		})
+
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos":               repos,
+			"include_prereleases": true,
+		}, nil)
+
+		totalCommitted := 0
+		for round := 0; round < 5; round++ {
+			sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+			if err != nil {
+				t.Fatalf("global 3000 cap run %d failed: %v", round+1, err)
+			}
+			totalCommitted += sum.Committed
+			if sum.NextDelay == 300*time.Second {
+				break
+			}
+		}
+		if totalCommitted != 3120 {
+			t.Fatalf("expected 3120 ingested items across 4x3 streams, got %d", totalCommitted)
+		}
+
+		cp, _, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("SourceCheckpointGet: %v", err)
+		}
+		var doc map[string]any
+		_ = json.Unmarshal(cp.CheckpointJSON, &doc)
+		reposMap := doc["repos"].(map[string]any)
+		totalKept := 0
+		for _, r := range repos {
+			rm := reposMap[r].(map[string]any)
+			for _, sn := range []string{"issues", "pulls", "releases"} {
+				totalKept += len(rm[sn].(map[string]any)["items"].(map[string]any))
+			}
+		}
+		if totalKept > 3000 {
+			t.Fatalf("global checkpoint items exceeded 3000 cap: got %d", totalKept)
+		}
+		g1Issues := reposMap["org/g1"].(map[string]any)["issues"].(map[string]any)
+		if int(extractNumber(g1Issues["evict_gen"])) < 1 {
+			t.Fatalf("expected org/g1 issues evict_gen >= 1 after global eviction, got %v", g1Issues["evict_gen"])
+		}
+
+		// Reopen evicted issue #1 in org/g1 -> must commit cleanly!
+		reopenFirst = true
+		sum2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || sum2.Committed != 1 || sum2.Deduplicated != 0 {
+			t.Fatalf("reopening globally evicted item failed: sum=%+v err=%v", sum2, err)
 		}
 	})
 }
 
-func TestOfficialGitHubSourceSegmentedCommitCASEvictionAndPATZeroLeak(t *testing.T) {
+// R4 · P1 regression: Verify EVERY real commitBatch call's exact msg count (<=50) and exact
+// json.Marshal byte length (<= 1.5 MiB), including heavy quote/HTML escaping and huge untrusted Release name!
+func TestOfficialGitHubSourceR4ExactJSONBatchCapAndUntrustedBounds(t *testing.T) {
 	ctx := context.Background()
-	now := time.Now().UTC().Truncate(time.Second)
-	nowISO := now.Format(time.RFC3339)
+	nowISO := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
 
 	var patBytes [12]byte
 	_, _ = rand.Read(patBytes[:])
 	secretPAT := "ghp_e2e_redaction_" + hex.EncodeToString(patBytes[:])
 
-	t.Run("segmented_batch_over_50_and_pat_zero_leak", func(t *testing.T) {
-		// 65 issues on 1 page -> must commit in 2 segments (50 + 15), revision advances from 0 -> 2+ (and 0 KV rows!).
-		// Echo secretPAT in title, body, and response header -> must be completely redacted everywhere!
+	t.Run("segmented_batch_over_50_and_pat_zero_leak_real_batch_audit", func(t *testing.T) {
+		h := newTestHarness(t, nil)
+		obs := &observingFaultCommitter{inner: NewSQLiteBatchCommitter(h.store)}
+
 		issues := make([]map[string]any, 65)
 		for i := 0; i < 65; i++ {
 			issues[i] = map[string]any{
@@ -1054,94 +1888,171 @@ func TestOfficialGitHubSourceSegmentedCommitCASEvictionAndPATZeroLeak(t *testing
 			}
 		})
 
-		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+		cfg := map[string]any{
 			"repos":                 []string{"org/batch"},
 			"include_issues":        true,
 			"include_pull_requests": false,
 			"include_releases":      false,
-		}, map[string]string{"github_pat": secretPAT})
-
-		sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		}
+		sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-batch50", cfg, map[string]string{"github_pat": secretPAT}, transport, obs)
+		res, err := callOfficialSyncDirect(t, h.store, sb, "inst-batch50")
 		if err != nil {
 			t.Fatalf("segmented sync failed: %v", err)
 		}
-		if sum.Committed != 65 {
-			t.Fatalf("expected 65 committed messages, got %d", sum.Committed)
-		}
-		if sum.Revision < 2 {
-			t.Fatalf("expected >= 2 segmented commitBatch calls (50 + 15), got revision %d", sum.Revision)
+		if int(extractNumber(res["committed"])) != 65 {
+			t.Fatalf("expected 65 committed messages, got %+v", res)
 		}
 
-		// Verify plugin_kv was NEVER used (no checkpoint_kv_key).
-		if _, found, err := h.store.PluginKVGet(ctx, inst.InstanceID, "checkpoint"); err != nil || found {
+		// Inspect EVERY actual commitBatch call: must be [50, 15] (plus optional control commit of 0).
+		var msgBatchCounts []int
+		for _, c := range obs.snapshot() {
+			if c.MsgCount > 50 {
+				t.Fatalf("commitBatch #%d exceeded 50 message cap: got %d", c.CallIndex, c.MsgCount)
+			}
+			if c.MessagesJSONSz > exactMaxBatchJSONBytes {
+				t.Fatalf("commitBatch #%d exceeded 1.5 MiB JSON cap: got %d bytes", c.CallIndex, c.MessagesJSONSz)
+			}
+			if c.MsgCount > 0 {
+				msgBatchCounts = append(msgBatchCounts, c.MsgCount)
+			}
+		}
+		if len(msgBatchCounts) != 2 || msgBatchCounts[0] != 50 || msgBatchCounts[1] != 15 {
+			t.Fatalf("expected exact split [50, 15], got %v", msgBatchCounts)
+		}
+
+		if _, found, err := h.store.PluginKVGet(ctx, "inst-batch50", "checkpoint"); err != nil || found {
 			t.Fatalf("plugin_kv should not be used for checkpoint, found=%v err=%v", found, err)
 		}
-
-		// PAT zero-leak audit across messages, checkpoint, and diagnostics!
-		msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
-		if len(msgs) != 65 {
-			t.Fatalf("expected 65 stored messages, got %d", len(msgs))
-		}
+		msgs := listAllSourceMessages(t, h.store, "inst-batch50")
 		for _, m := range msgs {
 			if strings.Contains(m.Title, secretPAT) || strings.Contains(m.Content, secretPAT) || strings.Contains(string(m.Metadata), secretPAT) {
 				t.Fatalf("PAT leaked into stored message %s", m.ID)
 			}
 		}
-		cp, found, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+		cp, found, _ := h.store.SourceCheckpointGet(ctx, "inst-batch50")
 		if !found || strings.Contains(string(cp.CheckpointJSON), secretPAT) {
 			t.Fatalf("PAT leaked into source_checkpoints")
 		}
-		diag := h.mgr.GetDiagnostics(inst.InstanceID)
-		diagBytes, _ := json.Marshal(diag)
-		if strings.Contains(string(diagBytes), secretPAT) {
-			t.Fatalf("PAT leaked into diagnostics")
+		for _, entry := range sb.Logs().Snapshot() {
+			if strings.Contains(entry.Message, secretPAT) {
+				t.Fatalf("PAT leaked into sandbox logs")
+			}
 		}
 	})
 
-	t.Run("segmented_batch_large_bytes_over_1_5_mib", func(t *testing.T) {
-		// 36 issues (< 50 count cap!) each with ~52 KiB body -> ~1.87 MiB total > 1.5 MiB byte cap -> must split into >= 2 commitBatch calls!
-		bigBody := strings.Repeat("A", 52*1024)
-		issues := make([]map[string]any, 36)
-		for i := 0; i < 36; i++ {
+	t.Run("heavy_quote_and_html_escaping_stays_strictly_under_1_5_mib_real_json", func(t *testing.T) {
+		h := newTestHarness(t, nil)
+		obs := &observingFaultCommitter{inner: NewSQLiteBatchCommitter(h.store)}
+
+		// 24 issues (< 50 count cap!) each with 40 KiB of `"` & `<` -> JS/Go JSON escaping expands
+		// `"` to `\"` (2x) and `<` to `\u003c` (6x), exceeding 1.5 MiB unless exact JSON sizing is enforced!
+		escapedBody := strings.Repeat(`"<>&`, 10*1024) // 40 KiB raw -> ~160 KiB Go JSON each!
+		issues := make([]map[string]any, 24)
+		for i := 0; i < 24; i++ {
 			issues[i] = map[string]any{
 				"number":     i + 1,
 				"state":      "open",
-				"title":      fmt.Sprintf("Large body issue #%d", i+1),
-				"body":       bigBody,
+				"title":      fmt.Sprintf("Escaped issue #%d", i+1),
+				"body":       escapedBody,
 				"updated_at": nowISO,
-				"html_url":   fmt.Sprintf("https://github.com/org/bigbytes/issues/%d", i+1),
+				"html_url":   fmt.Sprintf("https://github.com/org/esc/issues/%d", i+1),
 			}
 		}
 		issuesJSON, _ := json.Marshal(issues)
 
 		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			switch req.URL.Path {
-			case "/repos/org/bigbytes":
-				return makeMockGHResp(req, 200, `{"id":7004,"full_name":"org/bigbytes","private":false}`, nil), nil
-			case "/repos/org/bigbytes/issues":
+			case "/repos/org/esc":
+				return makeMockGHResp(req, 200, `{"id":7005,"full_name":"org/esc","private":false}`, nil), nil
+			case "/repos/org/esc/issues":
 				return makeMockGHResp(req, 200, string(issuesJSON), nil), nil
 			default:
 				return makeMockGHResp(req, 200, `[]`, nil), nil
 			}
 		})
 
-		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
-			"repos":                 []string{"org/bigbytes"},
+		cfg := map[string]any{
+			"repos":                 []string{"org/esc"},
 			"include_issues":        true,
 			"include_pull_requests": false,
 			"include_releases":      false,
 			"max_content_bytes":     65536,
-		}, nil)
-
-		sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		}
+		sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-esc", cfg, nil, transport, obs)
+		res, err := callOfficialSyncDirect(t, h.store, sb, "inst-esc")
 		if err != nil {
-			t.Fatalf("large-bytes segmented sync failed: %v", err)
+			t.Fatalf("heavy-escaping sync failed: %v", err)
 		}
-		if sum.Committed != 36 {
-			t.Fatalf("expected 36 committed messages, got %d", sum.Committed)
+		if int(extractNumber(res["committed"])) != 24 {
+			t.Fatalf("expected 24 committed messages, got %+v", res)
 		}
-		if sum.Revision < 2 {
-			t.Fatalf("expected >= 2 byte-bounded commitBatch segments for ~1.87 MiB payload, got revision %d", sum.Revision)
+
+		nonEmptyBatches := 0
+		for _, c := range obs.snapshot() {
+			if c.MessagesJSONSz > exactMaxBatchJSONBytes {
+				t.Fatalf("commitBatch #%d real json.Marshal size %d exceeded 1.5 MiB (%d)", c.CallIndex, c.MessagesJSONSz, exactMaxBatchJSONBytes)
+			}
+			if c.MsgCount > 0 {
+				nonEmptyBatches++
+			}
+		}
+		if nonEmptyBatches < 2 {
+			t.Fatalf("expected >= 2 byte-bounded batches for escaped payload, got %d", nonEmptyBatches)
+		}
+	})
+
+	t.Run("huge_2mib_untrusted_release_name_bounded_strictly_under_1_5_mib", func(t *testing.T) {
+		h := newTestHarness(t, nil)
+		obs := &observingFaultCommitter{inner: NewSQLiteBatchCommitter(h.store)}
+
+		hugeName := strings.Repeat("ReleaseName", 200*1024) // ~2.2 MiB untrusted name!
+		rels, _ := json.Marshal([]map[string]any{
+			{
+				"id":           88801,
+				"tag_name":     "v9.9.9",
+				"name":         hugeName,
+				"draft":        false,
+				"prerelease":   false,
+				"published_at": nowISO,
+				"created_at":   nowISO,
+				"html_url":     "https://github.com/org/hugerel/releases/tag/v9.9.9",
+				"body":         "Normal notes",
+			},
+		})
+
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/repos/org/hugerel":
+				return makeMockGHResp(req, 200, `{"id":7006,"full_name":"org/hugerel","private":false}`, nil), nil
+			case "/repos/org/hugerel/releases":
+				return makeMockGHResp(req, 200, string(rels), nil), nil
+			default:
+				return makeMockGHResp(req, 200, `[]`, nil), nil
+			}
+		})
+
+		cfg := map[string]any{
+			"repos":                 []string{"org/hugerel"},
+			"include_issues":        false,
+			"include_pull_requests": false,
+			"include_releases":      true,
+		}
+		sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-hugerel", cfg, nil, transport, obs)
+		res, err := callOfficialSyncDirect(t, h.store, sb, "inst-hugerel")
+		if err != nil {
+			t.Fatalf("huge release name sync failed: %v", err)
+		}
+		if int(extractNumber(res["committed"])) != 1 {
+			t.Fatalf("expected 1 committed release, got %+v", res)
+		}
+		for _, c := range obs.snapshot() {
+			if c.MessagesJSONSz > exactMaxBatchJSONBytes {
+				t.Fatalf("huge release name batch size %d exceeded 1.5 MiB", c.MessagesJSONSz)
+			}
+		}
+		msgs := listAllSourceMessages(t, h.store, "inst-hugerel")
+		if len(msgs) != 1 || len(msgs[0].Metadata) > 4096 {
+			t.Fatalf("expected release metadata cleanly bounded, got len=%d", len(msgs[0].Metadata))
 		}
 	})
 
@@ -1156,10 +2067,15 @@ func TestOfficialGitHubSourceSegmentedCommitCASEvictionAndPATZeroLeak(t *testing
 			case "/repos/org/cas":
 				return makeMockGHResp(req, 200, `{"id":7002,"full_name":"org/cas","private":false}`, nil), nil
 			case "/repos/org/cas/issues", "/repositories/7002/issues":
-				page := req.URL.Query().Get("page")
+				q := req.URL.Query()
+				sinceVal := q.Get("since")
+				page := q.Get("page")
 				if page == "" || page == "1" {
 					hdrs := map[string]string{
-						"Link": `<https://api.github.com/repositories/7002/issues?state=all&sort=updated&direction=asc&per_page=100&page=2>; rel="next"`,
+						"Link": fmt.Sprintf(
+							`<https://api.github.com/repositories/7002/issues?state=all&sort=updated&direction=asc&per_page=100&since=%s&page=2>; rel="next"`,
+							url.QueryEscape(sinceVal),
+						),
 					}
 					body, _ := json.Marshal([]map[string]any{
 						{"number": 1, "state": "open", "title": "Page 1", "updated_at": nowISO, "html_url": "https://github.com/org/cas/issues/1"},
@@ -1167,7 +2083,6 @@ func TestOfficialGitHubSourceSegmentedCommitCASEvictionAndPATZeroLeak(t *testing
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
 				}
 				if page == "2" {
-					// Simulate concurrent revision bump in SQLite BEFORE page 2 commits!
 					_, bumpErr := hPtr.store.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
 						InstanceID:     instID,
 						CheckpointJSON: json.RawMessage(`{"schema_version":1,"next_repo_index":0,"repos":{}}`),
@@ -1177,7 +2092,10 @@ func TestOfficialGitHubSourceSegmentedCommitCASEvictionAndPATZeroLeak(t *testing
 						return nil, bumpErr
 					}
 					hdrs := map[string]string{
-						"Link": `<https://api.github.com/repositories/7002/issues?state=all&sort=updated&direction=asc&per_page=100&page=3>; rel="next"`,
+						"Link": fmt.Sprintf(
+							`<https://api.github.com/repositories/7002/issues?state=all&sort=updated&direction=asc&per_page=100&since=%s&page=3>; rel="next"`,
+							url.QueryEscape(sinceVal),
+						),
 					}
 					body, _ := json.Marshal([]map[string]any{
 						{"number": 2, "state": "open", "title": "Page 2", "updated_at": nowISO, "html_url": "https://github.com/org/cas/issues/2"},
@@ -1207,107 +2125,158 @@ func TestOfficialGitHubSourceSegmentedCommitCASEvictionAndPATZeroLeak(t *testing
 		if page3Hits != 0 {
 			t.Fatalf("CAS conflict must abort immediately without requesting page 3, got %d hits", page3Hits)
 		}
-		// Page 1 message was already committed atomically before conflict!
 		msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
 		if len(msgs) != 1 {
 			t.Fatalf("expected 1 message preserved from page 1 before CAS abort, got %d", len(msgs))
 		}
 	})
+}
 
-	t.Run("evicted_closed_item_reopened_not_swallowed_by_sqlite", func(t *testing.T) {
-		// Pre-insert closed issue #1 at seq=1, then fill >300 closed items so issue #1 is evicted from checkpoint.
-		// Then reopen issue #1 -> seq restarts at s1, BUT snapHash12 differs (open != closed) -> distinct external_id -> NOT swallowed!
-		var round = 1
-		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			switch req.URL.Path {
-			case "/repos/org/evict":
-				return makeMockGHResp(req, 200, `{"id":7003,"full_name":"org/evict","private":false}`, nil), nil
-			case "/repos/org/evict/issues":
-				if round == 1 {
-					// Initial closed issue #1.
-					body, _ := json.Marshal([]map[string]any{
-						{"number": 1, "state": "closed", "state_reason": "completed", "title": "Old closed #1", "updated_at": now.Add(-10 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/evict/issues/1"},
-					})
-					return makeMockGHResp(req, 200, string(body), nil), nil
+// R6 · P1 regression: Invalid, disallowed, or semantically drifted Link: rel="next" MUST NOT be
+// treated as end-of-pagination or advance watermark, and MUST make 0 requests to the bad URL.
+func TestOfficialGitHubSourceR6InvalidPaginationLinkDoesNotAdvanceWatermark(t *testing.T) {
+	ctx := context.Background()
+	nowISO := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+
+	badLinks := []struct {
+		name string
+		link string
+	}{
+		{
+			name: "cross_repo_path",
+			link: `<https://api.github.com/repos/evil/other/issues?state=all&sort=updated&direction=asc&per_page=100&since=2026-12-15T00:00:00Z&page=2>; rel="next"`,
+		},
+		{
+			name: "disallowed_query_param",
+			link: `<https://api.github.com/repos/org/badlink/issues?state=all&sort=updated&direction=asc&per_page=100&since=2026-12-15T00:00:00Z&page=2&filter=all>; rel="next"`,
+		},
+		{
+			name: "semantic_drift_direction_desc",
+			link: `<https://api.github.com/repos/org/badlink/issues?state=all&sort=updated&direction=desc&per_page=100&since=2026-12-15T00:00:00Z&page=2>; rel="next"`,
+		},
+		{
+			name: "issues_missing_since",
+			link: `<https://api.github.com/repos/org/badlink/issues?state=all&sort=updated&direction=asc&per_page=100&page=2>; rel="next"`,
+		},
+		{
+			name: "missing_pagination_cursor_or_page",
+			link: `<https://api.github.com/repos/org/badlink/issues?state=all&sort=updated&direction=asc&per_page=100&since=2026-12-15T00:00:00Z>; rel="next"`,
+		},
+	}
+
+	for _, tc := range badLinks {
+		t.Run(tc.name, func(t *testing.T) {
+			var page2OrBadHits int
+			transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/repos/org/badlink" {
+					return makeMockGHResp(req, 200, `{"id":7601,"full_name":"org/badlink","private":false}`, nil), nil
 				}
-				// Round 2: issue #1 reopened after eviction!
-				body, _ := json.Marshal([]map[string]any{
-					{"number": 1, "state": "open", "state_reason": "reopened", "title": "Old closed #1", "updated_at": now.Add(-1 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/evict/issues/1"},
-				})
-				return makeMockGHResp(req, 200, string(body), nil), nil
-			default:
+				if req.URL.Path == "/repos/org/badlink/issues" && req.URL.Query().Get("page") == "" {
+					body, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "open", "title": "Issue 1", "updated_at": nowISO, "html_url": "https://github.com/org/badlink/issues/1"},
+					})
+					return makeMockGHResp(req, 200, string(body), map[string]string{
+						"Link": tc.link,
+					}), nil
+				}
+				page2OrBadHits++
 				return makeMockGHResp(req, 200, `[]`, nil), nil
+			})
+
+			h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+				"repos":                 []string{"org/badlink"},
+				"include_issues":        true,
+				"include_pull_requests": false,
+				"include_releases":      false,
+			}, nil)
+
+			if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err == nil {
+				t.Fatalf("%s: invalid rel=next link MUST fail the stream instead of succeeding", tc.name)
+			}
+			if page2OrBadHits != 0 {
+				t.Fatalf("%s: expected 0 requests to bad Link URL, got %d", tc.name, page2OrBadHits)
+			}
+			if cp, found, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID); err == nil && found {
+				var doc map[string]any
+				_ = json.Unmarshal(cp.CheckpointJSON, &doc)
+				if repos, ok := doc["repos"].(map[string]any); ok {
+					if r, ok := repos["org/badlink"].(map[string]any); ok {
+						if iss, ok := r["issues"].(map[string]any); ok && iss["watermark"] != nil {
+							t.Fatalf("%s: watermark MUST NOT advance on invalid rel=next link, got %v", tc.name, iss["watermark"])
+						}
+					}
+				}
 			}
 		})
+	}
+}
 
-		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
-			"repos":                 []string{"org/evict"},
-			"include_issues":        true,
-			"include_pull_requests": false,
-			"include_releases":      false,
-		}, nil)
+// R7 · P1 regression: Real 22-second soft timeout smooth yield, persisting resume/next_repo_index
+// and returning short 10s delay well before the 30s hard sandbox timeout.
+func TestOfficialGitHubSourceR7SoftTimeout22sSmoothYield(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	nowISO := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
 
-		// Round 1 ingests closed #1 with e1:s1:<closedHash>
-		sum1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
-		if err != nil || sum1.Committed != 1 {
-			t.Fatalf("round 1 failed: sum=%+v err=%v", sum1, err)
+	var (
+		mu       sync.Mutex
+		repo2Hit int
+	)
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		// 4 requests for repo-1 x 5.6s = 22.4s (> 22s soft timeout, < 30s hard sandbox timeout) ->
+		// must yield smoothly BEFORE starting repo-2!
+		select {
+		case <-time.After(5600 * time.Millisecond):
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
 		}
-
-		// Simulate checkpoint with 305 closed items where item #1 has the oldest t=1 so cap eviction drops #1.
-		cp, _, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
-		if err != nil {
-			t.Fatalf("SourceCheckpointGet: %v", err)
-		}
-		var doc map[string]any
-		_ = json.Unmarshal(cp.CheckpointJSON, &doc)
-		itemsMap := doc["repos"].(map[string]any)["org/evict"].(map[string]any)["issues"].(map[string]any)["items"].(map[string]any)
-		// Age #1 to oldest t=1 and insert 305 newer closed items (2..306)
-		itemsMap["1"].(map[string]any)["t"] = float64(1)
-		for n := 2; n <= 306; n++ {
-			itemsMap[strconv.Itoa(n)] = map[string]any{
-				"s": 1,
-				"h": "aaaaaaaaaaaa",
-				"t": float64(1000 + n),
-				"c": true,
-			}
-		}
-		// Delete #1 directly as if evicted in previous pass, leaving 300 items (7..306)
-		delete(itemsMap, "1")
-		patchedCP, _ := json.Marshal(doc)
-		if _, err := h.store.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
-			InstanceID:     inst.InstanceID,
-			CheckpointJSON: patchedCP,
-			HasCheckpoint:  true,
-		}); err != nil {
-			t.Fatalf("seed evicted checkpoint: %v", err)
-		}
-
-		// Round 2: issue #1 reopens -> seq restarts at s1, but external_id has open hash -> MUST insert as new message (committed=1, deduplicated=0)!
-		round = 2
-		sum2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
-		if err != nil {
-			t.Fatalf("round 2 reopen failed: %v", err)
-		}
-		if sum2.Committed != 1 || sum2.Deduplicated != 0 {
-			t.Fatalf("reopened evicted issue MUST NOT be swallowed by SQLite: committed=%d deduplicated=%d", sum2.Committed, sum2.Deduplicated)
-		}
-
-		msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
-		if len(msgs) != 2 {
-			t.Fatalf("expected 2 distinct messages (closed + reopened), got %d", len(msgs))
-		}
-		if msgs[0].ExternalID == msgs[1].ExternalID {
-			t.Fatalf("external_ids collided: %s", msgs[0].ExternalID)
-		}
-		// Verify cap stays <= 300 items after commit!
-		cpAfter, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
-		var docAfter map[string]any
-		_ = json.Unmarshal(cpAfter.CheckpointJSON, &docAfter)
-		afterItems := docAfter["repos"].(map[string]any)["org/evict"].(map[string]any)["issues"].(map[string]any)["items"].(map[string]any)
-		if len(afterItems) > 300 {
-			t.Fatalf("checkpoint items exceeded per-stream cap 300: got %d", len(afterItems))
+		switch req.URL.Path {
+		case "/repos/org/slow1":
+			return makeMockGHResp(req, 200, `{"id":7701,"full_name":"org/slow1","private":false}`, nil), nil
+		case "/repos/org/slow1/issues":
+			body, _ := json.Marshal([]map[string]any{
+				{"number": 1, "state": "open", "title": "Slow repo 1 issue", "updated_at": nowISO, "html_url": "https://github.com/org/slow1/issues/1"},
+			})
+			return makeMockGHResp(req, 200, string(body), nil), nil
+		case "/repos/org/slow2":
+			mu.Lock()
+			repo2Hit++
+			mu.Unlock()
+			return makeMockGHResp(req, 200, `{"id":7702,"full_name":"org/slow2","private":false}`, nil), nil
+		default:
+			return makeMockGHResp(req, 200, `[]`, nil), nil
 		}
 	})
+
+	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+		"repos": []string{"org/slow1", "org/slow2"},
+	}, nil)
+
+	sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("22s soft timeout must yield smoothly without hitting 30s hard timeout, got err: %v", err)
+	}
+	if sum.Committed != 1 {
+		t.Fatalf("expected repo-1's 1 message committed before soft timeout yield, got %d", sum.Committed)
+	}
+	if sum.NextDelay != 10*time.Second {
+		t.Fatalf("expected 10s short resume delay after 22s soft timeout yield, got %v", sum.NextDelay)
+	}
+	mu.Lock()
+	if repo2Hit != 0 {
+		t.Fatalf("expected soft timeout yield before starting repo-2, got repo2Hit=%d", repo2Hit)
+	}
+	mu.Unlock()
+
+	cp, found, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+	if err != nil || !found {
+		t.Fatalf("expected persisted checkpoint after soft timeout yield, found=%v err=%v", found, err)
+	}
+	var doc map[string]any
+	_ = json.Unmarshal(cp.CheckpointJSON, &doc)
+	if int(extractNumber(doc["next_repo_index"])) != 1 || int(extractNumber(doc["sweep_remaining"])) != 1 {
+		t.Fatalf("expected next_repo_index=1 sweep_remaining=1 after soft timeout yield, got %+v", doc)
+	}
 }
 
 func TestOfficialGitHubSourceTestConnectionReadOnly(t *testing.T) {
@@ -1342,7 +2311,6 @@ func TestOfficialGitHubSourceTestConnectionReadOnly(t *testing.T) {
 	sixRepos := []string{"org/a", "org/b", "org/c", "org/d", "org/e", "org/f"}
 	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{"repos": sixRepos}, nil)
 
-	// 1. Anonymous mode: probes at most 5 repos, zero DB/KV/checkpoint writes.
 	resAnon, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
 	if err != nil {
 		t.Fatalf("TestPluginConnection(anon): %v", err)
@@ -1364,7 +2332,6 @@ func TestOfficialGitHubSourceTestConnectionReadOnly(t *testing.T) {
 	hitAuths = nil
 	mu.Unlock()
 
-	// Verify zero messages and zero checkpoints written.
 	if msgs := listAllSourceMessages(t, h.store, inst.InstanceID); len(msgs) != 0 {
 		t.Fatalf("testConnection must write 0 messages, got %d", len(msgs))
 	}
@@ -1372,7 +2339,6 @@ func TestOfficialGitHubSourceTestConnectionReadOnly(t *testing.T) {
 		t.Fatalf("testConnection must write 0 checkpoints, found=%v err=%v", found, err)
 	}
 
-	// 2. PAT mode: injects Bearer PAT, reports auth_mode="pat", never leaks PAT.
 	if err := h.mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"github_pat": pat}); err != nil {
 		t.Fatalf("SetPluginSecrets: %v", err)
 	}
