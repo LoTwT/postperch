@@ -37,6 +37,7 @@ type configFieldSpec struct {
 	Format      string
 	Required    bool
 	Enum        []string
+	EnumLabels  map[string]string
 	Default     any
 	Minimum     *float64
 	Maximum     *float64
@@ -45,6 +46,15 @@ type configFieldSpec struct {
 	Order       *int
 	DerivesHost bool
 	DerivesAuth bool
+}
+
+func (sp configFieldSpec) EnumOptionLabel(val string) string {
+	if len(sp.EnumLabels) > 0 {
+		if lbl := strings.TrimSpace(sp.EnumLabels[val]); lbl != "" {
+			return lbl
+		}
+	}
+	return val
 }
 
 type jsonSchemaDoc struct {
@@ -59,12 +69,13 @@ type jsonSchemaPropDoc struct {
 	Description string            `json:"description"`
 	Format      string            `json:"format"`
 	Enum        []json.RawMessage `json:"enum"`
+	EnumLabels  json.RawMessage   `json:"x-enum-labels"`
 	Default     any               `json:"default"`
 	Minimum     *float64          `json:"minimum"`
 	Maximum     *float64          `json:"maximum"`
 	MinItems    *int              `json:"minItems"`
 	MaxItems    *int              `json:"maxItems"`
-	Order       *int              `json:"x-order"`
+	Order       json.RawMessage   `json:"x-order"`
 	Items       *struct {
 		Type string `json:"type"`
 	} `json:"items"`
@@ -140,9 +151,14 @@ func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, aut
 			for _, rawOpt := range prop.Enum {
 				var sOpt string
 				if err := json.Unmarshal(rawOpt, &sOpt); err == nil {
-					enumOpts = append(enumOpts, sOpt)
-				} else {
-					enumOpts = append(enumOpts, strings.TrimSpace(string(rawOpt)))
+					if !slices.Contains(enumOpts, sOpt) {
+						enumOpts = append(enumOpts, sOpt)
+					}
+				} else if ft != configFieldString {
+					trimmed := strings.TrimSpace(string(rawOpt))
+					if trimmed != "" && !slices.Contains(enumOpts, trimmed) {
+						enumOpts = append(enumOpts, trimmed)
+					}
 				}
 			}
 			if len(enumOpts) > 0 && ft != configFieldBoolean {
@@ -157,12 +173,13 @@ func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, aut
 			Format:      strings.ToLower(strings.TrimSpace(prop.Format)),
 			Required:    req,
 			Enum:        enumOpts,
+			EnumLabels:  parseSchemaEnumLabels(prop.EnumLabels),
 			Default:     prop.Default,
 			Minimum:     cloneFloat64Ptr(prop.Minimum),
 			Maximum:     cloneFloat64Ptr(prop.Maximum),
 			MinItems:    cloneIntPtr(prop.MinItems),
 			MaxItems:    cloneIntPtr(prop.MaxItems),
-			Order:       cloneIntPtr(prop.Order),
+			Order:       parseSchemaOrder(prop.Order),
 			DerivesHost: derives,
 			DerivesAuth: derivesAuth,
 		})
@@ -199,6 +216,43 @@ func cloneIntPtr(v *int) *int {
 	}
 	cp := *v
 	return &cp
+}
+
+func parseSchemaOrder(raw json.RawMessage) *int {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var order int
+	if err := json.Unmarshal([]byte(trimmed), &order); err != nil {
+		return nil
+	}
+	return &order
+}
+
+func parseSchemaEnumLabels(raw json.RawMessage) map[string]string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawMap); err != nil || len(rawMap) == 0 {
+		return nil
+	}
+	labels := make(map[string]string, len(rawMap))
+	for k, v := range rawMap {
+		var sVal string
+		if err := json.Unmarshal(v, &sVal); err != nil {
+			continue
+		}
+		if clean := strings.TrimSpace(sVal); clean != "" {
+			labels[k] = clean
+		}
+	}
+	if len(labels) == 0 {
+		return nil
+	}
+	return labels
 }
 
 func resolveConfigFieldType(prop jsonSchemaPropDoc) configFieldType {
@@ -241,7 +295,17 @@ func configValuesToDraft(specs []configFieldSpec, cfg map[string]any) (map[strin
 			}
 		case configFieldEnum:
 			if val != nil {
-				strVals[sp.Key] = fmt.Sprint(val)
+				sVal := fmt.Sprint(val)
+				if sVal == "" && !slices.Contains(sp.Enum, "") {
+					if defVal, ok := schemaEnumDefaultValue(sp); ok {
+						sVal = defVal
+					} else if len(sp.Enum) > 0 {
+						sVal = sp.Enum[0]
+					}
+				}
+				strVals[sp.Key] = sVal
+			} else if defVal, ok := schemaEnumDefaultValue(sp); ok {
+				strVals[sp.Key] = defVal
 			} else if len(sp.Enum) > 0 {
 				strVals[sp.Key] = sp.Enum[0]
 			} else {
@@ -330,7 +394,12 @@ func parseDraftToConfigMap(
 			out[sp.Key] = boolVals[sp.Key]
 		case configFieldEnum:
 			v := strVals[sp.Key]
-			if v == "" {
+			if v == "" && !slices.Contains(sp.Enum, "") {
+				if defVal, ok := schemaEnumDefaultValue(sp); ok {
+					v = defVal
+				}
+			}
+			if v == "" && !slices.Contains(sp.Enum, "") {
 				if sp.Required {
 					return nil, fmt.Errorf("请为「%s」选择有效值", sp.Label)
 				}
@@ -453,6 +522,17 @@ func formatSchemaBound(v float64) string {
 		return strconv.FormatInt(int64(v), 10)
 	}
 	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func schemaEnumDefaultValue(sp configFieldSpec) (string, bool) {
+	if sp.Default == nil {
+		return "", false
+	}
+	defStr := fmt.Sprint(sp.Default)
+	if len(sp.Enum) > 0 && !slices.Contains(sp.Enum, defStr) {
+		return "", false
+	}
+	return defStr, true
 }
 
 func validateConfigURLValue(label, raw string) error {

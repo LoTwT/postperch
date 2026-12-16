@@ -88,6 +88,10 @@
 ```
 
 - `role` 限定 `"source"` 或 `"target"`：Source 实例仅暴露 `host.commitBatch` 而无 Target 交付接口；Target 实例不暴露 `host.commitBatch`。
+- `config_schema` 驱动桌面端动态表单（首次安装弹窗与实例详情配置编辑复用同一渲染与校验管线，UI 零硬编码业务插件字段）：
+  - 支持 `string`、`integer`、`number`、`boolean`、`array`（`items.type == "string"` 多行输入）与 JSON 回落字段，遵守 `required`、`default`、`minimum`/`maximum` 与 `minItems`/`maxItems` 约束；
+  - 支持 `type: "string"` 且含非空 `enum: [...]` 的枚举字段渲染为 Paper · Sky 分段选择按钮组；支持可选扩展 `x-enum-labels`（`map[string]string`）展示中文选项标签，缺失或非法条目安全回落至原始枚举值；提交与草稿校验严格限定于 `enum` 白名单，缺失时按 `default` 回填（插件升级引入新字段时，旧配置中尚未存在的字段在 UI 草稿自动填充 Schema `default`）；
+  - 支持可选整数扩展 `x-order` 指定表单展示顺序（未指定者排在显式排序字段之后，按必填优先+字典序回落）；对 `x-order` 与 `x-enum-labels` 均实施**局部容错解析**（如非整数 `x-order` 或非对象/非字符串 `x-enum-labels` 仅忽略该扩展，绝不导致整张表单解析失败退化为 0 字段）。
 - `limits` 在宿主硬天花板内尊重 Manifest 声明（默认 `run_timeout_ms = 15000` / 硬天花板 `60000`；默认 `max_response_bytes = 4 MiB` / 硬天花板 `16 MiB`；默认 `memory_limit_bytes = 32 MiB` / 硬天花板 `64 MiB`；默认 `max_return_bytes = 2 MiB` / 硬天花板 `4 MiB`）；任何超出硬天花板的声明均被宿主夹紧，静态权限审查弹窗与已安装实例详情页均显式标注非默认运行预算。
 - `auth_bindings` 支持静态路径、配置 URL 派生（`from_config_key`）与多仓 GitHub 派生（`repo_config_key` + `repo_streams` + `optional` + `require_public_only`）：
   - `repo_config_key` 仅允许搭配 `scheme: "https"`、`host: "api.github.com"`（端口 `443`，且须声明在 `permissions.network.hosts`）、`methods: ["GET"]`、`disallow_query_on_exact: true`、`require_public_only: true`、非空白名单 `allowed_query_params` 及白名单 `repo_streams`（`issues` / `pulls` / `releases`）；

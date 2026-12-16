@@ -282,7 +282,7 @@ func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *p
 	}
 	return &pluginDetailEditState{
 		InstanceID:     inst.InstanceID,
-		RevisionKey:    fmt.Sprintf("%s|%s|%d|%d|%s", inst.InstanceID, inst.UpdatedAt, targetRev, inFlight, formatSecretPresenceKey(secretPresence)),
+		RevisionKey:    fmt.Sprintf("%s|%s|%s|%d|%d|%s", inst.InstanceID, inst.ApprovedSHA256, inst.UpdatedAt, targetRev, inFlight, formatSecretPresenceKey(secretPresence)),
 		Manifest:       manifest,
 		Approval:       approval,
 		BaseConfig:     baseCfg,
@@ -477,7 +477,7 @@ func (p *pluginsController) loadEditState(inst domain.PluginInstance, resetForm 
 	}
 	p.editState.Set(&pluginDetailEditState{
 		InstanceID:     inst.InstanceID,
-		RevisionKey:    fmt.Sprintf("%s|%s|%d|%d|%s", inst.InstanceID, inst.UpdatedAt, targetRev, inFlight, formatSecretPresenceKey(secretPresence)),
+		RevisionKey:    fmt.Sprintf("%s|%s|%s|%d|%d|%s", inst.InstanceID, inst.ApprovedSHA256, inst.UpdatedAt, targetRev, inFlight, formatSecretPresenceKey(secretPresence)),
 		Manifest:       manifest,
 		Approval:       approval,
 		BaseConfig:     baseCfg,
