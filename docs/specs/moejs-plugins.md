@@ -164,15 +164,22 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 
 ## 4. 安全网络、R2-a 受控解压、五元组凭据注入与全出口脱敏
 
-### 4.1 `DialContext` IP 级 SSRF 防护与域名授权（`R3`）
+### 4.1 `DialContext` IP 级 SSRF 防护、受控代理与 TUN Fake-IP 策略（`R3` / `M6-1d`）
 
-1. **强制 `DialContext` 逐 IP 校验**：
-   - 宿主 `http.Transport` 强制设置 `Proxy: nil`（禁止经系统/环境代理绕过内网隔离）；
-   - 在 `DialContext` 中解析目标主机全部 IP（或校验字面 IP），遍历校验并拦截一切非公网地址：**loopback（`127.0.0.0/8`、`::1`）、RFC1918 私网、link-local（`169.254.0.0/16`、`fe80::/10`）、CGNAT（`100.64.0.0/10`）、云 metadata（`169.254.169.254`）、`0.0.0.0/8`、组播、未指定地址及 IPv4-mapped IPv6（`::ffff:127.0.0.1` 等）**；
-   - 例外仅限：插件 Manifest 声明 `allow_loopback_config: true` 且用户显式确认本地 Webhook 地址后，仅对该目标实例配置的**精确 `ip:port`** 放行回环，其余一切内网/metadata 地址与端口仍一律拦截。
-2. **静态 + 配置派生动态域名白名单**：
+1. **安全双通道与桌面端受控代理（纯 Go `CGO_ENABLED=0`）**：
+   - 桌面端在独立 `app_settings` 表持久化 3 项网络通用设置（默认跟随系统代理并开启受控 TUN Fake-IP 放行；修改保存后立即失效并刷新在用插件沙箱网络策略，无需重启应用）：
+     - `network_proxy_mode`：`"system"`（默认，macOS 经纯 Go 短超时/短 TTL 缓存调用 `scutil --proxy` 解析 `HTTP`/`HTTPS`/`SOCKS` 与 `ExceptionsList`，未启用或非 macOS 回落 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`）| `"manual"`（手动指定代理）| `"direct"`（直连）；
+     - `network_proxy_url`：仅 `"manual"` 模式生效；严格限定 `http` / `https` / `socks5` / `socks5h`、须含合法 host 与 port、禁止空白/换行，且**严禁携带嵌入账号密码（`user:pass@`）**以坚守 SQLite 零明文凭据红线（若系统/环境变量代理 URL 含 `userinfo`，所有错误文案与诊断出口强制脱敏）；
+     - `network_allow_tun_fake_ip`：布尔开关（默认 `true`），控制直连路径对 `198.18.0.0/15` 的受控放行。
+   - **外层防线零削弱**：无论直连或代理路径，`AllowRequest`（域名白名单、scheme 校验、非授权禁止原始 IP）、五元组凭据绑定 + 运行期公开仓核验、`CheckRedirect`（禁止带密重定向）、`R2-a` 受控解压双限额与 `Redactor` 全出口脱敏全部 100% 强制生效；插件 JS 绝无权指定、修改或绕过宿主代理目标。
+   - **Loopback 与受限字面 IP 强制旁路代理**：凡目标为回环地址（`localhost` / `127.0.0.0/8` / `::1`）或非公网受限 IP 字面量（如 `169.254.169.254`、`10.0.0.1`、`198.18.0.81` 等），强制旁路代理并走原有 `guardedDialContext`；当有效代理存在且目标为非回环白名单域名时，经由独立隔离的 `proxyTransport`（仅连接该受控代理地址，完整开启 TLS 证书校验、`DisableCompression: true`、`ForceAttemptHTTP2: false`）出站，避免因代理监听 `127.0.0.1:<port>` 而被 `guardedDialContext` 误拦截。
+2. **强制 `DialContext` 逐 IP 校验与受控 TUN Fake-IP（`198.18.0.0/15`）放行**：
+   - 直连传输层强制设置 `Proxy: nil`；在 `DialContext` 中解析目标主机全部 IP（或校验字面 IP），遍历校验并拦截一切非公网地址：**loopback（`127.0.0.0/8`、`::1`）、RFC1918 私网、link-local（`169.254.0.0/16`、`fe80::/10`）、CGNAT（`100.64.0.0/10`）、云 metadata（`169.254.169.254`）、`0.0.0.0/8`、组播、未指定地址及 IPv4-mapped IPv6（`::ffff:127.0.0.1` 等）**；
+   - **回环例外**：仅当插件 Manifest 声明 `allow_loopback_config: true` 且用户显式确认本地地址后，仅对该实例配置的**精确 `ip:port` / `localhost:port`** 放行回环，其余一切内网/metadata 地址与端口仍一律拦截；
+   - **受控 TUN Fake-IP 例外（仅限直连路径，4 项条件须同时满足）**：当且仅当同时满足 ① `network_allow_tun_fake_ip == true`、② 请求协议为 `https`（强制校验目标域名 TLS 证书，绝不放行明文 `http`）、③ 原始目标 `host` 为实例白名单域名（严禁原始 IP 字面量）、④ 解析 IP 落入 RFC 2544 `198.18.0.0/15` 时放行该 IP；其余所有受限网段（含混合解析记录中夹杂其他内网 IP）继续 100% 封禁。当开关关闭且白名单域名解析到 `198.18.0.0/15` 时，在 `ErrSSRFBlocked` 错误中返回脱敏中文引导提示（指引在「通用设置 → 网络与代理」开启 Fake-IP 放行或配置代理）。
+3. **静态 + 配置派生动态域名白名单**：
    - 每个请求出站前必须命中该实例「Manifest 静态声明域名 ∪ 用户配置派生且已授权域名」集合，未声明域名直接返 `ErrDomainDenied`。
-3. **精确哨兵错误与分阶段验证保证**：
+4. **精确哨兵错误与分阶段验证保证**：
    - 严格区分五类哨兵错误，并按拦截发生阶段拆分两类不可混用的验证断言：
      - **前置拒绝类（请求未发出或跳转未跟随）**：`ErrSSRFBlocked`、`ErrDomainDenied` 及被禁止的重定向下一跳（`ErrRedirectBlocked`）——必须按精确哨兵断言，并校验被拒目标（含重定向下一跳目标）**实收请求数为 `0`**；
      - **响应后拒绝类（上游已收到请求并回包）**：`ErrResponseTooLarge` 与 `ErrUnsupportedEncoding`（未知或堆叠编码）——必须按精确哨兵断言，并校验**响应内容零字节暴露给 JS、不触发任何后续请求**，且在交付语义上按**请求可能已发送**处理（见第 4.5 节 `unknown` 归类）。

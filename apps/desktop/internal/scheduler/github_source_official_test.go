@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -2774,4 +2775,67 @@ func TestOfficialGitHubSourceR10DisableStreamWithPendingResumeRestoresPollInterv
 		t.Fatalf("expected re-enabled pulls stream to resume directly at page 6, got pages=%v", pullsPages)
 	}
 	mu.Unlock()
+}
+
+// TestOfficialGitHubSourceScheduledRetryDoesNotClearErrorStatus verifies that after a single-repo
+// manual sync failure marks status=error and arms exponential backoff, the subsequent scheduled retry
+// actually probes the repo (or keeps status=error on failure) rather than silently skipping backoff
+// and falsely resetting status back to idle.
+func TestOfficialGitHubSourceScheduledRetryDoesNotClearErrorStatus(t *testing.T) {
+	ctx := context.Background()
+	var failReq atomic.Bool
+	failReq.Store(true)
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if failReq.Load() {
+			return nil, fmt.Errorf("%w: simulated network failure", plugins.ErrSSRFBlocked)
+		}
+		if req.URL.Path == "/repos/org/solo" {
+			return makeMockGHResp(req, 200, `{"id":42,"full_name":"org/solo","private":false}`, nil), nil
+		}
+		return makeMockGHResp(req, 200, `[]`, nil), nil
+	})
+
+	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+		"repos": []string{"org/solo"},
+	}, nil)
+	if _, err := h.mgr.SetPluginPaused(ctx, inst.InstanceID, false); err != nil {
+		t.Fatalf("SetPluginPaused(false): %v", err)
+	}
+
+	// 1. Manual sync fails -> status MUST persist as error.
+	if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err == nil {
+		t.Fatalf("expected manual sync failure")
+	}
+	afterManual, err := h.mgr.GetPlugin(ctx, inst.InstanceID)
+	if err != nil || afterManual.Status != domain.PluginStatusError {
+		t.Fatalf("status after manual failure = %q (err=%v), want error", afterManual.Status, err)
+	}
+
+	// 2. Simulate the scheduled backoff timer firing 5s later (while per-repo backoff_until is still +30s):
+	// it MUST NOT silently succeed and overwrite status=error back to idle!
+	slot := h.mgr.SourceScheduler().getOrCreateSlotLocked(inst.InstanceID)
+	slot.runMu.Lock()
+	_, schedErr := h.mgr.SourceScheduler().executeLocked(ctx, inst.InstanceID, slot, "scheduled")
+	slot.runMu.Unlock()
+	if schedErr == nil {
+		t.Fatalf("scheduled retry while upstream still failing MUST fail and keep status=error")
+	}
+	afterSched, err := h.mgr.GetPlugin(ctx, inst.InstanceID)
+	if err != nil || afterSched.Status != domain.PluginStatusError {
+		t.Fatalf("status after failing scheduled retry = %q (err=%v), want error", afterSched.Status, err)
+	}
+
+	// 3. Once upstream recovers, scheduled retry immediately succeeds and restores idle.
+	failReq.Store(false)
+	slot.runMu.Lock()
+	_, recoverErr := h.mgr.SourceScheduler().executeLocked(ctx, inst.InstanceID, slot, "scheduled")
+	slot.runMu.Unlock()
+	if recoverErr != nil {
+		t.Fatalf("scheduled retry after recovery failed: %v", recoverErr)
+	}
+	afterRecover, err := h.mgr.GetPlugin(ctx, inst.InstanceID)
+	if err != nil || afterRecover.Status != domain.PluginStatusIdle {
+		t.Fatalf("status after recovery = %q (err=%v), want idle", afterRecover.Status, err)
+	}
 }

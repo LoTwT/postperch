@@ -79,12 +79,56 @@ func (e *NetworkError) Error() string {
 		return "<nil>"
 	}
 	if e.Message != "" {
-		return fmt.Sprintf("%s: %s", e.Phase, e.Message)
+		prefix := string(e.Phase) + ": "
+		if e.Phase != "" && strings.HasPrefix(e.Message, prefix) {
+			return e.Message
+		}
+		if e.Phase != "" {
+			return prefix + e.Message
+		}
+		return e.Message
 	}
 	if e.Err != nil {
-		return fmt.Sprintf("%s: %s", e.Phase, e.Err.Error())
+		msg := cleanNetworkErrorMessage(e.Phase, e.Err.Error())
+		if e.Phase != "" {
+			return fmt.Sprintf("%s: %s", e.Phase, msg)
+		}
+		return msg
 	}
 	return string(e.Phase)
+}
+
+func cleanNetworkErrorMessage(phase NetworkErrorPhase, raw string) string {
+	msg := strings.TrimSpace(ScrubURLUserinfo(raw))
+	if msg == "" {
+		return ""
+	}
+	phasePrefix := string(phase) + ": "
+	for phase != "" && strings.HasPrefix(msg, phasePrefix) {
+		msg = strings.TrimSpace(strings.TrimPrefix(msg, phasePrefix))
+	}
+	var redundantPrefixes []string
+	switch phase {
+	case PhaseSSRFBlocked:
+		redundantPrefixes = []string{ErrSSRFBlocked.Error() + ": "}
+	case PhaseDomainDenied:
+		redundantPrefixes = []string{ErrDomainDenied.Error() + ": "}
+	case PhaseRedirectBlocked:
+		redundantPrefixes = []string{ErrRedirectBlocked.Error() + ": "}
+	case PhaseResponseTooLarge:
+		redundantPrefixes = []string{ErrResponseTooLarge.Error() + ": "}
+	case PhaseUnsupportedEncoding:
+		redundantPrefixes = []string{ErrUnsupportedEncoding.Error() + ": "}
+	}
+	for _, p := range redundantPrefixes {
+		if strings.HasPrefix(msg, p) {
+			trimmed := strings.TrimSpace(strings.TrimPrefix(msg, p))
+			if trimmed != "" {
+				msg = trimmed
+			}
+		}
+	}
+	return msg
 }
 
 func (e *NetworkError) Unwrap() error {

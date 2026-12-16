@@ -111,18 +111,20 @@ type PluginDiagnostics struct {
 
 // ManagerOptions configures Manager, SourceScheduler, and TargetRunner.
 type ManagerOptions struct {
-	Store              *store.SQLiteStore
-	EventBus           *service.ResourceEventBus
-	Secrets            secrets.SecretsStore
-	Clock              domain.Clock
-	IDGenerator        domain.IDGenerator
-	TimerScheduler     service.TimerScheduler
-	Resolver           plugins.IPResolver
-	BaseTransport      http.RoundTripper
-	CatalogRootDir     string
-	OfficialCatalog    *official.Catalog
-	LeaseTTL           time.Duration
-	DiagnosticCapacity int
+	Store               *store.SQLiteStore
+	EventBus            *service.ResourceEventBus
+	Secrets             secrets.SecretsStore
+	Clock               domain.Clock
+	IDGenerator         domain.IDGenerator
+	TimerScheduler      service.TimerScheduler
+	Resolver            plugins.IPResolver
+	BaseTransport       http.RoundTripper
+	NetworkSettings     *domain.NetworkSettings
+	SystemProxyDetector *plugins.SystemProxyDetector
+	CatalogRootDir      string
+	OfficialCatalog     *official.Catalog
+	LeaseTTL            time.Duration
+	DiagnosticCapacity  int
 
 	// Source scheduler tuning (all optional with safe production defaults).
 	DefaultPollInterval time.Duration
@@ -162,6 +164,7 @@ type Manager struct {
 	idGen           domain.IDGenerator
 	resolver        plugins.IPResolver
 	baseTransport   http.RoundTripper
+	systemProxy     *plugins.SystemProxyDetector
 	catalogStore    *CatalogStore
 	officialCatalog *official.Catalog
 	diagCap         int
@@ -169,18 +172,20 @@ type Manager struct {
 	sourceScheduler *SourceScheduler
 	targetRunner    *TargetRunner
 
-	mu             sync.Mutex
-	lifecycleLocks map[string]*sync.Mutex // per-instance lifecycle serialization lock (R5)
-	sandboxes      map[string]*plugins.Sandbox
-	sandboxKey     map[string]string // cache key: approvedSHA256 + "|" + configJSON + "|" + secretGen
-	secretGen      map[string]uint64
-	instanceGen    map[string]uint64
-	mutating       map[string]int // per-instance revoking-mutation barrier preventing sandbox/probe escape (R8)
-	activeProbes   map[string]map[uint64]*activeProbe
-	nextProbeID    uint64
-	diags          map[string]*instanceDiagnostics
-	started        bool
-	closed         bool
+	mu              sync.Mutex
+	lifecycleLocks  map[string]*sync.Mutex // per-instance lifecycle serialization lock (R5)
+	sandboxes       map[string]*plugins.Sandbox
+	sandboxKey      map[string]string // cache key: approvedSHA256 + "|" + configJSON + "|" + secretGen + "|" + networkGen
+	secretGen       map[string]uint64
+	instanceGen     map[string]uint64
+	networkSettings domain.NetworkSettings
+	networkGen      uint64
+	mutating        map[string]int // per-instance revoking-mutation barrier preventing sandbox/probe escape (R8)
+	activeProbes    map[string]map[uint64]*activeProbe
+	nextProbeID     uint64
+	diags           map[string]*instanceDiagnostics
+	started         bool
+	closed          bool
 
 	changeMu     sync.RWMutex
 	nextChangeID uint64
@@ -220,6 +225,17 @@ func NewManager(opts ManagerOptions) *Manager {
 		catStore = NewCatalogStore(opts.CatalogRootDir)
 	}
 
+	netSettings := domain.DefaultNetworkSettings()
+	if opts.NetworkSettings != nil {
+		if validated, vErr := domain.ValidateNetworkSettings(*opts.NetworkSettings); vErr == nil {
+			netSettings = validated
+		}
+	}
+	sysProxy := opts.SystemProxyDetector
+	if sysProxy == nil {
+		sysProxy = plugins.NewSystemProxyDetector(plugins.SystemProxyDetectorOptions{})
+	}
+
 	m := &Manager{
 		store:           opts.Store,
 		eventBus:        opts.EventBus,
@@ -230,6 +246,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		idGen:           idGen,
 		resolver:        opts.Resolver,
 		baseTransport:   opts.BaseTransport,
+		systemProxy:     sysProxy,
 		catalogStore:    catStore,
 		officialCatalog: cat,
 		diagCap:         diagCap,
@@ -238,6 +255,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		sandboxKey:      make(map[string]string),
 		secretGen:       make(map[string]uint64),
 		instanceGen:     make(map[string]uint64),
+		networkSettings: netSettings,
 		mutating:        make(map[string]int),
 		activeProbes:    make(map[string]map[uint64]*activeProbe),
 		diags:           make(map[string]*instanceDiagnostics),
@@ -268,6 +286,60 @@ func (m *Manager) SourceScheduler() *SourceScheduler { return m.sourceScheduler 
 
 // TargetRunner returns the managed TargetRunner.
 func (m *Manager) TargetRunner() *TargetRunner { return m.targetRunner }
+
+// NetworkSettings returns the currently active desktop network settings used for plugin sandboxes.
+func (m *Manager) NetworkSettings() domain.NetworkSettings {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.networkSettings
+}
+
+// UpdateNetworkSettings refreshes the active desktop proxy and TUN Fake-IP settings immediately,
+// invalidating cached sandboxes and refreshing live NetworkGuards so subsequent testConnection,
+// SyncNow, and scheduled/target runs apply the new settings without restarting the app.
+func (m *Manager) UpdateNetworkSettings(settings domain.NetworkSettings) error {
+	validated, err := domain.ValidateNetworkSettings(settings)
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	m.networkSettings = validated
+	m.networkGen++
+	evicted := make([]*plugins.Sandbox, 0, len(m.sandboxes))
+	for id, sb := range m.sandboxes {
+		evicted = append(evicted, sb)
+		delete(m.sandboxes, id)
+		delete(m.sandboxKey, id)
+	}
+	probes := make([]*plugins.Sandbox, 0)
+	for _, instProbes := range m.activeProbes {
+		for _, p := range instProbes {
+			if p != nil && p.sandbox != nil {
+				probes = append(probes, p.sandbox)
+			}
+		}
+	}
+	sysProxy := m.systemProxy
+	m.mu.Unlock()
+
+	if sysProxy != nil {
+		sysProxy.Invalidate()
+	}
+	for _, sb := range evicted {
+		if ng := sb.NetworkGuard(); ng != nil {
+			_ = ng.UpdateNetworkConfig(validated.ProxyMode, validated.ProxyURL, validated.AllowTUNFakeIP)
+			ng.CloseIdleConnections()
+		}
+	}
+	for _, sb := range probes {
+		if ng := sb.NetworkGuard(); ng != nil {
+			_ = ng.UpdateNetworkConfig(validated.ProxyMode, validated.ProxyURL, validated.AllowTUNFakeIP)
+		}
+	}
+	m.notifyChange()
+	return nil
+}
 
 // Start loads persisted plugin instances (0 on a fresh install) and starts the Source scheduler
 // and Target runner (including expired lease startup recovery).
@@ -1547,7 +1619,8 @@ func (m *Manager) loadVerifiedSandboxWithMeta(
 		return inst, nil, startGen, expect, plugins.ErrRunExpired
 	}
 	sGen := m.secretGen[inst.InstanceID]
-	cacheKey := fmt.Sprintf("%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), sGen, runTimeoutOverride.Nanoseconds())
+	nGen := m.networkGen
+	cacheKey := fmt.Sprintf("%s|%s|%d|%d|%d", actualHash, string(inst.ConfigJSON), sGen, nGen, runTimeoutOverride.Nanoseconds())
 	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == cacheKey {
 		m.mu.Unlock()
 		return inst, existing, startGen, expect, nil
@@ -1606,21 +1679,30 @@ func (m *Manager) buildSandbox(
 		secProvider = m.secProvider
 	}
 
+	m.mu.Lock()
+	netSettings := m.networkSettings
+	sysProxy := m.systemProxy
+	m.mu.Unlock()
+
 	return plugins.NewSandbox(plugins.SandboxOptions{
-		InstanceID:         instanceID,
-		Manifest:           manifest,
-		Source:             artifactBytes,
-		Approval:           approval,
-		Config:             cfgCopy,
-		KVStore:            m.kvStore,
-		BatchCommitter:     m.committer,
-		SecretProvider:     secProvider,
-		Redactor:           redactor,
-		Resolver:           m.resolver,
-		BaseTransport:      m.baseTransport,
-		RunTimeout:         runTimeoutOverride,
-		DiagnosticCapacity: m.diagCap,
-		LogCapacity:        m.diagCap,
+		InstanceID:          instanceID,
+		Manifest:            manifest,
+		Source:              artifactBytes,
+		Approval:            approval,
+		Config:              cfgCopy,
+		KVStore:             m.kvStore,
+		BatchCommitter:      m.committer,
+		SecretProvider:      secProvider,
+		Redactor:            redactor,
+		Resolver:            m.resolver,
+		BaseTransport:       m.baseTransport,
+		ProxyMode:           netSettings.ProxyMode,
+		ProxyURL:            netSettings.ProxyURL,
+		AllowTUNFakeIP:      netSettings.AllowTUNFakeIP,
+		SystemProxyDetector: sysProxy,
+		RunTimeout:          runTimeoutOverride,
+		DiagnosticCapacity:  m.diagCap,
+		LogCapacity:         m.diagCap,
 		LogSink: func(entry plugins.LogEntry) {
 			d.logs.Push(entry)
 		},

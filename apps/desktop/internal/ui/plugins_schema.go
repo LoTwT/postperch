@@ -42,6 +42,7 @@ type configFieldSpec struct {
 	Maximum     *float64
 	MinItems    *int
 	MaxItems    *int
+	Order       *int
 	DerivesHost bool
 	DerivesAuth bool
 }
@@ -63,6 +64,7 @@ type jsonSchemaPropDoc struct {
 	Maximum     *float64          `json:"maximum"`
 	MinItems    *int              `json:"minItems"`
 	MaxItems    *int              `json:"maxItems"`
+	Order       *int              `json:"x-order"`
 	Items       *struct {
 		Type string `json:"type"`
 	} `json:"items"`
@@ -160,12 +162,21 @@ func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, aut
 			Maximum:     cloneFloat64Ptr(prop.Maximum),
 			MinItems:    cloneIntPtr(prop.MinItems),
 			MaxItems:    cloneIntPtr(prop.MaxItems),
+			Order:       cloneIntPtr(prop.Order),
 			DerivesHost: derives,
 			DerivesAuth: derivesAuth,
 		})
 	}
 
 	sort.Slice(specs, func(i, j int) bool {
+		hasOrderI := specs[i].Order != nil
+		hasOrderJ := specs[j].Order != nil
+		if hasOrderI != hasOrderJ {
+			return hasOrderI
+		}
+		if hasOrderI && *specs[i].Order != *specs[j].Order {
+			return *specs[i].Order < *specs[j].Order
+		}
 		if specs[i].Required != specs[j].Required {
 			return specs[i].Required
 		}

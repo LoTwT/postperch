@@ -212,7 +212,7 @@ func renderConflictColumn(
 				s.TextColor(paperSky.TextPrimary),
 			)
 			if triagedAt != nil && *triagedAt != "" {
-				mygoui.Text("更新于 "+*triagedAt).Style(
+				mygoui.Text("更新于 "+formatDetailedTimestamp(*triagedAt)).Style(
 					s.FontSize(12),
 					s.FontFeatures("tnum"),
 					s.TextColor(paperSky.TextMuted),

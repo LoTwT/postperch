@@ -11,8 +11,8 @@ import (
 
 // SupportedSchemaVersion is the current independent Desktop SQLite schema version.
 // Desktop intentionally does not migrate or import legacy TypeScript v1 databases.
-// Baseline Desktop v1 databases (with DesktopApplicationID) upgrade transactionally to v2.
-const SupportedSchemaVersion = 2
+// Baseline Desktop v1/v2 databases (with DesktopApplicationID) upgrade transactionally to v3.
+const SupportedSchemaVersion = 3
 
 // DesktopApplicationID identifies SQLite files created by PostPerch Desktop ("PPD1" in ASCII).
 // Together with SupportedSchemaVersion and schema verification, this prevents opening legacy
@@ -170,6 +170,14 @@ CREATE INDEX IF NOT EXISTS idx_plugin_instances_kind_enabled
   ON plugin_instances (kind, enabled, paused, instance_id);
 `
 
+const desktopSchemaV2ToV3SQL = `
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`
+
 func (s *SQLiteStore) initSchema(ctx context.Context) error {
 	return s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		var version int
@@ -186,7 +194,7 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 			return domain.UnsupportedSchemaVersion(version, SupportedSchemaVersion)
 		}
 
-		if version == 1 {
+		if version == 1 || version == 2 {
 			if appID != DesktopApplicationID {
 				return domain.UnsupportedSchema(
 					fmt.Sprintf(
@@ -197,13 +205,21 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 					),
 				)
 			}
-			if err := verifyDesktopSchemaV1(ctx, wtx.conn); err != nil {
-				return err
-			}
-			if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1ToV2SQL); err != nil {
-				return fmt.Errorf("upgrade desktop schema v1 -> v2: %w", err)
+			if version == 1 {
+				if err := verifyDesktopSchemaV1(ctx, wtx.conn); err != nil {
+					return err
+				}
+				if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1ToV2SQL); err != nil {
+					return fmt.Errorf("upgrade desktop schema v1 -> v2: %w", err)
+				}
 			}
 			if err := verifyDesktopSchemaV2(ctx, wtx.conn); err != nil {
+				return err
+			}
+			if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV2ToV3SQL); err != nil {
+				return fmt.Errorf("upgrade desktop schema v2 -> v3: %w", err)
+			}
+			if err := verifyDesktopSchemaV3(ctx, wtx.conn); err != nil {
 				return err
 			}
 			if _, err := wtx.conn.ExecContext(
@@ -226,7 +242,7 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 					),
 				)
 			}
-			if err := verifyDesktopSchemaV2(ctx, wtx.conn); err != nil {
+			if err := verifyDesktopSchemaV3(ctx, wtx.conn); err != nil {
 				return err
 			}
 			return nil
@@ -257,6 +273,9 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 		}
 		if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1ToV2SQL); err != nil {
 			return fmt.Errorf("apply desktop schema v2 tables: %w", err)
+		}
+		if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV2ToV3SQL); err != nil {
+			return fmt.Errorf("apply desktop schema v3 tables: %w", err)
 		}
 
 		nowISO := domain.FormatUTC(s.clock.Now())
@@ -311,6 +330,13 @@ func verifyDesktopSchemaV2(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 	return verifyRequiredTables(ctx, conn, []string{"plugin_instances"})
+}
+
+func verifyDesktopSchemaV3(ctx context.Context, conn *sql.Conn) error {
+	if err := verifyDesktopSchemaV2(ctx, conn); err != nil {
+		return err
+	}
+	return verifyRequiredTables(ctx, conn, []string{"app_settings"})
 }
 
 func verifyRequiredTables(ctx context.Context, conn *sql.Conn, requiredTables []string) error {

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/MoeForge/moejs"
 	"github.com/MoeForge/moejs/engine"
@@ -21,22 +22,26 @@ import (
 
 // SandboxOptions configures a single isolated plugin instance sandbox.
 type SandboxOptions struct {
-	InstanceID         string
-	Manifest           *Manifest
-	Source             []byte
-	Approval           *ApprovalRecord
-	Config             map[string]any
-	KVStore            KVStore
-	BatchCommitter     BatchCommitter
-	SecretProvider     SecretProvider
-	Redactor           *Redactor
-	Resolver           IPResolver
-	BaseTransport      http.RoundTripper
-	LogSink            func(LogEntry)
-	DiagnosticHook     func(NetworkDiagnostic)
-	DiagnosticCapacity int
-	LogCapacity        int
-	MaxLogBytes        int
+	InstanceID          string
+	Manifest            *Manifest
+	Source              []byte
+	Approval            *ApprovalRecord
+	Config              map[string]any
+	KVStore             KVStore
+	BatchCommitter      BatchCommitter
+	SecretProvider      SecretProvider
+	Redactor            *Redactor
+	Resolver            IPResolver
+	BaseTransport       http.RoundTripper
+	ProxyMode           domain.NetworkProxyMode
+	ProxyURL            string
+	AllowTUNFakeIP      bool
+	SystemProxyDetector *SystemProxyDetector
+	LogSink             func(LogEntry)
+	DiagnosticHook      func(NetworkDiagnostic)
+	DiagnosticCapacity  int
+	LogCapacity         int
+	MaxLogBytes         int
 
 	// Optional host ceiling overrides (strictly clamped to safe host ceilings).
 	RunTimeout         time.Duration
@@ -190,6 +195,10 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 		MaxResponseBytes:     maxRespBytes,
 		Resolver:             opts.Resolver,
 		BaseTransport:        opts.BaseTransport,
+		ProxyMode:            opts.ProxyMode,
+		ProxyURL:             opts.ProxyURL,
+		AllowTUNFakeIP:       opts.AllowTUNFakeIP,
+		SystemProxyDetector:  opts.SystemProxyDetector,
 		SecretProvider:       opts.SecretProvider,
 		Redactor:             redactor,
 		Diagnostics:          NewRingBuffer[NetworkDiagnostic](diagCap),
