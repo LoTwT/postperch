@@ -1,6 +1,76 @@
-# `@postperch/github-source` 只读 GitHub 来源插件规格
+# GitHub 只读来源插件规格
 
-本文档说明 `@postperch/github-source`（位于 `plugins/github-source/`）的定位边界、安全与最小权限模型、GitHub REST API 增量同步算法、消息格式、本地检查点约束、配置用法及已知限制。
+本文档覆盖 PostPerch 两套 GitHub 只读来源插件规格：
+
+- **第一部分（当前主推 · Desktop 官方插件）**：`postperch.github-source`（位于 `apps/desktop/plugins/official/github-source/github-source.ts`，经 `//go:embed` 注册至 Desktop 官方插件目录，运行于 `moejs@v0.2.0-alpha.3` 沙箱，严格仅限公开仓库，支持 Issues / PRs / Releases 三流增量同步）。
+- **第二部分（维护冻结 · 旧 TS 进程外插件）**：`@postperch/github-source`（位于 `plugins/github-source/`，供旧 TS HTTP MCP 网关使用）。
+
+---
+
+## 第一部分：PostPerch Desktop 官方 `postperch.github-source` 插件（`M6-1`）
+
+### D1. 分发边界、零预装与运行时约束
+
+- **源码与嵌入**：单文件 TypeScript 源码位于 `apps/desktop/plugins/official/github-source/github-source.ts`，在 `apps/desktop/plugins/official/catalog.go` 中经 `//go:embed` 注册为只读官方目录条目（ID `postperch.github-source`、名称 `GitHub 公开仓库来源`、版本 `1.0.0`、角色 `source`）。
+- **零预装、零特权**：全新启动时已安装插件数恒为 `0`；用户通过「插件管理 → 官方插件目录 → 审查并导入」触发内容寻址落盘，与本地插件一致走 `PreviewArtifact` 零代码执行预审、静态权限弹窗（实时展示派生五元组与 `30s` / `5 MiB` 非默认运行预算）与双哈希绑定显式授权。
+- **`moejs@v0.2.0-alpha.3` 约束**：纯 type-stripping TypeScript（不使用 `enum`、带值 `namespace`、构造函数参数属性，0 模块导入）；零 Node 内置依赖，使用纯 JS UTF-8 字节计数与完整 Unicode 码点安全截断（正确处理 UTF-16 surrogate pairs，不劈裂 CJK/emoji），使用 `host.crypto.sha256` 计算哈希。
+
+### D2. Manifest 权限、预算与 `config_schema`
+
+- **运行预算（`limits`）**：`run_timeout_ms: 30000`（30 秒，低于宿主 60 秒天花板）、`max_response_bytes: 5242880`（5 MiB，低于宿主 16 MiB 天花板）。
+- **网络与凭据权限**：
+  - `permissions.network.hosts: ["api.github.com"]`，`allow_public_redirects: false`（禁止任何 `3xx` 重定向）；
+  - `permissions.secrets: ["github_pat"]`（Fine-grained PAT，显式可选凭据，仅用于将公开仓限流由 60/h 提至 5,000/h）；
+  - 单条统一 `auth_bindings`：`secret_ref: "github_pat"`、`repo_config_key: "repos"`、`repo_streams: ["issues", "pulls", "releases"]`、`optional: true`、`require_public_only: true`、`scheme: "https"`、`host: "api.github.com"`、`methods: ["GET"]`、`header_name: "Authorization"`、`header_template: "Bearer {{secret}}"`、`disallow_query_on_exact: true`、`allowed_query_params: ["state","sort","direction","per_page","since","page","after","before","cursor"]`。
+- **配置 Schema（`config_schema`）**：
+
+| 字段 | 类型 | 必填 | 默认值 | 约束与说明 |
+|---|---|---|---|---|
+| `repos` | `string[]` | 是 | - | `minItems: 1`、`maxItems: 20`，每项 `<owner>/<repo>`（UI 自动去空白与空行，运行时小写规范化去重） |
+| `include_issues` | `boolean` | 否 | `true` | 是否同步 Issues（`github.issue`） |
+| `include_pull_requests` | `boolean` | 否 | `true` | 是否同步 Pull Requests（`github.pull_request`） |
+| `include_releases` | `boolean` | 否 | `true` | 是否同步 Releases（`github.release`，不含裸 Git Tags） |
+| `include_prereleases` | `boolean` | 否 | `false` | 是否包含标记为 `prerelease` 的 Release（`draft` 始终过滤） |
+| `poll_interval_seconds` | `integer` | 否 | `300` | `60..86400` 秒 |
+| `initial_lookback_hours` | `integer` | 否 | `24` | `1..168` 小时 |
+| `max_content_bytes` | `integer` | 否 | `16384` | `1024..65536` UTF-8 字节（默认 16 KiB） |
+
+### D3. 公开仓双重门禁与三流状态机
+
+1. **每轮每仓全量公开性预检（无元数据 ETag 缓存）**：
+   - 每轮对每个仓库执行 `GET https://api.github.com/repos/<owner_lower>/<repo_lower>`（**绝不发送 `If-None-Match` / `If-Modified-Since`**）；
+   - Go 宿主 `NetworkGuard` 与插件双重校验 `200 OK`、`id > 0`、`full_name` 大小写不敏感匹配、`private === false`；验证通过后宿主原子注册 `/repositories/<repo_id>/{issues,pulls,releases}` 派生分页路径；
+   - 若为私有、异常、公转私或 `3xx`，宿主立即撤销运行期核验态与派生绑定（0 流请求），插件记录诊断与仓级退避并跳过该仓；私转公后下轮自动恢复。若仓库 `repo_id` 变更则重置流基线。
+2. **三流显式状态机**：
+   - 每仓每流维护 `{ watermark, candidate_watermark, resume, history_floor, scan_anchor, baseline_epoch, items }`；达到页预算（每流每轮最多 `5` 页）、限流、软超时或中途失败时**绝不提前推进 `watermark`**；
+   - **Issues（`github.issue`）**：`since = logical_since - 1s` 缓冲 + `resume` + 跨页同秒 `pass_ids`（有界上限 `2000`）双轮不动点校验，过滤 `pull_request != null`；快照跟踪 `(state, state_reason)`；
+   - **PRs（`github.pull_request`）**：按 `updated` 降序分页，首页记录 `candidate_watermark`，仅触达 `updated_at < stop_before` 或无 `next` 页时推进 `watermark` 并清除 `resume`；快照跟踪 `(state, draft, merged, requested_reviewers, requested_teams)`；
+   - **Releases（`github.release`）**：`effectiveAt = published_at || created_at`，始终过滤 `draft === true`，按 `include_prereleases` 过滤 `prerelease === true`；因 `/releases` 非严格单调，仅当**整页有效条目均早于 `stop_before`** 或无 `next` 页时停止翻页；条目身份绑定数字 `release.id`（非可变 `tag_name`）；`title` 在 `name` 为空或等于 `tag_name` 时不重复拼接；不承诺捕获纯正文编辑或任意历史撤回；
+   - 遵循 GitHub `Link: <...>; rel="next"` 分页（严格校验 `https://api.github.com`、路径白名单含 `/repositories/<repo_id>/<stream>`、查询参数白名单与禁自循环）。
+
+### D4. 紧凑指纹、防吞变 `external_id` 与零标签污染
+
+- **紧凑指纹**：`items[key] = { s, h, t, c }`（不存正文与明文评审人列表）；容量上限单仓每流 `300` 条、整实例 `3000` 条，优先淘汰 `c === true` 且 `t` 最旧条目并记录 `warn` 诊断日志。
+- **防吞变 `external_id`**：`github:<repo_id>:<issue|pr|release>:<num_or_id>:e<epoch>:s<seq>:<snapHash12>`。即使已关闭条目被淘汰后重开导致 `seq` 回到 `s1`，因新状态 `snapHash12` 不同，SQLite 仍作为新消息入库而非静默去重吞并。
+- **消息正文与零标签污染**：
+  - `content_type: "text/markdown"`（桌面端以「Markdown（纯文本安全视图）」渲染），由结构化头部（仓库、类型与编号/Tag、状态与触发原因、作者、GitHub 原仓标签、评审人、原文链接）+ `---` + 按 UTF-8 码点安全截断的正文组成（总字节 `<= max_content_bytes`）；
+  - `original_url` 严格校验 `https://github.com/<owner>/<repo>/...`，非法链接安全回退规范链接；
+  - **GitHub 原仓标签仅保留在正文摘要与 `metadata.github_labels` 中，绝不写入 PostPerch 分拣标签（`labels` 恒为空数组）**。
+
+### D5. 分段提交、软超时轮转、限流隔离与只读 `testConnection()`
+
+- **分段 `commitBatch` + CAS**：绝不传 `checkpoint_kv_key` 或 `expected_checkpoint`，仅用 `{ expected_revision: currentRev }` CAS；按页且每批 `<= 50` 条且累计消息字节 `<= 1.5 MiB` 立即提交并刷新 `currentRev`，CAS 冲突立即中止本轮。
+- **软超时与多仓公平轮转**：单轮耗时触达 `22s` 或请求数触达单轮预算（PAT 模式 `60` 次、匿名模式检测到 `X-RateLimit-Limit <= 100` 自动收紧至 `16` 次）时落盘 `resume` 与 `next_repo_index`，正常返回短延迟 `next_delay_ms: 10000`（10 秒）续扫，防止尾部仓库饥饿。
+- **限流与多仓故障隔离**：
+  - 检测到 `429` 或 `403` 主/次级限流（`X-RateLimit-Remaining: 0` + `X-RateLimit-Reset`、`Retry-After` 或响应体 `secondary rate limit`，缺头保底 `60s`）时立即停止后续请求，保留已提交分段，记录 `warn` 日志并**正常返回 `{ committed, deduplicated, revision, retry_after_ms }`**（不 `throw`）；
+  - 单仓 `404` / 私有拒收 / `5xx` 记录仓级诊断与短退避并继续健康仓库；部分成功正常返回，**仅全部仓库均失败（含全仓 `401` PAT 失效）时 `throw`**。
+- **只读 `testConnection()`**：最多探测前 `5` 个配置仓库的 `GET /repos/<o>/<r>`，核验 `200` 与 `private === false`，返回脱敏摘要（已核验仓数、剩余限流配额、匿名/PAT 鉴权模式），零 KV 写入、零 `commitBatch`。
+
+---
+
+## 第二部分：旧 TS 进程外插件 `@postperch/github-source`（维护冻结）
+
+以下章节保留原 `@postperch/github-source`（位于 `plugins/github-source/`）的定位边界、安全与最小权限模型、GitHub REST API 增量同步算法、消息格式、本地检查点约束、配置用法及已知限制。
 
 ## 目录
 

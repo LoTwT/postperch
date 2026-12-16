@@ -411,8 +411,13 @@ func TestOfficialCatalogUIImportLiveDerivedPreviewAndUpgradeFlow(t *testing.T) {
 	ctx := context.Background()
 	scratchDir := strings.TrimSpace(os.Getenv("POSTPERCH_RENDER_SCRATCH_DIR"))
 
-	// 1. Verify production default (empty catalog) displays honest empty notice and zero preinstalled plugins.
-	emptySvc := newCatalogUITestAppService(t, t.TempDir(), nil, nil)
+	// 1. Verify an explicit empty catalog displays honest empty notice, and production default
+	//    exposes official github-source with zero preinstalled plugins on fresh startup.
+	emptyCat, err := official.NewCatalog()
+	if err != nil {
+		t.Fatalf("NewCatalog empty: %v", err)
+	}
+	emptySvc := newCatalogUITestAppService(t, t.TempDir(), nil, emptyCat)
 	defer func() { _ = emptySvc.Close() }()
 	ttEmpty := mygoui.NewTester(NewMainView(emptySvc), 1280, 800)
 	if err := ttEmpty.Click("nav-插件管理"); err != nil {
@@ -424,6 +429,12 @@ func TestOfficialCatalogUIImportLiveDerivedPreviewAndUpgradeFlow(t *testing.T) {
 	}
 	assertNoForbiddenInternalCopy(t, ttEmpty)
 	assertReactiveHygiene(t, ttEmpty)
+
+	defaultProdSvc := newCatalogUITestAppService(t, t.TempDir(), nil, nil)
+	if installed, err := defaultProdSvc.ListPlugins(ctx, nil); err != nil || len(installed) != 0 {
+		t.Fatalf("production default fresh startup must have 0 preinstalled plugins, got %d (err=%v)", len(installed), err)
+	}
+	_ = defaultProdSvc.Close()
 
 	// 2. Build mock official catalog v1 and v2 sharing one DataDir & Keychain.
 	dataDir := t.TempDir()

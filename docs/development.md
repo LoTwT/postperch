@@ -85,17 +85,26 @@ POSTPERCH_DEV_SECRETS_FILE=/private/tmp/postperch-dev-secrets.json \
 GOTOOLCHAIN=auto CGO_ENABLED=0 go run -tags postperch_dev ./cmd/postperch
 ```
 
-### 2.4 外置 Canary 插件端到端验证（`apps/desktop/testdata/canary/`）
+### 2.4 官方插件目录（`apps/desktop/plugins/official/`）与外置 Canary 验收
 
-生产应用默认 0 内置插件、0 消息；底座验证使用外置单文件插件：
+PostPerch Desktop 保持全新启动 **0 已安装插件、0 消息**，官方插件统一维护在 `apps/desktop/plugins/official/` 并经 `//go:embed` 注册到只读官方目录（零特权，经由「官方插件目录 → 审查并导入」走完整 `PreviewArtifact` 与双哈希显式授权）：
 
-- 来源插件：[`apps/desktop/testdata/canary/canary-source.ts`](../apps/desktop/testdata/canary/canary-source.ts)
-- 目标插件：[`apps/desktop/testdata/canary/canary-target.ts`](../apps/desktop/testdata/canary/canary-target.ts)
+- 官方 GitHub 公开仓库来源插件：[`apps/desktop/plugins/official/github-source/github-source.ts`](../apps/desktop/plugins/official/github-source/github-source.ts)（注册于 [`apps/desktop/plugins/official/catalog.go`](../apps/desktop/plugins/official/catalog.go)）
+- 底座合成 Canary 外置夹具：[`apps/desktop/testdata/canary/canary-source.ts`](../apps/desktop/testdata/canary/canary-source.ts) 与 [`apps/desktop/testdata/canary/canary-target.ts`](../apps/desktop/testdata/canary/canary-target.ts)
 
-自动化全链路验收与 200 轮 `moejs` + SQLite 压测命令：
+官方插件全链路 Mock / UI E2E 与底座 Canary 验收命令：
 
 ```bash
 cd apps/desktop
+
+# 运行官方插件目录单测（含真实 moejs.CompileTS 校验）
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./plugins/official
+
+# 运行官方 github-source.ts 全链路本地 Mock GitHub 集成测试矩阵（零修改真插件）
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/scheduler -run 'TestOfficialGitHubSource'
+
+# 运行真实 Desktop UI 官方目录导入 -> 实时派生五元组 -> 授权同步 -> 收件箱阅读详情 E2E
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficialGitHubSourceDesktopUIEndToEnd|TestOfficialCatalogUIImportLiveDerivedPreviewAndUpgradeFlow'
 
 # 运行 M5 全链路端到端验收（空库导入 Canary Source -> SyncNow -> 外部 MCP + 真实 TS SDK ->
 # UI 令牌轮换断旧 SSE 与 401 -> 导入 Canary Target -> 详情页外发 F19/HMAC/Bearer -> 交付视图 -> 重启零静默重放）
@@ -155,10 +164,11 @@ POSTPERCH_DATA_DIR=/private/tmp/postperch-manual-check \
 - `apps/desktop/internal/service/`：`F9` 释放写锁后逐监听器 `recover()` 异常隔离 EventBus 与 `NextDeadlineTimer` 单闹钟测试。
 - `apps/desktop/internal/secrets/`：编译期隔离测试（默认生产构建拒绝/忽略 `POSTPERCH_DEV_SECRETS_FILE`；`-tags postperch_dev` 验证 `0600` 与拒 symlink）。
 - `apps/desktop/internal/mcpserver/`：回环/`Host`/`Origin`/Bearer Token/4 工具与 2 资源白名单/轮换断 SSE（`F12`）及真实 TS `@modelcontextprotocol/sdk` Client 互操作测试。
-- `apps/desktop/internal/plugins/`：`moejs` 解释器无 JIT 断言、静态 Manifest 预审与 SHA-256 绑定、`R1-b` 超时/重入/`runGen` 过期拒写、`R2-a`/`F20` 受控解压双阶段上限、`R2-b` SHA-256 入站探针与全出口脱敏、`R3` IP 级 SSRF 与分层重定向（含 `304` 放行）。
-- `apps/desktop/internal/scheduler/`：Source 调度与 `Retry-After`、Target Runner 托管生命周期、`Power.OnResume` 与 `R4`/`R5` 回归测试。
-- `apps/desktop/internal/application/`：单实例锁、开发/生产数据目录隔离、登录自启与优雅退出顺序测试。
-- `apps/desktop/internal/ui/`：Paper · Sky 主题与三栏护栏、收件箱 5 分组与草稿/冲突/无损标签/跨视口选区（`F1`/`F3`/`F4`）、外发与交付记录恢复、插件审查/MCP/通用/诊断与菜单栏联动，以及 `m5_acceptance_test.go`（`F15` 启动打点、外置 Canary + 真实 TS MCP Client 全链路端到端验收、200 轮 `moejs` + SQLite 压测 `F6`/`F14`/`F18`）。
+- `apps/desktop/plugins/official/`：只读官方插件目录（`catalog.go`）、内嵌单文件官方插件源码（如 `github-source/github-source.ts`）与静态 Manifest / `moejs.CompileTS` 校验测试。
+- `apps/desktop/internal/plugins/`：`moejs` 解释器无 JIT 断言、静态 Manifest 预审与 SHA-256 绑定、多仓 GitHub `AuthBinding` 与运行期公开仓门禁、`R1-b` 超时/重入/`runGen` 过期拒写、`R2-a`/`F20` 受控解压双阶段上限、`R2-b` SHA-256 入站探针与全出口脱敏、`R3` IP 级 SSRF 与分层重定向（含 `304` 放行）。
+- `apps/desktop/internal/scheduler/`：Source 调度与 `Retry-After`、Target Runner 托管生命周期、内容寻址 `CatalogStore` 落盘与引用计数 GC、`ReauthorizePlugin` 原子升级、`Power.OnResume`、`github_source_official_test.go` 真插件全链路 Mock GitHub 验收矩阵与 `R4`/`R5` 回归测试。
+- `apps/desktop/internal/application/`：单实例锁、开发/生产数据目录隔离、官方插件目录门面、登录自启与优雅退出顺序测试。
+- `apps/desktop/internal/ui/`：Paper · Sky 主题与三栏护栏、收件箱 5 分组与草稿/冲突/无损标签/跨视口选区（`F1`/`F3`/`F4`）、外发与交付记录恢复、官方插件目录审查导入与升级 diff（`plugins_catalog_ui_test.go`、`github_source_ui_e2e_test.go`）、MCP/通用/诊断与菜单栏联动，以及 `m5_acceptance_test.go`（`F15` 启动打点、外置 Canary + 真实 TS MCP Client 全链路端到端验收、200 轮 `moejs` + SQLite 压测 `F6`/`F14`/`F18`）。
 
 ---
 
