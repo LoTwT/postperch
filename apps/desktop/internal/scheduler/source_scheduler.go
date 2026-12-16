@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
 	"github.com/LoTwT/postperch/apps/desktop/internal/service"
+	"github.com/LoTwT/postperch/apps/desktop/internal/store"
 )
 
 const (
@@ -74,12 +76,19 @@ type SourceScheduler struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 
-	mu      sync.Mutex
-	started bool
-	stopped bool
-	slots   map[string]*sourceSlot
+	mu            sync.Mutex
+	started       bool
+	stopped       bool
+	slots         map[string]*sourceSlot
+	nextRunToken  uint64
+	runningTokens map[string]uint64
 
 	wg sync.WaitGroup
+
+	// Unexported deterministic test hooks (always nil in production).
+	beforeMarkRunning           func(inst domain.PluginInstance)
+	beforeCommitSuccess         func(inst domain.PluginInstance, summary SourceRunSummary)
+	beforeReleaseExpiredRunning func(inst domain.PluginInstance, token uint64)
 }
 
 func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceScheduler {
@@ -143,6 +152,7 @@ func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceSchedu
 		runCtx:         ctx,
 		runCancel:      cancel,
 		slots:          make(map[string]*sourceSlot),
+		runningTokens:  make(map[string]uint64),
 	}
 }
 
@@ -350,19 +360,21 @@ func (s *SourceScheduler) executeLocked(
 		ctx = s.runCtx
 	}
 
-	inst, sb, err := s.manager.loadVerifiedSandbox(ctx, instanceID, 0)
+	inst, sb, runGen, expect, err := s.manager.loadVerifiedSandboxWithMeta(ctx, instanceID, 0)
 	if err != nil {
-		// Do not reschedule if approval/hash check failed or instance disabled/deleted.
-		if errors.Is(err, plugins.ErrApprovalRequired) ||
-			errors.Is(err, plugins.ErrArtifactHashMismatch) ||
-			errors.Is(err, plugins.ErrInstanceDisabled) ||
+		if errors.Is(err, plugins.ErrRunExpired) {
+			// N3 / R2: Generation was invalidated by a live upgrade/config/secret update (or stale
+			// pre-upgrade verification failed after upgrade+GC); restore automatic polling if still active
+			// without clobbering any newer timer.
+			s.rearmAfterRunExpired(instanceID, slot)
+			return SourceRunSummary{InstanceID: instanceID}, err
+		}
+		// Approval/hash verification failures already atomically unscheduled under lifecycleMu
+		// when still current (R2). Only unschedule here for disabled/closed/deleted instances.
+		if errors.Is(err, plugins.ErrInstanceDisabled) ||
 			errors.Is(err, plugins.ErrInstanceClosed) ||
 			domain.IsErrorCode(err, domain.ErrCodeNotFound) {
 			s.UnscheduleInstance(instanceID)
-		} else if errors.Is(err, plugins.ErrRunExpired) {
-			// N3: If generation was invalidated by a live config/secret update (not disable/pause/
-			// uninstall/reapproval_required), restore automatic polling without clobbering any newer timer.
-			s.rearmAfterRunExpired(instanceID, slot)
 		}
 		return SourceRunSummary{InstanceID: instanceID}, err
 	}
@@ -370,14 +382,27 @@ func (s *SourceScheduler) executeLocked(
 		return SourceRunSummary{InstanceID: instanceID}, fmt.Errorf("%w: instance %q is not a source plugin", plugins.ErrUnsupportedRoleCapability, instanceID)
 	}
 	if trigger != "manual" && inst.Paused {
-		s.UnscheduleInstance(instanceID)
+		unlockLifecycle := s.manager.lockInstanceLifecycle(inst.InstanceID)
+		if s.manager.isInstanceGenCurrent(inst.InstanceID, runGen) {
+			s.UnscheduleInstance(inst.InstanceID)
+		}
+		unlockLifecycle()
 		return SourceRunSummary{InstanceID: instanceID}, nil
 	}
 
-	// Mark running in SQLite.
+	if hook := s.beforeMarkRunning; hook != nil {
+		hook(inst.Clone())
+	}
+
+	// R2-a (Scene A): Guard entering "running" under lifecycleMu + runGen + DB snapshot match so
+	// a stale pre-upgrade run can never overwrite a newly upgraded v2 instance into "running".
 	startTime := time.Now()
 	nowISO := domain.FormatUTC(s.clock.Now())
-	_, _ = s.manager.store.PluginInstanceRecordRunState(ctx, inst.InstanceID, domain.PluginStatusRunning, nil, nil, nil)
+	runToken, markedRunning := s.markSourceRunningIfCurrent(ctx, inst.InstanceID, runGen, expect)
+	if !markedRunning {
+		s.rearmAfterRunExpired(inst.InstanceID, slot)
+		return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
+	}
 	s.manager.notifyChange()
 
 	// Load current persisted checkpoint to supply to sync(ctx).
@@ -410,40 +435,35 @@ func (s *SourceScheduler) executeLocked(
 	if callErr != nil {
 		callErr = safeRedactError(sb.Redactor(), nil, callErr)
 		if errors.Is(callErr, plugins.ErrRunExpired) || errors.Is(callErr, plugins.ErrInstanceClosed) {
-			// N3: Host-initiated cancellation (reconfigure/secret update vs disable/pause/uninstall).
-			// Re-verify persisted state before deciding whether to restore polling or unschedule.
+			// N3 / R2-a: Host-initiated cancellation (upgrade/reconfigure/secret update vs disable/pause/uninstall).
+			// Reclaim stale "running" status ONLY if this run still owns runningToken, then restore polling if active.
+			if hook := s.beforeReleaseExpiredRunning; hook != nil {
+				hook(inst.Clone(), runToken)
+			}
+			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
 			s.rearmAfterRunExpired(inst.InstanceID, slot)
-			return SourceRunSummary{InstanceID: inst.InstanceID}, callErr
+			return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
 		}
 
-		s.mu.Lock()
-		slot.consecutiveErrors++
-		consecErrs := slot.consecutiveErrors
-		s.mu.Unlock()
-
-		backoff := clampDelay(computeExpBackoff(s.initBackoff, s.maxBackoff, consecErrs), s.minDelay, s.maxDelay)
 		redactedErr := safeRedactSummary(sb.Redactor(), nil, callErr, maxErrorSummaryBytes)
-
-		var nextRunPtr *string
-		latest, latestErr := s.manager.store.PluginInstanceGet(context.Background(), inst.InstanceID)
-		if latestErr == nil && latest.Enabled && !latest.Paused && latest.Status != domain.PluginStatusReapprovalRequired && s.isActive() {
-			nextISO := domain.FormatUTC(finishedAt.Add(backoff))
-			nextRunPtr = &nextISO
-			s.rearmIfActive(inst.InstanceID, slot, backoff)
-		} else if latestErr != nil || !latest.Enabled || latest.Paused || latest.Status == domain.PluginStatusReapprovalRequired {
-			s.UnscheduleInstance(inst.InstanceID)
-		}
-
-		persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = s.manager.store.PluginInstanceRecordRunState(
-			persistCtx,
+		consecErrs, backoff, committed := s.commitSourceErrorIfCurrent(
 			inst.InstanceID,
-			domain.PluginStatusError,
-			&finishedISO,
-			&redactedErr,
-			nextRunPtr,
+			slot,
+			runGen,
+			runToken,
+			expect,
+			finishedAt,
+			finishedISO,
+			redactedErr,
 		)
-		cancel()
+		if !committed {
+			if hook := s.beforeReleaseExpiredRunning; hook != nil {
+				hook(inst.Clone(), runToken)
+			}
+			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
+			s.rearmAfterRunExpired(inst.InstanceID, slot)
+			return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
+		}
 
 		s.manager.recordRun(inst.InstanceID, RunRecord{
 			Timestamp:    finishedAt.UTC(),
@@ -460,42 +480,24 @@ func (s *SourceScheduler) executeLocked(
 		}, callErr
 	}
 
-	// Success: reset exponential backoff and adopt plugin's clamped next_delay_ms / retry_after_ms.
-	s.mu.Lock()
-	slot.consecutiveErrors = 0
-	s.mu.Unlock()
-
 	summary := parseSyncResult(inst.InstanceID, rawRes, s.defaultPoll, s.minDelay, s.maxDelay)
 	summary.RawResult = rawRes
 
-	// Check current persisted enabled/paused state before re-arming (in case user paused/disabled mid-run).
-	latest, latestErr := s.manager.store.PluginInstanceGet(context.Background(), inst.InstanceID)
-	status := domain.PluginStatusIdle
-	var nextRunPtr *string
-	if latestErr == nil {
-		if !latest.Enabled {
-			status = domain.PluginStatusDisabled
-		} else if latest.Paused {
-			status = domain.PluginStatusPaused
-		} else if latest.Status == domain.PluginStatusReapprovalRequired {
-			status = domain.PluginStatusReapprovalRequired
-		} else if s.isActive() {
-			nextISO := domain.FormatUTC(finishedAt.Add(summary.NextDelay))
-			nextRunPtr = &nextISO
-			s.rearmIfActive(inst.InstanceID, slot, summary.NextDelay)
-		}
+	if hook := s.beforeCommitSuccess; hook != nil {
+		hook(inst.Clone(), summary)
 	}
 
-	persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	_, _ = s.manager.store.PluginInstanceRecordRunState(
-		persistCtx,
-		inst.InstanceID,
-		status,
-		&nowISO,
-		nil,
-		nextRunPtr,
-	)
-	cancel()
+	// R2-a (Scene B + secret update recovery): Guard committing completion status and re-arming
+	// the timer under lifecycleMu + runGen + DB snapshot match. If superseded (e.g. SetPluginSecrets /
+	// DeletePluginSecret), reclaim our own "running" status without touching timers or newer runs.
+	if !s.commitSourceSuccessIfCurrent(inst.InstanceID, slot, runGen, runToken, expect, nowISO, finishedAt, summary.NextDelay) {
+		if hook := s.beforeReleaseExpiredRunning; hook != nil {
+			hook(inst.Clone(), runToken)
+		}
+		s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
+		s.rearmAfterRunExpired(inst.InstanceID, slot)
+		return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
+	}
 
 	s.manager.recordRun(inst.InstanceID, RunRecord{
 		Timestamp:    finishedAt.UTC(),
@@ -507,6 +509,218 @@ func (s *SourceScheduler) executeLocked(
 		Deduplicated: summary.Deduplicated,
 	})
 	return summary, nil
+}
+
+func (s *SourceScheduler) setActiveRunningToken(instanceID string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.runningTokens == nil {
+		s.runningTokens = make(map[string]uint64)
+	}
+	s.nextRunToken++
+	token := s.nextRunToken
+	s.runningTokens[instanceID] = token
+	return token
+}
+
+func (s *SourceScheduler) clearActiveRunningTokenIfMatch(instanceID string, token uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if token == 0 || s.runningTokens[instanceID] != token {
+		return false
+	}
+	delete(s.runningTokens, instanceID)
+	return true
+}
+
+func (s *SourceScheduler) clearRunningToken(instanceID string) {
+	s.mu.Lock()
+	delete(s.runningTokens, instanceID)
+	s.mu.Unlock()
+}
+
+// releaseRunningIfTokenOwner clears a stale "running" status left by an expired sync ONLY IF
+// this run still owns the active runningToken (no newer sync has taken over) and DB still holds
+// status="running" for the exact same approval expectation (never overwriting upgraded, paused,
+// disabled, reapproval_required, or error states, nor modifying last_error or timers).
+func (s *SourceScheduler) releaseRunningIfTokenOwner(
+	instanceID string,
+	token uint64,
+	expect store.PluginApprovalExpectation,
+) {
+	if token == 0 {
+		return
+	}
+	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
+	cleared := false
+	if s.clearActiveRunningTokenIfMatch(instanceID, token) {
+		persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ok, err := s.manager.store.PluginInstanceClearRunningIfMatching(persistCtx, instanceID, expect)
+		cancel()
+		if err == nil && ok {
+			cleared = true
+		}
+	}
+	unlockLifecycle()
+	if cleared {
+		s.manager.notifyChange()
+	}
+}
+
+func (s *SourceScheduler) markSourceRunningIfCurrent(
+	ctx context.Context,
+	instanceID string,
+	runGen uint64,
+	expect store.PluginApprovalExpectation,
+) (uint64, bool) {
+	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
+	defer unlockLifecycle()
+
+	if !s.manager.isInstanceGenCurrent(instanceID, runGen) {
+		return 0, false
+	}
+	_, matched, err := s.manager.store.PluginInstanceRecordRunStateIfMatching(
+		ctx,
+		instanceID,
+		expect,
+		domain.PluginStatusRunning,
+		nil,
+		nil,
+		nil,
+	)
+	if err != nil || !matched {
+		return 0, false
+	}
+	return s.setActiveRunningToken(instanceID), true
+}
+
+func (s *SourceScheduler) commitSourceErrorIfCurrent(
+	instanceID string,
+	slot *sourceSlot,
+	runGen uint64,
+	runToken uint64,
+	expect store.PluginApprovalExpectation,
+	finishedAt time.Time,
+	finishedISO string,
+	redactedErr string,
+) (int, time.Duration, bool) {
+	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
+	defer unlockLifecycle()
+
+	if !s.manager.isInstanceGenCurrent(instanceID, runGen) {
+		return 0, 0, false
+	}
+
+	latest, latestErr := s.manager.store.PluginInstanceGet(context.Background(), instanceID)
+	if latestErr != nil || !instanceMatchesExpectation(latest, expect) {
+		return 0, 0, false
+	}
+
+	s.mu.Lock()
+	consecErrs := slot.consecutiveErrors + 1
+	s.mu.Unlock()
+	backoff := clampDelay(computeExpBackoff(s.initBackoff, s.maxBackoff, consecErrs), s.minDelay, s.maxDelay)
+
+	var nextRunPtr *string
+	shouldRearm := latest.Enabled && !latest.Paused && latest.Status != domain.PluginStatusReapprovalRequired && s.isActive()
+	if shouldRearm {
+		nextISO := domain.FormatUTC(finishedAt.Add(backoff))
+		nextRunPtr = &nextISO
+	}
+
+	persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, matched, err := s.manager.store.PluginInstanceRecordRunStateIfMatching(
+		persistCtx,
+		instanceID,
+		expect,
+		domain.PluginStatusError,
+		&finishedISO,
+		&redactedErr,
+		nextRunPtr,
+	)
+	cancel()
+	if err != nil || !matched {
+		return 0, 0, false
+	}
+
+	s.clearActiveRunningTokenIfMatch(instanceID, runToken)
+	s.mu.Lock()
+	slot.consecutiveErrors = consecErrs
+	s.mu.Unlock()
+	if shouldRearm {
+		s.rearmIfActive(instanceID, slot, backoff)
+	} else {
+		s.UnscheduleInstance(instanceID)
+	}
+	return consecErrs, backoff, true
+}
+
+func (s *SourceScheduler) commitSourceSuccessIfCurrent(
+	instanceID string,
+	slot *sourceSlot,
+	runGen uint64,
+	runToken uint64,
+	expect store.PluginApprovalExpectation,
+	nowISO string,
+	finishedAt time.Time,
+	nextDelay time.Duration,
+) bool {
+	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
+	defer unlockLifecycle()
+
+	if !s.manager.isInstanceGenCurrent(instanceID, runGen) {
+		return false
+	}
+
+	latest, latestErr := s.manager.store.PluginInstanceGet(context.Background(), instanceID)
+	if latestErr != nil || !instanceMatchesExpectation(latest, expect) {
+		return false
+	}
+
+	status := domain.PluginStatusIdle
+	var nextRunPtr *string
+	shouldRearm := false
+	if !latest.Enabled {
+		status = domain.PluginStatusDisabled
+	} else if latest.Paused {
+		status = domain.PluginStatusPaused
+	} else if latest.Status == domain.PluginStatusReapprovalRequired {
+		status = domain.PluginStatusReapprovalRequired
+	} else if s.isActive() {
+		nextISO := domain.FormatUTC(finishedAt.Add(nextDelay))
+		nextRunPtr = &nextISO
+		shouldRearm = true
+	}
+
+	persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, matched, err := s.manager.store.PluginInstanceRecordRunStateIfMatching(
+		persistCtx,
+		instanceID,
+		expect,
+		status,
+		&nowISO,
+		nil,
+		nextRunPtr,
+	)
+	cancel()
+	if err != nil || !matched {
+		return false
+	}
+
+	s.clearActiveRunningTokenIfMatch(instanceID, runToken)
+	s.mu.Lock()
+	slot.consecutiveErrors = 0
+	s.mu.Unlock()
+	if shouldRearm {
+		s.rearmIfActive(instanceID, slot, nextDelay)
+	}
+	return true
+}
+
+func instanceMatchesExpectation(inst domain.PluginInstance, expect store.PluginApprovalExpectation) bool {
+	return inst.ArtifactPath == expect.ArtifactPath &&
+		strings.EqualFold(inst.ApprovedSHA256, expect.ApprovedSHA256) &&
+		string(inst.ApprovalRecordJSON) == string(expect.ApprovalRecordJSON)
 }
 
 // rearmAfterRunExpired re-checks SQLite after a generation invalidation (ErrRunExpired /

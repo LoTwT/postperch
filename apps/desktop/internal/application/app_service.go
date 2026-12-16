@@ -15,6 +15,7 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/LoTwT/postperch/apps/desktop/internal/service"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
+	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 )
 
 const (
@@ -40,9 +41,22 @@ type Options struct {
 	DisableKeepRunning     bool
 	PluginResolver         plugins.IPResolver
 	PluginSchedulerOptions *scheduler.ManagerOptions
+	OfficialCatalog        *official.Catalog
 	OnTimerError           func(error)
 	OnEventPanic           service.PanicHandler
 	OnStoreHookPanic       func(any)
+}
+
+// Option customizes Options passed to NewAppService.
+type Option func(*Options)
+
+// WithOfficialCatalog overrides the default read-only official plugin catalog (primarily for tests).
+func WithOfficialCatalog(cat *official.Catalog) Option {
+	return func(o *Options) {
+		if o != nil {
+			o.OfficialCatalog = cat
+		}
+	}
 }
 
 type resumeHookEntry struct {
@@ -90,7 +104,12 @@ type AppService struct {
 
 // NewAppService initializes the Desktop application core and acquires the single-instance lock
 // before opening SQLite to prevent concurrent WAL access.
-func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
+func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppService, error) {
+	for _, fn := range optFns {
+		if fn != nil {
+			fn(&opts)
+		}
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -188,14 +207,16 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 	}
 
 	mgrOpts := scheduler.ManagerOptions{
-		Store:          st,
-		EventBus:       bus,
-		Secrets:        secStore,
-		Clock:          opts.Clock,
-		IDGenerator:    opts.IDGenerator,
-		TimerScheduler: opts.TimerScheduler,
-		Resolver:       opts.PluginResolver,
-		LeaseTTL:       opts.LeaseTTL,
+		Store:           st,
+		EventBus:        bus,
+		Secrets:         secStore,
+		Clock:           opts.Clock,
+		IDGenerator:     opts.IDGenerator,
+		TimerScheduler:  opts.TimerScheduler,
+		Resolver:        opts.PluginResolver,
+		CatalogRootDir:  paths.PluginCatalogDir,
+		OfficialCatalog: opts.OfficialCatalog,
+		LeaseTTL:        opts.LeaseTTL,
 	}
 	if opts.PluginSchedulerOptions != nil {
 		override := *opts.PluginSchedulerOptions
@@ -234,6 +255,15 @@ func NewAppService(ctx context.Context, opts Options) (*AppService, error) {
 		}
 		if override.Resolver != nil {
 			mgrOpts.Resolver = override.Resolver
+		}
+		if override.BaseTransport != nil {
+			mgrOpts.BaseTransport = override.BaseTransport
+		}
+		if override.CatalogRootDir != "" {
+			mgrOpts.CatalogRootDir = override.CatalogRootDir
+		}
+		if override.OfficialCatalog != nil {
+			mgrOpts.OfficialCatalog = override.OfficialCatalog
 		}
 	}
 	pluginMgr := scheduler.NewManager(mgrOpts)
@@ -343,6 +373,40 @@ func (a *AppService) OnMCPStatusChange(fn func(mcpserver.Status)) func() {
 // PreviewPlugin statically inspects a single-file plugin and its manifest without executing code.
 func (a *AppService) PreviewPlugin(artifactPath, manifestPath string) (*scheduler.PluginPreview, error) {
 	return a.pluginManager.PreviewArtifact(artifactPath, manifestPath)
+}
+
+// ListOfficialCatalog returns a read-only snapshot of official plugins available in the catalog.
+func (a *AppService) ListOfficialCatalog() []official.CatalogItem {
+	if a == nil || a.pluginManager == nil {
+		return []official.CatalogItem{}
+	}
+	return a.pluginManager.ListOfficialCatalog()
+}
+
+// MaterializeOfficialPlugin atomically materializes an official catalog plugin into the
+// immutable content-addressed catalog store without bypassing static review or user approval.
+func (a *AppService) MaterializeOfficialPlugin(pluginID string) (string, error) {
+	if a == nil || a.pluginManager == nil {
+		return "", scheduler.ErrCatalogStoreUnavailable
+	}
+	return a.pluginManager.MaterializeOfficialPlugin(pluginID)
+}
+
+// AvailableOfficialUpgrade reports whether the official catalog contains a newer artifact SHA-256
+// for the given installed plugin instance.
+func (a *AppService) AvailableOfficialUpgrade(instance domain.PluginInstance) (official.CatalogItem, bool) {
+	if a == nil || a.pluginManager == nil {
+		return official.CatalogItem{}, false
+	}
+	return a.pluginManager.AvailableOfficialUpgrade(instance)
+}
+
+// GCCatalogArtifacts runs reference-counted garbage collection on the official catalog store.
+func (a *AppService) GCCatalogArtifacts(ctx context.Context) (scheduler.CatalogGCResult, error) {
+	if a == nil || a.pluginManager == nil {
+		return scheduler.CatalogGCResult{}, nil
+	}
+	return a.pluginManager.GCCatalogArtifacts(ctx)
 }
 
 // InstallPlugin authorizes and installs a local single-file plugin instance.

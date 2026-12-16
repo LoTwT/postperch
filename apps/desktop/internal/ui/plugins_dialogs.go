@@ -90,10 +90,14 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 				isReauth := rs.Mode == reviewModeReauthorize
 
 				// 1. Pinned Header
-				mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+				mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(8), s.NoShrink(true)).Children(func() {
 					title := "静态权限审查与授权确认"
 					if isReauth {
-						title = "重新审阅权限与制品哈希"
+						if rs.IsUpgrade {
+							title = "审阅官方插件升级与权限差异"
+						} else {
+							title = "重新审阅权限与制品哈希"
+						}
 					}
 					mygoui.Text(title).Style(
 						s.FontSize(18),
@@ -131,6 +135,9 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 								).
 								Children(func() {
 									renderPluginMetaRow("插件名称与版本", fmt.Sprintf("%s · v%s", m.Name, m.Version), false)
+									if isReauth && rs.IsUpgrade && rs.UpgradeFromVersion != "" {
+										renderPluginMetaRow("版本升级路径", fmt.Sprintf("v%s → v%s（保留原配置、凭据与暂停状态）", rs.UpgradeFromVersion, m.Version), true)
+									}
 									renderPluginMetaRow("角色类型", formatPluginRoleLabel(domain.PluginKind(m.Role)), false)
 									renderPluginMetaRow("制品文件", formatArtifactBasename(preview.ArtifactPath), false)
 									renderPluginMetaRow("制品 SHA-256", shortDigest(preview.ArtifactSHA256), true)
@@ -220,6 +227,30 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 									}
 									renderPluginMetaRow("声明凭据槽位", secretsText, true)
 
+									if nonDefaultLimits := formatNonDefaultRuntimeLimits(m.Limits); len(nonDefaultLimits) > 0 {
+										mygoui.Column().
+											Label("review-runtime-limits").
+											Style(
+												s.Width(s.Fill),
+												s.Padding(8, 10),
+												s.Gap(4),
+												s.Radius(paperSky.RadiusControl),
+												s.Background(paperSky.SurfaceElevated),
+												s.BorderWidth(1),
+												s.BorderColor(paperSky.BorderSubtle),
+											).
+											Children(func() {
+												mygoui.Text("非默认运行预算（受宿主上限约束）").Style(
+													s.FontSize(12),
+													s.FontWeight(s.Semibold),
+													s.TextColor(paperSky.TextAccent),
+												)
+												for _, item := range nonDefaultLimits {
+													renderPluginMetaRow(item.Label, item.Value, true)
+												}
+											})
+									}
+
 									if len(m.Permissions.AuthBindings) > 0 {
 										mygoui.Column().
 											Label("review-auth-bindings").
@@ -270,6 +301,66 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 										renderPluginMetaRow("HMAC 签名凭据", strings.Join(m.Permissions.CryptoHMACSecrets, "、"), true)
 									}
 								})
+
+							// Install-mode live derived targets & 5-tuple auth preview (updates as user edits config fields)
+							if !isReauth && (len(m.Permissions.Network.DeriveHostsFromConfig) > 0 || len(collectAuthDerivedConfigKeys(&m)) > 0) {
+								mygoui.Column().
+									Label("install-resolved-derived").
+									Style(
+										s.Width(s.Fill),
+										s.Padding(12, 14),
+										s.Gap(6),
+										s.Radius(paperSky.RadiusSurface),
+										s.Background(paperSky.SurfaceCanvas),
+										s.BorderWidth(1),
+										s.BorderColor(paperSky.BorderSubtle),
+									).
+									Children(func() {
+										mygoui.Text("实时解析的具体派生目标与凭据路径").Style(
+											s.FontSize(13),
+											s.FontWeight(s.Semibold),
+											s.TextColor(paperSky.TextPrimary),
+										)
+										mygoui.DynamicOn(
+											func() string {
+												return pc.reviewDerivedPreview.Get().Fingerprint
+											},
+											func(_ string) {
+												dp := pc.reviewDerivedPreview.Peek()
+												if dp.Error != "" {
+													mygoui.Text("当前输入暂无法解析为有效派生目标："+dp.Error).Style(
+														s.Width(s.Fill),
+														s.FontSize(12),
+														s.TextColor(paperSky.WarningFg),
+													)
+													return
+												}
+												if len(dp.Hosts) == 0 && len(dp.Loopbacks) == 0 && len(dp.AuthBindings) == 0 {
+													mygoui.Text("在下方填写配置项后，此处将实时预览具体派生域名与五元组凭据注入路径。").Style(
+														s.Width(s.Fill),
+														s.FontSize(12),
+														s.TextColor(paperSky.TextMuted),
+													)
+													return
+												}
+												if len(dp.Hosts) > 0 {
+													renderPluginMetaRow("实时派生域名", strings.Join(dp.Hosts, "、"), true)
+												}
+												if len(dp.Loopbacks) > 0 {
+													renderPluginMetaRow("实时派生回环地址", strings.Join(dp.Loopbacks, "、"), true)
+												}
+												for _, db := range dp.AuthBindings {
+													mygoui.Text("• "+formatAuthBindingDetail(db)).Style(
+														s.Width(s.Fill),
+														s.FontSize(12),
+														s.FontFeatures("tnum"),
+														s.TextColor(paperSky.TextPrimary),
+													)
+												}
+											},
+										)
+									})
+							}
 
 							// Loopback risk warning banner if allow_loopback_config is true
 							if m.Permissions.Network.AllowLoopbackConfig {
@@ -335,7 +426,7 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 											pc.reviewCfgStrSignals[spec.Key],
 											pc.reviewCfgBoolSignals[spec.Key],
 											"review-cfg-"+spec.Key,
-											nil,
+											pc.recomputeReviewDerivedTargets,
 										)
 									}
 
@@ -412,8 +503,13 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 							confirmText := "确认授权并安装"
 							confirmLabel := "确认授权并安装"
 							if isReauth {
-								confirmText = "确认重新授权"
-								confirmLabel = "确认重新授权"
+								if rs.IsUpgrade {
+									confirmText = "确认升级并授权"
+									confirmLabel = "确认升级并授权"
+								} else {
+									confirmText = "确认重新授权"
+									confirmLabel = "确认重新授权"
+								}
 							}
 							needsLoopback := m.Permissions.Network.AllowLoopbackConfig
 							isDisabled := func() bool {

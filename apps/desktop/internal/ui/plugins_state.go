@@ -16,9 +16,12 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
 	"github.com/LoTwT/postperch/apps/desktop/internal/scheduler"
+	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
 )
+
+const manualSyncTimeout = 65 * time.Second
 
 type pluginReviewMode string
 
@@ -27,9 +30,20 @@ const (
 	reviewModeReauthorize pluginReviewMode = "reauthorize"
 )
 
+type reviewDerivedPreviewState struct {
+	Hosts        []string
+	Loopbacks    []string
+	AuthBindings []plugins.AuthBinding
+	Error        string
+	Fingerprint  string
+}
+
 type pluginReviewState struct {
 	Mode                 pluginReviewMode
 	TargetInstanceID     string
+	NewArtifactPath      string
+	IsUpgrade            bool
+	UpgradeFromVersion   string
 	Preview              *scheduler.PluginPreview
 	OldApprovedSHA256    string
 	OldManifestHash      string
@@ -66,9 +80,10 @@ type pluginsController struct {
 	opCancel     context.CancelFunc
 
 	// Inventory & selection
-	instances  *mygoui.Signal[[]domain.PluginInstance]
-	selectedID *mygoui.Signal[string]
-	editState  *mygoui.Signal[*pluginDetailEditState]
+	instances       *mygoui.Signal[[]domain.PluginInstance]
+	officialCatalog *mygoui.Signal[[]official.CatalogItem]
+	selectedID      *mygoui.Signal[string]
+	editState       *mygoui.Signal[*pluginDetailEditState]
 
 	// Dynamic config editor signals for selected instance (keyed by schema property key)
 	cfgStrSignals              map[string]*mygoui.Signal[string]
@@ -108,6 +123,7 @@ type pluginsController struct {
 	reviewTargetMaxAttempts *mygoui.Signal[string]
 	reviewLoopbackConfirmed *mygoui.Signal[bool]
 	reviewError             *mygoui.Signal[string]
+	reviewDerivedPreview    *mygoui.Signal[reviewDerivedPreviewState]
 	reviewCfgStrSignals     map[string]*mygoui.Signal[string]
 	reviewCfgBoolSignals    map[string]*mygoui.Signal[bool]
 	reviewSecretInputs      map[string]*mygoui.Signal[string]
@@ -158,6 +174,7 @@ func (p *pluginsController) init() {
 	}
 
 	p.instances = mygoui.NewSignalFunc(initList, pluginInstancesEqual)
+	p.officialCatalog = mygoui.NewSignalFunc(p.svc.ListOfficialCatalog(), catalogItemsEqual)
 	p.selectedID = mygoui.NewSignal(initSelID)
 	p.editState = mygoui.NewSignal[*pluginDetailEditState](initEdit)
 
@@ -187,6 +204,7 @@ func (p *pluginsController) init() {
 	p.reviewTargetMaxAttempts = mygoui.NewSignal("3")
 	p.reviewLoopbackConfirmed = mygoui.NewSignal(false)
 	p.reviewError = mygoui.NewSignal("")
+	p.reviewDerivedPreview = mygoui.NewSignalFunc(reviewDerivedPreviewState{}, reviewDerivedPreviewEqual)
 
 	p.uninstallOpen = mygoui.NewSignal(false)
 	p.uninstallTarget = mygoui.NewSignal[*domain.PluginInstance](nil)
@@ -217,11 +235,9 @@ func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *p
 	approval := decodeApprovalRecord(inst.ApprovalRecordJSON)
 	baseCfg := decodePluginConfigMap(inst.ConfigJSON)
 
-	var deriveKeys []string
 	var specs []configFieldSpec
 	if manifest != nil {
-		deriveKeys = manifest.Permissions.Network.DeriveHostsFromConfig
-		specs = parseConfigSchema(manifest.ConfigSchema, deriveKeys)
+		specs = parseConfigSchemaForManifest(manifest)
 	}
 
 	var boundTC *domain.TargetConfig
@@ -308,6 +324,7 @@ func (p *pluginsController) Refresh(forceReloadDraft bool) {
 		return
 	}
 	p.instances.Set(list)
+	p.officialCatalog.Set(p.svc.ListOfficialCatalog())
 
 	// Keep parent sidebar/inbox/deliveries catalogs synchronized.
 	if p.parent != nil && p.parent.ready.Load() {
@@ -400,13 +417,9 @@ func (p *pluginsController) loadEditState(inst domain.PluginInstance, resetForm 
 	approval := decodeApprovalRecord(inst.ApprovalRecordJSON)
 	baseCfg := decodePluginConfigMap(inst.ConfigJSON)
 
-	var deriveKeys []string
-	if manifest != nil {
-		deriveKeys = manifest.Permissions.Network.DeriveHostsFromConfig
-	}
 	var specs []configFieldSpec
 	if manifest != nil {
-		specs = parseConfigSchema(manifest.ConfigSchema, deriveKeys)
+		specs = parseConfigSchemaForManifest(manifest)
 	}
 
 	var boundTC *domain.TargetConfig
@@ -670,6 +683,35 @@ func (p *pluginsController) PickAndPreviewPlugin() {
 	}()
 }
 
+// OpenOfficialCatalogImport materializes an official catalog plugin into the immutable
+// content-addressed catalog store and opens the exact same zero-privilege static permission
+// review modal as local single-file imports.
+func (p *pluginsController) OpenOfficialCatalogImport(pluginID string) {
+	p.errorMsg.Set("")
+	p.feedbackMsg.Set("")
+
+	artifactPath, err := p.svc.MaterializeOfficialPlugin(pluginID)
+	if err != nil {
+		p.errorMsg.Set("准备官方插件制品失败：" + sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+	p.OpenInstallPreview(artifactPath)
+}
+
+// OpenOfficialUpgradePreview materializes the latest official catalog version for an installed
+// instance and opens the full old-vs-new permission diff & upgrade review modal.
+func (p *pluginsController) OpenOfficialUpgradePreview(inst domain.PluginInstance) {
+	p.errorMsg.Set("")
+	p.feedbackMsg.Set("")
+
+	newPath, err := p.svc.MaterializeOfficialPlugin(inst.PluginID)
+	if err != nil {
+		p.errorMsg.Set("准备官方插件升级制品失败：" + sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+	p.OpenReauthorizePreview(inst.InstanceID, newPath)
+}
+
 // OpenInstallPreview runs zero-execution static PreviewArtifact and opens the permission review modal.
 func (p *pluginsController) OpenInstallPreview(artifactPath string) {
 	p.errorMsg.Set("")
@@ -686,7 +728,7 @@ func (p *pluginsController) OpenInstallPreview(artifactPath string) {
 		return
 	}
 
-	specs := parseConfigSchema(preview.Manifest.ConfigSchema, preview.Manifest.Permissions.Network.DeriveHostsFromConfig)
+	specs := parseConfigSchemaForManifest(&preview.Manifest)
 	strVals, boolVals := configValuesToDraft(specs, nil)
 
 	p.reviewCfgStrSignals = make(map[string]*mygoui.Signal[string], len(specs))
@@ -718,12 +760,80 @@ func (p *pluginsController) OpenInstallPreview(artifactPath string) {
 		ConfigSpecs: specs,
 		Generation:  p.reviewGen,
 	})
+	p.recomputeReviewDerivedTargets()
 	p.reviewOpen.Set(true)
 }
 
+// recomputeReviewDerivedTargets dynamically resolves concrete derived hosts, loopback targets,
+// and 5-tuple auth bindings as the user edits config fields in the initial install modal.
+func (p *pluginsController) recomputeReviewDerivedTargets() {
+	rs := p.reviewState.Peek()
+	if rs == nil || rs.Preview == nil || rs.Mode != reviewModeInstall {
+		p.reviewDerivedPreview.Set(reviewDerivedPreviewState{})
+		return
+	}
+	m := &rs.Preview.Manifest
+	if len(m.Permissions.Network.DeriveHostsFromConfig) == 0 && len(collectAuthDerivedConfigKeys(m)) == 0 {
+		p.reviewDerivedPreview.Set(reviewDerivedPreviewState{})
+		return
+	}
+
+	strVals := make(map[string]string, len(rs.ConfigSpecs))
+	boolVals := make(map[string]bool, len(rs.ConfigSpecs))
+	for _, sp := range rs.ConfigSpecs {
+		if sp.Type == configFieldBoolean {
+			if sig, ok := p.reviewCfgBoolSignals[sp.Key]; ok {
+				boolVals[sp.Key] = sig.Peek()
+			}
+		} else {
+			if sig, ok := p.reviewCfgStrSignals[sp.Key]; ok {
+				strVals[sp.Key] = sig.Peek()
+			}
+		}
+	}
+
+	draftCfg := buildDraftConfigForDerivedPreview(rs.ConfigSpecs, strVals, boolVals)
+	hosts, loopbacks, err := plugins.DeriveNetworkTargetsFromConfig(m, draftCfg)
+	if err != nil {
+		errMsg := sanitizeUserVisibleSummary(err.Error())
+		p.reviewDerivedPreview.Set(reviewDerivedPreviewState{
+			Error:       errMsg,
+			Fingerprint: "err:" + errMsg,
+		})
+		return
+	}
+	_, derivedAuth, err := plugins.ResolveAuthBindings(m, draftCfg)
+	if err != nil {
+		errMsg := sanitizeUserVisibleSummary(err.Error())
+		p.reviewDerivedPreview.Set(reviewDerivedPreviewState{
+			Error:       errMsg,
+			Fingerprint: "err:" + errMsg,
+		})
+		return
+	}
+
+	var fp strings.Builder
+	fp.WriteString("h=")
+	fp.WriteString(strings.Join(hosts, ","))
+	fp.WriteString("|l=")
+	fp.WriteString(strings.Join(loopbacks, ","))
+	fp.WriteString("|a=")
+	for _, b := range derivedAuth {
+		fp.WriteString(canonicalAuthBindingKey(b))
+		fp.WriteByte(';')
+	}
+	p.reviewDerivedPreview.Set(reviewDerivedPreviewState{
+		Hosts:        hosts,
+		Loopbacks:    loopbacks,
+		AuthBindings: derivedAuth,
+		Fingerprint:  fp.String(),
+	})
+}
+
 // OpenReauthorizePreview re-runs zero-execution static PreviewArtifact for a reapproval_required
-// instance, computes permission/hash diffs, and opens the re-authorization modal.
-func (p *pluginsController) OpenReauthorizePreview(instanceID string) {
+// instance (or against an optional newArtifactPath for official catalog upgrades), computes
+// permission/hash/limit diffs, and opens the re-authorization modal.
+func (p *pluginsController) OpenReauthorizePreview(instanceID string, newArtifactPath ...string) {
 	p.errorMsg.Set("")
 	p.feedbackMsg.Set("")
 
@@ -733,7 +843,14 @@ func (p *pluginsController) OpenReauthorizePreview(instanceID string) {
 		return
 	}
 
-	preview, err := p.svc.PreviewPlugin(inst.ArtifactPath, "")
+	previewPath := inst.ArtifactPath
+	isUpgrade := false
+	if len(newArtifactPath) > 0 && strings.TrimSpace(newArtifactPath[0]) != "" {
+		previewPath = strings.TrimSpace(newArtifactPath[0])
+		isUpgrade = true
+	}
+
+	preview, err := p.svc.PreviewPlugin(previewPath, "")
 	if err != nil {
 		p.errorMsg.Set("重新静态预审失败：" + sanitizeUserVisibleSummary(err.Error()))
 		return
@@ -745,6 +862,10 @@ func (p *pluginsController) OpenReauthorizePreview(instanceID string) {
 	oldManifestHash := ""
 	if oldApproval != nil {
 		oldManifestHash = oldApproval.ManifestHash
+	}
+	oldVersion := ""
+	if oldManifest != nil {
+		oldVersion = oldManifest.Version
 	}
 
 	resolvedHosts, resolvedLoopbacks, _ := plugins.DeriveNetworkTargetsFromConfig(&preview.Manifest, curCfg)
@@ -758,12 +879,21 @@ func (p *pluginsController) OpenReauthorizePreview(instanceID string) {
 		preview.ArtifactSHA256,
 	)
 
+	newPathForReauth := ""
+	if isUpgrade {
+		newPathForReauth = preview.ArtifactPath
+	}
+
 	p.reviewLoopbackConfirmed.Set(false)
 	p.reviewError.Set("")
+	p.reviewDerivedPreview.Set(reviewDerivedPreviewState{})
 	p.reviewGen++
 	p.reviewState.Set(&pluginReviewState{
 		Mode:                 reviewModeReauthorize,
 		TargetInstanceID:     inst.InstanceID,
+		NewArtifactPath:      newPathForReauth,
+		IsUpgrade:            isUpgrade,
+		UpgradeFromVersion:   oldVersion,
 		Preview:              preview,
 		OldApprovedSHA256:    inst.ApprovedSHA256,
 		OldManifestHash:      oldManifestHash,
@@ -798,20 +928,29 @@ func (p *pluginsController) ConfirmReview() {
 
 	ctx := context.Background()
 	if rs.Mode == reviewModeReauthorize {
-		// Strictly bind re-authorization to exact previewed SHA-256 and Manifest Hash (R7).
+		// Strictly bind re-authorization / upgrade to exact previewed SHA-256 and Manifest Hash (R7).
 		updated, err := p.svc.ReauthorizePlugin(ctx, scheduler.ReauthorizePluginInput{
 			InstanceID:             rs.TargetInstanceID,
+			NewArtifactPath:        rs.NewArtifactPath,
 			ExpectedArtifactSHA256: preview.ArtifactSHA256,
 			ExpectedManifestHash:   preview.ManifestHash,
 		})
 		if err != nil {
-			p.reviewError.Set("重新授权失败：" + sanitizeUserVisibleSummary(err.Error()))
+			if rs.IsUpgrade {
+				p.reviewError.Set("升级授权失败：" + sanitizeUserVisibleSummary(err.Error()))
+			} else {
+				p.reviewError.Set("重新授权失败：" + sanitizeUserVisibleSummary(err.Error()))
+			}
 			return
 		}
 		p.reviewOpen.Set(false)
 		p.reviewError.Set("")
 		p.switchSelectedInstance(updated.InstanceID, true)
-		p.feedbackMsg.Set(fmt.Sprintf("已重新授权「%s」，制品校验已恢复正常。", updated.DisplayName))
+		if rs.IsUpgrade {
+			p.feedbackMsg.Set(fmt.Sprintf("已将「%s」原子升级至 v%s 并完成授权，原有配置、凭据与运行状态已保留。", updated.DisplayName, preview.Manifest.Version))
+		} else {
+			p.feedbackMsg.Set(fmt.Sprintf("已重新授权「%s」，制品校验已恢复正常。", updated.DisplayName))
+		}
 		p.Refresh(true)
 		return
 	}
@@ -1083,7 +1222,7 @@ func (p *pluginsController) SyncNow(inst domain.PluginInstance) {
 	setFlagInMapSignal(p.syncingInstances, instID, true)
 
 	go func() {
-		ctx, cancel := context.WithTimeout(p.opCtx, 30*time.Second)
+		ctx, cancel := context.WithTimeout(p.opCtx, manualSyncTimeout)
 		defer cancel()
 		summary, err := p.svc.SyncPluginNow(ctx, instID)
 		p.parent.uiCtx.Post(func() {
@@ -1276,6 +1415,22 @@ func buildManifestPermissionDiffs(
 		}
 	}
 
+	// Compare effective runtime budget limits (PR-M6-1a F2).
+	oldTimeout, oldResp, oldMem, oldRet := effectiveManifestLimits(oldM.Limits)
+	newTimeout, newResp, newMem, newRet := effectiveManifestLimits(newM.Limits)
+	if oldTimeout != newTimeout {
+		diffs = append(diffs, fmt.Sprintf("单次运行超时预算变更：%s → %s", formatLimitDuration(oldTimeout), formatLimitDuration(newTimeout)))
+	}
+	if oldResp != newResp {
+		diffs = append(diffs, fmt.Sprintf("单次响应体上限变更：%s → %s", formatLimitBytes(oldResp), formatLimitBytes(newResp)))
+	}
+	if oldMem != newMem {
+		diffs = append(diffs, fmt.Sprintf("沙箱内存上限变更：%s → %s", formatLimitBytes(oldMem), formatLimitBytes(newMem)))
+	}
+	if oldRet != newRet {
+		diffs = append(diffs, fmt.Sprintf("单次返回值上限变更：%s → %s", formatLimitBytes(int64(oldRet)), formatLimitBytes(int64(newRet))))
+	}
+
 	// R2: Strictly compare every normalized 5-tuple AuthBinding (paths, methods, query rules, scheme/host/port, header).
 	oldBindings := make(map[string]plugins.AuthBinding, len(oldM.Permissions.AuthBindings))
 	for _, b := range oldM.Permissions.AuthBindings {
@@ -1392,7 +1547,30 @@ func derivedTargetsDiffEqual(a, b derivedTargetsDiff) bool {
 	return a.NeedsApproval == b.NeedsApproval &&
 		slices.Equal(a.NewHosts, b.NewHosts) &&
 		slices.Equal(a.NewLoopbackAddrs, b.NewLoopbackAddrs) &&
-		slices.Equal(a.NewAuthEndpoints, b.NewAuthEndpoints)
+		slices.Equal(a.NewAuthEndpoints, b.NewAuthEndpoints) &&
+		slices.Equal(a.NewAuthBindingKeys, b.NewAuthBindingKeys)
+}
+
+func catalogItemsEqual(a, b []official.CatalogItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].Name != b[i].Name ||
+			a[i].Version != b[i].Version ||
+			a[i].Role != b[i].Role ||
+			a[i].Summary != b[i].Summary ||
+			a[i].ArtifactSHA256 != b[i].ArtifactSHA256 ||
+			a[i].ManifestHash != b[i].ManifestHash {
+			return false
+		}
+	}
+	return true
+}
+
+func reviewDerivedPreviewEqual(a, b reviewDerivedPreviewState) bool {
+	return a.Fingerprint == b.Fingerprint && a.Error == b.Error
 }
 
 func stringBoolMapEqual(a, b map[string]bool) bool {

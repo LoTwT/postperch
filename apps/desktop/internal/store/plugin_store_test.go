@@ -79,12 +79,76 @@ func TestPluginInstanceCRUDAndCleanup(t *testing.T) {
 		json.RawMessage(`{"id":"postperch.canary-source","role":"source","version":"1.0.1"}`),
 		json.RawMessage(`{"plugin_id":"postperch.canary-source","artifact_hash":"bbb"}`),
 		json.RawMessage(`{"feed_url":"http://127.0.0.1:9999/feed-v2"}`),
+		"",
 	)
 	if err != nil {
 		t.Fatalf("PluginInstanceUpdateApproval: %v", err)
 	}
-	if reapproved.Status != domain.PluginStatusIdle || reapproved.LastErrorSummary != nil {
-		t.Fatalf("expected idle & cleared error after reapproval, got %+v", reapproved)
+	if reapproved.Status != domain.PluginStatusIdle || reapproved.LastErrorSummary != nil || reapproved.ArtifactPath != created.ArtifactPath {
+		t.Fatalf("expected idle, cleared error & preserved artifact_path after in-place reapproval, got %+v", reapproved)
+	}
+
+	// Atomically switch artifact_path during upgrade approval while preserving enabled/paused state.
+	clk.Advance(time.Minute)
+	upgradedPath := "/tmp/catalog/postperch.canary-source/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/canary-source.ts"
+	upgraded, err := st.PluginInstanceUpdateApproval(
+		ctx,
+		created.InstanceID,
+		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		json.RawMessage(`{"id":"postperch.canary-source","role":"source","version":"2.0.0"}`),
+		json.RawMessage(`{"plugin_id":"postperch.canary-source","artifact_hash":"ccc"}`),
+		nil,
+		upgradedPath,
+	)
+	if err != nil {
+		t.Fatalf("PluginInstanceUpdateApproval upgrade path: %v", err)
+	}
+	if upgraded.ArtifactPath != upgradedPath || upgraded.ApprovedSHA256 != "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" {
+		t.Fatalf("expected atomic artifact_path upgrade, got %+v", upgraded)
+	}
+	if string(upgraded.ConfigJSON) != string(reapproved.ConfigJSON) {
+		t.Fatalf("expected config preserved on nil configJSON, got %s vs %s", upgraded.ConfigJSON, reapproved.ConfigJSON)
+	}
+
+	// R2: Conditional reapproval must reject stale pre-upgrade expectation and accept matching expectation.
+	staleSummary := "stale v1 read failed"
+	markedStale, err := st.PluginInstanceMarkReapprovalIfMatching(
+		ctx,
+		created.InstanceID,
+		PluginApprovalExpectation{
+			ArtifactPath:       reapproved.ArtifactPath,
+			ApprovedSHA256:     reapproved.ApprovedSHA256,
+			ApprovalRecordJSON: reapproved.ApprovalRecordJSON,
+		},
+		&runAt,
+		&staleSummary,
+	)
+	if err != nil || markedStale {
+		t.Fatalf("stale expectation must not mark upgraded instance reapproval_required: marked=%v err=%v", markedStale, err)
+	}
+	stillUpgraded, err := st.PluginInstanceGet(ctx, created.InstanceID)
+	if err != nil || stillUpgraded.Status != domain.PluginStatusIdle || stillUpgraded.LastErrorSummary != nil {
+		t.Fatalf("upgraded instance must remain idle after stale conditional mark, got %+v (err=%v)", stillUpgraded, err)
+	}
+
+	matchSummary := "real v2 hash mismatch"
+	markedCurrent, err := st.PluginInstanceMarkReapprovalIfMatching(
+		ctx,
+		created.InstanceID,
+		PluginApprovalExpectation{
+			ArtifactPath:       upgraded.ArtifactPath,
+			ApprovedSHA256:     upgraded.ApprovedSHA256,
+			ApprovalRecordJSON: upgraded.ApprovalRecordJSON,
+		},
+		&runAt,
+		&matchSummary,
+	)
+	if err != nil || !markedCurrent {
+		t.Fatalf("matching expectation must mark instance reapproval_required: marked=%v err=%v", markedCurrent, err)
+	}
+	markedRow, err := st.PluginInstanceGet(ctx, created.InstanceID)
+	if err != nil || markedRow.Status != domain.PluginStatusReapprovalRequired || markedRow.LastErrorSummary == nil || *markedRow.LastErrorSummary != matchSummary {
+		t.Fatalf("expected reapproval_required after matching conditional mark, got %+v (err=%v)", markedRow, err)
 	}
 
 	// Seed KV and checkpoint, then delete instance and verify cascade cleanup.

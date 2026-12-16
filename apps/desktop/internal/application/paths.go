@@ -35,6 +35,7 @@ type DataPaths struct {
 	DataDir               string
 	DBPath                string
 	LockPath              string
+	PluginCatalogDir      string
 	IsDev                 bool
 	IsIsolated            bool
 	KeychainService       string
@@ -157,6 +158,7 @@ func ResolveDataPaths(opts PathOptions) (DataPaths, error) {
 		DataDir:               dataDir,
 		DBPath:                filepath.Join(dataDir, databaseFileName),
 		LockPath:              filepath.Join(dataDir, lockFileName),
+		PluginCatalogDir:      filepath.Join(dataDir, "plugins", "catalog"),
 		IsDev:                 isDev,
 		IsIsolated:            isIsolated,
 		KeychainService:       keychainService,
