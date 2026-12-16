@@ -1640,3 +1640,577 @@ export async function deliver(delivery, message) {
 		})
 	}
 }
+
+func isCaseInsensitiveVolume(t *testing.T, dir string) bool {
+	t.Helper()
+	lower := filepath.Join(dir, "caseprobe")
+	upper := filepath.Join(dir, "CASEPROBE")
+	if err := os.Mkdir(lower, 0o700); err != nil {
+		t.Fatalf("mkdir caseprobe: %v", err)
+	}
+	defer func() { _ = os.Remove(lower) }()
+	li, err := os.Stat(lower)
+	if err != nil {
+		t.Fatalf("stat lower: %v", err)
+	}
+	ui, err := os.Stat(upper)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(li, ui)
+}
+
+func TestR1aCaseInsensitiveVolumeCatalogAliasesRejected(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	if !isCaseInsensitiveVolume(t, dataDir) {
+		t.Skip("skipping case-insensitive alias test on case-sensitive filesystem")
+	}
+
+	dbPath := filepath.Join(dataDir, "postperch.sqlite")
+	catalogRoot := filepath.Join(dataDir, "plugins", "catalog")
+
+	srcV1 := buildOfficialSourceScript("postperch.round", "Round Source", "1.0.0", "v1", "")
+	srcV2 := buildOfficialSourceScript("postperch.round", "Round Source", "2.0.0", "v2", "// v2")
+	catV1, err := official.NewCatalogFromSources(official.SourceDef{
+		Summary:       "v1",
+		EntryFilename: "official-source.ts",
+		SourceBytes:   srcV1,
+	})
+	if err != nil {
+		t.Fatalf("catV1: %v", err)
+	}
+	catV2, err := official.NewCatalogFromSources(official.SourceDef{
+		Summary:       "v2",
+		EntryFilename: "official-source.ts",
+		SourceBytes:   srcV2,
+	})
+	if err != nil {
+		t.Fatalf("catV2: %v", err)
+	}
+	itemV1, _ := catV1.Get("postperch.round")
+	itemV2, _ := catV2.Get("postperch.round")
+
+	st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	defer detach()
+
+	mgr := NewManager(ManagerOptions{
+		Store:           st,
+		EventBus:        bus,
+		Secrets:         newMemSecretsStore(),
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: catV1,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	defer mgr.Close(ctx)
+
+	v1Path, err := mgr.MaterializeOfficialPlugin("postperch.round")
+	if err != nil {
+		t.Fatalf("Materialize v1: %v", err)
+	}
+	prevV1, err := mgr.PreviewArtifact(v1Path, "")
+	if err != nil {
+		t.Fatalf("Preview v1: %v", err)
+	}
+
+	// Seed a valid canonical instance A for testing ReauthorizePlugin against case-variant aliases.
+	instA, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "ci-inst-a",
+		ArtifactPath:           v1Path,
+		ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+		ExpectedManifestHash:   prevV1.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:18080/a"},
+		Paused:                 true,
+	})
+	if err != nil {
+		t.Fatalf("Install canonical A: %v", err)
+	}
+
+	// Materialize v2 into the same catalog store so we can test ReauthorizePlugin aliases too.
+	v2Path, err := NewCatalogStore(catalogRoot).Materialize(itemV2)
+	if err != nil {
+		t.Fatalf("Materialize v2: %v", err)
+	}
+	prevV2, err := mgr.PreviewArtifact(v2Path, "")
+	if err != nil {
+		t.Fatalf("Preview v2: %v", err)
+	}
+
+	// Construct all 3 Astra-reproduced case-variant aliases + SHA/filename case variants.
+	pluginsDir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(v1Path)))) // <data_dir>/plugins
+	v1CatalogUpper := filepath.Join(pluginsDir, "Catalog", itemV1.ID, itemV1.ArtifactSHA256, itemV1.EntryFilename)
+	v1PluginUpper := filepath.Join(pluginsDir, "catalog", "PostPerch.round", itemV1.ArtifactSHA256, itemV1.EntryFilename)
+	v1SHAUpper := filepath.Join(pluginsDir, "catalog", itemV1.ID, strings.ToUpper(itemV1.ArtifactSHA256), itemV1.EntryFilename)
+	v1FileUpper := filepath.Join(pluginsDir, "catalog", itemV1.ID, itemV1.ArtifactSHA256, "Official-Source.ts")
+
+	aliasDir := t.TempDir()
+	extSymlinkToCatalogUpper := filepath.Join(aliasDir, "alias-catalog-upper.ts")
+	if err := os.Symlink(v1CatalogUpper, extSymlinkToCatalogUpper); err != nil {
+		t.Fatalf("symlink v1CatalogUpper: %v", err)
+	}
+
+	v2CatalogUpper := filepath.Join(pluginsDir, "Catalog", itemV2.ID, itemV2.ArtifactSHA256, itemV2.EntryFilename)
+	v2PluginUpper := filepath.Join(pluginsDir, "catalog", "PostPerch.round", itemV2.ArtifactSHA256, itemV2.EntryFilename)
+	extSymlinkV2CatalogUpper := filepath.Join(aliasDir, "alias-v2-catalog-upper.ts")
+	if err := os.Symlink(v2CatalogUpper, extSymlinkV2CatalogUpper); err != nil {
+		t.Fatalf("symlink v2CatalogUpper: %v", err)
+	}
+
+	installAliases := []struct {
+		name string
+		path string
+	}{
+		{name: "catalog_dir_uppercase", path: v1CatalogUpper},
+		{name: "plugin_id_mixed_case", path: v1PluginUpper},
+		{name: "external_symlink_to_Catalog_upper", path: extSymlinkToCatalogUpper},
+		{name: "sha256_dir_uppercase", path: v1SHAUpper},
+		{name: "entry_filename_mixed_case", path: v1FileUpper},
+	}
+	for _, tc := range installAliases {
+		t.Run("install_"+tc.name, func(t *testing.T) {
+			if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+				InstanceID:             "ci-bad-" + tc.name,
+				ArtifactPath:           tc.path,
+				ExpectedArtifactSHA256: prevV1.ArtifactSHA256,
+				ExpectedManifestHash:   prevV1.ManifestHash,
+				Config:                 map[string]any{"feed_url": "http://127.0.0.1:18080/x"},
+			}); !errors.Is(err, ErrCatalogPathUnsafe) {
+				t.Fatalf("InstallPlugin(%q) err = %v, want ErrCatalogPathUnsafe", tc.path, err)
+			}
+		})
+	}
+
+	reauthAliases := []struct {
+		name string
+		path string
+	}{
+		{name: "catalog_dir_uppercase", path: v2CatalogUpper},
+		{name: "plugin_id_mixed_case", path: v2PluginUpper},
+		{name: "external_symlink_to_Catalog_upper", path: extSymlinkV2CatalogUpper},
+	}
+	for _, tc := range reauthAliases {
+		t.Run("reauthorize_"+tc.name, func(t *testing.T) {
+			if _, err := mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+				InstanceID:             instA.InstanceID,
+				NewArtifactPath:        tc.path,
+				ExpectedArtifactSHA256: prevV2.ArtifactSHA256,
+				ExpectedManifestHash:   prevV2.ManifestHash,
+			}); !errors.Is(err, ErrCatalogPathUnsafe) {
+				t.Fatalf("ReauthorizePlugin(%q) err = %v, want ErrCatalogPathUnsafe", tc.path, err)
+			}
+		})
+	}
+}
+
+func TestR2aSecretMutationBeforeCommitClearsRunningAndPreservesNewerRun(t *testing.T) {
+	ctx := context.Background()
+
+	buildSecretSource := func(id string, delayMS int) []byte {
+		return []byte(fmt.Sprintf(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": %q,
+  "name": "R2a Secret Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry": "secret-source.ts",
+  "entry_lang": "ts",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_loopback_config": true
+    },
+    "secrets": ["api_token"],
+    "auth_bindings": [
+      {
+        "secret_ref": "api_token",
+        "optional": true,
+        "from_config_key": "feed_url",
+        "methods": ["GET"],
+        "header_name": "Authorization",
+        "header_template": "Bearer {{secret}}"
+      }
+    ]
+  }
+}
+*/
+export async function sync(ctx) {
+  const feedUrl = host.config.get("feed_url");
+  const res = host.http.request({ url: feedUrl, method: "GET" });
+  const data = JSON.parse(res.body);
+  const committed = host.commitBatch([{
+    external_id: "sec-" + data.seq,
+    kind: "article",
+    title: "Item " + data.seq,
+    content: "ok",
+    content_type: "text/plain"
+  }], { seq: data.seq }, { expected_revision: ctx.revision });
+  return { committed: committed.committed, deduplicated: committed.deduplicated, revision: committed.revision, next_delay_ms: %d };
+}
+`, id, delayMS))
+	}
+
+	// 1. SetPluginSecrets called after sb.Call succeeds and before completion write-back:
+	//    stale sync MUST exit ErrRunExpired AND clear "running" back to "idle" without arming 240s delay.
+	t.Run("set_secrets_before_commit_restores_idle_and_keeps_timer", func(t *testing.T) {
+		dataDir := t.TempDir()
+		dbPath := filepath.Join(dataDir, "postperch.sqlite")
+
+		var seq atomic.Int32
+		var lastAuth atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lastAuth.Store(r.Header.Get("Authorization"))
+			n := seq.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"seq":%d}`, n)
+		}))
+		defer srv.Close()
+
+		srcPath := filepath.Join(t.TempDir(), "secret-source.ts")
+		if err := os.WriteFile(srcPath, buildSecretSource("postperch.r2a-sec-set", 240000), 0o600); err != nil {
+			t.Fatalf("write src: %v", err)
+		}
+
+		st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		bus := service.NewResourceEventBus()
+		detach := bus.AttachStore(st)
+		defer detach()
+
+		timers := &recordingTimerScheduler{}
+		mgr := NewManager(ManagerOptions{
+			Store:               st,
+			EventBus:            bus,
+			Secrets:             newMemSecretsStore(),
+			TimerScheduler:      timers,
+			DefaultPollInterval: 30 * time.Second,
+		})
+		if err := mgr.Start(ctx); err != nil {
+			t.Fatalf("mgr.Start: %v", err)
+		}
+		defer mgr.Close(ctx)
+
+		prev, err := mgr.PreviewArtifact(srcPath, "")
+		if err != nil {
+			t.Fatalf("Preview: %v", err)
+		}
+		inst, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID:             "r2a-sec-set-inst",
+			ArtifactPath:           srcPath,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+			Config:                 map[string]any{"feed_url": srv.URL + "/feed"},
+			Secrets:                map[string]string{"api_token": "tok-old"},
+		})
+		if err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		var hooked atomic.Bool
+		mgr.SourceScheduler().beforeCommitSuccess = func(cur domain.PluginInstance, _ SourceRunSummary) {
+			if cur.InstanceID == inst.InstanceID && hooked.CompareAndSwap(false, true) {
+				close(paused)
+				<-resume
+			}
+		}
+
+		syncErrCh := make(chan error, 1)
+		go func() {
+			_, syncErr := mgr.SyncNow(ctx, inst.InstanceID)
+			syncErrCh <- syncErr
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for beforeCommitSuccess")
+		}
+
+		// Confirm DB is currently "running" before SetPluginSecrets.
+		mid, err := mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil || mid.Status != domain.PluginStatusRunning {
+			t.Fatalf("expected running mid-sync, got status=%q err=%v", mid.Status, err)
+		}
+
+		if err := mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"api_token": "tok-new"}); err != nil {
+			t.Fatalf("SetPluginSecrets: %v", err)
+		}
+		delaysBeforeResume := len(timers.snapshot())
+
+		close(resume)
+		if err := <-syncErrCh; !errors.Is(err, plugins.ErrRunExpired) {
+			t.Fatalf("stale sync err = %v, want ErrRunExpired", err)
+		}
+
+		after, err := mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("GetPlugin after SetPluginSecrets: %v", err)
+		}
+		if after.Status != domain.PluginStatusIdle || after.LastErrorSummary != nil {
+			t.Fatalf("instance stuck or polluted after SetPluginSecrets: status=%q err=%v", after.Status, after.LastErrorSummary)
+		}
+		for _, d := range timers.snapshot()[delaysBeforeResume:] {
+			if d == 240*time.Second {
+				t.Fatalf("stale sync armed 240s timer after SetPluginSecrets")
+			}
+		}
+		ss := mgr.SourceScheduler()
+		ss.mu.Lock()
+		slot := ss.slots[inst.InstanceID]
+		scheduled := slot != nil && slot.scheduled && slot.timer != nil
+		ss.mu.Unlock()
+		if !scheduled {
+			t.Fatalf("expected scheduler timer to remain intact after SetPluginSecrets")
+		}
+
+		// Subsequent SyncNow runs cleanly with the rotated secret.
+		if sum, err := mgr.SyncNow(ctx, inst.InstanceID); err != nil || sum.Committed != 1 {
+			t.Fatalf("post-rotation SyncNow failed: sum=%+v err=%v", sum, err)
+		}
+		if got, _ := lastAuth.Load().(string); got != "Bearer tok-new" {
+			t.Fatalf("expected rotated secret header, got %q", got)
+		}
+	})
+
+	// 2. DeletePluginSecret before commit restores idle, AND never overwrites paused/disabled/reapproval_required.
+	t.Run("delete_secret_before_commit_restores_idle_and_preserves_governance_states", func(t *testing.T) {
+		for _, afterState := range []string{"idle", "paused", "disabled", "reapproval_required"} {
+			t.Run(afterState, func(t *testing.T) {
+				dataDir := t.TempDir()
+				dbPath := filepath.Join(dataDir, "postperch.sqlite")
+
+				var seq atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					n := seq.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"seq":%d}`, n)
+				}))
+				defer srv.Close()
+
+				srcPath := filepath.Join(t.TempDir(), "secret-source.ts")
+				if err := os.WriteFile(srcPath, buildSecretSource("postperch.r2a-sec-del", 240000), 0o600); err != nil {
+					t.Fatalf("write src: %v", err)
+				}
+
+				st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+				if err != nil {
+					t.Fatalf("store.Open: %v", err)
+				}
+				defer func() { _ = st.Close() }()
+				bus := service.NewResourceEventBus()
+				detach := bus.AttachStore(st)
+				defer detach()
+
+				mgr := NewManager(ManagerOptions{
+					Store:               st,
+					EventBus:            bus,
+					Secrets:             newMemSecretsStore(),
+					TimerScheduler:      &recordingTimerScheduler{},
+					DefaultPollInterval: 30 * time.Second,
+				})
+				if err := mgr.Start(ctx); err != nil {
+					t.Fatalf("mgr.Start: %v", err)
+				}
+				defer mgr.Close(ctx)
+
+				prev, _ := mgr.PreviewArtifact(srcPath, "")
+				inst, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+					InstanceID:             "r2a-sec-del-" + afterState,
+					ArtifactPath:           srcPath,
+					ExpectedArtifactSHA256: prev.ArtifactSHA256,
+					ExpectedManifestHash:   prev.ManifestHash,
+					Config:                 map[string]any{"feed_url": srv.URL + "/feed"},
+					Secrets:                map[string]string{"api_token": "tok-old"},
+				})
+				if err != nil {
+					t.Fatalf("Install: %v", err)
+				}
+
+				paused := make(chan struct{})
+				resume := make(chan struct{})
+				var hooked atomic.Bool
+				mgr.SourceScheduler().beforeCommitSuccess = func(cur domain.PluginInstance, _ SourceRunSummary) {
+					if cur.InstanceID == inst.InstanceID && hooked.CompareAndSwap(false, true) {
+						close(paused)
+						<-resume
+					}
+				}
+
+				syncErrCh := make(chan error, 1)
+				go func() {
+					_, syncErr := mgr.SyncNow(ctx, inst.InstanceID)
+					syncErrCh <- syncErr
+				}()
+
+				select {
+				case <-paused:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for beforeCommitSuccess")
+				}
+
+				if err := mgr.DeletePluginSecret(ctx, inst.InstanceID, "api_token"); err != nil {
+					t.Fatalf("DeletePluginSecret: %v", err)
+				}
+
+				wantStatus := domain.PluginStatusIdle
+				switch afterState {
+				case "paused":
+					if _, err := mgr.SetPluginPaused(ctx, inst.InstanceID, true); err != nil {
+						t.Fatalf("SetPluginPaused: %v", err)
+					}
+					wantStatus = domain.PluginStatusPaused
+				case "disabled":
+					if _, err := mgr.SetPluginEnabled(ctx, inst.InstanceID, false); err != nil {
+						t.Fatalf("SetPluginEnabled: %v", err)
+					}
+					wantStatus = domain.PluginStatusDisabled
+				case "reapproval_required":
+					nowISO := domain.FormatUTC(time.Now().UTC())
+					errSum := "tampered"
+					if _, err := st.PluginInstanceRecordRunState(ctx, inst.InstanceID, domain.PluginStatusReapprovalRequired, &nowISO, &errSum, nil); err != nil {
+						t.Fatalf("mark reapproval_required: %v", err)
+					}
+					wantStatus = domain.PluginStatusReapprovalRequired
+				}
+
+				close(resume)
+				if err := <-syncErrCh; !errors.Is(err, plugins.ErrRunExpired) {
+					t.Fatalf("stale sync err = %v, want ErrRunExpired", err)
+				}
+
+				after, err := mgr.GetPlugin(ctx, inst.InstanceID)
+				if err != nil {
+					t.Fatalf("GetPlugin: %v", err)
+				}
+				if after.Status != wantStatus {
+					t.Fatalf("after DeletePluginSecret + %s: status = %q, want %q", afterState, after.Status, wantStatus)
+				}
+			})
+		}
+	})
+
+	// 3. If a newer generation sync takes over runningToken before the stale sync executes
+	//    releaseRunningIfTokenOwner, the stale exit MUST NOT clear the newer sync's "running" status.
+	t.Run("newer_sync_owning_running_token_not_cleared_by_stale_exit", func(t *testing.T) {
+		dataDir := t.TempDir()
+		dbPath := filepath.Join(dataDir, "postperch.sqlite")
+
+		var seq atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := seq.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"seq":%d}`, n)
+		}))
+		defer srv.Close()
+
+		srcPath := filepath.Join(t.TempDir(), "secret-source.ts")
+		if err := os.WriteFile(srcPath, buildSecretSource("postperch.r2a-sec-takeover", 240000), 0o600); err != nil {
+			t.Fatalf("write src: %v", err)
+		}
+
+		st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		bus := service.NewResourceEventBus()
+		detach := bus.AttachStore(st)
+		defer detach()
+
+		mgr := NewManager(ManagerOptions{
+			Store:               st,
+			EventBus:            bus,
+			Secrets:             newMemSecretsStore(),
+			TimerScheduler:      &recordingTimerScheduler{},
+			DefaultPollInterval: 30 * time.Second,
+		})
+		if err := mgr.Start(ctx); err != nil {
+			t.Fatalf("mgr.Start: %v", err)
+		}
+		defer mgr.Close(ctx)
+
+		prev, _ := mgr.PreviewArtifact(srcPath, "")
+		inst, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID:             "r2a-sec-takeover-inst",
+			ArtifactPath:           srcPath,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+			Config:                 map[string]any{"feed_url": srv.URL + "/feed"},
+			Secrets:                map[string]string{"api_token": "tok-old"},
+		})
+		if err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		var hookedCommit atomic.Bool
+		var newToken uint64
+		ss := mgr.SourceScheduler()
+		ss.beforeCommitSuccess = func(cur domain.PluginInstance, _ SourceRunSummary) {
+			if cur.InstanceID == inst.InstanceID && hookedCommit.CompareAndSwap(false, true) {
+				close(paused)
+				<-resume
+			}
+		}
+		ss.beforeReleaseExpiredRunning = func(cur domain.PluginInstance, oldToken uint64) {
+			// Simulate a newer-generation sync entering "running" and claiming runningToken
+			// right before the stale sync attempts to release its old token.
+			curGen := mgr.currentInstanceGen(cur.InstanceID)
+			tok, ok := ss.markSourceRunningIfCurrent(context.Background(), cur.InstanceID, curGen, approvalExpectationFromInstance(cur))
+			if !ok || tok == 0 || tok == oldToken {
+				t.Errorf("expected newer sync to acquire distinct runningToken: ok=%v old=%d new=%d", ok, oldToken, tok)
+			}
+			newToken = tok
+		}
+
+		syncErrCh := make(chan error, 1)
+		go func() {
+			_, syncErr := mgr.SyncNow(ctx, inst.InstanceID)
+			syncErrCh <- syncErr
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for beforeCommitSuccess")
+		}
+
+		if err := mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"api_token": "tok-v2"}); err != nil {
+			t.Fatalf("SetPluginSecrets: %v", err)
+		}
+
+		close(resume)
+		if err := <-syncErrCh; !errors.Is(err, plugins.ErrRunExpired) {
+			t.Fatalf("stale sync err = %v, want ErrRunExpired", err)
+		}
+
+		// Newer sync's "running" status and active token MUST remain untouched!
+		after, err := mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("GetPlugin: %v", err)
+		}
+		if after.Status != domain.PluginStatusRunning {
+			t.Fatalf("stale sync wrongly cleared newer sync's running status: got %q, want running", after.Status)
+		}
+		ss.mu.Lock()
+		activeTok := ss.runningTokens[inst.InstanceID]
+		ss.mu.Unlock()
+		if activeTok == 0 || activeTok != newToken {
+			t.Fatalf("stale sync clobbered newer runningToken: got %d, want %d", activeTok, newToken)
+		}
+	})
+}

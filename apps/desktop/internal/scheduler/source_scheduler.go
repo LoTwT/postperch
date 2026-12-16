@@ -76,16 +76,19 @@ type SourceScheduler struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 
-	mu      sync.Mutex
-	started bool
-	stopped bool
-	slots   map[string]*sourceSlot
+	mu            sync.Mutex
+	started       bool
+	stopped       bool
+	slots         map[string]*sourceSlot
+	nextRunToken  uint64
+	runningTokens map[string]uint64
 
 	wg sync.WaitGroup
 
 	// Unexported deterministic test hooks (always nil in production).
-	beforeMarkRunning   func(inst domain.PluginInstance)
-	beforeCommitSuccess func(inst domain.PluginInstance, summary SourceRunSummary)
+	beforeMarkRunning           func(inst domain.PluginInstance)
+	beforeCommitSuccess         func(inst domain.PluginInstance, summary SourceRunSummary)
+	beforeReleaseExpiredRunning func(inst domain.PluginInstance, token uint64)
 }
 
 func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceScheduler {
@@ -149,6 +152,7 @@ func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceSchedu
 		runCtx:         ctx,
 		runCancel:      cancel,
 		slots:          make(map[string]*sourceSlot),
+		runningTokens:  make(map[string]uint64),
 	}
 }
 
@@ -394,7 +398,8 @@ func (s *SourceScheduler) executeLocked(
 	// a stale pre-upgrade run can never overwrite a newly upgraded v2 instance into "running".
 	startTime := time.Now()
 	nowISO := domain.FormatUTC(s.clock.Now())
-	if !s.markSourceRunningIfCurrent(ctx, inst.InstanceID, runGen, expect) {
+	runToken, markedRunning := s.markSourceRunningIfCurrent(ctx, inst.InstanceID, runGen, expect)
+	if !markedRunning {
 		s.rearmAfterRunExpired(inst.InstanceID, slot)
 		return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
 	}
@@ -430,8 +435,12 @@ func (s *SourceScheduler) executeLocked(
 	if callErr != nil {
 		callErr = safeRedactError(sb.Redactor(), nil, callErr)
 		if errors.Is(callErr, plugins.ErrRunExpired) || errors.Is(callErr, plugins.ErrInstanceClosed) {
-			// N3 / R2: Host-initiated cancellation (upgrade/reconfigure/secret update vs disable/pause/uninstall).
-			// Re-verify persisted state before deciding whether to restore polling or unschedule.
+			// N3 / R2-a: Host-initiated cancellation (upgrade/reconfigure/secret update vs disable/pause/uninstall).
+			// Reclaim stale "running" status ONLY if this run still owns runningToken, then restore polling if active.
+			if hook := s.beforeReleaseExpiredRunning; hook != nil {
+				hook(inst.Clone(), runToken)
+			}
+			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
 			s.rearmAfterRunExpired(inst.InstanceID, slot)
 			return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
 		}
@@ -441,12 +450,17 @@ func (s *SourceScheduler) executeLocked(
 			inst.InstanceID,
 			slot,
 			runGen,
+			runToken,
 			expect,
 			finishedAt,
 			finishedISO,
 			redactedErr,
 		)
 		if !committed {
+			if hook := s.beforeReleaseExpiredRunning; hook != nil {
+				hook(inst.Clone(), runToken)
+			}
+			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
 			s.rearmAfterRunExpired(inst.InstanceID, slot)
 			return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
 		}
@@ -473,9 +487,14 @@ func (s *SourceScheduler) executeLocked(
 		hook(inst.Clone(), summary)
 	}
 
-	// R2-a (Scene B): Guard committing completion status and re-arming the timer under lifecycleMu
-	// + runGen + DB snapshot match so a stale v1 completion never overwrites v2's status or timer.
-	if !s.commitSourceSuccessIfCurrent(inst.InstanceID, slot, runGen, expect, nowISO, finishedAt, summary.NextDelay) {
+	// R2-a (Scene B + secret update recovery): Guard committing completion status and re-arming
+	// the timer under lifecycleMu + runGen + DB snapshot match. If superseded (e.g. SetPluginSecrets /
+	// DeletePluginSecret), reclaim our own "running" status without touching timers or newer runs.
+	if !s.commitSourceSuccessIfCurrent(inst.InstanceID, slot, runGen, runToken, expect, nowISO, finishedAt, summary.NextDelay) {
+		if hook := s.beforeReleaseExpiredRunning; hook != nil {
+			hook(inst.Clone(), runToken)
+		}
+		s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
 		s.rearmAfterRunExpired(inst.InstanceID, slot)
 		return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
 	}
@@ -492,17 +511,73 @@ func (s *SourceScheduler) executeLocked(
 	return summary, nil
 }
 
+func (s *SourceScheduler) setActiveRunningToken(instanceID string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.runningTokens == nil {
+		s.runningTokens = make(map[string]uint64)
+	}
+	s.nextRunToken++
+	token := s.nextRunToken
+	s.runningTokens[instanceID] = token
+	return token
+}
+
+func (s *SourceScheduler) clearActiveRunningTokenIfMatch(instanceID string, token uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if token == 0 || s.runningTokens[instanceID] != token {
+		return false
+	}
+	delete(s.runningTokens, instanceID)
+	return true
+}
+
+func (s *SourceScheduler) clearRunningToken(instanceID string) {
+	s.mu.Lock()
+	delete(s.runningTokens, instanceID)
+	s.mu.Unlock()
+}
+
+// releaseRunningIfTokenOwner clears a stale "running" status left by an expired sync ONLY IF
+// this run still owns the active runningToken (no newer sync has taken over) and DB still holds
+// status="running" for the exact same approval expectation (never overwriting upgraded, paused,
+// disabled, reapproval_required, or error states, nor modifying last_error or timers).
+func (s *SourceScheduler) releaseRunningIfTokenOwner(
+	instanceID string,
+	token uint64,
+	expect store.PluginApprovalExpectation,
+) {
+	if token == 0 {
+		return
+	}
+	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
+	cleared := false
+	if s.clearActiveRunningTokenIfMatch(instanceID, token) {
+		persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ok, err := s.manager.store.PluginInstanceClearRunningIfMatching(persistCtx, instanceID, expect)
+		cancel()
+		if err == nil && ok {
+			cleared = true
+		}
+	}
+	unlockLifecycle()
+	if cleared {
+		s.manager.notifyChange()
+	}
+}
+
 func (s *SourceScheduler) markSourceRunningIfCurrent(
 	ctx context.Context,
 	instanceID string,
 	runGen uint64,
 	expect store.PluginApprovalExpectation,
-) bool {
+) (uint64, bool) {
 	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
 	defer unlockLifecycle()
 
 	if !s.manager.isInstanceGenCurrent(instanceID, runGen) {
-		return false
+		return 0, false
 	}
 	_, matched, err := s.manager.store.PluginInstanceRecordRunStateIfMatching(
 		ctx,
@@ -513,13 +588,17 @@ func (s *SourceScheduler) markSourceRunningIfCurrent(
 		nil,
 		nil,
 	)
-	return err == nil && matched
+	if err != nil || !matched {
+		return 0, false
+	}
+	return s.setActiveRunningToken(instanceID), true
 }
 
 func (s *SourceScheduler) commitSourceErrorIfCurrent(
 	instanceID string,
 	slot *sourceSlot,
 	runGen uint64,
+	runToken uint64,
 	expect store.PluginApprovalExpectation,
 	finishedAt time.Time,
 	finishedISO string,
@@ -564,6 +643,7 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 		return 0, 0, false
 	}
 
+	s.clearActiveRunningTokenIfMatch(instanceID, runToken)
 	s.mu.Lock()
 	slot.consecutiveErrors = consecErrs
 	s.mu.Unlock()
@@ -579,6 +659,7 @@ func (s *SourceScheduler) commitSourceSuccessIfCurrent(
 	instanceID string,
 	slot *sourceSlot,
 	runGen uint64,
+	runToken uint64,
 	expect store.PluginApprovalExpectation,
 	nowISO string,
 	finishedAt time.Time,
@@ -626,6 +707,7 @@ func (s *SourceScheduler) commitSourceSuccessIfCurrent(
 		return false
 	}
 
+	s.clearActiveRunningTokenIfMatch(instanceID, runToken)
 	s.mu.Lock()
 	slot.consecutiveErrors = 0
 	s.mu.Unlock()

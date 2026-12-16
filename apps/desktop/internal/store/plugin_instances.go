@@ -1144,6 +1144,71 @@ func (s *SQLiteStore) PluginInstanceRecordRunStateIfMatching(
 	return updated, matched, nil
 }
 
+// PluginInstanceClearRunningIfMatching clears status from "running" back to its derived idle
+// state ONLY IF the persisted row still matches expect (artifact_path, approved_sha256,
+// approval_record_json) AND its current persisted status is strictly "running".
+// It NEVER modifies last_error_summary, last_run_at, next_run_at, or non-running states
+// (paused, disabled, reapproval_required, error, idle) (R2-a).
+func (s *SQLiteStore) PluginInstanceClearRunningIfMatching(
+	ctx context.Context,
+	instanceID string,
+	expect PluginApprovalExpectation,
+) (bool, error) {
+	if strings.TrimSpace(instanceID) == "" {
+		return false, domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+
+	var cleared bool
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		cur, err := scanPluginInstance(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+pluginInstanceSelectColumns+" FROM plugin_instances WHERE instance_id = ?",
+				instanceID,
+			),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			cleared = false
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("load plugin instance %q for conditional clear running: %w", instanceID, err)
+		}
+
+		if cur.Status != domain.PluginStatusRunning {
+			cleared = false
+			return nil
+		}
+		if cur.ArtifactPath != expect.ArtifactPath ||
+			!strings.EqualFold(cur.ApprovedSHA256, expect.ApprovedSHA256) ||
+			string(cur.ApprovalRecordJSON) != string(expect.ApprovalRecordJSON) {
+			cleared = false
+			return nil
+		}
+
+		nextStatus := derivePluginStatus(cur.Enabled, cur.Paused, domain.PluginStatusIdle)
+		nowISO := domain.FormatUTC(s.clock.Now())
+		_, err = wtx.conn.ExecContext(
+			ctx,
+			`UPDATE plugin_instances
+			 SET status = ?, updated_at = ?
+			 WHERE instance_id = ?`,
+			string(nextStatus),
+			nowISO,
+			instanceID,
+		)
+		if err != nil {
+			return fmt.Errorf("clear running status for plugin instance %q: %w", instanceID, err)
+		}
+		cleared = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return cleared, nil
+}
+
 // PluginInstanceRecordRunState updates operational status, last_run_at, redacted last_error_summary,
 // and next_run_at for a plugin instance.
 func (s *SQLiteStore) PluginInstanceRecordRunState(

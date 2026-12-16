@@ -54,14 +54,18 @@ func NewCatalogStore(rootDir string) *CatalogStore {
 }
 
 // ValidateAndPinArtifactPath resolves the real filesystem identity of artifactPath relative to
-// this CatalogStore's canonical root and enforces R1-a path-alias protection:
-//   - If artifactPath resolves (via EvalSymlinks) into the managed catalog directory, it MUST
-//     also lexically reside inside the managed catalog directory with zero symlinks below the
-//     catalog root (allowing macOS /var <-> /private/var system root firmlinks). External symlink
-//     aliases pointing into the managed catalog directory are strictly rejected with ErrCatalogPathUnsafe.
-//   - Valid managed catalog paths are pinned in memory under their canonical <plugin_id>/<sha256>
-//     key and the canonical path is returned so pin, read, DB persistence, and GC share one identity.
-//   - Regular non-catalog local plugin files outside the catalog directory are passed through unchanged.
+// this CatalogStore's canonical root and enforces R1-a path-alias protection (including on
+// case-insensitive volumes such as macOS APFS without ever blindly lowercasing paths):
+//   - Uses os.Stat + os.SameFile along the target's ancestor chain to determine whether the
+//     file (or its symlink resolution) belongs to the managed catalog directory.
+//   - If it belongs to the managed catalog directory, every segment relative to catalogDir
+//     (and the catalogDir root segment itself) MUST match the exact on-disk directory entry
+//     name byte-for-byte with zero symlinks below catalogDir (allowing macOS /var <-> /private/var
+//     system ancestor firmlinks). Any external symlink alias or case-variant alias (e.g.
+//     "Catalog" or "PostPerch.round") is strictly rejected with ErrCatalogPathUnsafe.
+//   - Valid managed catalog paths are pinned in memory under their exact on-disk
+//     <plugin_id>/<sha256> key matching GCWithProvider.
+//   - Regular non-catalog local plugin files outside catalogDir are passed through unchanged.
 func (s *CatalogStore) ValidateAndPinArtifactPath(artifactPath string) (string, func(), error) {
 	trimmed := strings.TrimSpace(artifactPath)
 	if trimmed == "" {
@@ -82,11 +86,24 @@ func (s *CatalogStore) ValidateAndPinArtifactPath(artifactPath string) (string, 
 	lexRoot := canonicalizeDarwinSystemPath(filepath.Clean(s.rootDir))
 	lexAbs := canonicalizeDarwinSystemPath(filepath.Clean(absPath))
 
+	rootInfo, rootStatErr := os.Stat(realRoot)
+	rootExists := rootStatErr == nil && rootInfo.IsDir()
+
 	realPath, evalErr := filepath.EvalSymlinks(absPath)
 	if evalErr != nil {
 		if errors.Is(evalErr, os.ErrNotExist) {
-			// File may not exist yet or was removed; if lexical path targets catalog, still check
-			// no symlink alias exists along existing ancestors, otherwise let caller report ENOENT.
+			// File does not exist yet (or was removed). Check if an existing ancestor already
+			// aliases catalogDir via a case variant or symlink, otherwise pin exact lexical match.
+			if rootExists {
+				if matchedRoot, tail, found := findSameFileAncestor(lexAbs, rootInfo); found {
+					if err := verifyExactCatalogPath(realRoot, lexRoot, matchedRoot, tail, false); err != nil {
+						return "", func() {}, err
+					}
+					if len(tail) == 3 {
+						return filepath.Join(realRoot, tail[0], tail[1], tail[2]), s.pinVersionKey(tail[0] + "/" + tail[1]), nil
+					}
+				}
+			}
 			if key, ok := catalogVersionKeyForPath(realRoot, lexAbs); ok {
 				return absPath, s.pinVersionKey(key), nil
 			}
@@ -99,39 +116,53 @@ func (s *CatalogStore) ValidateAndPinArtifactPath(artifactPath string) (string, 
 	}
 	realPath = canonicalizeDarwinSystemPath(filepath.Clean(realPath))
 
-	realKey, realInCatalog := catalogVersionKeyForPath(realRoot, realPath)
-	if !realInCatalog {
-		// Also check whether realPath points anywhere inside realRoot (even a non-version path).
-		if isPathWithinRoot(realRoot, realPath) {
-			return "", func() {}, fmt.Errorf("%w: artifact %q resolves into managed catalog directory at non-canonical location", ErrCatalogPathUnsafe, artifactPath)
+	// Primary membership check via real filesystem identity (os.Stat + os.SameFile),
+	// immune to case-insensitive volume aliases ("Catalog", "PostPerch.round") and symlinks.
+	inCatalogBySameFile := false
+	if rootExists {
+		if _, _, found := findSameFileAncestor(realPath, rootInfo); found {
+			inCatalogBySameFile = true
 		}
-		// Non-catalog regular local plugin file: pass through without interference.
+	}
+	inCatalogByLex := isPathWithinRoot(realRoot, realPath) || isPathWithinRoot(lexRoot, realPath)
+
+	if !inCatalogBySameFile && !inCatalogByLex {
+		// Non-catalog regular local plugin file (or symlink to a non-catalog local file): pass through.
 		return absPath, func() {}, nil
 	}
 
-	// Real target resides inside managed catalog directory -> verify lexical path is also inside
-	// catalog directory (reject external symlink aliases pointing into catalogDir).
-	lexKeyReal, okReal := catalogVersionKeyForPath(realRoot, lexAbs)
-	lexKeyRaw, okRaw := catalogVersionKeyForPath(lexRoot, lexAbs)
-	if (!okReal || lexKeyReal != realKey) && (!okRaw || lexKeyRaw != realKey) {
+	// Target resolves inside managed catalogDir -> input path MUST ALSO reside directly inside
+	// catalogDir (reject external symlink aliases, including those targeting case-variant paths).
+	if !rootExists {
+		return "", func() {}, fmt.Errorf("%w: catalog directory %q does not exist for %q", ErrCatalogPathUnsafe, realRoot, artifactPath)
+	}
+	lexMatchedRoot, lexTail, lexFound := findSameFileAncestor(lexAbs, rootInfo)
+	if !lexFound {
 		return "", func() {}, fmt.Errorf("%w: external symlink alias %q into managed catalog directory is forbidden", ErrCatalogPathUnsafe, artifactPath)
 	}
 
-	// Ensure no symlink exists below realRoot down to the artifact file itself.
-	if err := verifyNoSymlinkBelowRoot(realRoot, realPath); err != nil {
+	// Verify exact case-sensitive match against catalogDir root and every on-disk directory entry
+	// below catalogDir, with zero symlinks below catalogDir.
+	if err := verifyExactCatalogPath(realRoot, lexRoot, lexMatchedRoot, lexTail, true); err != nil {
 		return "", func() {}, err
 	}
-	if okReal {
-		if err := verifyNoSymlinkBelowRoot(realRoot, lexAbs); err != nil {
-			return "", func() {}, err
-		}
-	} else {
-		if err := verifyNoSymlinkBelowRoot(lexRoot, lexAbs); err != nil {
-			return "", func() {}, err
-		}
+
+	// Ensure lexAbs and realPath refer to the exact same regular file.
+	lexInfo, err := os.Lstat(lexAbs)
+	if err != nil {
+		return "", func() {}, fmt.Errorf("%w: lstat %q: %v", ErrCatalogPathUnsafe, lexAbs, err)
+	}
+	realInfo, err := os.Lstat(realPath)
+	if err != nil {
+		return "", func() {}, fmt.Errorf("%w: lstat %q: %v", ErrCatalogPathUnsafe, realPath, err)
+	}
+	if !os.SameFile(lexInfo, realInfo) {
+		return "", func() {}, fmt.Errorf("%w: artifact path %q does not match resolved target %q", ErrCatalogPathUnsafe, artifactPath, realPath)
 	}
 
-	return realPath, s.pinVersionKey(realKey), nil
+	canonicalPath := filepath.Join(realRoot, lexTail[0], lexTail[1], lexTail[2])
+	canonicalKey := lexTail[0] + "/" + lexTail[1]
+	return canonicalPath, s.pinVersionKey(canonicalKey), nil
 }
 
 // PinArtifactPath increments an in-memory reference pin for the catalog version directory
@@ -475,7 +506,8 @@ func buildReferencedCatalogVersions(canonicalRoot string, instances []domain.Plu
 		}
 
 		// Protection 2: reference by artifact_path residing under canonicalRoot/<plugin_id>/<sha256>/...
-		// Check both canonicalized lexical path and real EvalSymlinks path for macOS /var <-> /private/var consistency.
+		// Use both lexical match and real filesystem identity (os.Stat + os.SameFile + on-disk entry names)
+		// so GC always matches exact on-disk <plugin_id>/<sha256> directory names without blind lowercasing.
 		if key, ok := catalogVersionKeyForPath(canonicalRoot, inst.ArtifactPath); ok {
 			ref[key] = struct{}{}
 		}
@@ -484,10 +516,155 @@ func buildReferencedCatalogVersions(canonicalRoot string, instances []domain.Plu
 				if key, ok := catalogVersionKeyForPath(canonicalRoot, realAP); ok {
 					ref[key] = struct{}{}
 				}
+				if key, ok := catalogVersionKeyBySameFile(canonicalRoot, realAP); ok {
+					ref[key] = struct{}{}
+				}
 			}
 		}
 	}
 	return ref
+}
+
+// findSameFileAncestor walks candidate's ancestor chain using os.Stat + os.SameFile to find
+// whether any strict ancestor (or candidate itself) refers to the same directory as rootInfo.
+// Returned tail contains the path segments below that matched ancestor in top-down order.
+func findSameFileAncestor(candidate string, rootInfo os.FileInfo) (matchedRoot string, tail []string, found bool) {
+	if candidate == "" || rootInfo == nil {
+		return "", nil, false
+	}
+	cur := filepath.Clean(candidate)
+	var revTail []string
+	for {
+		if info, err := os.Stat(cur); err == nil && os.SameFile(info, rootInfo) {
+			out := make([]string, len(revTail))
+			for i := range revTail {
+				out[i] = revTail[len(revTail)-1-i]
+			}
+			return cur, out, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", nil, false
+		}
+		revTail = append(revTail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// verifyExactCatalogPath verifies that:
+//  1. matchedRoot matches realRoot/lexRoot with exact case-sensitive spelling (including catalogDir's
+//     own directory name, rejecting e.g. "Catalog" vs "catalog" on case-insensitive volumes while
+//     preserving macOS /var <-> /private/var system root firmlink compatibility);
+//  2. tail has exact canonical depth <plugin_id>/<full_sha256>/<entry_filename> with valid components;
+//  3. when checkOnDisk is true, no segment below realRoot is a symlink and EVERY segment matches
+//     its actual on-disk directory entry name byte-for-byte via os.ReadDir.
+func verifyExactCatalogPath(realRoot, lexRoot, matchedRoot string, tail []string, checkOnDisk bool) error {
+	canonMatched := canonicalizeDarwinSystemPath(filepath.Clean(matchedRoot))
+	if canonMatched != realRoot && canonMatched != lexRoot {
+		return fmt.Errorf("%w: catalog root alias %q does not match canonical %q", ErrCatalogPathUnsafe, matchedRoot, realRoot)
+	}
+	if filepath.Base(canonMatched) != filepath.Base(realRoot) {
+		return fmt.Errorf("%w: catalog directory name %q does not match canonical %q", ErrCatalogPathUnsafe, filepath.Base(canonMatched), filepath.Base(realRoot))
+	}
+	if checkOnDisk {
+		if err := verifyExactDiskDirEntry(filepath.Dir(realRoot), filepath.Base(canonMatched)); err != nil {
+			return err
+		}
+	}
+
+	if len(tail) != 3 {
+		return fmt.Errorf("%w: catalog artifact path must have exact <plugin_id>/<full_sha256>/<entry_filename> layout", ErrCatalogPathUnsafe)
+	}
+	if err := validateCatalogPathComponents(tail[0], tail[1], tail[2]); err != nil {
+		return err
+	}
+	if !checkOnDisk {
+		return nil
+	}
+
+	curDir := realRoot
+	for i, seg := range tail {
+		if err := verifyExactDiskDirEntry(curDir, seg); err != nil {
+			return err
+		}
+		nextPath := filepath.Join(curDir, seg)
+		info, err := os.Lstat(nextPath)
+		if err != nil {
+			return fmt.Errorf("%w: lstat %q: %v", ErrCatalogPathUnsafe, nextPath, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q inside managed catalog path is forbidden", ErrCatalogPathUnsafe, nextPath)
+		}
+		if i < 2 {
+			if !info.IsDir() {
+				return fmt.Errorf("%w: %q is not a directory", ErrCatalogPathUnsafe, nextPath)
+			}
+		} else {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%w: %q is not a regular file", ErrCatalogPathUnsafe, nextPath)
+			}
+		}
+		curDir = nextPath
+	}
+	return nil
+}
+
+// verifyExactDiskDirEntry checks via os.ReadDir that parentDir contains a direct entry whose
+// on-disk filename equals exactName byte-for-byte (case-sensitively even on case-insensitive volumes).
+func verifyExactDiskDirEntry(parentDir, exactName string) error {
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return fmt.Errorf("%w: read dir %q: %v", ErrCatalogPathUnsafe, parentDir, err)
+	}
+	for _, entry := range entries {
+		if entry.Name() == exactName {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: path segment %q does not match exact on-disk entry in %q", ErrCatalogPathUnsafe, exactName, parentDir)
+}
+
+func catalogVersionKeyBySameFile(canonicalRoot, candidate string) (string, bool) {
+	rootInfo, err := os.Stat(canonicalRoot)
+	if err != nil || !rootInfo.IsDir() {
+		return "", false
+	}
+	_, tail, found := findSameFileAncestor(candidate, rootInfo)
+	if !found || len(tail) < 2 {
+		return "", false
+	}
+	diskPlugin, ok := resolveExactDiskEntryName(canonicalRoot, tail[0])
+	if !ok || official.ValidatePluginID(diskPlugin) != nil {
+		return "", false
+	}
+	diskSHA, ok := resolveExactDiskEntryName(filepath.Join(canonicalRoot, diskPlugin), tail[1])
+	if !ok || official.ValidateSHA256Hex(diskSHA) != nil {
+		return "", false
+	}
+	return diskPlugin + "/" + diskSHA, true
+}
+
+func resolveExactDiskEntryName(parentDir, segment string) (string, bool) {
+	targetInfo, err := os.Lstat(filepath.Join(parentDir, segment))
+	if err != nil {
+		return "", false
+	}
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range entries {
+		if entry.Name() == segment {
+			return entry.Name(), true
+		}
+	}
+	for _, entry := range entries {
+		info, statErr := os.Lstat(filepath.Join(parentDir, entry.Name()))
+		if statErr == nil && os.SameFile(info, targetInfo) {
+			return entry.Name(), true
+		}
+	}
+	return "", false
 }
 
 func isPathWithinRoot(canonicalRoot, candidate string) bool {
@@ -527,28 +704,6 @@ func canonicalizeExistingOrAncestor(raw string) (string, error) {
 	}
 }
 
-func verifyNoSymlinkBelowRoot(root, target string) error {
-	rel, err := filepath.Rel(root, target)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("%w: path %q is outside catalog root %q", ErrCatalogPathUnsafe, target, root)
-	}
-	cur := root
-	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
-		if part == "" || part == "." {
-			continue
-		}
-		cur = filepath.Join(cur, part)
-		info, statErr := os.Lstat(cur)
-		if statErr != nil {
-			return fmt.Errorf("%w: lstat %q: %v", ErrCatalogPathUnsafe, cur, statErr)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: symlink %q inside managed catalog path is forbidden", ErrCatalogPathUnsafe, cur)
-		}
-	}
-	return nil
-}
-
 func catalogVersionKeyForPath(canonicalRoot, artifactPath string) (string, bool) {
 	ap := strings.TrimSpace(artifactPath)
 	if ap == "" || canonicalRoot == "" {
@@ -564,7 +719,7 @@ func catalogVersionKeyForPath(canonicalRoot, artifactPath string) (string, bool)
 		return "", false
 	}
 	pluginID := parts[0]
-	sha := strings.ToLower(parts[1])
+	sha := parts[1]
 	if official.ValidatePluginID(pluginID) != nil || official.ValidateSHA256Hex(sha) != nil {
 		return "", false
 	}

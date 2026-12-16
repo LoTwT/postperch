@@ -699,6 +699,7 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 			return domain.PluginInstance{}, err
 		}
 		m.invalidateSandbox(inst.InstanceID)
+		m.sourceScheduler.clearRunningToken(inst.InstanceID)
 		if saved.Kind == domain.PluginKindSource && saved.Enabled && !saved.Paused {
 			m.sourceScheduler.ScheduleInstance(saved.InstanceID)
 		}
@@ -810,6 +811,7 @@ func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigI
 		// N2 + R8: Advance instanceGen and invalidate cached sandboxes + active probes ONLY AFTER
 		// atomic DB commit succeeds.
 		m.invalidateSandbox(inst.InstanceID)
+		m.sourceScheduler.clearRunningToken(inst.InstanceID)
 		return updated, updatedTargets, nil
 	}()
 	if err != nil {
@@ -875,31 +877,34 @@ func (m *Manager) SetPluginSecrets(ctx context.Context, instanceID string, secre
 // manifest and invalidates cached sandboxes so subsequent runs observe the cleared state.
 func (m *Manager) DeletePluginSecret(ctx context.Context, instanceID, secretRef string) error {
 	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
-	err := func() error {
+	inst, err := func() (domain.PluginInstance, error) {
 		defer unlockLifecycle()
 
 		inst, err := m.store.PluginInstanceGet(ctx, instanceID)
 		if err != nil {
-			return err
+			return domain.PluginInstance{}, err
 		}
 		var manifest plugins.Manifest
 		if err := json.Unmarshal(inst.ApprovedManifestJSON, &manifest); err != nil {
-			return fmt.Errorf("decode approved manifest: %w", err)
+			return domain.PluginInstance{}, fmt.Errorf("decode approved manifest: %w", err)
 		}
 		if !slices.Contains(manifest.Permissions.Secrets, secretRef) {
-			return fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, secretRef)
+			return domain.PluginInstance{}, fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, secretRef)
 		}
 		if err := m.secProvider.DeleteSecret(instanceID, secretRef); err != nil {
-			return fmt.Errorf("delete plugin secret %q: %w", secretRef, err)
+			return domain.PluginInstance{}, fmt.Errorf("delete plugin secret %q: %w", secretRef, err)
 		}
 		m.mu.Lock()
 		m.secretGen[instanceID]++
 		m.mu.Unlock()
 		m.invalidateSandbox(instanceID)
-		return nil
+		return inst, nil
 	}()
 	if err != nil {
 		return err
+	}
+	if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
+		m.sourceScheduler.EnsureScheduled(inst.InstanceID)
 	}
 	m.notifyChange()
 	return nil
@@ -946,6 +951,7 @@ func (m *Manager) SetPluginEnabled(ctx context.Context, instanceID string, enabl
 			m.beginInstanceMutation(instanceID)
 			defer m.endInstanceMutation(instanceID)
 			m.sourceScheduler.UnscheduleInstance(instanceID)
+			m.sourceScheduler.clearRunningToken(instanceID)
 		}
 		return m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, &enabled, nil)
 	}()
@@ -974,6 +980,7 @@ func (m *Manager) SetPluginPaused(ctx context.Context, instanceID string, paused
 			m.beginInstanceMutation(instanceID)
 			defer m.endInstanceMutation(instanceID)
 			m.sourceScheduler.UnscheduleInstance(instanceID)
+			m.sourceScheduler.clearRunningToken(instanceID)
 		}
 		return m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, nil, &paused)
 	}()
@@ -1007,6 +1014,7 @@ func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error 
 			return nil, err
 		}
 		m.sourceScheduler.UnscheduleInstance(instanceID)
+		m.sourceScheduler.clearRunningToken(instanceID)
 
 		var deletedTargets []string
 		if inst.Kind == domain.PluginKindTarget {
