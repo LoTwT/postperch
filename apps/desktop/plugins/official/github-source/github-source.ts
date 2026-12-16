@@ -265,7 +265,7 @@ interface IssuesResume {
   prev_pass_ids: number[] | null;
   has_later: boolean;
   max_updated_at: string | null;
-  initial_base_count?: number;
+  initial_emitted?: number;
 }
 
 interface PullsResume {
@@ -274,6 +274,7 @@ interface PullsResume {
   candidate_watermark: string | null;
   next_url: string | null;
   page_count: number;
+  initial_emitted?: number;
 }
 
 interface ReleasesResume {
@@ -282,6 +283,7 @@ interface ReleasesResume {
   candidate_watermark: string | null;
   next_url: string | null;
   page_count: number;
+  initial_emitted?: number;
 }
 
 type StreamResume = IssuesResume | PullsResume | ReleasesResume;
@@ -332,6 +334,7 @@ interface PendingItemUpdate {
   key: string;
   fp: ItemFingerprint;
   message: OutgoingMessage | null;
+  isInitialNew?: boolean;
 }
 
 interface GitHubRepoMeta {
@@ -856,6 +859,10 @@ function emptyRepoState(): RepoState {
 
 function cloneResume(r: StreamResume | null): StreamResume | null {
   if (!r) return null;
+  const initEmitted =
+    typeof r.initial_emitted === "number" && Number.isFinite(r.initial_emitted)
+      ? Math.max(0, Math.floor(r.initial_emitted))
+      : 0;
   if (r.kind === "issues") {
     return {
       kind: "issues",
@@ -869,7 +876,7 @@ function cloneResume(r: StreamResume | null): StreamResume | null {
       prev_pass_ids: r.prev_pass_ids ? r.prev_pass_ids.slice() : null,
       has_later: r.has_later,
       max_updated_at: r.max_updated_at,
-      initial_base_count: typeof r.initial_base_count === "number" ? r.initial_base_count : 0,
+      initial_emitted: initEmitted,
     };
   }
   if (r.kind === "pulls") {
@@ -879,6 +886,7 @@ function cloneResume(r: StreamResume | null): StreamResume | null {
       candidate_watermark: r.candidate_watermark,
       next_url: r.next_url,
       page_count: r.page_count,
+      initial_emitted: initEmitted,
     };
   }
   return {
@@ -887,6 +895,7 @@ function cloneResume(r: StreamResume | null): StreamResume | null {
     candidate_watermark: r.candidate_watermark,
     next_url: r.next_url,
     page_count: r.page_count,
+    initial_emitted: initEmitted,
   };
 }
 
@@ -1025,9 +1034,9 @@ function normalizeStreamState(raw: unknown, defaultEpoch: number): StreamState {
         prev_pass_ids: prevPassIds,
         has_later: Boolean(r["has_later"]),
         max_updated_at: typeof r["max_updated_at"] === "string" ? (r["max_updated_at"] as string) : null,
-        initial_base_count:
-          typeof r["initial_base_count"] === "number" && Number.isFinite(r["initial_base_count"])
-            ? Math.max(0, Math.floor(r["initial_base_count"] as number))
+        initial_emitted:
+          typeof r["initial_emitted"] === "number" && Number.isFinite(r["initial_emitted"])
+            ? Math.max(0, Math.floor(r["initial_emitted"] as number))
             : 0,
       };
     } else if (r["kind"] === "pulls" && typeof r["stop_before"] === "string") {
@@ -1037,6 +1046,10 @@ function normalizeStreamState(raw: unknown, defaultEpoch: number): StreamState {
         candidate_watermark: typeof r["candidate_watermark"] === "string" ? (r["candidate_watermark"] as string) : null,
         next_url: typeof r["next_url"] === "string" ? (r["next_url"] as string) : null,
         page_count: typeof r["page_count"] === "number" ? Math.max(0, Math.floor(r["page_count"] as number)) : 0,
+        initial_emitted:
+          typeof r["initial_emitted"] === "number" && Number.isFinite(r["initial_emitted"])
+            ? Math.max(0, Math.floor(r["initial_emitted"] as number))
+            : 0,
       };
     } else if (r["kind"] === "releases" && typeof r["stop_before"] === "string") {
       resume = {
@@ -1045,6 +1058,10 @@ function normalizeStreamState(raw: unknown, defaultEpoch: number): StreamState {
         candidate_watermark: typeof r["candidate_watermark"] === "string" ? (r["candidate_watermark"] as string) : null,
         next_url: typeof r["next_url"] === "string" ? (r["next_url"] as string) : null,
         page_count: typeof r["page_count"] === "number" ? Math.max(0, Math.floor(r["page_count"] as number)) : 0,
+        initial_emitted:
+          typeof r["initial_emitted"] === "number" && Number.isFinite(r["initial_emitted"])
+            ? Math.max(0, Math.floor(r["initial_emitted"] as number))
+            : 0,
       };
     }
   }
@@ -1940,6 +1957,7 @@ function commitPageUpdates(
   let batchMsgs: OutgoingMessage[] = [];
   let batchUpdates: PendingItemUpdate[] = [];
   let batchJsonBytes = 2; // "[]"
+  let committedInitialDelta = 0;
 
   for (let i = 0; i < updates.length; i++) {
     const upd = updates[i];
@@ -1953,14 +1971,25 @@ function commitPageUpdates(
         (batchMsgs.length >= MAX_BATCH_COUNT || batchJsonBytes + addedBytes > MAX_BATCH_BYTES)
       ) {
         // Intermediate sub-batch: commit ONLY these messages & their fingerprints,
-        // keeping resume pointing to the CURRENT page (NEVER next page or advanced watermark!).
+        // keeping resume pointing to the CURRENT page (NEVER next page or advanced watermark!)
+        // and atomically advancing resume.initial_emitted by newly emitted initial items in this sub-batch.
         const midCand = cloneCheckpoint(run.committedCheckpoint);
         applyPreSplitState(midCand);
         const midItems = midCand.repos[repoKey][streamName].items;
+        let subBatchInitialNew = 0;
         for (let j = 0; j < batchUpdates.length; j++) {
           midItems[batchUpdates[j].key] = batchUpdates[j].fp;
+          if (batchUpdates[j].isInitialNew) {
+            subBatchInitialNew += 1;
+          }
+        }
+        const midResume = midCand.repos[repoKey][streamName].resume;
+        if (midResume && committedInitialDelta + subBatchInitialNew > 0) {
+          const baseEmitted = typeof midResume.initial_emitted === "number" ? midResume.initial_emitted : 0;
+          midResume.initial_emitted = baseEmitted + committedInitialDelta + subBatchInitialNew;
         }
         commitBatchSegment(run, batchMsgs, midCand);
+        committedInitialDelta += subBatchInitialNew;
         batchMsgs = [];
         batchUpdates = [];
         batchJsonBytes = 2;
@@ -1979,6 +2008,7 @@ function commitPageUpdates(
   const finalCand = cloneCheckpoint(run.committedCheckpoint);
   const finalItems = finalCand.repos[repoKey][streamName].items;
   let fingerprintStateChanged = false;
+  let finalSubBatchInitialNew = 0;
   for (let j = 0; j < batchUpdates.length; j++) {
     const upd = batchUpdates[j];
     const oldFp = prevStream.items[upd.key];
@@ -1986,9 +2016,16 @@ function commitPageUpdates(
       fingerprintStateChanged = true;
     }
     finalItems[upd.key] = upd.fp;
+    if (upd.isInitialNew) {
+      finalSubBatchInitialNew += 1;
+    }
   }
   applyPostPageState(finalCand);
   const nextStream = finalCand.repos[repoKey][streamName];
+  if (nextStream.resume && committedInitialDelta + finalSubBatchInitialNew > 0) {
+    const baseEmitted = typeof nextStream.resume.initial_emitted === "number" ? nextStream.resume.initial_emitted : 0;
+    nextStream.resume.initial_emitted = baseEmitted + committedInitialDelta + finalSubBatchInitialNew;
+  }
 
   const mustCommit =
     batchMsgs.length > 0 ||
@@ -2143,7 +2180,7 @@ function syncIssuesStream(
       prev_pass_ids: null,
       has_later: false,
       max_updated_at: null,
-      initial_base_count: Object.keys(initSt.items).length,
+      initial_emitted: 0,
     };
   } else {
     let logicalSinceMs = historyFloorMs;
@@ -2165,7 +2202,7 @@ function syncIssuesStream(
       prev_pass_ids: null,
       has_later: false,
       max_updated_at: null,
-      initial_base_count: 0,
+      initial_emitted: 0,
     };
   }
 
@@ -2198,12 +2235,10 @@ function syncIssuesStream(
 
     const committedSt = run.committedCheckpoint.repos[canonicalRepo].issues;
     const isInitialScan = committedSt.watermark === null && isInitialDesc;
-    const initialBaseCount = typeof workResume.initial_base_count === "number" ? workResume.initial_base_count : 0;
-    const existingItemCount = isInitialScan
-      ? Math.max(0, Object.keys(committedSt.items).length - initialBaseCount)
-      : 0;
+    const emittedBeforePage =
+      isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
     let newInitialMatched = 0;
-    let reachedInitialCap = false;
+    let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
     let reachedHistoryFloor = false;
     let lastAcceptedMs = NaN;
 
@@ -2219,7 +2254,7 @@ function syncIssuesStream(
     }
     let pageHadAnchorItem = false;
 
-    for (let i = 0; i < rawItems.length; i++) {
+    for (let i = 0; i < rawItems.length && !reachedInitialCap; i++) {
       const item = rawItems[i] as Record<string, unknown> | null;
       if (!item || typeof item !== "object") continue;
       const num = item["number"];
@@ -2385,9 +2420,11 @@ function syncIssuesStream(
       const externalId =
         "github:" + meta.id + ":issue:" + num + ":e" + epoch + ":u" + eventTsSec + ":k" + sameSecSeq + ":" + snapHash12;
 
+      const isInitialNew = isInitialScan && !prev;
       updates.push({
         key: itemKey,
         fp: { h: snapHash12, ls: currentLs, t: nowTs, c: closed, u: eventTsSec, k: sameSecSeq },
+        isInitialNew,
         message: {
           external_id: externalId,
           kind: "github.issue",
@@ -2413,10 +2450,10 @@ function syncIssuesStream(
         },
       });
 
-      if (isInitialScan && !prev) {
+      if (isInitialNew) {
         newInitialMatched += 1;
         lastAcceptedMs = updatedMs;
-        if (existingItemCount + newInitialMatched >= cfg.max_initial_items_per_stream) {
+        if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
           reachedInitialCap = true;
           break;
         }
@@ -2485,7 +2522,11 @@ function syncIssuesStream(
         st.candidate_watermark = nextDescResume.max_updated_at;
         st.resume = cloneResume(nextDescResume);
       });
-      workResume = nextDescResume;
+      const committedDescResume = run.committedCheckpoint.repos[canonicalRepo].issues.resume;
+      workResume =
+        committedDescResume && committedDescResume.kind === "issues"
+          ? (cloneResume(committedDescResume) as IssuesResume)
+          : nextDescResume;
       continue;
     }
 
@@ -2643,6 +2684,7 @@ function syncPullsStream(
       candidate_watermark: null,
       next_url: buildPullsPage1URL(canonicalRepo),
       page_count: 0,
+      initial_emitted: 0,
     };
   }
 
@@ -2673,9 +2715,10 @@ function syncPullsStream(
 
     const committedSt = run.committedCheckpoint.repos[canonicalRepo].pulls;
     const isInitialScan = committedSt.watermark === null;
-    const existingItemCount = isInitialScan ? Object.keys(committedSt.items).length : 0;
+    const emittedBeforePage =
+      isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
     let newInitialMatched = 0;
-    let reachedInitialCap = false;
+    let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
     let lastAcceptedMs = NaN;
 
     const stopBeforeMs = parseISOMs(workResume.stop_before);
@@ -2684,7 +2727,7 @@ function syncPullsStream(
     let reachedStopBefore = false;
     let nextCandidateWM = workResume.candidate_watermark;
 
-    for (let i = 0; i < rawItems.length; i++) {
+    for (let i = 0; i < rawItems.length && !reachedInitialCap; i++) {
       const pr = rawItems[i] as Record<string, unknown> | null;
       if (!pr || typeof pr !== "object") continue;
       const num = pr["number"];
@@ -2873,9 +2916,11 @@ function syncPullsStream(
       const externalId =
         "github:" + meta.id + ":pr:" + num + ":e" + epoch + ":u" + eventTsSec + ":k" + sameSecSeq + ":" + snapHash12;
 
+      const isInitialNew = isInitialScan && !prev;
       updates.push({
         key: itemKey,
         fp: { h: snapHash12, ls: currentLs, t: nowTs, c: closed, u: eventTsSec, k: sameSecSeq },
+        isInitialNew,
         message: {
           external_id: externalId,
           kind: "github.pull_request",
@@ -2904,10 +2949,10 @@ function syncPullsStream(
         },
       });
 
-      if (isInitialScan && !prev) {
+      if (isInitialNew) {
         newInitialMatched += 1;
         lastAcceptedMs = updatedMs;
-        if (existingItemCount + newInitialMatched >= cfg.max_initial_items_per_stream) {
+        if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
           reachedInitialCap = true;
           break;
         }
@@ -2965,6 +3010,7 @@ function syncPullsStream(
       candidate_watermark: nextCandidateWM,
       next_url: linkRes.url,
       page_count: workResume.page_count + 1,
+      initial_emitted: emittedBeforePage,
     };
     commitPageUpdates(run, canonicalRepo, "pulls", updates, applyPreSplit, (cp) => {
       applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
@@ -2975,7 +3021,11 @@ function syncPullsStream(
       st.candidate_watermark = nextCandidateWM;
       st.resume = cloneResume(nextResume);
     });
-    workResume = nextResume;
+    const committedPullsResume = run.committedCheckpoint.repos[canonicalRepo].pulls.resume;
+    workResume =
+      committedPullsResume && committedPullsResume.kind === "pulls"
+        ? (cloneResume(committedPullsResume) as PullsResume)
+        : nextResume;
   }
 
   if (run.committedCheckpoint.repos[canonicalRepo].pulls.resume !== null) {
@@ -3031,6 +3081,7 @@ function syncReleasesStream(
       candidate_watermark: null,
       next_url: buildReleasesPage1URL(canonicalRepo),
       page_count: 0,
+      initial_emitted: 0,
     };
   }
 
@@ -3061,9 +3112,10 @@ function syncReleasesStream(
 
     const committedSt = run.committedCheckpoint.repos[canonicalRepo].releases;
     const isInitialScan = committedSt.watermark === null;
-    const existingItemCount = isInitialScan ? Object.keys(committedSt.items).length : 0;
+    const emittedBeforePage =
+      isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
     let newInitialMatched = 0;
-    let reachedInitialCap = false;
+    let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
     let lastAcceptedMs = NaN;
 
     const stopBeforeMs = parseISOMs(workResume.stop_before);
@@ -3074,7 +3126,7 @@ function syncReleasesStream(
     let validCount = 0;
     let allValidOlderThanStopBefore = true;
 
-    for (let i = 0; i < rawItems.length; i++) {
+    for (let i = 0; i < rawItems.length && !reachedInitialCap; i++) {
       const rel = rawItems[i] as Record<string, unknown> | null;
       if (!rel || typeof rel !== "object") continue;
 
@@ -3182,9 +3234,11 @@ function syncReleasesStream(
       const externalId =
         "github:" + meta.id + ":release:" + relId + ":e" + epoch + ":u" + eventTsSec + ":k" + sameSecSeq + ":" + snapHash12;
 
+      const isInitialNew = isInitialScan && !prev;
       updates.push({
         key: itemKey,
         fp: { h: snapHash12, ls: currentLs, t: nowTs, c: closed, u: eventTsSec, k: sameSecSeq },
+        isInitialNew,
         message: {
           external_id: externalId,
           kind: "github.release",
@@ -3210,10 +3264,10 @@ function syncReleasesStream(
         },
       });
 
-      if (isInitialScan && !prev) {
+      if (isInitialNew) {
         newInitialMatched += 1;
         lastAcceptedMs = effectiveMs;
-        if (existingItemCount + newInitialMatched >= cfg.max_initial_items_per_stream) {
+        if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
           reachedInitialCap = true;
           break;
         }
@@ -3272,6 +3326,7 @@ function syncReleasesStream(
       candidate_watermark: nextCandidateWM,
       next_url: linkRes.url,
       page_count: workResume.page_count + 1,
+      initial_emitted: emittedBeforePage,
     };
     commitPageUpdates(run, canonicalRepo, "releases", updates, applyPreSplit, (cp) => {
       applyRepoMetaToCandidate(cp, canonicalRepo, meta, epoch);
@@ -3282,7 +3337,11 @@ function syncReleasesStream(
       st.candidate_watermark = nextCandidateWM;
       st.resume = cloneResume(nextResume);
     });
-    workResume = nextResume;
+    const committedRelResume = run.committedCheckpoint.repos[canonicalRepo].releases.resume;
+    workResume =
+      committedRelResume && committedRelResume.kind === "releases"
+        ? (cloneResume(committedRelResume) as ReleasesResume)
+        : nextResume;
   }
 
   if (run.committedCheckpoint.repos[canonicalRepo].releases.resume !== null) {

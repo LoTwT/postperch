@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
 	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 )
@@ -1698,4 +1700,487 @@ func TestOfficialGitHubSourceV110R4ObjectPrototypeLabelNamesSafe(t *testing.T) {
 	if len(msgs2) != 1 || !strings.Contains(msgs2[0].ExternalID, ":issue:5:") {
 		t.Fatalf("expected ONLY #5 for include_labels=[__proto__], got %+v", msgs2)
 	}
+}
+
+func seedLegacyAscResumeWith300OldFingerprints(
+	t *testing.T,
+	st *store.SQLiteStore,
+	instanceID string,
+	repoFullName string,
+	repoID int64,
+	now time.Time,
+) {
+	t.Helper()
+	ctx := context.Background()
+	oldBase := now.Add(-12 * time.Hour)
+	floorISO := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	sinceISO := now.Add(-24*time.Hour - time.Second).Format(time.RFC3339)
+	oldHash := sha256Hex12(`{"k":"issue","s":"open","r":""}`)
+
+	oldItems := make(map[string]any, 300)
+	for num := 1; num <= 300; num++ {
+		ts := oldBase.Add(time.Duration(num) * time.Second)
+		oldItems[strconv.Itoa(num)] = map[string]any{
+			"h": oldHash,
+			"t": ts.UnixMilli(),
+			"c": false,
+			"u": ts.Unix(),
+			"k": 0,
+		}
+	}
+	maxOldISO := oldBase.Add(300 * time.Second).Format(time.RFC3339)
+	legacyCP := map[string]any{
+		"schema_version":     1,
+		"next_repo_index":    0,
+		"sweep_remaining":    0,
+		"sweep_pending":      []string{},
+		"sweep_done_streams": map[string]any{},
+		"sweep_failed_all":   false,
+		"repos": map[string]any{
+			repoFullName: map[string]any{
+				"repo_id":              repoID,
+				"full_name":            repoFullName,
+				"baseline_epoch":       1,
+				"backoff_until":        0,
+				"consecutive_failures": 0,
+				"issues": map[string]any{
+					"watermark":           nil,
+					"candidate_watermark": maxOldISO,
+					"resume": map[string]any{
+						"kind":              "issues",
+						"logical_since":     floorISO,
+						"next_url":          fmt.Sprintf("https://api.github.com/repositories/%d/issues?state=all&sort=updated&direction=asc&per_page=100&since=%s&page=2", repoID, url.QueryEscape(sinceISO)),
+						"page_count":        1,
+						"anchor_pages":      0,
+						"pass_ids":          []int{},
+						"pass_ids_overflow": false,
+						"prev_pass_ids":     nil,
+						"has_later":         true,
+						"max_updated_at":    maxOldISO,
+					},
+					"history_floor":  floorISO,
+					"scan_anchor":    floorISO,
+					"baseline_epoch": 1,
+					"items":          oldItems,
+				},
+				"pulls":    map[string]any{"watermark": nil, "resume": nil, "baseline_epoch": 1, "items": map[string]any{}},
+				"releases": map[string]any{"watermark": nil, "resume": nil, "baseline_epoch": 1, "items": map[string]any{}},
+			},
+		},
+	}
+	rawCP, err := json.Marshal(legacyCP)
+	if err != nil {
+		t.Fatalf("marshal legacy 300-item checkpoint: %v", err)
+	}
+	if _, err := st.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
+		InstanceID:     instanceID,
+		CheckpointJSON: rawCP,
+		HasCheckpoint:  true,
+	}); err != nil {
+		t.Fatalf("seed legacy 300-item checkpoint: %v", err)
+	}
+}
+
+// R2 Round 2 regression: When a v1.0.0 incomplete asc checkpoint already holds the full 300-item
+// per-stream fingerprint capacity, eviction keeps Object.keys(items).length at 300 across pages.
+// Explicit persisted resume.initial_emitted MUST enforce exact max_initial_items_per_stream caps:
+//   - Scenario A: 300 old fingerprints + default cap 20 (Page 1: 90 closed + 10 open; Page 2: 100 open) -> exact 20
+//   - Scenario B: 300 old fingerprints + cap 101 (Page 1: 100 open; Page 2: 100 open) -> exact 101,
+//     both continuously AND across mid-page sub-batch commit failure + cross-page resume.
+func TestOfficialGitHubSourceV110R2Full300OldFingerprintsInitialCapExact(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("scenario_a_300_old_cap_20_across_2_pages", func(t *testing.T) {
+		const (
+			repoName = "org/r2cap20"
+			repoID   = int64(96201)
+		)
+		baseNewest := now.Add(-1 * time.Minute)
+		var page1 []map[string]any
+		// 90 closed (#590..#501) + 10 open (#500..#491) in desc order.
+		for idx := 0; idx < 100; idx++ {
+			num := 590 - idx
+			state := "closed"
+			if idx >= 90 {
+				state = "open"
+			}
+			ts := baseNewest.Add(-time.Duration(idx) * time.Second).Format(time.RFC3339)
+			page1 = append(page1, map[string]any{
+				"number":     num,
+				"state":      state,
+				"title":      fmt.Sprintf("Issue #%d", num),
+				"updated_at": ts,
+				"html_url":   fmt.Sprintf("https://github.com/%s/issues/%d", repoName, num),
+			})
+		}
+		var page2 []map[string]any
+		// 100 open (#490..#391) in desc order.
+		for idx := 0; idx < 100; idx++ {
+			num := 490 - idx
+			ts := baseNewest.Add(-time.Duration(100+idx) * time.Second).Format(time.RFC3339)
+			page2 = append(page2, map[string]any{
+				"number":     num,
+				"state":      "open",
+				"title":      fmt.Sprintf("Issue #%d", num),
+				"updated_at": ts,
+				"html_url":   fmt.Sprintf("https://github.com/%s/issues/%d", repoName, num),
+			})
+		}
+
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+			switch req.URL.Path {
+			case "/repos/" + repoName:
+				return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":"%s","private":false}`, repoID, repoName), hdrs), nil
+			case "/repos/" + repoName + "/issues", fmt.Sprintf("/repositories/%d/issues", repoID):
+				if req.URL.Query().Get("direction") != "desc" {
+					t.Errorf("expected direction=desc after legacy asc reset, got %s", req.URL.String())
+				}
+				page := req.URL.Query().Get("page")
+				if page == "" || page == "1" {
+					sinceVal := req.URL.Query().Get("since")
+					hdrs["Link"] = fmt.Sprintf(
+						`<https://api.github.com/repositories/%d/issues?state=all&sort=updated&direction=desc&per_page=100&since=%s&page=2>; rel="next"`,
+						repoID, url.QueryEscape(sinceVal),
+					)
+					b, _ := json.Marshal(page1)
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				}
+				if page == "2" {
+					b, _ := json.Marshal(page2)
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				}
+				return makeMockGHResp(req, 200, `[]`, hdrs), nil
+			default:
+				return makeMockGHResp(req, 200, `[]`, hdrs), nil
+			}
+		})
+
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos":                 []string{repoName},
+			"include_issues":        true,
+			"include_pull_requests": false,
+			"include_releases":      false,
+			// Uses default max_initial_items_per_stream = 20.
+		}, nil)
+		seedLegacyAscResumeWith300OldFingerprints(t, h.store, inst.InstanceID, repoName, repoID, now)
+
+		sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("Scenario A SyncNow failed: %v", err)
+		}
+		if sum.Committed != 20 {
+			t.Fatalf("Scenario A expected EXACT 20 committed messages, got %d", sum.Committed)
+		}
+
+		msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
+		if len(msgs) != 20 {
+			t.Fatalf("Scenario A expected EXACT 20 stored messages, got %d", len(msgs))
+		}
+		gotNums := make(map[int]bool, len(msgs))
+		for _, m := range msgs {
+			parts := strings.Split(m.ExternalID, ":")
+			if len(parts) < 4 {
+				t.Fatalf("unexpected external_id %q", m.ExternalID)
+			}
+			n, convErr := strconv.Atoi(parts[3])
+			if convErr != nil {
+				t.Fatalf("parse issue number from %q: %v", m.ExternalID, convErr)
+			}
+			gotNums[n] = true
+		}
+		for want := 481; want <= 500; want++ {
+			if !gotNums[want] {
+				t.Fatalf("Scenario A missing expected issue #%d (got %d unique items)", want, len(gotNums))
+			}
+		}
+
+		cpAfter, found, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+		if err != nil || !found {
+			t.Fatalf("Scenario A checkpoint missing: found=%v err=%v", found, err)
+		}
+		var doc map[string]any
+		_ = json.Unmarshal(cpAfter.CheckpointJSON, &doc)
+		iss := doc["repos"].(map[string]any)[repoName].(map[string]any)["issues"].(map[string]any)
+		if iss["resume"] != nil {
+			t.Fatalf("Scenario A expected resume cleared, got %+v", iss["resume"])
+		}
+		if iss["watermark"] != baseNewest.Format(time.RFC3339) {
+			t.Fatalf("Scenario A expected watermark=%s, got %v", baseNewest.Format(time.RFC3339), iss["watermark"])
+		}
+	})
+
+	t.Run("scenario_b_300_old_cap_101_continuous", func(t *testing.T) {
+		const (
+			repoName = "org/r2cap101"
+			repoID   = int64(96202)
+		)
+		baseNewest := now.Add(-1 * time.Minute)
+		var page1, page2 []map[string]any
+		for idx := 0; idx < 100; idx++ {
+			num := 600 - idx
+			ts := baseNewest.Add(-time.Duration(idx) * time.Second).Format(time.RFC3339)
+			page1 = append(page1, map[string]any{
+				"number":     num,
+				"state":      "open",
+				"title":      fmt.Sprintf("Issue #%d", num),
+				"updated_at": ts,
+				"html_url":   fmt.Sprintf("https://github.com/%s/issues/%d", repoName, num),
+			})
+		}
+		for idx := 0; idx < 100; idx++ {
+			num := 500 - idx
+			ts := baseNewest.Add(-time.Duration(100+idx) * time.Second).Format(time.RFC3339)
+			page2 = append(page2, map[string]any{
+				"number":     num,
+				"state":      "open",
+				"title":      fmt.Sprintf("Issue #%d", num),
+				"updated_at": ts,
+				"html_url":   fmt.Sprintf("https://github.com/%s/issues/%d", repoName, num),
+			})
+		}
+
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+			switch req.URL.Path {
+			case "/repos/" + repoName:
+				return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":"%s","private":false}`, repoID, repoName), hdrs), nil
+			case "/repos/" + repoName + "/issues", fmt.Sprintf("/repositories/%d/issues", repoID):
+				page := req.URL.Query().Get("page")
+				if page == "" || page == "1" {
+					sinceVal := req.URL.Query().Get("since")
+					hdrs["Link"] = fmt.Sprintf(
+						`<https://api.github.com/repositories/%d/issues?state=all&sort=updated&direction=desc&per_page=100&since=%s&page=2>; rel="next"`,
+						repoID, url.QueryEscape(sinceVal),
+					)
+					b, _ := json.Marshal(page1)
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				}
+				if page == "2" {
+					b, _ := json.Marshal(page2)
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				}
+				return makeMockGHResp(req, 200, `[]`, hdrs), nil
+			default:
+				return makeMockGHResp(req, 200, `[]`, hdrs), nil
+			}
+		})
+
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos":                        []string{repoName},
+			"include_issues":               true,
+			"include_pull_requests":        false,
+			"include_releases":             false,
+			"max_initial_items_per_stream": 101,
+		}, nil)
+		seedLegacyAscResumeWith300OldFingerprints(t, h.store, inst.InstanceID, repoName, repoID, now)
+
+		sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("Scenario B continuous SyncNow failed: %v", err)
+		}
+		if sum.Committed != 101 {
+			t.Fatalf("Scenario B continuous expected EXACT 101 committed messages, got %d", sum.Committed)
+		}
+		msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
+		if len(msgs) != 101 {
+			t.Fatalf("Scenario B continuous expected EXACT 101 stored messages, got %d", len(msgs))
+		}
+		gotNums := make(map[int]bool, len(msgs))
+		for _, m := range msgs {
+			parts := strings.Split(m.ExternalID, ":")
+			n, _ := strconv.Atoi(parts[3])
+			gotNums[n] = true
+		}
+		for want := 500; want <= 600; want++ {
+			if !gotNums[want] {
+				t.Fatalf("Scenario B continuous missing expected issue #%d", want)
+			}
+		}
+	})
+
+	t.Run("scenario_b_300_old_cap_101_midpage_split_and_cross_page_resume", func(t *testing.T) {
+		const (
+			repoName = "org/r2cap101resume"
+			repoID   = int64(96203)
+		)
+		baseNewest := now.Add(-1 * time.Minute)
+		var page1, page2 []map[string]any
+		for idx := 0; idx < 100; idx++ {
+			num := 600 - idx
+			ts := baseNewest.Add(-time.Duration(idx) * time.Second).Format(time.RFC3339)
+			page1 = append(page1, map[string]any{
+				"number":     num,
+				"state":      "open",
+				"title":      fmt.Sprintf("Issue #%d", num),
+				"updated_at": ts,
+				"html_url":   fmt.Sprintf("https://github.com/%s/issues/%d", repoName, num),
+			})
+		}
+		for idx := 0; idx < 100; idx++ {
+			num := 500 - idx
+			ts := baseNewest.Add(-time.Duration(100+idx) * time.Second).Format(time.RFC3339)
+			page2 = append(page2, map[string]any{
+				"number":     num,
+				"state":      "open",
+				"title":      fmt.Sprintf("Issue #%d", num),
+				"updated_at": ts,
+				"html_url":   fmt.Sprintf("https://github.com/%s/issues/%d", repoName, num),
+			})
+		}
+
+		var (
+			mu         sync.Mutex
+			failPage2  = true
+			page2Calls = 0
+		)
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+			switch req.URL.Path {
+			case "/repos/" + repoName:
+				return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":"%s","private":false}`, repoID, repoName), hdrs), nil
+			case "/repos/" + repoName + "/issues", fmt.Sprintf("/repositories/%d/issues", repoID):
+				page := req.URL.Query().Get("page")
+				if page == "" || page == "1" {
+					sinceVal := req.URL.Query().Get("since")
+					hdrs["Link"] = fmt.Sprintf(
+						`<https://api.github.com/repositories/%d/issues?state=all&sort=updated&direction=desc&per_page=100&since=%s&page=2>; rel="next"`,
+						repoID, url.QueryEscape(sinceVal),
+					)
+					b, _ := json.Marshal(page1)
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				}
+				if page == "2" {
+					mu.Lock()
+					page2Calls++
+					shouldFail := failPage2
+					mu.Unlock()
+					if shouldFail {
+						return makeMockGHResp(req, 503, `{"message":"transient upstream 503"}`, hdrs), nil
+					}
+					b, _ := json.Marshal(page2)
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				}
+				return makeMockGHResp(req, 200, `[]`, hdrs), nil
+			default:
+				return makeMockGHResp(req, 200, `[]`, hdrs), nil
+			}
+		})
+
+		cfg := map[string]any{
+			"repos":                        []string{repoName},
+			"include_issues":               true,
+			"include_pull_requests":        false,
+			"include_releases":             false,
+			"max_initial_items_per_stream": 101,
+		}
+		h, inst := installRealOfficialGitHubSource(t, transport, cfg, nil)
+		seedLegacyAscResumeWith300OldFingerprints(t, h.store, inst.InstanceID, repoName, repoID, now)
+
+		// Fault 1: Fail Page 1's 2nd sub-batch commit (callIndex == 2) right after first 50 items commit.
+		obs := &observingFaultCommitter{
+			inner: NewSQLiteBatchCommitter(h.store),
+			beforeReq: func(callIndex int, _ plugins.BatchCommitRequest) error {
+				if callIndex == 2 {
+					return errors.New("injected mid-page sub-batch commit failure")
+				}
+				return nil
+			},
+		}
+		sb := buildRealOfficialGitHubSandbox(t, h.store, inst.InstanceID, cfg, nil, transport, obs)
+
+		// Run 1: Commits sub-batch 1 (50 items), fails on sub-batch 2 -> rollback leaves initial_emitted=50 on Page 1.
+		if _, err := callOfficialSyncDirect(t, h.store, sb, inst.InstanceID); err == nil {
+			t.Fatalf("Run 1 expected injected mid-page sub-batch failure, got nil")
+		}
+		if msgs := listAllSourceMessages(t, h.store, inst.InstanceID); len(msgs) != 50 {
+			t.Fatalf("Run 1 expected 50 committed messages before mid-page failure, got %d", len(msgs))
+		}
+		cp1, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+		var doc1 map[string]any
+		_ = json.Unmarshal(cp1.CheckpointJSON, &doc1)
+		res1 := doc1["repos"].(map[string]any)[repoName].(map[string]any)["issues"].(map[string]any)["resume"].(map[string]any)
+		if got, ok := res1["initial_emitted"].(float64); !ok || int(got) != 50 {
+			t.Fatalf("Run 1 expected persisted resume.initial_emitted=50, got %+v", res1)
+		}
+		if strings.Contains(fmt.Sprint(res1["next_url"]), "page=2") {
+			t.Fatalf("Run 1 mid-page failure MUST keep resume.next_url on Page 1, got %v", res1["next_url"])
+		}
+
+		// Run 2: Clear commit fault; completes remaining 50 items of Page 1 (initial_emitted=100, next_url=Page 2),
+		// then hits transient 503 on Page 2.
+		obs.mu.Lock()
+		obs.beforeReq = nil
+		obs.mu.Unlock()
+		if _, err := callOfficialSyncDirect(t, h.store, sb, inst.InstanceID); err != nil {
+			// Single repo transient HTTP failure is handled internally via backoff/partial failure and returns summary;
+			// either error or non-error is fine as long as Page 1 committed cleanly and Page 2 stayed resumable.
+			t.Logf("Run 2 returned err=%v (expected transient 503)", err)
+		}
+		if msgs := listAllSourceMessages(t, h.store, inst.InstanceID); len(msgs) != 100 {
+			t.Fatalf("Run 2 expected exactly 100 cumulative committed messages after Page 1 completion, got %d", len(msgs))
+		}
+		cp2, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+		var doc2 map[string]any
+		_ = json.Unmarshal(cp2.CheckpointJSON, &doc2)
+		repo2 := doc2["repos"].(map[string]any)[repoName].(map[string]any)
+		res2 := repo2["issues"].(map[string]any)["resume"].(map[string]any)
+		if got, ok := res2["initial_emitted"].(float64); !ok || int(got) != 100 {
+			t.Fatalf("Run 2 expected persisted resume.initial_emitted=100, got %+v", res2)
+		}
+		if !strings.Contains(fmt.Sprint(res2["next_url"]), "page=2") {
+			t.Fatalf("Run 2 expected resume.next_url advanced to Page 2, got %v", res2["next_url"])
+		}
+
+		// Clear repo backoff_until so Run 3 can resume Page 2 immediately without sleeping.
+		repo2["backoff_until"] = 0
+		cp2Cleared, _ := json.Marshal(doc2)
+		if _, err := h.store.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
+			InstanceID:     inst.InstanceID,
+			CheckpointJSON: cp2Cleared,
+			HasCheckpoint:  true,
+		}); err != nil {
+			t.Fatalf("clear backoff_until before Run 3: %v", err)
+		}
+
+		// Run 3: Page 2 succeeds -> MUST commit ONLY 1 remaining item (#500) to reach exact 101!
+		mu.Lock()
+		failPage2 = false
+		mu.Unlock()
+		if _, err := callOfficialSyncDirect(t, h.store, sb, inst.InstanceID); err != nil {
+			t.Fatalf("Run 3 failed: %v", err)
+		}
+		msgs3 := listAllSourceMessages(t, h.store, inst.InstanceID)
+		if len(msgs3) != 101 {
+			t.Fatalf("Run 3 expected EXACT 101 cumulative committed messages, got %d", len(msgs3))
+		}
+		gotNums := make(map[int]bool, len(msgs3))
+		for _, m := range msgs3 {
+			parts := strings.Split(m.ExternalID, ":")
+			n, _ := strconv.Atoi(parts[3])
+			gotNums[n] = true
+		}
+		for want := 500; want <= 600; want++ {
+			if !gotNums[want] {
+				t.Fatalf("Run 3 missing expected issue #%d", want)
+			}
+		}
+
+		cp3, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+		var doc3 map[string]any
+		_ = json.Unmarshal(cp3.CheckpointJSON, &doc3)
+		iss3 := doc3["repos"].(map[string]any)[repoName].(map[string]any)["issues"].(map[string]any)
+		if iss3["resume"] != nil {
+			t.Fatalf("Run 3 expected resume cleared after reaching cap 101, got %+v", iss3["resume"])
+		}
+		if iss3["watermark"] != baseNewest.Format(time.RFC3339) {
+			t.Fatalf("Run 3 expected watermark=%s, got %v", baseNewest.Format(time.RFC3339), iss3["watermark"])
+		}
+		mu.Lock()
+		if page2Calls < 2 {
+			t.Fatalf("expected Page 2 to be requested at least twice (503 then 200), got %d", page2Calls)
+		}
+		mu.Unlock()
+	})
 }
