@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"golang.org/x/net/http/httpproxy"
 )
 
 func TestNetworkGuardTUNFakeIPControlledPolicy(t *testing.T) {
@@ -371,15 +372,16 @@ func TestSystemProxyDetectorAllProxyRespectsStdlibNoProxyMatrix(t *testing.T) {
 			"ALL_PROXY":   "socks5://proxy.example:8888",
 			"NO_PROXY":    "example.org",
 		}
+		stdProxyFn := (&httpproxy.Config{
+			HTTPProxy:  env["HTTP_PROXY"],
+			HTTPSProxy: env["HTTPS_PROXY"],
+			NoProxy:    env["NO_PROXY"],
+		}).ProxyFunc()
 		detector := NewSystemProxyDetector(SystemProxyDetectorOptions{
 			IsDarwin:  &notDarwin,
 			EnvLookup: func(k string) string { return env[k] },
-			// Simulate http.ProxyFromEnvironment returning (nil, nil) when NO_PROXY matches example.org.
 			EnvProxyFunc: func(req *http.Request) (*url.URL, error) {
-				if matchesEnvNoProxy(req.URL.Hostname(), effectiveURLPort(req.URL), env["NO_PROXY"]) {
-					return nil, nil
-				}
-				return url.Parse(env["HTTPS_PROXY"])
+				return stdProxyFn(req.URL)
 			},
 		})
 
@@ -395,11 +397,18 @@ func TestSystemProxyDetectorAllProxyRespectsStdlibNoProxyMatrix(t *testing.T) {
 			}
 		}
 
-		// Non-matching domain should still use HTTPS_PROXY (not bypassed).
+		// Non-matching HTTPS domain still prefers HTTPS_PROXY over ALL_PROXY.
 		reqOther, _ := http.NewRequest(http.MethodGet, "https://notexample.org/repos", nil)
 		got, err := detector.ProxyForRequest(reqOther)
 		if err != nil || got == nil || got.String() != "http://proxy.example:8080" {
 			t.Fatalf("notexample.org proxy = (%v, %v), want http://proxy.example:8080", got, err)
+		}
+
+		// Plain HTTP request (HTTP_PROXY unset, not excluded by NO_PROXY) falls back to ALL_PROXY.
+		reqHTTP, _ := http.NewRequest(http.MethodGet, "http://notexample.org/repos", nil)
+		got, err = detector.ProxyForRequest(reqHTTP)
+		if err != nil || got == nil || got.String() != "socks5://proxy.example:8888" {
+			t.Fatalf("http notexample.org proxy = (%v, %v), want socks5://proxy.example:8888", got, err)
 		}
 	})
 
@@ -426,12 +435,17 @@ func TestSystemProxyDetectorAllProxyRespectsStdlibNoProxyMatrix(t *testing.T) {
 		{"ip_with_port_matches", "192.168.1.5:8080", "http://192.168.1.5:8080/a", true},
 		{"ip_with_port_rejects_other_port", "192.168.1.5:8080", "http://192.168.1.5:9090/a", false},
 		{"star_matches_all", "*", "https://api.github.com/a", true},
+		{"idna_unicode_no_proxy_matches_punycode_target", "bücher.example", "https://api.xn--bcher-kva.example/a", true},
+		{"idna_punycode_no_proxy_matches_unicode_target", "xn--bcher-kva.example", "https://api.bücher.example/a", true},
+		{"ipv4_mapped_ipv6_cidr_matches_ipv4_target", "::ffff:192.0.2.0/120", "https://192.0.2.3/a", true},
+		{"bracketed_ipv6_no_proxy_uses_proxy_like_stdlib", "[2001:db8::1]", "https://[2001:db8::1]/a", false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			const allProxy = "socks5://127.0.0.1:8888"
 			env := map[string]string{
-				"ALL_PROXY": "socks5://127.0.0.1:8888",
+				"ALL_PROXY": allProxy,
 				"NO_PROXY":  tc.noProxy,
 			}
 			detector := NewSystemProxyDetector(SystemProxyDetectorOptions{
@@ -439,16 +453,38 @@ func TestSystemProxyDetectorAllProxyRespectsStdlibNoProxyMatrix(t *testing.T) {
 				EnvLookup:    func(k string) string { return env[k] },
 				EnvProxyFunc: func(*http.Request) (*url.URL, error) { return nil, nil },
 			})
-			req, _ := http.NewRequest(http.MethodGet, tc.targetURL, nil)
+			req, err := http.NewRequest(http.MethodGet, tc.targetURL, nil)
+			if err != nil {
+				t.Fatalf("http.NewRequest(%s): %v", tc.targetURL, err)
+			}
 			got, err := detector.ProxyForRequest(req)
 			if err != nil {
 				t.Fatalf("ProxyForRequest(%s): %v", tc.targetURL, err)
 			}
+			wantStd, stdErr := (&httpproxy.Config{
+				HTTPProxy:  allProxy,
+				HTTPSProxy: allProxy,
+				NoProxy:    tc.noProxy,
+			}).ProxyFunc()(req.URL)
+			if stdErr != nil {
+				t.Fatalf("httpproxy.Config.ProxyFunc(%s): %v", tc.targetURL, stdErr)
+			}
+			gotStr := ""
+			if got != nil {
+				gotStr = got.String()
+			}
+			wantStdStr := ""
+			if wantStd != nil {
+				wantStdStr = wantStd.String()
+			}
+			if gotStr != wantStdStr {
+				t.Fatalf("NO_PROXY=%q target=%s diverged from stdlib httpproxy: got=%q stdlib=%q", tc.noProxy, tc.targetURL, gotStr, wantStdStr)
+			}
 			if tc.wantBypass && got != nil {
 				t.Fatalf("NO_PROXY=%q target=%s expected bypass (nil), got %v", tc.noProxy, tc.targetURL, got)
 			}
-			if !tc.wantBypass && (got == nil || got.String() != "socks5://127.0.0.1:8888") {
-				t.Fatalf("NO_PROXY=%q target=%s expected ALL_PROXY, got %v", tc.noProxy, tc.targetURL, got)
+			if !tc.wantBypass && gotStr != allProxy {
+				t.Fatalf("NO_PROXY=%q target=%s expected ALL_PROXY %q, got %q", tc.noProxy, tc.targetURL, allProxy, gotStr)
 			}
 		})
 	}

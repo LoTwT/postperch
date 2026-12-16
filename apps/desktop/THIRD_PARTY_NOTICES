@@ -13,13 +13,13 @@ linked into the shipped `PostPerch` executable.
 
 Table of Contents
 -----------------
-  Section 1. Direct Go Module Dependencies (5 modules)
+  Section 1. Direct Go Module Dependencies (6 modules)
   Section 2. Linked Indirect Go Modules & Go Runtime (19 modules + Go 1.27.3)
   Section 3. Upstream Data Tables & Ported Code Compiled into Binary
   Section 4. Full Verbatim License Texts & Notices
 
 ================================================================================
-SECTION 1. DIRECT GO MODULE DEPENDENCIES (5 MODULES)
+SECTION 1. DIRECT GO MODULE DEPENDENCIES (6 MODULES)
 ================================================================================
 
 1.1 github.com/egoist/mygo v1.0.0-beta.2
@@ -49,6 +49,11 @@ SECTION 1. DIRECT GO MODULE DEPENDENCIES (5 MODULES)
     See: Section 4.4 (Model Context Protocol Go SDK License)
 
 1.5 golang.org/x/text v0.45.0
+    License: BSD-3-Clause
+    Copyright: Copyright 2009 The Go Authors.
+    See: Section 4.5 (BSD-3-Clause - Go Authors / golang.org/x/*)
+
+1.6 golang.org/x/net v0.59.0
     License: BSD-3-Clause
     Copyright: Copyright 2009 The Go Authors.
     See: Section 4.5 (BSD-3-Clause - Go Authors / golang.org/x/*)

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/http/httpproxy"
 )
 
 const (
@@ -215,29 +217,30 @@ func (d *SystemProxyDetector) proxyFromEnv(req *http.Request) (*url.URL, error) 
 		}
 	}
 
-	// Fallback to ALL_PROXY / all_proxy (respecting NO_PROXY / no_proxy with Go stdlib httpproxy
-	// semantics) when standard HTTP_PROXY / HTTPS_PROXY did not match.
+	// Fallback to ALL_PROXY / all_proxy (respecting NO_PROXY / no_proxy via Go's
+	// httpproxy.Config for 100% parity with http.ProxyFromEnvironment) when standard
+	// HTTP_PROXY / HTTPS_PROXY did not match.
 	allProxy := strings.TrimSpace(d.getEnvCaseInsensitive("ALL_PROXY"))
 	if allProxy == "" {
 		return nil, nil
 	}
-	noProxy := d.getEnvCaseInsensitive("NO_PROXY")
-	host := strings.ToLower(req.URL.Hostname())
-	port := effectiveURLPort(req.URL)
-	if host == "localhost" || isLoopbackHost(strings.TrimSuffix(host, ".")) {
-		return nil, nil
+	parsedAllProxy, err := parseResolvedProxyURL(allProxy)
+	if err != nil {
+		return nil, err
 	}
-	if noProxy != "" && matchesEnvNoProxy(host, port, noProxy) {
-		return nil, nil
-	}
-	return parseResolvedProxyURL(allProxy)
+	proxyFn := (&httpproxy.Config{
+		HTTPProxy:  parsedAllProxy.String(),
+		HTTPSProxy: parsedAllProxy.String(),
+		NoProxy:    d.getEnvCaseInsensitive("NO_PROXY"),
+	}).ProxyFunc()
+	return proxyFn(req.URL)
 }
 
 func (d *SystemProxyDetector) getEnvCaseInsensitive(upperKey string) string {
-	if v := d.envLookup(upperKey); v != "" {
+	if v := d.envLookup(strings.ToLower(upperKey)); v != "" {
 		return v
 	}
-	return d.envLookup(strings.ToLower(upperKey))
+	return d.envLookup(upperKey)
 }
 
 func readMacOSScutilProxy(ctx context.Context) ([]byte, error) {
@@ -381,84 +384,6 @@ func parseResolvedProxyURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("proxy URL missing host")
 	}
 	return u, nil
-}
-
-// matchesEnvNoProxy implements Go standard library httpproxy.Config / http.ProxyFromEnvironment
-// NO_PROXY matching semantics independently of macOS scutil ExceptionsList:
-//   - "*" matches all targets
-//   - CIDR (e.g. "10.0.0.0/8", "fe80::/10") matches target IP literals
-//   - IP or IP:port matches exact IP (and port if specified)
-//   - "example.org" or "example.org:443" matches "example.org" AND all subdomains ("api.example.org")
-//   - ".example.org" or "*.example.org" (with optional :port) matches subdomains ("api.example.org")
-func matchesEnvNoProxy(host, port, noProxy string) bool {
-	if strings.TrimSpace(noProxy) == "" {
-		return false
-	}
-	normHost := strings.ToLower(strings.TrimSpace(host))
-	if normHost == "" {
-		return false
-	}
-	hostIP, hostIsIP := parseAddrUnmapped(normHost)
-
-	for _, rawEntry := range strings.Split(noProxy, ",") {
-		p := strings.ToLower(strings.TrimSpace(rawEntry))
-		if p == "" {
-			continue
-		}
-		if p == "*" {
-			return true
-		}
-
-		// Standard CIDR match.
-		if prefix, err := netip.ParsePrefix(p); err == nil {
-			if hostIsIP && prefix.Contains(hostIP) {
-				return true
-			}
-			continue
-		}
-
-		// Optional host:port splitting (IPv4:port, [IPv6]:port, domain:port).
-		pHost := p
-		pPort := ""
-		if h, pt, err := net.SplitHostPort(p); err == nil {
-			if h == "" {
-				continue
-			}
-			pHost = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
-			pPort = pt
-		} else {
-			pHost = strings.TrimSuffix(strings.TrimPrefix(p, "["), "]")
-		}
-		if pHost == "" {
-			continue
-		}
-
-		// Exact IP / IP:port match.
-		if entryIP, ok := parseAddrUnmapped(pHost); ok {
-			if hostIsIP && entryIP == hostIP && (pPort == "" || pPort == port) {
-				return true
-			}
-			continue
-		}
-
-		// Domain match (never matches IP literals, mirroring Go stdlib httpproxy domainMatch).
-		if hostIsIP {
-			continue
-		}
-		if strings.HasPrefix(pHost, "*.") {
-			pHost = pHost[1:]
-		}
-		matchExact := false
-		if !strings.HasPrefix(pHost, ".") {
-			matchExact = true
-			pHost = "." + pHost
-		}
-		if (strings.HasSuffix(normHost, pHost) || (matchExact && normHost == pHost[1:])) &&
-			(pPort == "" || pPort == port) {
-			return true
-		}
-	}
-	return false
 }
 
 func matchesProxyExceptions(host, port string, exceptions []string) bool {
