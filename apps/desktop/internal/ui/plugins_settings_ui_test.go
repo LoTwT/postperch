@@ -867,7 +867,7 @@ export async function sync() { return { committed: 0 }; }
 	}
 	tt.Frame()
 
-	if !tt.HasText("核心运行健康摘要") || !tt.HasText("v0.0.1-dev.0") || !tt.HasText("v2") || !tt.HasText("Diag Canary") || !tt.HasText("连接测试") {
+	if !tt.HasText("核心运行健康摘要") || !tt.HasText("v0.0.1-dev.0") || !tt.HasText(fmt.Sprintf("v%d", svc.SchemaVersion())) || !tt.HasText("Diag Canary") || !tt.HasText("连接测试") {
 		t.Fatalf("diagnostics missing expected health or run records, texts: %v", tt.Texts())
 	}
 	assertNoForbiddenInternalCopy(t, tt, secretVal)

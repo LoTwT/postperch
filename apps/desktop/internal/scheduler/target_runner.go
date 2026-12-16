@@ -355,7 +355,8 @@ func (r *TargetRunner) processClaimedDelivery(
 	claimID := *del.ClaimID
 
 	// Re-verify artifact SHA-256 & build sandbox BEFORE MarkDeliverySendAttempted (zero outbound I/O).
-	inst, sb, runGen, expect, gateErr := r.manager.loadVerifiedSandboxWithMeta(r.inflightCtx, pluginInstanceID, deliverTimeout)
+	inst, sb, runGen, expect, releaseSB, gateErr := r.manager.acquireVerifiedSandboxWithMeta(r.inflightCtx, pluginInstanceID, deliverTimeout)
+	defer releaseSB()
 	if gateErr != nil {
 		// R2-b: If a concurrent plugin upgrade/re-authorization invalidated this pre-send run,
 		// release the unsent claim back to pending for the upgraded version without marking unknown

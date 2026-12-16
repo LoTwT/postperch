@@ -310,8 +310,8 @@ func renderPluginsListPane(ctrl *inboxController, pc *pluginsController) {
 		})
 }
 
-func renderPluginListRow(pc *pluginsController, inst domain.PluginInstance) {
-	instID := inst.InstanceID
+func renderPluginListRow(pc *pluginsController, initial domain.PluginInstance) {
+	instID := initial.InstanceID
 	isSelected := func() bool { return pc.selectedID.Get() == instID }
 
 	mygoui.Column().
@@ -329,43 +329,76 @@ func renderPluginListRow(pc *pluginsController, inst domain.PluginInstance) {
 			pc.SelectInstance(instID)
 		}).
 		Children(func() {
-			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-				mygoui.Text(inst.DisplayName).Style(
-					s.Grow(1),
-					s.Width(0),
-					s.FontSize(14),
-					s.FontWeight(s.Semibold),
-					s.TextColor(paperSky.TextPrimary),
-					s.MaxLines(1),
-					s.Ellipsis("…"),
-					s.When(isSelected, s.TextColor(paperSky.TextAccent)),
-				)
-				renderPluginRoleBadge(inst.Kind)
-			})
+			mygoui.DynamicOn(
+				func() string {
+					cur := initial
+					for _, item := range pc.instances.Get() {
+						if item.InstanceID == instID {
+							cur = item
+							break
+						}
+					}
+					_ = pc.officialCatalog.Get()
+					upgradeSHA := ""
+					if up, ok := pc.svc.AvailableOfficialUpgrade(cur); ok {
+						upgradeSHA = up.ArtifactSHA256
+					}
+					return fmt.Sprintf("%s|%s|%v|%v|%s|%s",
+						cur.DisplayName,
+						cur.Status,
+						cur.Enabled,
+						cur.Paused,
+						stringPtrValue(cur.LastRunAt),
+						upgradeSHA,
+					)
+				},
+				func(_ string) {
+					cur := initial
+					for _, item := range pc.instances.Peek() {
+						if item.InstanceID == instID {
+							cur = item
+							break
+						}
+					}
+					mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						mygoui.Text(cur.DisplayName).Style(
+							s.Grow(1),
+							s.Width(0),
+							s.FontSize(14),
+							s.FontWeight(s.Semibold),
+							s.TextColor(paperSky.TextPrimary),
+							s.MaxLines(1),
+							s.Ellipsis("…"),
+							s.When(isSelected, s.TextColor(paperSky.TextAccent)),
+						)
+						renderPluginRoleBadge(cur.Kind)
+					})
 
-			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-				renderPluginStatusBadge(inst)
-				if _, hasUpgrade := pc.svc.AvailableOfficialUpgrade(inst); hasUpgrade {
-					mygoui.Text("有更新").Style(
-						s.FontSize(11),
-						s.FontWeight(s.Semibold),
-						s.TextColor(paperSky.TextAccent),
-						s.Background(paperSky.AccentSoft),
-						s.Padding(2, 6),
-						s.Radius(paperSky.RadiusControl),
-						s.NoShrink(true),
-					)
-				}
-				mygoui.Spacer()
-				if inst.LastRunAt != nil && *inst.LastRunAt != "" {
-					mygoui.Text(formatCompactTimestamp(*inst.LastRunAt)).Style(
-						s.FontSize(12),
-						s.FontFeatures("tnum"),
-						s.TextColor(paperSky.TextMuted),
-						s.NoShrink(true),
-					)
-				}
-			})
+					mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						renderPluginStatusBadge(cur)
+						if _, hasUpgrade := pc.svc.AvailableOfficialUpgrade(cur); hasUpgrade {
+							mygoui.Text("有更新").Style(
+								s.FontSize(11),
+								s.FontWeight(s.Semibold),
+								s.TextColor(paperSky.TextAccent),
+								s.Background(paperSky.AccentSoft),
+								s.Padding(2, 6),
+								s.Radius(paperSky.RadiusControl),
+								s.NoShrink(true),
+							)
+						}
+						mygoui.Spacer()
+						if cur.LastRunAt != nil && *cur.LastRunAt != "" {
+							mygoui.Text(formatCompactTimestamp(*cur.LastRunAt)).Style(
+								s.FontSize(12),
+								s.FontFeatures("tnum"),
+								s.TextColor(paperSky.TextMuted),
+								s.NoShrink(true),
+							)
+						}
+					})
+				},
+			)
 		})
 }
 
@@ -400,12 +433,13 @@ func renderPluginsDetailPane(ctrl *inboxController, pc *pluginsController) {
 					if up, ok := pc.svc.AvailableOfficialUpgrade(*inst); ok {
 						upgradeSHA = up.ArtifactSHA256
 					}
-					return fmt.Sprintf("%s|%s|%v|%v|%s|%s|%s",
+					return fmt.Sprintf("%s|%s|%v|%v|%s|%s|%s|%s",
 						es.RevisionKey,
 						inst.Status,
 						inst.Enabled,
 						inst.Paused,
 						stringPtrValue(inst.LastRunAt),
+						stringPtrValue(inst.NextRunAt),
 						stringPtrValue(inst.LastErrorSummary),
 						upgradeSHA,
 					)

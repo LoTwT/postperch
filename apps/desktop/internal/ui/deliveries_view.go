@@ -904,8 +904,8 @@ func renderSelectedDeliveryInspector(ctrl *inboxController, dc *deliveriesContro
 								sendFact = "已尝试发起出站请求"
 							}
 							renderDeliveryMetaRow("出站尝试记录", sendFact, false)
-							renderDeliveryMetaRow("创建时间", del.CreatedAt, true)
-							renderDeliveryMetaRow("更新时间", del.UpdatedAt, true)
+							renderDeliveryMetaRow("创建时间", formatDetailedTimestamp(del.CreatedAt), true)
+							renderDeliveryMetaRow("更新时间", formatDetailedTimestamp(del.UpdatedAt), true)
 							renderDeliveryMetaRow("交付编号", del.ID, true)
 							renderDeliveryMetaRow("请求编号", del.RequestID, true)
 

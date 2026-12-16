@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 )
 
@@ -61,10 +62,21 @@ type NetworkPolicy struct {
 	Redactor             *Redactor
 	Diagnostics          *RingBuffer[NetworkDiagnostic]
 	DiagnosticHook       func(NetworkDiagnostic)
+	// ProxyMode controls upstream proxy routing for non-loopback requests ("system", "manual", or "direct").
+	// Empty defaults to "direct" for deterministic standalone NetworkGuard callers/tests.
+	ProxyMode domain.NetworkProxyMode
+	// ProxyURL is the validated manual proxy endpoint (http/https/socks5/socks5h without userinfo)
+	// used only when ProxyMode == "manual".
+	ProxyURL string
+	// AllowTUNFakeIP permits allowlisted HTTPS hostnames (never plaintext HTTP or raw IP literals)
+	// to dial 198.18.0.0/15 (RFC 2544 TUN Fake-IP range) on the direct transport path.
+	AllowTUNFakeIP bool
+	// SystemProxyDetector optionally overrides macOS/environment system proxy detection (for tests).
+	SystemProxyDetector *SystemProxyDetector
 	// BaseTransport optionally replaces only the lowest-level http.RoundTripper (for Go tests
 	// mocking external origins such as https://api.github.com). When nil, NetworkGuard uses its
-	// hardened SSRF-guarded *http.Transport (Proxy: nil + IP-validated DialContext). All outer
-	// NetworkGuard security layers remain enforced either way.
+	// hardened SSRF-guarded *http.Transport (plus isolated proxyTransport when a proxy applies).
+	// All outer NetworkGuard security layers remain enforced either way.
 	BaseTransport http.RoundTripper
 }
 
@@ -86,14 +98,31 @@ type NetworkGuard struct {
 	redactor             *Redactor
 	diagnostics          *RingBuffer[NetworkDiagnostic]
 	diagnosticHook       func(NetworkDiagnostic)
+	dialer               *net.Dialer
+	customBaseTransport  bool
 
 	mu               sync.RWMutex
 	approvedBindings []AuthBinding          // immutable approved base bindings from Manifest
 	derivedBindings  map[string]AuthBinding // active host-verified derived binding per canonical repo key
 	verifiedPublic   map[string]bool        // runtime per-call public-repo verification state per canonical repo key
+	proxyMode        domain.NetworkProxyMode
+	manualProxyURL   *url.URL
+	allowTUNFakeIP   bool
+	networkConfigGen uint64
+	systemProxy      *SystemProxyDetector
+	proxyTransports  map[string]*http.Transport
 	baseTransport    http.RoundTripper
 	client           *http.Client
 }
+
+type requestDialMetaKey struct{}
+
+type requestDialMeta struct {
+	scheme   string
+	origHost string
+}
+
+const maxCachedProxyTransports = 8
 
 type runValidatorContextKey struct{}
 type runValidatorFunc func() error
@@ -149,6 +178,16 @@ func NewNetworkGuard(policy NetworkPolicy) (*NetworkGuard, error) {
 		diagnosticHook:       policy.DiagnosticHook,
 		derivedBindings:      make(map[string]AuthBinding),
 		verifiedPublic:       make(map[string]bool),
+		proxyTransports:      make(map[string]*http.Transport),
+		systemProxy:          policy.SystemProxyDetector,
+	}
+
+	proxyMode := policy.ProxyMode
+	if proxyMode == "" {
+		proxyMode = domain.NetworkProxyModeDirect
+	}
+	if err := g.applyNetworkConfigLocked(proxyMode, policy.ProxyURL, policy.AllowTUNFakeIP); err != nil {
+		return nil, err
 	}
 
 	if g.resolver == nil {
@@ -225,12 +264,14 @@ func NewNetworkGuard(policy NetworkPolicy) (*NetworkGuard, error) {
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
 	}
+	g.dialer = dialer
 
 	if policy.BaseTransport != nil {
+		g.customBaseTransport = true
 		g.baseTransport = policy.BaseTransport
 	} else {
 		g.baseTransport = &http.Transport{
-			Proxy:                 nil, // Never allow environment/system proxies to bypass SSRF checks.
+			Proxy:                 nil, // Direct path NEVER uses implicit environment proxies; proxy path is isolated in proxyTransports.
 			DisableCompression:    true,
 			ForceAttemptHTTP2:     false,
 			MaxIdleConns:          16,
@@ -262,13 +303,208 @@ func (g *NetworkGuard) Diagnostics() *RingBuffer[NetworkDiagnostic] {
 	return g.diagnostics
 }
 
-// CloseIdleConnections releases idle pooled TCP connections on the underlying transport.
+// CloseIdleConnections releases idle pooled TCP connections on the direct and proxy transports.
 func (g *NetworkGuard) CloseIdleConnections() {
-	if g == nil || g.baseTransport == nil {
+	if g == nil {
 		return
 	}
-	if closer, ok := g.baseTransport.(interface{ CloseIdleConnections() }); ok {
-		closer.CloseIdleConnections()
+	if g.baseTransport != nil {
+		if closer, ok := g.baseTransport.(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
+		}
+	}
+	g.mu.RLock()
+	transports := make([]*http.Transport, 0, len(g.proxyTransports))
+	for _, tr := range g.proxyTransports {
+		transports = append(transports, tr)
+	}
+	g.mu.RUnlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
+}
+
+// NetworkConfig returns a consistent snapshot of the guard's active proxy and TUN Fake-IP settings.
+func (g *NetworkGuard) NetworkConfig() domain.NetworkSettings {
+	if g == nil {
+		return domain.NetworkSettings{}
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	proxyURL := ""
+	if g.manualProxyURL != nil {
+		proxyURL = g.manualProxyURL.String()
+	}
+	return domain.NetworkSettings{
+		ProxyMode:      g.proxyMode,
+		ProxyURL:       proxyURL,
+		AllowTUNFakeIP: g.allowTUNFakeIP,
+	}
+}
+
+// UpdateNetworkConfig refreshes proxy mode, manual proxy URL, and TUN Fake-IP allowance live
+// without weakening any allowlist, credential-binding, redirect, decompression, or redaction rules.
+func (g *NetworkGuard) UpdateNetworkConfig(mode domain.NetworkProxyMode, proxyURL string, allowTUNFakeIP bool) error {
+	return g.UpdateNetworkConfigGen(0, mode, proxyURL, allowTUNFakeIP)
+}
+
+// UpdateNetworkConfigGen applies a monotonic-generation network configuration update.
+// When gen > 0 and an equal-or-newer generation has already been applied, stale out-of-order
+// updates are ignored so concurrent updates always converge to the newest settings.
+func (g *NetworkGuard) UpdateNetworkConfigGen(gen uint64, mode domain.NetworkProxyMode, proxyURL string, allowTUNFakeIP bool) error {
+	if g == nil {
+		return nil
+	}
+	if mode == "" {
+		mode = domain.NetworkProxyModeDirect
+	}
+	g.mu.Lock()
+	if gen > 0 && gen < g.networkConfigGen {
+		g.mu.Unlock()
+		return nil
+	}
+	if err := g.applyNetworkConfigLocked(mode, proxyURL, allowTUNFakeIP); err != nil {
+		g.mu.Unlock()
+		return err
+	}
+	if gen > 0 {
+		g.networkConfigGen = gen
+	}
+	oldTransports := make([]*http.Transport, 0, len(g.proxyTransports))
+	for _, tr := range g.proxyTransports {
+		oldTransports = append(oldTransports, tr)
+	}
+	g.proxyTransports = make(map[string]*http.Transport)
+	sp := g.systemProxy
+	g.mu.Unlock()
+
+	if sp != nil {
+		sp.Invalidate()
+	}
+	for _, tr := range oldTransports {
+		tr.CloseIdleConnections()
+	}
+	if g.baseTransport != nil {
+		if closer, ok := g.baseTransport.(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
+		}
+	}
+	return nil
+}
+
+func (g *NetworkGuard) applyNetworkConfigLocked(mode domain.NetworkProxyMode, proxyURL string, allowTUNFakeIP bool) error {
+	validated, err := domain.ValidateNetworkSettings(domain.NetworkSettings{
+		ProxyMode:      mode,
+		ProxyURL:       proxyURL,
+		AllowTUNFakeIP: allowTUNFakeIP,
+	})
+	if err != nil {
+		return err
+	}
+	var parsedManual *url.URL
+	if validated.ProxyMode == domain.NetworkProxyModeManual {
+		u, parseErr := url.Parse(validated.ProxyURL)
+		if parseErr != nil {
+			return parseErr
+		}
+		parsedManual = u
+	}
+	g.proxyMode = validated.ProxyMode
+	g.manualProxyURL = parsedManual
+	g.allowTUNFakeIP = validated.AllowTUNFakeIP
+	if g.proxyMode == domain.NetworkProxyModeSystem && g.systemProxy == nil {
+		g.systemProxy = NewSystemProxyDetector(SystemProxyDetectorOptions{})
+	}
+	return nil
+}
+
+func (g *NetworkGuard) isAllowTUNFakeIP() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.allowTUNFakeIP
+}
+
+func (g *NetworkGuard) resolveEffectiveProxy(req *http.Request) (*url.URL, error) {
+	g.mu.RLock()
+	mode := g.proxyMode
+	manualURL := g.manualProxyURL
+	sp := g.systemProxy
+	g.mu.RUnlock()
+
+	switch mode {
+	case domain.NetworkProxyModeDirect, "":
+		return nil, nil
+	case domain.NetworkProxyModeManual:
+		if manualURL == nil {
+			return nil, nil
+		}
+		cp := *manualURL
+		return &cp, nil
+	case domain.NetworkProxyModeSystem:
+		if sp == nil {
+			return nil, nil
+		}
+		return sp.ProxyForRequest(req)
+	default:
+		return nil, nil
+	}
+}
+
+func (g *NetworkGuard) getOrCreateProxyTransport(proxyURL *url.URL) *http.Transport {
+	key := proxyURL.String()
+
+	g.mu.RLock()
+	if tr, ok := g.proxyTransports[key]; ok {
+		g.mu.RUnlock()
+		return tr
+	}
+	g.mu.RUnlock()
+
+	cp := *proxyURL
+	if proxyURL.User != nil {
+		uCopy := *proxyURL.User
+		cp.User = &uCopy
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyURL(&cp),
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext:           g.dialer.DialContext,
+	}
+
+	var evicted []*http.Transport
+	g.mu.Lock()
+	if existing, ok := g.proxyTransports[key]; ok {
+		g.mu.Unlock()
+		return existing
+	}
+	if len(g.proxyTransports) >= maxCachedProxyTransports {
+		for k, old := range g.proxyTransports {
+			evicted = append(evicted, old)
+			delete(g.proxyTransports, k)
+		}
+	}
+	g.proxyTransports[key] = tr
+	g.mu.Unlock()
+
+	for _, old := range evicted {
+		old.CloseIdleConnections()
+	}
+	return tr
+}
+
+func (g *NetworkGuard) registerProxyUserinfoSecrets(proxyURL *url.URL) {
+	if g == nil || g.redactor == nil || proxyURL == nil || proxyURL.User == nil {
+		return
+	}
+	g.redactor.AddSecret(proxyURL.User.String())
+	if pass, hasPass := proxyURL.User.Password(); hasPass && pass != "" {
+		g.redactor.AddSecret(pass)
 	}
 }
 
@@ -719,7 +955,46 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, g.recordAndWrapError(req, err)
 	}
 
-	resp, err := g.baseTransport.RoundTrip(outReq)
+	// Pass read-only request metadata (scheme + original hostname) to guardedDialContext
+	// so TUN Fake-IP (198.18.0.0/15) can ONLY be permitted for allowlisted HTTPS hostnames.
+	origHost := strings.ToLower(outReq.URL.Hostname())
+	origScheme := strings.ToLower(outReq.URL.Scheme)
+	outReq = outReq.WithContext(context.WithValue(outReq.Context(), requestDialMetaKey{}, requestDialMeta{
+		scheme:   origScheme,
+		origHost: origHost,
+	}))
+
+	var (
+		resp *http.Response
+		err  error
+	)
+	transport := g.baseTransport
+	normOrigHost := strings.TrimSuffix(origHost, ".")
+	bypassProxy := isLoopbackHost(normOrigHost)
+	if !bypassProxy {
+		if literal, parseErr := netip.ParseAddr(normOrigHost); parseErr == nil && isRestrictedIP(literal.Unmap()) {
+			// Never forward raw private/link-local/metadata/Fake-IP literals to an upstream proxy;
+			// route through guardedDialContext so SSRF policy rejects them deterministically.
+			bypassProxy = true
+		}
+	}
+	if !g.customBaseTransport && !bypassProxy {
+		proxyURL, proxyErr := g.resolveEffectiveProxy(outReq)
+		if proxyErr != nil {
+			if hasMetaMatch {
+				g.revokePublicRepo(metaMatch.repoKey)
+			}
+			return nil, g.recordAndWrapError(req, proxyErr)
+		}
+		if proxyURL != nil {
+			g.registerProxyUserinfoSecrets(proxyURL)
+			// Never allow plugin JS to inject or override proxy credentials on the proxy channel.
+			outReq.Header.Del("Proxy-Authorization")
+			transport = g.getOrCreateProxyTransport(proxyURL)
+		}
+	}
+
+	resp, err = transport.RoundTrip(outReq)
 	if err != nil {
 		if hasMetaMatch {
 			g.revokePublicRepo(metaMatch.repoKey)
@@ -832,8 +1107,15 @@ func (g *NetworkGuard) guardedDialContext(ctx context.Context, dialer *net.Diale
 		return nil, fmt.Errorf("%w: invalid dial address %q", ErrSSRFBlocked, addr)
 	}
 
-	var resolvedIPs []netip.Addr
+	meta, hasMeta := ctx.Value(requestDialMetaKey{}).(requestDialMeta)
+	allowTUNFakeIP := g.isAllowTUNFakeIP()
+
+	var (
+		resolvedIPs []netip.Addr
+		isLiteralIP bool
+	)
 	if literal, parseErr := netip.ParseAddr(host); parseErr == nil {
+		isLiteralIP = true
 		resolvedIPs = []netip.Addr{literal.Unmap()}
 	} else {
 		ipAddrs, lookupErr := g.resolver.LookupIPAddr(ctx, host)
@@ -855,8 +1137,8 @@ func (g *NetworkGuard) guardedDialContext(ctx context.Context, dialer *net.Diale
 
 	// Validate EVERY resolved IP before dialing to prevent DNS rebinding / mixed-record bypasses.
 	for _, ip := range resolvedIPs {
-		if !g.isIPAllowed(host, ip, port) {
-			return nil, fmt.Errorf("%w: target %s resolved to restricted IP %s", ErrSSRFBlocked, host, ip.String())
+		if blockErr := g.validateDialIP(host, ip, port, isLiteralIP, meta, hasMeta, allowTUNFakeIP); blockErr != nil {
+			return nil, blockErr
 		}
 	}
 
@@ -871,6 +1153,71 @@ func (g *NetworkGuard) guardedDialContext(ctx context.Context, dialer *net.Diale
 		lastErr = dialErr
 	}
 	return nil, lastErr
+}
+
+var tunFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
+func isLiteralIPHost(host string) bool {
+	h := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
+	_, err := netip.ParseAddr(h)
+	return err == nil
+}
+
+func (g *NetworkGuard) validateDialIP(
+	host string,
+	ip netip.Addr,
+	port string,
+	isLiteralIP bool,
+	meta requestDialMeta,
+	hasMeta bool,
+	allowTUNFakeIP bool,
+) error {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return fmt.Errorf("%w: target %s resolved to invalid IP", ErrSSRFBlocked, host)
+	}
+	if !isRestrictedIP(ip) {
+		return nil
+	}
+	// Controlled TUN Fake-IP (198.18.0.0/15) exception requires ALL 4 conditions:
+	//   1. allowTUNFakeIP == true
+	//   2. Request scheme is strictly "https" (OS TLS cert verification against origHost enforced)
+	//   3. Original host is an allowlisted domain name (NEVER a raw IP literal)
+	//   4. Resolved IP falls in 198.18.0.0/15
+	if tunFakeIPPrefix.Contains(ip) {
+		origIsAllowlistedDomain := !isLiteralIP &&
+			hasMeta &&
+			meta.origHost != "" &&
+			strings.EqualFold(meta.origHost, host) &&
+			!isLiteralIPHost(meta.origHost) &&
+			g.isHostAllowed(meta.origHost)
+
+		if allowTUNFakeIP && hasMeta && meta.scheme == "https" && origIsAllowlistedDomain {
+			return nil
+		}
+		if !allowTUNFakeIP && origIsAllowlistedDomain {
+			return fmt.Errorf(
+				"%w: 目标域名 %s 解析到了 %s（疑似本机 TUN Fake-IP 网段 198.18.0.0/15），可在「通用设置 → 网络与代理」开启 Fake-IP 放行或配置代理",
+				ErrSSRFBlocked,
+				host,
+				ip.String(),
+			)
+		}
+		if allowTUNFakeIP && hasMeta && meta.scheme != "https" {
+			return fmt.Errorf(
+				"%w: target %s resolved to TUN Fake-IP range %s (only allowlisted HTTPS domains are permitted)",
+				ErrSSRFBlocked,
+				host,
+				ip.String(),
+			)
+		}
+		return fmt.Errorf("%w: target %s resolved to restricted IP %s", ErrSSRFBlocked, host, ip.String())
+	}
+
+	if g.isIPAllowed(host, ip, port) {
+		return nil
+	}
+	return fmt.Errorf("%w: target %s resolved to restricted IP %s", ErrSSRFBlocked, host, ip.String())
 }
 
 func (g *NetworkGuard) isIPAllowed(origHost string, ip netip.Addr, port string) bool {
@@ -1391,13 +1738,24 @@ func (g *NetworkGuard) recordAndWrapError(req *http.Request, err error) error {
 		return nil
 	}
 	phase, mayHaveSent := ClassifyNetworkError(err)
-	redactedMsg := g.redactor.RedactString(err.Error())
+	rawMsg := err.Error()
+	var existing *NetworkError
+	if errors.As(err, &existing) && existing != nil {
+		if existing.Phase != "" {
+			phase = existing.Phase
+		}
+		mayHaveSent = existing.MayHaveSent
+		if existing.Message != "" {
+			rawMsg = existing.Message
+		}
+	}
+	redactedMsg := cleanNetworkErrorMessage(phase, g.redactor.RedactString(ScrubURLUserinfo(rawMsg)))
 
 	var method, rawURL string
 	if req != nil {
 		method = g.redactor.RedactHeaderName(req.Method)
 		if req.URL != nil {
-			rawURL = g.redactor.RedactString(req.URL.String())
+			rawURL = g.redactor.RedactString(ScrubURLUserinfo(req.URL.String()))
 		}
 	}
 

@@ -2,6 +2,8 @@ package ui
 
 import (
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -1017,12 +1019,75 @@ func renderSubtleVerticalRule() {
 	)
 }
 
-func formatCompactTimestamp(utc string) string {
-	// Format "2026-12-15T15:20:49.000Z" -> "12-15 15:20" for crisp scannable list rows.
-	if len(utc) >= 16 && utc[10] == 'T' {
-		return utc[5:10] + " " + utc[11:16]
+var (
+	uiDisplayLocationMu sync.RWMutex
+	uiDisplayLocation   *time.Location
+)
+
+func currentUIDisplayLocation() *time.Location {
+	uiDisplayLocationMu.RLock()
+	loc := uiDisplayLocation
+	uiDisplayLocationMu.RUnlock()
+	if loc != nil {
+		return loc
 	}
-	return utc
+	return time.Local
+}
+
+// setUIDisplayLocationForTest overrides the UI display timezone in tests and returns a restore func.
+func setUIDisplayLocationForTest(loc *time.Location) func() {
+	uiDisplayLocationMu.Lock()
+	prev := uiDisplayLocation
+	uiDisplayLocation = loc
+	uiDisplayLocationMu.Unlock()
+	return func() {
+		uiDisplayLocationMu.Lock()
+		uiDisplayLocation = prev
+		uiDisplayLocationMu.Unlock()
+	}
+}
+
+func formatCompactTimestamp(raw string) string {
+	return formatCompactTimestampIn(raw, currentUIDisplayLocation())
+}
+
+func formatCompactTimestampIn(raw string, loc *time.Location) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if parsed, err := time.Parse(layout, trimmed); err == nil {
+			return parsed.In(loc).Format("01-02 15:04")
+		}
+	}
+	if len(trimmed) >= 16 && trimmed[10] == 'T' {
+		return trimmed[5:10] + " " + trimmed[11:16]
+	}
+	return raw
+}
+
+func formatDetailedTimestamp(raw string) string {
+	return formatDetailedTimestampIn(raw, currentUIDisplayLocation())
+}
+
+func formatDetailedTimestampIn(raw string, loc *time.Location) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if parsed, err := time.Parse(layout, trimmed); err == nil {
+			return parsed.In(loc).Format("2006-01-02 15:04:05")
+		}
+	}
+	return raw
 }
 
 func truncateForPill(raw string, maxRunes int) string {

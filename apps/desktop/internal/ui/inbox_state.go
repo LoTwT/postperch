@@ -627,8 +627,12 @@ func (c *inboxController) shellContext() *ShellContext {
 }
 
 func (c *inboxController) NavigateToSection(sec ShellSection) {
+	prev := c.activeSection.Peek()
 	if c.mcpSettings != nil && sec != SectionMCP {
 		c.mcpSettings.HideToken()
+	}
+	if c.generalSettings != nil && prev == SectionGeneral && sec != SectionGeneral {
+		c.generalSettings.RefreshNetworkSettings()
 	}
 	c.activeSection.Set(sec)
 	switch sec {
@@ -643,6 +647,7 @@ func (c *inboxController) NavigateToSection(sec ShellSection) {
 	case SectionGeneral:
 		if c.generalSettings != nil {
 			c.generalSettings.RefreshAutostartStatus(false)
+			c.generalSettings.RefreshNetworkSettings()
 		}
 	case SectionDiagnostics:
 		if c.diagnostics != nil {

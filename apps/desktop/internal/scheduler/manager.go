@@ -111,18 +111,20 @@ type PluginDiagnostics struct {
 
 // ManagerOptions configures Manager, SourceScheduler, and TargetRunner.
 type ManagerOptions struct {
-	Store              *store.SQLiteStore
-	EventBus           *service.ResourceEventBus
-	Secrets            secrets.SecretsStore
-	Clock              domain.Clock
-	IDGenerator        domain.IDGenerator
-	TimerScheduler     service.TimerScheduler
-	Resolver           plugins.IPResolver
-	BaseTransport      http.RoundTripper
-	CatalogRootDir     string
-	OfficialCatalog    *official.Catalog
-	LeaseTTL           time.Duration
-	DiagnosticCapacity int
+	Store               *store.SQLiteStore
+	EventBus            *service.ResourceEventBus
+	Secrets             secrets.SecretsStore
+	Clock               domain.Clock
+	IDGenerator         domain.IDGenerator
+	TimerScheduler      service.TimerScheduler
+	Resolver            plugins.IPResolver
+	BaseTransport       http.RoundTripper
+	NetworkSettings     *domain.NetworkSettings
+	SystemProxyDetector *plugins.SystemProxyDetector
+	CatalogRootDir      string
+	OfficialCatalog     *official.Catalog
+	LeaseTTL            time.Duration
+	DiagnosticCapacity  int
 
 	// Source scheduler tuning (all optional with safe production defaults).
 	DefaultPollInterval time.Duration
@@ -150,6 +152,11 @@ type activeProbe struct {
 	sandbox *plugins.Sandbox
 }
 
+type activeRunSandbox struct {
+	instanceID string
+	sandbox    *plugins.Sandbox
+}
+
 // Manager coordinates plugin authorization governance, SHA-256 execution gating,
 // bounded diagnostics (F17), Source scheduling, and host-managed Target delivery execution.
 type Manager struct {
@@ -162,6 +169,7 @@ type Manager struct {
 	idGen           domain.IDGenerator
 	resolver        plugins.IPResolver
 	baseTransport   http.RoundTripper
+	systemProxy     *plugins.SystemProxyDetector
 	catalogStore    *CatalogStore
 	officialCatalog *official.Catalog
 	diagCap         int
@@ -169,18 +177,22 @@ type Manager struct {
 	sourceScheduler *SourceScheduler
 	targetRunner    *TargetRunner
 
-	mu             sync.Mutex
-	lifecycleLocks map[string]*sync.Mutex // per-instance lifecycle serialization lock (R5)
-	sandboxes      map[string]*plugins.Sandbox
-	sandboxKey     map[string]string // cache key: approvedSHA256 + "|" + configJSON + "|" + secretGen
-	secretGen      map[string]uint64
-	instanceGen    map[string]uint64
-	mutating       map[string]int // per-instance revoking-mutation barrier preventing sandbox/probe escape (R8)
-	activeProbes   map[string]map[uint64]*activeProbe
-	nextProbeID    uint64
-	diags          map[string]*instanceDiagnostics
-	started        bool
-	closed         bool
+	mu              sync.Mutex
+	lifecycleLocks  map[string]*sync.Mutex // per-instance lifecycle serialization lock (R5)
+	sandboxes       map[string]*plugins.Sandbox
+	sandboxKey      map[string]string // cache key: approvedSHA256 + "|" + configJSON + "|" + secretGen + "|" + networkGen
+	secretGen       map[string]uint64
+	instanceGen     map[string]uint64
+	networkSettings domain.NetworkSettings
+	networkGen      uint64
+	mutating        map[string]int // per-instance revoking-mutation barrier preventing sandbox/probe escape (R8)
+	activeRuns      map[uint64]*activeRunSandbox
+	nextRunID       uint64
+	activeProbes    map[string]map[uint64]*activeProbe
+	nextProbeID     uint64
+	diags           map[string]*instanceDiagnostics
+	started         bool
+	closed          bool
 
 	changeMu     sync.RWMutex
 	nextChangeID uint64
@@ -189,6 +201,8 @@ type Manager struct {
 	// Unexported deterministic test hooks (always nil in production).
 	beforeInstallReserve     func(artifactPath string)
 	beforeVerifyReadArtifact func(inst domain.PluginInstance)
+	beforePublishSandbox     func(instanceID string)
+	beforeRegisterProbe      func(instanceID string)
 }
 
 type changeSubEntry struct {
@@ -220,6 +234,17 @@ func NewManager(opts ManagerOptions) *Manager {
 		catStore = NewCatalogStore(opts.CatalogRootDir)
 	}
 
+	netSettings := domain.DefaultNetworkSettings()
+	if opts.NetworkSettings != nil {
+		if validated, vErr := domain.ValidateNetworkSettings(*opts.NetworkSettings); vErr == nil {
+			netSettings = validated
+		}
+	}
+	sysProxy := opts.SystemProxyDetector
+	if sysProxy == nil {
+		sysProxy = plugins.NewSystemProxyDetector(plugins.SystemProxyDetectorOptions{})
+	}
+
 	m := &Manager{
 		store:           opts.Store,
 		eventBus:        opts.EventBus,
@@ -230,6 +255,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		idGen:           idGen,
 		resolver:        opts.Resolver,
 		baseTransport:   opts.BaseTransport,
+		systemProxy:     sysProxy,
 		catalogStore:    catStore,
 		officialCatalog: cat,
 		diagCap:         diagCap,
@@ -238,7 +264,9 @@ func NewManager(opts ManagerOptions) *Manager {
 		sandboxKey:      make(map[string]string),
 		secretGen:       make(map[string]uint64),
 		instanceGen:     make(map[string]uint64),
+		networkSettings: netSettings,
 		mutating:        make(map[string]int),
+		activeRuns:      make(map[uint64]*activeRunSandbox),
 		activeProbes:    make(map[string]map[uint64]*activeProbe),
 		diags:           make(map[string]*instanceDiagnostics),
 	}
@@ -268,6 +296,109 @@ func (m *Manager) SourceScheduler() *SourceScheduler { return m.sourceScheduler 
 
 // TargetRunner returns the managed TargetRunner.
 func (m *Manager) TargetRunner() *TargetRunner { return m.targetRunner }
+
+// NetworkSettings returns the currently active desktop network settings used for plugin sandboxes.
+func (m *Manager) NetworkSettings() domain.NetworkSettings {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.networkSettings
+}
+
+// UpdateNetworkSettings refreshes the active desktop proxy and TUN Fake-IP settings immediately,
+// evicting idle cached sandboxes and monotonically updating EVERY live NetworkGuard (cached,
+// in-flight Source/Target runs, and active testConnection probes) so repeated consecutive updates
+// converge to the latest settings with zero stale guards.
+func (m *Manager) UpdateNetworkSettings(settings domain.NetworkSettings) error {
+	validated, err := domain.ValidateNetworkSettings(settings)
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	m.networkSettings = validated
+	m.networkGen++
+	targetGen := m.networkGen
+
+	activeSet := make(map[*plugins.Sandbox]struct{}, len(m.activeRuns))
+	liveToUpdate := make(map[*plugins.Sandbox]struct{})
+	for _, run := range m.activeRuns {
+		if run != nil && run.sandbox != nil {
+			activeSet[run.sandbox] = struct{}{}
+			liveToUpdate[run.sandbox] = struct{}{}
+		}
+	}
+	for _, instProbes := range m.activeProbes {
+		for _, p := range instProbes {
+			if p != nil && p.sandbox != nil {
+				liveToUpdate[p.sandbox] = struct{}{}
+			}
+		}
+	}
+	idleToClose := make([]*plugins.Sandbox, 0, len(m.sandboxes))
+	for id, sb := range m.sandboxes {
+		delete(m.sandboxes, id)
+		delete(m.sandboxKey, id)
+		if sb == nil {
+			continue
+		}
+		liveToUpdate[sb] = struct{}{}
+		if _, inFlight := activeSet[sb]; !inFlight {
+			idleToClose = append(idleToClose, sb)
+		}
+	}
+	sysProxy := m.systemProxy
+	m.mu.Unlock()
+
+	if sysProxy != nil {
+		sysProxy.Invalidate()
+	}
+	for sb := range liveToUpdate {
+		if ng := sb.NetworkGuard(); ng != nil {
+			_ = ng.UpdateNetworkConfigGen(targetGen, validated.ProxyMode, validated.ProxyURL, validated.AllowTUNFakeIP)
+		}
+	}
+	for _, sb := range idleToClose {
+		sb.Close()
+	}
+	m.notifyChange()
+	return nil
+}
+
+// activeNetworkGuardsSnapshot returns all currently tracked live NetworkGuards (cached, in-flight
+// Source/Target runs, and active testConnection probes) for deterministic concurrency tests.
+func (m *Manager) activeNetworkGuardsSnapshot() []*plugins.NetworkGuard {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := make(map[*plugins.NetworkGuard]struct{})
+	var out []*plugins.NetworkGuard
+	add := func(sb *plugins.Sandbox) {
+		if sb == nil {
+			return
+		}
+		if ng := sb.NetworkGuard(); ng != nil {
+			if _, ok := seen[ng]; !ok {
+				seen[ng] = struct{}{}
+				out = append(out, ng)
+			}
+		}
+	}
+	for _, sb := range m.sandboxes {
+		add(sb)
+	}
+	for _, run := range m.activeRuns {
+		if run != nil {
+			add(run.sandbox)
+		}
+	}
+	for _, instProbes := range m.activeProbes {
+		for _, p := range instProbes {
+			if p != nil {
+				add(p.sandbox)
+			}
+		}
+	}
+	return out
+}
 
 // Start loads persisted plugin instances (0 on a fresh install) and starts the Source scheduler
 // and Target runner (including expired lease startup recovery).
@@ -346,9 +477,21 @@ func (m *Manager) Close(ctx context.Context) {
 	m.targetRunner.Stop(ctx)
 
 	m.mu.Lock()
-	sandboxes := make([]*plugins.Sandbox, 0, len(m.sandboxes))
+	seenSB := make(map[*plugins.Sandbox]struct{}, len(m.sandboxes)+len(m.activeRuns))
+	sandboxes := make([]*plugins.Sandbox, 0, len(m.sandboxes)+len(m.activeRuns))
 	for _, sb := range m.sandboxes {
-		sandboxes = append(sandboxes, sb)
+		if sb != nil {
+			seenSB[sb] = struct{}{}
+			sandboxes = append(sandboxes, sb)
+		}
+	}
+	for _, run := range m.activeRuns {
+		if run != nil && run.sandbox != nil {
+			if _, ok := seenSB[run.sandbox]; !ok {
+				seenSB[run.sandbox] = struct{}{}
+				sandboxes = append(sandboxes, run.sandbox)
+			}
+		}
 	}
 	var probes []*activeProbe
 	for instID, instProbes := range m.activeProbes {
@@ -359,6 +502,7 @@ func (m *Manager) Close(ctx context.Context) {
 	}
 	m.sandboxes = make(map[string]*plugins.Sandbox)
 	m.sandboxKey = make(map[string]string)
+	m.activeRuns = make(map[uint64]*activeRunSandbox)
 	m.activeProbes = make(map[string]map[uint64]*activeProbe)
 	m.mu.Unlock()
 
@@ -479,7 +623,7 @@ func (m *Manager) InstallPlugin(ctx context.Context, in InstallPluginInput) (dom
 	}
 
 	// Pre-validate compilation without executing hooks or touching any existing instance secrets.
-	testSB, err := m.buildSandbox(instanceID, manifest, artifactBytes, approval, cfg, 0, nil, false)
+	testSB, _, err := m.buildSandbox(instanceID, manifest, artifactBytes, approval, cfg, 0, nil, false)
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
@@ -667,7 +811,7 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 		}
 
 		// Verify compilation before approving (using the exact verified bytes).
-		testSB, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, 0, redactor, false)
+		testSB, _, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, 0, redactor, false)
 		if err != nil {
 			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, err)
 		}
@@ -1171,9 +1315,12 @@ func (m *Manager) TestPluginConnection(ctx context.Context, instanceID string) (
 	if err != nil {
 		return nil, err
 	}
-	sb, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, 0, redactor, true)
+	sb, builtNetGen, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, 0, redactor, true)
 	if err != nil {
 		return nil, safeRedactError(redactor, nil, err)
+	}
+	if hook := m.beforeRegisterProbe; hook != nil {
+		hook(inst.InstanceID)
 	}
 
 	probeCtx, probeCancel := context.WithCancel(ctx)
@@ -1191,6 +1338,11 @@ func (m *Manager) TestPluginConnection(ctx context.Context, instanceID string) (
 		probeCancel()
 		sb.Close()
 		return nil, plugins.ErrRunExpired
+	}
+	if m.networkGen != builtNetGen {
+		if ng := sb.NetworkGuard(); ng != nil {
+			_ = ng.UpdateNetworkConfigGen(m.networkGen, m.networkSettings.ProxyMode, m.networkSettings.ProxyURL, m.networkSettings.AllowTUNFakeIP)
+		}
 	}
 	m.nextProbeID++
 	probeID := m.nextProbeID
@@ -1510,29 +1662,29 @@ func (m *Manager) loadVerifiedSandbox(
 	return inst, sb, err
 }
 
-// loadVerifiedSandboxWithMeta returns the verified sandbox together with the exact startGen
-// and persisted approval expectation bound to that verification so downstream Source/Target
-// status writes and timer updates cannot pollute a concurrently upgraded instance (R2-a, R2-b).
-func (m *Manager) loadVerifiedSandboxWithMeta(
+// acquireVerifiedSandboxWithMeta returns the verified sandbox together with the exact startGen,
+// persisted approval expectation, and a release func that tracks the sandbox as an active in-flight
+// run until completion so consecutive UpdateNetworkSettings calls always refresh it (R2).
+func (m *Manager) acquireVerifiedSandboxWithMeta(
 	ctx context.Context,
 	instanceID string,
 	runTimeoutOverride time.Duration,
-) (domain.PluginInstance, *plugins.Sandbox, uint64, store.PluginApprovalExpectation, error) {
+) (domain.PluginInstance, *plugins.Sandbox, uint64, store.PluginApprovalExpectation, func(), error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return domain.PluginInstance{}, nil, 0, store.PluginApprovalExpectation{}, plugins.ErrInstanceClosed
+		return domain.PluginInstance{}, nil, 0, store.PluginApprovalExpectation{}, func() {}, plugins.ErrInstanceClosed
 	}
 	if m.mutating[instanceID] > 0 {
 		m.mu.Unlock()
-		return domain.PluginInstance{}, nil, 0, store.PluginApprovalExpectation{}, plugins.ErrRunExpired
+		return domain.PluginInstance{}, nil, 0, store.PluginApprovalExpectation{}, func() {}, plugins.ErrRunExpired
 	}
 	startGen := m.instanceGen[instanceID]
 	m.mu.Unlock()
 
 	inst, manifest, artifactBytes, approval, cfg, redactor, err := m.verifyInstanceArtifactForGen(ctx, instanceID, startGen)
 	if err != nil {
-		return inst, nil, startGen, store.PluginApprovalExpectation{}, err
+		return inst, nil, startGen, store.PluginApprovalExpectation{}, func() {}, err
 	}
 	expect := approvalExpectationFromInstance(inst)
 	actualHash := plugins.ComputeArtifactHash(artifactBytes)
@@ -1540,51 +1692,121 @@ func (m *Manager) loadVerifiedSandboxWithMeta(
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return inst, nil, startGen, expect, plugins.ErrInstanceClosed
+		return inst, nil, startGen, expect, func() {}, plugins.ErrInstanceClosed
 	}
 	if m.mutating[inst.InstanceID] > 0 || m.instanceGen[inst.InstanceID] != startGen {
 		m.mu.Unlock()
-		return inst, nil, startGen, expect, plugins.ErrRunExpired
+		return inst, nil, startGen, expect, func() {}, plugins.ErrRunExpired
 	}
 	sGen := m.secretGen[inst.InstanceID]
-	cacheKey := fmt.Sprintf("%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), sGen, runTimeoutOverride.Nanoseconds())
+	nGen := m.networkGen
+	cacheKey := fmt.Sprintf("%s|%s|%d|%d|%d", actualHash, string(inst.ConfigJSON), sGen, nGen, runTimeoutOverride.Nanoseconds())
 	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == cacheKey {
+		release := m.registerActiveRunLocked(inst.InstanceID, existing)
 		m.mu.Unlock()
-		return inst, existing, startGen, expect, nil
+		return inst, existing, startGen, expect, release, nil
 	}
 	m.mu.Unlock()
 
-	sb, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, runTimeoutOverride, redactor, true)
+	sb, builtNetGen, err := m.buildSandbox(inst.InstanceID, manifest, artifactBytes, approval, cfg, runTimeoutOverride, redactor, true)
 	if err != nil {
-		return inst, nil, startGen, expect, safeRedactError(redactor, nil, err)
+		return inst, nil, startGen, expect, func() {}, safeRedactError(redactor, nil, err)
+	}
+	if hook := m.beforePublishSandbox; hook != nil {
+		hook(inst.InstanceID)
 	}
 
-	var prevToClose *plugins.Sandbox
+	var (
+		prevToClose *plugins.Sandbox
+		release     func()
+	)
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		sb.Close()
-		return inst, nil, startGen, expect, plugins.ErrInstanceClosed
+		return inst, nil, startGen, expect, func() {}, plugins.ErrInstanceClosed
 	}
 	if m.mutating[inst.InstanceID] > 0 || m.instanceGen[inst.InstanceID] != startGen {
 		m.mu.Unlock()
 		sb.Close()
-		return inst, nil, startGen, expect, plugins.ErrRunExpired
+		return inst, nil, startGen, expect, func() {}, plugins.ErrRunExpired
 	}
-	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == cacheKey {
+	curSGen := m.secretGen[inst.InstanceID]
+	latestGen := m.networkGen
+	latestKey := fmt.Sprintf("%s|%s|%d|%d|%d", actualHash, string(inst.ConfigJSON), curSGen, latestGen, runTimeoutOverride.Nanoseconds())
+	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == latestKey {
+		release = m.registerActiveRunLocked(inst.InstanceID, existing)
 		m.mu.Unlock()
 		sb.Close()
-		return inst, existing, startGen, expect, nil
+		return inst, existing, startGen, expect, release, nil
 	}
-	prevToClose = m.sandboxes[inst.InstanceID]
+	if latestGen != builtNetGen {
+		if ng := sb.NetworkGuard(); ng != nil {
+			_ = ng.UpdateNetworkConfigGen(latestGen, m.networkSettings.ProxyMode, m.networkSettings.ProxyURL, m.networkSettings.AllowTUNFakeIP)
+		}
+	}
+	prev := m.sandboxes[inst.InstanceID]
 	m.sandboxes[inst.InstanceID] = sb
-	m.sandboxKey[inst.InstanceID] = cacheKey
+	m.sandboxKey[inst.InstanceID] = latestKey
+	release = m.registerActiveRunLocked(inst.InstanceID, sb)
+	if prev != nil && !m.isSandboxInActiveRunsLocked(prev) {
+		prevToClose = prev
+	}
 	m.mu.Unlock()
 
 	if prevToClose != nil {
 		prevToClose.Close()
 	}
-	return inst, sb, startGen, expect, nil
+	return inst, sb, startGen, expect, release, nil
+}
+
+func (m *Manager) registerActiveRunLocked(instanceID string, sb *plugins.Sandbox) func() {
+	m.nextRunID++
+	runID := m.nextRunID
+	m.activeRuns[runID] = &activeRunSandbox{
+		instanceID: instanceID,
+		sandbox:    sb,
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			var shouldClose bool
+			m.mu.Lock()
+			delete(m.activeRuns, runID)
+			if sb != nil && m.sandboxes[instanceID] != sb && !m.isSandboxInActiveRunsLocked(sb) {
+				shouldClose = true
+			}
+			m.mu.Unlock()
+			if shouldClose {
+				sb.Close()
+			}
+		})
+	}
+}
+
+func (m *Manager) isSandboxInActiveRunsLocked(target *plugins.Sandbox) bool {
+	if target == nil {
+		return false
+	}
+	for _, run := range m.activeRuns {
+		if run != nil && run.sandbox == target {
+			return true
+		}
+	}
+	return false
+}
+
+// loadVerifiedSandboxWithMeta retains compatibility for callers/tests not tracking an active run.
+func (m *Manager) loadVerifiedSandboxWithMeta(
+	ctx context.Context,
+	instanceID string,
+	runTimeoutOverride time.Duration,
+) (domain.PluginInstance, *plugins.Sandbox, uint64, store.PluginApprovalExpectation, error) {
+	inst, sb, startGen, expect, release, err := m.acquireVerifiedSandboxWithMeta(ctx, instanceID, runTimeoutOverride)
+	if release != nil {
+		release()
+	}
+	return inst, sb, startGen, expect, err
 }
 
 func (m *Manager) buildSandbox(
@@ -1596,7 +1818,7 @@ func (m *Manager) buildSandbox(
 	runTimeoutOverride time.Duration,
 	redactor *plugins.Redactor,
 	attachSecretProvider bool,
-) (*plugins.Sandbox, error) {
+) (*plugins.Sandbox, uint64, error) {
 	d := m.getOrCreateDiags(instanceID)
 	cfgCopy := make(map[string]any, len(cfg))
 	maps.Copy(cfgCopy, cfg)
@@ -1606,21 +1828,31 @@ func (m *Manager) buildSandbox(
 		secProvider = m.secProvider
 	}
 
-	return plugins.NewSandbox(plugins.SandboxOptions{
-		InstanceID:         instanceID,
-		Manifest:           manifest,
-		Source:             artifactBytes,
-		Approval:           approval,
-		Config:             cfgCopy,
-		KVStore:            m.kvStore,
-		BatchCommitter:     m.committer,
-		SecretProvider:     secProvider,
-		Redactor:           redactor,
-		Resolver:           m.resolver,
-		BaseTransport:      m.baseTransport,
-		RunTimeout:         runTimeoutOverride,
-		DiagnosticCapacity: m.diagCap,
-		LogCapacity:        m.diagCap,
+	m.mu.Lock()
+	netSettings := m.networkSettings
+	netGen := m.networkGen
+	sysProxy := m.systemProxy
+	m.mu.Unlock()
+
+	sb, err := plugins.NewSandbox(plugins.SandboxOptions{
+		InstanceID:          instanceID,
+		Manifest:            manifest,
+		Source:              artifactBytes,
+		Approval:            approval,
+		Config:              cfgCopy,
+		KVStore:             m.kvStore,
+		BatchCommitter:      m.committer,
+		SecretProvider:      secProvider,
+		Redactor:            redactor,
+		Resolver:            m.resolver,
+		BaseTransport:       m.baseTransport,
+		ProxyMode:           netSettings.ProxyMode,
+		ProxyURL:            netSettings.ProxyURL,
+		AllowTUNFakeIP:      netSettings.AllowTUNFakeIP,
+		SystemProxyDetector: sysProxy,
+		RunTimeout:          runTimeoutOverride,
+		DiagnosticCapacity:  m.diagCap,
+		LogCapacity:         m.diagCap,
 		LogSink: func(entry plugins.LogEntry) {
 			d.logs.Push(entry)
 		},
@@ -1628,6 +1860,7 @@ func (m *Manager) buildSandbox(
 			d.net.Push(diag)
 		},
 	})
+	return sb, netGen, err
 }
 
 // lockInstanceLifecycle acquires the per-instance lifecycle mutex so install/uninstall/enable/
@@ -1675,10 +1908,23 @@ func (m *Manager) invalidateSandbox(instanceID string) {
 	closeDetachedInstance(sb, probes)
 }
 
-func (m *Manager) detachInstanceLocked(instanceID string) (*plugins.Sandbox, []*activeProbe) {
-	sb := m.sandboxes[instanceID]
+func (m *Manager) detachInstanceLocked(instanceID string) ([]*plugins.Sandbox, []*activeProbe) {
+	seen := make(map[*plugins.Sandbox]struct{})
+	var sbs []*plugins.Sandbox
+	if sb := m.sandboxes[instanceID]; sb != nil {
+		seen[sb] = struct{}{}
+		sbs = append(sbs, sb)
+	}
 	delete(m.sandboxes, instanceID)
 	delete(m.sandboxKey, instanceID)
+	for _, run := range m.activeRuns {
+		if run != nil && run.instanceID == instanceID && run.sandbox != nil {
+			if _, ok := seen[run.sandbox]; !ok {
+				seen[run.sandbox] = struct{}{}
+				sbs = append(sbs, run.sandbox)
+			}
+		}
+	}
 	var probes []*activeProbe
 	if instProbes := m.activeProbes[instanceID]; len(instProbes) > 0 {
 		probes = make([]*activeProbe, 0, len(instProbes))
@@ -1687,10 +1933,10 @@ func (m *Manager) detachInstanceLocked(instanceID string) (*plugins.Sandbox, []*
 		}
 		delete(m.activeProbes, instanceID)
 	}
-	return sb, probes
+	return sbs, probes
 }
 
-func closeDetachedInstance(sb *plugins.Sandbox, probes []*activeProbe) {
+func closeDetachedInstance(sbs []*plugins.Sandbox, probes []*activeProbe) {
 	for _, p := range probes {
 		if p.cancel != nil {
 			p.cancel()
@@ -1699,8 +1945,10 @@ func closeDetachedInstance(sb *plugins.Sandbox, probes []*activeProbe) {
 			p.sandbox.Close()
 		}
 	}
-	if sb != nil {
-		sb.Close()
+	for _, sb := range sbs {
+		if sb != nil {
+			sb.Close()
+		}
 	}
 }
 

@@ -206,6 +206,12 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 		releaseKeep = powerCtrl.KeepRunning(reason)
 	}
 
+	persistedNetSettings, err := st.GetNetworkSettings(ctx)
+	if err != nil {
+		cleanupOnErr(true, st, releaseKeep)
+		return nil, fmt.Errorf("application: load network settings: %w", err)
+	}
+
 	mgrOpts := scheduler.ManagerOptions{
 		Store:           st,
 		EventBus:        bus,
@@ -214,6 +220,7 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 		IDGenerator:     opts.IDGenerator,
 		TimerScheduler:  opts.TimerScheduler,
 		Resolver:        opts.PluginResolver,
+		NetworkSettings: &persistedNetSettings,
 		CatalogRootDir:  paths.PluginCatalogDir,
 		OfficialCatalog: opts.OfficialCatalog,
 		LeaseTTL:        opts.LeaseTTL,
@@ -258,6 +265,12 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 		}
 		if override.BaseTransport != nil {
 			mgrOpts.BaseTransport = override.BaseTransport
+		}
+		if override.NetworkSettings != nil {
+			mgrOpts.NetworkSettings = override.NetworkSettings
+		}
+		if override.SystemProxyDetector != nil {
+			mgrOpts.SystemProxyDetector = override.SystemProxyDetector
 		}
 		if override.CatalogRootDir != "" {
 			mgrOpts.CatalogRootDir = override.CatalogRootDir
@@ -496,6 +509,32 @@ func (a *AppService) OnPluginStateChange(fn func()) func() {
 // SchemaVersion returns the Desktop SQLite schema version supported by this build.
 func (a *AppService) SchemaVersion() int {
 	return store.SupportedSchemaVersion
+}
+
+// GetNetworkSettings reads the persisted desktop-wide proxy and TUN Fake-IP settings.
+func (a *AppService) GetNetworkSettings(ctx context.Context) (domain.NetworkSettings, error) {
+	if a == nil || a.store == nil {
+		return domain.DefaultNetworkSettings(), nil
+	}
+	return a.store.GetNetworkSettings(ctx)
+}
+
+// UpdateNetworkSettings validates, persists, and immediately applies desktop-wide proxy and
+// TUN Fake-IP settings to all active/cached plugin sandboxes without restarting the app.
+func (a *AppService) UpdateNetworkSettings(ctx context.Context, in domain.NetworkSettings) (domain.NetworkSettings, error) {
+	if a == nil || a.store == nil {
+		return domain.NetworkSettings{}, domain.InvalidArgument("application store unavailable")
+	}
+	saved, err := a.store.SetNetworkSettings(ctx, in)
+	if err != nil {
+		return domain.NetworkSettings{}, err
+	}
+	if a.pluginManager != nil {
+		if err := a.pluginManager.UpdateNetworkSettings(saved); err != nil {
+			return domain.NetworkSettings{}, err
+		}
+	}
+	return saved, nil
 }
 
 // GetPluginDiagnostics returns bounded, redacted run/log/network diagnostics for a plugin instance.

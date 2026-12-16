@@ -824,9 +824,24 @@ func throwHostError(r *engine.Realm, rs *runState, redactor *Redactor, err error
 func throwNetworkError(r *engine.Realm, rs *runState, redactor *Redactor, err error) error {
 	phase, mayHaveSent := ClassifyNetworkError(err)
 	redacted := WrapRedactedError(err, redactor)
+	var existing *NetworkError
+	msgSource := redacted.Error()
+	if errors.As(err, &existing) && existing != nil {
+		if existing.Phase != "" {
+			phase = existing.Phase
+		}
+		mayHaveSent = existing.MayHaveSent
+		if existing.Message != "" {
+			msgSource = existing.Message
+			if redactor != nil {
+				msgSource = redactor.RedactString(msgSource)
+			}
+		}
+	}
+	cleanMsg := cleanNetworkErrorMessage(phase, msgSource)
 	netErr := &NetworkError{
 		Phase:       phase,
-		Message:     redacted.Error(),
+		Message:     cleanMsg,
 		MayHaveSent: mayHaveSent,
 		Err:         redacted,
 	}

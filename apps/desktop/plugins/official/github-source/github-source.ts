@@ -50,6 +50,7 @@
     "required": ["repos"],
     "properties": {
       "repos": {
+        "x-order": 1,
         "type": "array",
         "title": "公开仓库列表（owner/repo）",
         "description": "每行填写一个公开 GitHub 仓库（格式：owner/repo，最多 20 个，严格仅限公开仓）",
@@ -58,38 +59,35 @@
         "items": { "type": "string" }
       },
       "include_issues": {
+        "x-order": 2,
         "type": "boolean",
         "title": "同步 Issues",
         "description": "同步公开仓库 Issue 的新增、关闭、重开与关闭原因变更（排除评论噪音）",
         "default": true
       },
       "include_pull_requests": {
+        "x-order": 3,
         "type": "boolean",
         "title": "同步 Pull Requests",
         "description": "同步公开仓库 PR 的新增、合并、关闭、重开、草稿切换与评审人请求变更",
         "default": true
       },
       "include_releases": {
+        "x-order": 4,
         "type": "boolean",
         "title": "同步 Releases",
         "description": "同步公开仓库 GitHub Release 新发布与预发布转正式状态变更（不含裸 Git Tags）",
         "default": true
       },
       "include_prereleases": {
+        "x-order": 5,
         "type": "boolean",
         "title": "包含预发布版本（Prerelease）",
         "description": "开启后同步标记为 prerelease 的 Release；草稿（draft）始终过滤",
         "default": false
       },
-      "poll_interval_seconds": {
-        "type": "integer",
-        "title": "轮询间隔（秒）",
-        "description": "正常同步完成后的轮询间隔（60–86400 秒，默认 300 秒）",
-        "default": 300,
-        "minimum": 60,
-        "maximum": 86400
-      },
       "initial_lookback_hours": {
+        "x-order": 6,
         "type": "integer",
         "title": "首次同步回看窗口（小时）",
         "description": "首次同步某仓库流时回看的历史窗口（1–168 小时，默认 24 小时）",
@@ -97,7 +95,17 @@
         "minimum": 1,
         "maximum": 168
       },
+      "poll_interval_seconds": {
+        "x-order": 7,
+        "type": "integer",
+        "title": "轮询间隔（秒）",
+        "description": "正常同步完成后的轮询间隔（60–86400 秒，默认 300 秒）",
+        "default": 300,
+        "minimum": 60,
+        "maximum": 86400
+      },
       "max_content_bytes": {
+        "x-order": 8,
         "type": "integer",
         "title": "正文最大字节数（UTF-8）",
         "description": "单条消息正文 UTF-8 字节上限（1024–65536 字节，默认 16384 字节）",
@@ -2880,7 +2888,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
 
     const canonicalRepo = sweepQueue[0];
     const committedRepoState = run.committedCheckpoint.repos[canonicalRepo];
-    if (trigger !== "manual" && committedRepoState.backoff_until > Date.now()) {
+    if (repoCount > 1 && trigger !== "manual" && committedRepoState.backoff_until > Date.now()) {
       skippedBackoffRepos += 1;
       delete sweepDoneStreams[canonicalRepo];
       sweepQueue.shift();
@@ -3113,14 +3121,17 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     return rlOut;
   }
 
-  // Case 2: Entire logical sweep completed AND every configured repo failed -> persist backoffs then throw!
-  if (sweepQueue.length === 0 && !sweepHadHealthy && failedReposThisRun > 0) {
+  // Case 2: Entire logical sweep completed AND every configured repo failed (or all remained in backoff) -> persist control state then throw!
+  if (sweepQueue.length === 0 && !sweepHadHealthy && (failedReposThisRun > 0 || (healthyReposThisRun === 0 && skippedBackoffRepos > 0))) {
     persistControlCheckpoint([], false);
     if (failedReposThisRun === 1 && repoCount === 1 && lastFatalErr) {
       throw lastFatalErr;
     }
     if (lastFatalErr && run.diagErrors.length === 1) {
       throw lastFatalErr;
+    }
+    if (failedReposThisRun === 0 && skippedBackoffRepos > 0) {
+      throw new Error("github-source 全部配置仓库处于失败退避中，等待重试");
     }
     throw new Error("github-source 全部配置仓库同步失败：" + run.diagErrors.join("; "));
   }

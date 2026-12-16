@@ -1,7 +1,11 @@
 package ui
 
 import (
+	"context"
+	"strings"
+
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	s "github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 )
@@ -21,6 +25,14 @@ type generalSettingsController struct {
 	autostartState *mygoui.Signal[autostartUIState]
 	feedbackMsg    *mygoui.Signal[string]
 	errorMsg       *mygoui.Signal[string]
+
+	// Desktop-wide network proxy & TUN Fake-IP settings
+	persistedProxyURL string
+	proxyMode         *mygoui.Signal[domain.NetworkProxyMode]
+	proxyURL          *mygoui.Signal[string]
+	allowTUNFakeIP    *mygoui.Signal[bool]
+	networkFeedback   *mygoui.Signal[string]
+	networkError      *mygoui.Signal[string]
 }
 
 func newGeneralSettingsController(svc *application.AppService, parent *inboxController) *generalSettingsController {
@@ -45,9 +57,119 @@ func (g *generalSettingsController) init() {
 			initState = autostartStateEnabled
 		}
 	}
+	initNet := domain.DefaultNetworkSettings()
+	initNetErr := ""
+	if loaded, err := g.svc.GetNetworkSettings(context.Background()); err != nil {
+		initNetErr = "读取网络与代理设置失败：" + sanitizeUserVisibleSummary(err.Error())
+	} else {
+		initNet = loaded
+	}
+
 	g.autostartState = mygoui.NewSignal(initState)
 	g.feedbackMsg = mygoui.NewSignal("")
 	g.errorMsg = mygoui.NewSignal(initErr)
+	g.persistedProxyURL = initNet.ProxyURL
+	g.proxyMode = mygoui.NewSignal(initNet.ProxyMode)
+	g.proxyURL = mygoui.NewSignal(initNet.ProxyURL)
+	g.allowTUNFakeIP = mygoui.NewSignal(initNet.AllowTUNFakeIP)
+	g.networkFeedback = mygoui.NewSignal("")
+	g.networkError = mygoui.NewSignal(initNetErr)
+}
+
+// RefreshNetworkSettings reloads the persisted network settings from SQLite and resets any
+// unsaved manual proxy draft or stale banner so returning to General Settings starts clean.
+func (g *generalSettingsController) RefreshNetworkSettings() {
+	g.networkFeedback.Set("")
+	g.networkError.Set("")
+	loaded, err := g.svc.GetNetworkSettings(context.Background())
+	if err != nil {
+		g.networkError.Set("读取网络与代理设置失败：" + sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+	g.persistedProxyURL = loaded.ProxyURL
+	g.proxyMode.Set(loaded.ProxyMode)
+	g.proxyURL.Set(loaded.ProxyURL)
+	g.allowTUNFakeIP.Set(loaded.AllowTUNFakeIP)
+}
+
+func (g *generalSettingsController) SetProxyMode(mode domain.NetworkProxyMode) {
+	if !mode.IsValid() {
+		return
+	}
+	g.proxyMode.Set(mode)
+	g.networkFeedback.Set("")
+	g.networkError.Set("")
+}
+
+func (g *generalSettingsController) OnNetworkFieldChanged() {
+	g.networkFeedback.Set("")
+	g.networkError.Set("")
+}
+
+func (g *generalSettingsController) SaveNetworkSettings() {
+	g.networkFeedback.Set("")
+	g.networkError.Set("")
+	g.feedbackMsg.Set("")
+	g.errorMsg.Set("")
+
+	mode := g.proxyMode.Peek()
+	submitURL := g.persistedProxyURL
+	if mode == domain.NetworkProxyModeManual {
+		submitURL = g.proxyURL.Peek()
+	} else {
+		// In system/direct mode the manual proxy URL box is disabled: keep any valid draft or
+		// fall back to the last persisted valid URL so an unsaved invalid manual draft never
+		// blocks saving system/direct mode (domain still strictly validates all persisted URLs).
+		if draft := g.proxyURL.Peek(); draft == "" {
+			submitURL = ""
+		} else if validDraft, err := domain.ValidateManualProxyURL(draft); err == nil {
+			submitURL = validDraft
+		}
+	}
+
+	in := domain.NetworkSettings{
+		ProxyMode:      mode,
+		ProxyURL:       submitURL,
+		AllowTUNFakeIP: g.allowTUNFakeIP.Peek(),
+	}
+	if _, err := domain.ValidateNetworkSettings(in); err != nil {
+		g.networkError.Set(sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+
+	saved, err := g.svc.UpdateNetworkSettings(context.Background(), in)
+	if err != nil {
+		g.networkError.Set("保存网络与代理设置失败：" + sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+
+	g.persistedProxyURL = saved.ProxyURL
+	g.proxyMode.Set(saved.ProxyMode)
+	g.proxyURL.Set(saved.ProxyURL)
+	g.allowTUNFakeIP.Set(saved.AllowTUNFakeIP)
+	g.networkFeedback.Set("已保存网络与代理设置，所有插件连接将立即生效（无需重启应用）。")
+}
+
+func formatNetworkProxyModeSummary(mode domain.NetworkProxyMode) string {
+	switch mode {
+	case domain.NetworkProxyModeManual:
+		return "通过指定代理转发外网请求；本机回环地址始终旁路代理，代理 URL 严禁包含账号密码。"
+	case domain.NetworkProxyModeDirect:
+		return "不使用任何系统或环境变量代理，所有受控外网请求均直连上游并执行逐 IP SSRF 校验。"
+	default:
+		return "优先跟随 macOS 系统代理设置（支持例外列表），未启用时自动回落至 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 环境变量。"
+	}
+}
+
+func formatNetworkProxyModeBadge(mode domain.NetworkProxyMode) string {
+	switch mode {
+	case domain.NetworkProxyModeManual:
+		return "手动代理"
+	case domain.NetworkProxyModeDirect:
+		return "直连"
+	default:
+		return "跟随系统代理"
+	}
 }
 
 func (g *generalSettingsController) RefreshAutostartStatus(showFeedback bool) {
@@ -176,9 +298,9 @@ func renderGeneralSettingsWorkspace(ctrl *inboxController) {
 				Style(s.Grow(1), s.Height(0), s.Width(s.Fill)).
 				Children(func() {
 					mygoui.Column().
-						Style(s.Width(s.Fill), s.Padding(4, 24, 32, 24), s.Gap(20)).
+						Style(s.Width(s.Fill), s.Padding(4, 24, 24, 24), s.Gap(14)).
 						Children(func() {
-							mygoui.Column().Style(s.Width(s.Fill), s.MaxWidth(720), s.Gap(20)).Children(func() {
+							mygoui.Column().Style(s.Width(s.Fill), s.MaxWidth(720), s.Gap(14)).Children(func() {
 								// Header
 								mygoui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 									mygoui.Text("通用设置").Style(
@@ -186,7 +308,7 @@ func renderGeneralSettingsWorkspace(ctrl *inboxController) {
 										s.FontWeight(s.Bold),
 										s.TextColor(paperSky.TextPrimary),
 									)
-									mygoui.Text("管理登录自启、菜单栏常驻行为、应用数据目录与当前产品版本。").Style(
+									mygoui.Text("管理网络与代理策略、登录自启、菜单栏常驻行为、应用数据目录与当前产品版本。").Style(
 										s.Width(s.Fill),
 										s.FontSize(13),
 										s.TextColor(paperSky.TextSecondary),
@@ -404,8 +526,192 @@ func renderGeneralSettingsWorkspace(ctrl *inboxController) {
 										renderPluginMetaRow("当前产品版本", info.ProductVersion, true)
 										renderPluginMetaRow("构建模式", buildModeLabel, false)
 									})
+
+								// Section 4: Network & Proxy
+								renderGeneralNetworkProxySection(gc)
 							})
 						})
 				})
+		})
+}
+
+func renderGeneralNetworkProxySection(gc *generalSettingsController) {
+	isManual := func() bool { return gc.proxyMode.Get() == domain.NetworkProxyModeManual }
+
+	mygoui.Column().
+		Label("general-network-proxy-section").
+		Style(
+			s.Width(s.Fill),
+			s.Padding(14, 16),
+			s.Gap(10),
+			s.Radius(paperSky.RadiusSurface),
+			s.Background(paperSky.SurfaceCanvas),
+		).
+		Children(func() {
+			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(10)).Children(func() {
+				mygoui.Column().Style(s.Grow(1), s.Width(0), s.Gap(4)).Children(func() {
+					mygoui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+						mygoui.Text("网络与代理").Style(
+							s.FontSize(14),
+							s.FontWeight(s.Semibold),
+							s.TextColor(paperSky.TextPrimary),
+						)
+						mygoui.Text(func() string {
+							return formatNetworkProxyModeBadge(gc.proxyMode.Get())
+						}).
+							Label("network-proxy-mode-badge").
+							Style(
+								s.FontSize(12),
+								s.FontWeight(s.Semibold),
+								s.Padding(2, 8),
+								s.Radius(paperSky.RadiusControl),
+								s.TextColor(paperSky.TextAccent),
+								s.Background(paperSky.AccentSoft),
+							)
+					})
+					mygoui.Text("配置插件外网代理与 TUN Fake-IP 受控放行；域名白名单、五元组凭据绑定与 TLS 校验始终强制生效。").Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.TextColor(paperSky.TextSecondary),
+					)
+				})
+				mygoui.Button("保存网络设置").
+					Label("network-settings-save-btn").
+					Style(primaryCompactButtonStyle(), s.NoShrink(true)).
+					OnClick(gc.SaveNetworkSettings)
+			})
+
+			// Inline validation error / save confirmation banners
+			mygoui.Show(func() bool { return strings.TrimSpace(gc.networkError.Get()) != "" }, func() {
+				mygoui.Row().
+					Label("network-settings-error").
+					Style(
+						s.Width(s.Fill),
+						s.Padding(8, 12),
+						s.Radius(paperSky.RadiusControl),
+						s.Background(paperSky.DangerBg),
+					).
+					Children(func() {
+						mygoui.Text(func() string { return gc.networkError.Get() }).Style(
+							s.Grow(1), s.Width(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(paperSky.DangerFg),
+						)
+					})
+			})
+			mygoui.Show(func() bool { return strings.TrimSpace(gc.networkFeedback.Get()) != "" }, func() {
+				mygoui.Row().
+					Label("network-settings-feedback").
+					Style(
+						s.Width(s.Fill),
+						s.Padding(8, 12),
+						s.Radius(paperSky.RadiusControl),
+						s.Background(paperSky.SuccessBg),
+					).
+					Children(func() {
+						mygoui.Text(func() string { return gc.networkFeedback.Get() }).Style(
+							s.Grow(1), s.Width(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(paperSky.SuccessFg),
+						)
+					})
+			})
+
+			// Proxy mode selector
+			mygoui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+					mygoui.Text("代理模式").Style(
+						s.FontSize(13),
+						s.FontWeight(s.Medium),
+						s.TextColor(paperSky.TextPrimary),
+					)
+					modes := []struct {
+						mode  domain.NetworkProxyMode
+						label string
+					}{
+						{domain.NetworkProxyModeSystem, "跟随系统代理"},
+						{domain.NetworkProxyModeManual, "手动代理"},
+						{domain.NetworkProxyModeDirect, "直连"},
+					}
+					for _, item := range modes {
+						m := item.mode
+						sel := func() bool { return gc.proxyMode.Get() == m }
+						mygoui.Button(item.label).
+							Label("network-proxy-mode-"+string(m)).
+							Style(
+								s.FontSize(12),
+								s.Padding(5, 12),
+								s.Radius(paperSky.RadiusControl),
+								s.Background(paperSky.SurfaceElevated),
+								s.TextColor(paperSky.TextSecondary),
+								s.BorderWidth(1),
+								s.BorderColor(paperSky.BorderDefault),
+								s.Cursor(s.CursorPointer),
+								s.When(sel,
+									s.Background(paperSky.AccentSoft),
+									s.TextColor(paperSky.TextAccent),
+									s.BorderColor(paperSky.AccentPrimary),
+									s.FontWeight(s.Semibold),
+								),
+							).
+							OnClick(func() { gc.SetProxyMode(m) })
+					}
+				})
+				mygoui.Text(func() string {
+					return formatNetworkProxyModeSummary(gc.proxyMode.Get())
+				}).Style(
+					s.Width(s.Fill),
+					s.FontSize(12),
+					s.TextColor(paperSky.TextMuted),
+				)
+			})
+
+			// Manual proxy URL input (enabled only in manual mode)
+			mygoui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+				mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+					mygoui.Text("手动代理地址").Style(
+						s.FontSize(13),
+						s.FontWeight(s.Medium),
+						s.TextColor(paperSky.TextPrimary),
+					)
+					mygoui.Show(func() bool { return !isManual() }, func() {
+						mygoui.Text("切换为「手动代理」后可编辑").Style(
+							s.FontSize(11),
+							s.TextColor(paperSky.TextMuted),
+						)
+					})
+				})
+				ti := mygoui.TextInput(gc.proxyURL).
+					Placeholder("http://127.0.0.1:7890 或 socks5://127.0.0.1:7891").
+					OnChange(gc.OnNetworkFieldChanged).
+					OnSubmit(gc.SaveNetworkSettings).
+					Disabled(func() bool { return !isManual() })
+				ti.Label("network-proxy-url-input").Style(
+					textFieldStyle(),
+					s.Width(s.Fill),
+					s.When(func() bool { return !isManual() },
+						s.Background(paperSky.SurfaceSubtle),
+						s.TextColor(paperSky.TextMuted),
+						s.BorderColor(paperSky.BorderSubtle),
+					),
+				)
+				mygoui.Text("支持 http / https / socks5 / socks5h 且须指定端口，禁止空白或内嵌账号密码（user:pass@）。").Style(
+					s.Width(s.Fill),
+					s.FontSize(12),
+					s.TextColor(paperSky.TextMuted),
+				)
+			})
+
+			// Controlled TUN Fake-IP toggle
+			mygoui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+				mygoui.Checkbox(
+					gc.allowTUNFakeIP,
+					"允许本地 TUN Fake-IP 网段（198.18.0.0/15，仅限白名单 HTTPS 域名）",
+				).
+					Label("network-allow-tun-fake-ip-checkbox").
+					OnChange(gc.OnNetworkFieldChanged).
+					Style(s.Width(s.Fill), s.FontSize(13), s.TextColor(paperSky.TextPrimary))
+				mygoui.Text("兼容 Clash / Mihomo / Surge 的 TUN Fake-IP 模式；明文 HTTP、原始 IP 及其他内网/回环地址继续严格拦截。").Style(
+					s.Width(s.Fill),
+					s.FontSize(12),
+					s.TextColor(paperSky.TextMuted),
+				)
+			})
 		})
 }
