@@ -88,8 +88,12 @@
 ```
 
 - `role` 限定 `"source"` 或 `"target"`：Source 实例仅暴露 `host.commitBatch` 而无 Target 交付接口；Target 实例不暴露 `host.commitBatch`。
-- `limits` 中插件声明值仅可**收紧**宿主全局上限，严禁突破宿主安全天花板。
-- `auth_bindings` 支持静态路径与经用户配置/宿主核验派生的受控路径规则（含精确路径 `exact_paths`、带边界保护的 `path_prefix` 以及经宿主核验后登记的受控派生路径，如 GitHub 核实白名单仓 `GET /repos/<owner>/<repo>` 返回的 `repo_id` 后仅绑定 `/repositories/<repo_id>/<stream>` 分页路径），并拒绝路径穿越/编码分隔符（`..`、`%2e`、`%2f`、`%5c`、`\`、双斜杠），所有派生与核验规则均在授权审查页明示。
+- `limits` 在宿主硬天花板内尊重 Manifest 声明（默认 `run_timeout_ms = 15000` / 硬天花板 `60000`；默认 `max_response_bytes = 4 MiB` / 硬天花板 `16 MiB`；默认 `memory_limit_bytes = 32 MiB` / 硬天花板 `64 MiB`；默认 `max_return_bytes = 2 MiB` / 硬天花板 `4 MiB`）；任何超出硬天花板的声明均被宿主夹紧，静态权限审查弹窗与已安装实例详情页均显式标注非默认运行预算。
+- `auth_bindings` 支持静态路径、配置 URL 派生（`from_config_key`）与多仓 GitHub 派生（`repo_config_key` + `repo_streams` + `optional` + `require_public_only`）：
+  - `repo_config_key` 仅允许搭配 `scheme: "https"`、`host: "api.github.com"`（端口 `443`，且须声明在 `permissions.network.hosts`）、`methods: ["GET"]`、`disallow_query_on_exact: true`、`require_public_only: true`、非空白名单 `allowed_query_params` 及白名单 `repo_streams`（`issues` / `pulls` / `releases`）；
+  - `ResolveAuthBindings` 对每个 `<owner>/<repo>` 严格校验并统一小写规范化，为每仓派生 **1 条统一 `AuthBinding`**，同时覆盖元数据精确路径（`/repos/<owner_lower>/<repo_lower>`）与白名单流前缀（`/repos/<owner_lower>/<repo_lower>/<stream>`）；
+  - `optional: true` 时，仅当凭据后端返回 `ErrSecretNotFound` 允许跳过注入并匿名访问公开端点；任何非 `ErrSecretNotFound` 的凭据后端故障或 `optional: false` 缺凭据一律 fail-closed 拒绝出站；
+  - 全部路径规则均拒绝路径穿越/编码分隔符（`..`、`%2e`、`%2f`、`%5c`、`\`、双斜杠），且所有派生与核验规则在首次安装及重授权弹窗中实时明示。
 
 ### 2.2 JS/TS 生命周期 Hooks
 
@@ -204,10 +208,15 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 
 ### 4.4 五元组凭据注入与全出口统一脱敏（`R2` / `R2-b`）
 
-1. **五元组精确凭据绑定（含精确路径、边界保护与已核验派生路径）**：
-   - 每条凭据注入规则强制绑定精确五元组 **`(scheme, host, port, method, pathMatcher)`**（默认端口按 `http→80` / `https→443` 规范化）；`pathMatcher` 支持**精确路径**（如 `/repos/<owner>/<repo>`，可限制无查询参数）、**带路径边界保护的前缀/流路径**（如 `/repos/<owner>/<repo>/issues`、`/repos/<owner>/<repo>/pulls`，绝不匹配相似前缀如 `/repos/<owner>/<repo>-evil`）以及**经宿主核验后动态绑定的受控派生路径**（如核实白名单仓 `GET /repos/<owner>/<repo>` 返回的 `repo_id` 后仅放行 `/repositories/<repo_id>/<stream>` 并继续执行分页查询参数白名单校验）；原始 URL 路径一律拒绝 `..`、`%2e`、`%2f`、`%5c`、`\` 与双斜杠，缺任一维度或任一校验不通过均绝不注入凭据头；
+1. **五元组精确凭据绑定（含精确路径、边界保护、多仓派生与运行期公开仓门禁）**：
+   - 每条凭据注入规则强制绑定精确五元组 **`(scheme, host, port, method, pathMatcher)`**（默认端口按 `http→80` / `https→443` 规范化）；`pathMatcher` 支持**精确路径**（如 `/repos/<owner>/<repo>`，可限制无查询参数）、**带路径边界保护的前缀/流路径**（如 `/repos/<owner>/<repo>/issues`、`/repos/<owner>/<repo>/pulls`、`/repos/<owner>/<repo>/releases`，绝不匹配相似前缀如 `/repos/<owner>/<repo>-evil`）以及**经宿主核验后动态绑定的受控派生路径**（如核实白名单仓 `GET /repos/<owner>/<repo>` 返回的 `repo_id` 后仅放行 `/repositories/<repo_id>/<stream>` 并继续执行分页查询参数白名单校验）；原始 URL 路径一律拒绝 `..`、`%2e`、`%2f`、`%5c`、`\` 与双斜杠，缺任一维度或任一校验不通过均绝不注入凭据头；
+   - **独立运行期公开仓核验状态机（`require_public_only: true`，零信任 JS）**：严格区分「用户持久化授权（`ApprovalRecord`）」与「上游仓库当前公开性（运行期状态）」。每次 `Sandbox.Call` 开始前重置运行期公开仓核验态及旧 `/repositories/<repo_id>/<stream>` 派生绑定：
+     - **未核验**：仅放行 `GET /repos/<o>/<r>` 元数据预检，前置拦截一切流路径与派生路径（`ErrRepoNotVerifiedPublic`，0 上游请求）；
+     - **已核验公开**：宿主在完成 `R2-a` 解压与字节上限检查后独立解析 JSON，仅当 `200 OK`、`id > 0`、`strings.EqualFold(full_name, o+"/"+r)` 且 `private === false`（严格布尔值）时放行该仓白名单流路径并原子替换 `/repositories/<repo_id>/<stream>` 派生绑定；
+     - **私有或异常**：凡 `private !== false` / 缺失 / 非 `200` / `304` / 被阻断 `3xx` / 传输失败，立即清除该仓运行期核验态并撤销派生绑定（私有返回 `ErrRepoPrivateForbidden`），阻断该仓本轮后续流请求；
+   - **显式可选凭据（`optional: true`）**：仅当凭据查询明确返回 `ErrSecretNotFound` 时跳过注入 `Authorization` 头以支持公开匿名访问；任何非 `ErrSecretNotFound` 的后端故障（如 Keychain 不可用）仍严格 fail-closed；
    - 插件无任何读取明文密钥的 API；UI 配置页凭据字段采用「只写不回显」。
-   - **凭据注入验收要求**：正例覆盖元数据精确路径、双流路径与已核验 `repo_id` 分页路径成功注入；反例覆盖跨仓路径（其他 `owner/repo`）、相似前缀路径（如 `/repos/<owner>/<repo>2` 或 `/repos/<owner>/<repo>-extra`）、路径穿越/编码分隔符、未核验或伪造 `repo_id`（`/repositories/<unverified_id>/<stream>`）以及非白名单分页参数均**拒绝注入凭据**。
+   - **凭据注入验收要求**：正例覆盖元数据精确路径、三流路径与已核验 `repo_id` 分页路径成功注入（含匿名/PAT 切换）；反例覆盖跨仓路径（其他 `owner/repo`）、相似前缀路径（如 `/repos/<owner>/<repo>2` 或 `/repos/<owner>/<repo>-extra`）、路径穿越/编码分隔符、未核验或伪造 `repo_id`（`/repositories/<unverified_id>/<stream>`）、公转私即刻撤销以及非白名单分页参数均**拒绝放行或拒绝注入凭据**。
 2. **全出口统一先脱敏再截断**：
    - 脱敏规则覆盖该实例全部关联密钥（原始密钥值与拼装后的认证头值），同时匹配：**原文、大小写不敏感逐字节混合 `%XX` 百分号编码、双重编码 `%25XX` 以及标准 `Base64` 变体**，统一替换为 `[REDACTED]`；
    - 必须严格执行 **先脱敏再截断**（防止截断将密钥切开后漏脱敏尾部残片）；
@@ -238,9 +247,9 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 
 ### 5.1 Source 调度与 Target Runner 宿主托管
 
-- **Source 调度器（`PR-3b`）**：
+- **Source 调度器（`PR-3b` / `PR-M6-1a`）**：
   - 按实例维护独立定时器与互斥锁，防重叠执行；
-  - 采纳插件 `sync()` 返回的 `next_delay_ms` / `retry_after_ms`（夹紧到宿主安全上下界）；
+  - 采纳插件 `sync()` 正常返回时的 `next_delay_ms` / `retry_after_ms`（夹紧到宿主安全上下界 `1s..24h`，其中 `DefaultSourceMaxDelay = 24h` 以覆盖 `poll_interval_seconds` 上限与长限流退避）；UI 手动 `SyncNow` 上下文超时 `65s`（高于沙箱 60s 硬上限）；
   - 订阅 `mygo.Power.OnResume`，休眠唤醒后经随机抖动恢复拉取；
   - 数据可靠性完全依赖 `host.commitBatch` 单事务原子提交，严禁靠分离的写入 + `kv.set` 拼凑检查点。
 - **Target Runner 宿主托管（`PR-3b`）**：
@@ -256,13 +265,25 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 | 真实插件（`origin/main` 源码依据） | 关键业务与安全需求 | 对应底座契约硬要求 | 性能与分层结论 |
 |---|---|---|---|
 | **`rss-source`** (`plugins/rss-source/src/{sync,parser}.ts`) | • 用户动态输入任意 Feed URL<br>• RSS 2.0 / Atom 1.0、命名空间、CDATA、实体解码、HTML 去标签<br>• 非 UTF-8 源（GBK / GB18030 / Shift_JIS 等）<br>• 公开 Feed `301/302` 跳转<br>• `sha256(feedUrl)` 命名空间去重 `external_id`<br>• 条件 GET（`ETag` / `Last-Modified` → `304`）与多源部分失败诊断 | • `derive_hosts_from_config` 动态域名授权<br>• 无凭据公开源支持受控有限 `3xx`（逐跳复验域名 + IP SSRF）<br>• 宿主提供 `host.text.decode` 与 `host.crypto.sha256`<br>• 宿主提供隔离 `host.kv` 存条件 GET 缓存，并接受单轮多条部分失败诊断 | M1 实测预打包纯 JS `fast-xml-parser` 在 `moejs` 下解析 948 KB / 1766 条目完整探针仅 `100.4 ms`；默认采用纯 JS 预打包方案（无需宿主内置 XML 业务解析），基准测试须单列纯 XML 解析耗时并对条目数、末尾条目及摘要哈希显式断言（`F5`） |
-| **`github-source`** (`plugins/github-source/src/{sync,state,github-api}.ts` & [github-source.md](github-source.md)) | • 固定 `https://api.github.com` 仅 `GET`；除带 `If-None-Match` 的条件请求接受 `304 Not Modified`（不跟随 `Location`）外，严禁一切重定向<br>• 仅白名单仓库元数据精确路径 `/repos/<owner>/<repo>`、双流路径 `/repos/<owner>/<repo>/{issues,pulls}` 及核实 `repo_id` 后的分页路径 `/repositories/<repo_id>/{issues,pulls}`（含分页参数白名单与防穿越校验）<br>• Fine-grained PAT 仅发往认证目标，全链路先脱敏再截断（含 `%XX`）<br>• 双流分页、水位重叠、快照变更与待确认重放、增量分段落盘<br>• `repo_id`/可见性变更触发基线重置<br>• 独占执行防重入 + `Retry-After` 动态退避 | • 单文件 `.ts` 经 `moejs.CompileTS` 运行<br>• 五元组凭据注入支持精确路径 `/repos/<owner>/<repo>`（无查询参数）、当前仓双流路径 `/repos/<owner>/<repo>/{issues,pulls}` 及经宿主/已核验 `repo_id` 派生的 `/repositories/<repo_id>/{issues,pulls}`（附分页参数白名单、禁穿越/相似前缀绕过）；带凭据强禁重定向但允许合规条件请求返回 `304 Not Modified`（不跟随 `Location`）<br>• `host.commitBatch` 单事务原子落盘消息与检查点 CAS（`R4`）<br>• 单实例 `TryLock` 防重入 + `runGen` 写入复验 + 调度器采纳 `retry_after_ms`<br>• 全出口统一脱敏 | M1 实测完整 GitHub TS 探针直连真实 SQLite 回滚/重放/增量去重耗时约 `10 ms` |
+| **`github-source`** (`apps/desktop/plugins/official/github-source/github-source.ts` & [github-source.md](github-source.md)) | • 经官方插件目录分发（零特权、零预装），支持最多 `20` 个白名单公开仓库的 Issues（`github.issue`）+ Pull Requests（`github.pull_request`）+ Releases（`github.release`）三流只读同步<br>• 固定 `https://api.github.com` 仅 `GET`，严禁 `3xx` 重定向；每轮每仓执行全量 `GET /repos/<o>/<r>`（不发 `If-None-Match`）由宿主与插件双重核验 `private === false`<br>• 可选 Fine-grained PAT（未配置时匿名公开访问，配置后仅注入已核验公开仓五元组并全出口脱敏）<br>• 紧凑指纹 `{ h, t, c, u, k }` + 确定性 `u<eventTsSec>:k<sameSecSeq>:<snapHash12>` 防吞变 `external_id`（常规淘汰零重复、极端淘汰组合宁可保守重复不丢消息）+ 不可变已提交快照与精确 JSON 序列化分段 `commitBatch`（`<= 50` 条且 `<= 1.5 MiB`）+ `22s` 软超时、仓内已完成流追踪（`sweep_done_streams`）与按启用流判定的逻辑全量扫描公平轮转<br>• 三态分页语义校验（无效 `rel="next"` 不推进水位）、`403`/`429` 限流正常返回 `retry_after_ms`、单仓故障隔离与只读 `testConnection()` | • 单文件 `.ts` 经 `moejs.CompileTS` 纯 type-stripping 运行（零 Node 内置依赖）<br>• 统一 `repo_config_key` + `repo_streams` + `optional: true` + `require_public_only: true` 五元组绑定与宿主运行期公开仓核验状态机（自动派生 `/repositories/<repo_id>/<stream>`，公转私/异常即刻撤销）<br>• 宿主天花板内尊重 `limits`（`run_timeout_ms: 30000`、`max_response_bytes: 5242880`）与 `DefaultSourceMaxDelay = 24h`<br>• `host.commitBatch` 仅用 `expected_revision` CAS（不写 `plugin_kv` 检查点，任何写入异常即刻中止）<br>• 测试专用底层 `BaseTransport` 注入缝支撑零修改真插件全链路本地 mock 与桌面 UI E2E 验收 | 已在 M6-1 正式交付并嵌入官方插件目录，全链路 mock 与桌面 UI E2E 验收通过 |
 | **`webhook-target` + `target-worker`** (`plugins/target-worker/src/worker.ts` & `plugins/webhook-target/src/webhook.ts`) | • 串行领单、`< lease_ttl * 0.5` 超时保护、优雅退出等待在途<br>• 强制禁止 `3xx`（防 `POST → GET`）<br>• 区分 `idempotency = delivery_id` vs `unknown`<br>• 按底层网络错误区分 `failed` vs `unknown` vs `abandon`<br>• 自定义 Header 凭据与 HMAC 签名<br>• 目标配置变更不污染在途交付 | • 宿主完全托管 Target Runner（`claim/send_attempted/deliver/report/abandon`/重启恢复）<br>• `R5-a`/`R5-b` 绑定 `(instance_id, config_revision, send_attempted)`<br>• 宿主返回结构化 `error_phase`<br>• 支持自定义 Header 模板与 `host.crypto.hmacSha256`<br>• 本地 Webhook 须经用户显式授权精确 `ip:port` | M1 实测完整 4 态 + 配置变更/删除 + 租约过期 + 重启恢复探针零改投目标 B（`destBHits == 0`） |
 
 ### 5.3 Canary 插件隔离策略
 
 - **独立存放，严禁内嵌生产列表**：第一期底座用于纵切验证与 M5 端到端验收的合成 Canary 插件（Source Canary 与 Target Canary）独立存放于 **`apps/desktop/testdata/canary/`**（单文件 ESM 代码 + 静态 Manifest），**严禁打包内嵌进生产 `.app` 的默认已安装或默认启用插件列表**。
 - **真实用户导入流程验收（`PR-5`）**：M5 验收必须使用干净构建的正式 `.app`（初始插件列表为空态），经由「插件管理 → 导入本地单文件 Canary 插件 → 静态 Manifest 权限审查与确认授权 → 配置参数与凭据 → 立即同步入库 → 人工分拣与外部 Agent MCP 协同 → 外发至本地 Canary Webhook → 关窗常驻、休眠唤醒与重启恢复」完整走通真实用户路径。
+
+### 5.4 官方插件目录、内容寻址升级与引用计数 GC（`M6-1`）
+
+- **统一目录与零特权红线**：
+  - 官方单文件插件源码维护于 `apps/desktop/plugins/official/<id>/<entry>`，由 `apps/desktop/plugins/official/catalog.go` 通过 `//go:embed` 暴露只读目录索引（名称、版本、角色、说明、内嵌字节、完整 SHA-256 与规范化 Manifest Hash）；
+  - **严格零预装、零特权**：全新启动时已安装插件数恒为 `0`；用户经插件管理「官方插件目录 → 审查并导入」触发落盘后，与本地导入插件走完全一致的 `PreviewArtifact` 零代码执行预审 → 静态权限审查弹窗（实时预览派生五元组与非默认运行预算）→ 双哈希绑定显式授权路径。
+- **不可变内容寻址落地与引用计数 GC（`CatalogStore`）**：
+  - 落盘路径固定为 `<data_dir>/plugins/catalog/<plugin_id>/<full_sha256>/<entry_filename>`（目录 `0700`、文件 `0600`），严格校验路径段与真实文件身份（拒绝穿越、外部符号链接别名及大小写变体别名），经 `temp + fsync + rename` 原子写入并回读校验 SHA-256，绝不原地覆盖已发布版本；
+  - 多实例可共享同一不可变版本文件；启动、卸载或升级完成后由引用计数 GC 回收旧版本目录——仅当该 `<full_sha256>` 既不被 `plugin_instances` 任意行引用、无内存安装/升级 pin 锁定、且非当前内嵌最新版本时才会删除。
+- **原子升级重授（`ReauthorizePlugin` + `NewArtifactPath`）**：
+  - 当目录内存在同一 `plugin_id` 的更新 SHA-256 时，UI 展示「官方目录有更新版本 → 审阅升级」入口，打开新旧权限/版本/预算差异弹窗；
+  - 确认升级时同事务原子更新 `artifact_path`、`approved_sha256`、`approved_manifest_json` 与 `approval_record_json`，强校验 **`manifest.ID == inst.PluginID && manifest.Role == inst.Kind`**，完整保留原配置、已保存凭据与暂停态，失败整事务回滚。
 
 ---
 

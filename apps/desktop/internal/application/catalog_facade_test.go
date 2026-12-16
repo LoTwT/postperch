@@ -50,7 +50,7 @@ func TestAppServiceOfficialCatalogFacade(t *testing.T) {
 	dataDir := t.TempDir()
 	keychain := &memKeychain{}
 
-	// 1. Default production AppService has empty catalog and zero installed plugins.
+	// 1. Default production AppService exposes official github-source in catalog AND has zero preinstalled plugins.
 	defaultSvc, err := NewAppService(ctx, Options{
 		Paths:          PathOptions{DataDir: t.TempDir()},
 		SecretsOptions: secrets.Options{Keychain: &memKeychain{}},
@@ -60,8 +60,13 @@ func TestAppServiceOfficialCatalogFacade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAppService default: %v", err)
 	}
-	if list := defaultSvc.ListOfficialCatalog(); len(list) != 0 {
-		t.Fatalf("default production catalog must be empty, got %d", len(list))
+	defaultCatalog := defaultSvc.ListOfficialCatalog()
+	if len(defaultCatalog) != 1 || defaultCatalog[0].ID != "postperch.github-source" {
+		t.Fatalf("default production catalog must contain postperch.github-source, got %+v", defaultCatalog)
+	}
+	installedOnFresh, err := defaultSvc.ListPlugins(ctx, nil)
+	if err != nil || len(installedOnFresh) != 0 {
+		t.Fatalf("fresh default AppService must have 0 preinstalled plugins, got %d (err=%v)", len(installedOnFresh), err)
 	}
 	_ = defaultSvc.Close()
 

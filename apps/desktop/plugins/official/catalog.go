@@ -1,6 +1,7 @@
 package official
 
 import (
+	_ "embed"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -139,14 +140,28 @@ func NewCatalogFromSources(defs ...SourceDef) (*Catalog, error) {
 	return NewCatalog(items...)
 }
 
-var defaultProductionCatalog = &Catalog{
-	order: nil,
-	items: map[string]CatalogItem{},
+//go:embed github-source/github-source.ts
+var embeddedGitHubSourceTS []byte
+
+var defaultProductionCatalog = mustBuildDefaultProductionCatalog()
+
+func mustBuildDefaultProductionCatalog() *Catalog {
+	cat, err := NewCatalogFromSources(
+		SourceDef{
+			Summary:       "只读同步公开 GitHub 仓库的 Issues、Pull Requests 与 Releases 状态变更（支持可选 PAT 提额，严格仅限公开仓库）。",
+			EntryFilename: "github-source.ts",
+			SourceBytes:   embeddedGitHubSourceTS,
+		},
+	)
+	if err != nil {
+		panic("official catalog: failed to register embedded plugins: " + err.Error())
+	}
+	return cat
 }
 
-// OfficialCatalog returns the default production official plugin catalog.
-// PR-M6-1b ships pure catalog infrastructure with zero embedded or preinstalled plugins;
-// PR-M6-1c registers github-source.ts here via //go:embed.
+// OfficialCatalog returns the default production read-only official plugin catalog.
+// Catalog entries are strictly opt-in (zero preinstalled plugins on fresh startup) and
+// always go through PreviewArtifact zero-execution review + SHA-256 bound user authorization.
 func OfficialCatalog() *Catalog {
 	return defaultProductionCatalog
 }
