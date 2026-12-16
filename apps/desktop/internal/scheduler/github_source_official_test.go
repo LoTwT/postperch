@@ -513,8 +513,12 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 	if strings.Contains(relMsg.Title, "v0.9.0 — v0.9.0") || !strings.Contains(relMsg.Title, "v0.9.0") {
 		t.Fatalf("release title duplicated or lost tag_name: %q", relMsg.Title)
 	}
-	if !strings.HasPrefix(relMsg.ExternalID, "github:10001:release:9002:e1:g0:s1:") {
-		t.Fatalf("release external_id not bound to numeric release.id + evict_gen: %q", relMsg.ExternalID)
+	t1Sec := now.Add(-2 * time.Hour).Unix()
+	t4Sec := now.Add(-30 * time.Minute).Unix()
+	t5Sec := now.Add(-15 * time.Minute).Unix()
+	wantRel9002Prefix := fmt.Sprintf("github:10001:release:9002:e1:u%d:k0:", t1Sec)
+	if !strings.HasPrefix(relMsg.ExternalID, wantRel9002Prefix) {
+		t.Fatalf("release external_id not bound to numeric release.id + u<ts>:k0: got %q want prefix %q", relMsg.ExternalID, wantRel9002Prefix)
 	}
 
 	cp, found, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
@@ -565,7 +569,7 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 		t.Fatalf("Round 3 committed = %d, want 3", sum3.Committed)
 	}
 
-	// Round 4: Issue #10 reopened (A->B->A, g0:s3) AND Release 9003 promoted to stable (g0:s2)
+	// Round 4: Issue #10 reopened (A->B->A at new timestamp t4 -> u<t4>:k0) AND Release 9003 promoted to stable (same second t5 -> u<t5>:k1)
 	mu.Lock()
 	round = 4
 	releaseIsPrerel = false
@@ -583,20 +587,22 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 	if len(allMsgs) != 8 {
 		t.Fatalf("expected 8 total messages across 4 rounds, got %d", len(allMsgs))
 	}
+	wantReopenPrefix := fmt.Sprintf("github:10001:issue:10:e1:u%d:k0:", t4Sec)
+	wantPromotePrefix := fmt.Sprintf("github:10001:release:9003:e1:u%d:k1:", t5Sec)
 	var foundReopened, foundPromoted bool
 	for _, m := range allMsgs {
-		if strings.HasPrefix(m.ExternalID, "github:10001:issue:10:e1:g0:s3:") {
+		if strings.HasPrefix(m.ExternalID, wantReopenPrefix) {
 			foundReopened = true
 		}
-		if strings.HasPrefix(m.ExternalID, "github:10001:release:9003:e1:g0:s2:") && strings.Contains(m.Content, "预发布转为正式版") {
+		if strings.HasPrefix(m.ExternalID, wantPromotePrefix) && strings.Contains(m.Content, "预发布转为正式版") {
 			foundPromoted = true
 		}
 	}
 	if !foundReopened {
-		t.Fatalf("missing A->B->A reopened issue message with g0:s3")
+		t.Fatalf("missing A->B->A reopened issue message with prefix %q", wantReopenPrefix)
 	}
 	if !foundPromoted {
-		t.Fatalf("missing promoted release message bound to release.id=9003 g0:s2")
+		t.Fatalf("missing promoted release message bound to release.id=9003 with prefix %q", wantPromotePrefix)
 	}
 	mu.Lock()
 	if metaHits != 4 {
@@ -1596,14 +1602,16 @@ func TestOfficialGitHubSourceR2CommitFailureDoesNotLeakUncommittedState(t *testi
 	}
 }
 
-// R3 · P0 regression: Natural eviction (ZERO manual checkpoint tampering!) for BOTH
-// single-stream 300 cap (PR #1 open -> closed -> evicted by 300 open PRs -> reopened) AND
-// global 3000 cap across multiple repos/streams.
+// R3 & R8 regression: Natural eviction (ZERO manual checkpoint tampering!) for BOTH
+// single-stream 300 cap (PR #1 open(T1) -> closed(T2) -> evicted by 300 open PRs ->
+// unchanged rescan(0 new) -> reopened(T3)(committed=1,deduplicated=0) -> rescan(0 new),
+// plus resident same-second A->B->A k0->k1->k2) AND global 3000 cap across multiple
+// repos/streams (unchanged rescan -> 0 duplicates, reopen at T3 -> committed=1).
 func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	t.Run("natural_single_stream_300_cap_open_close_evict_reopen", func(t *testing.T) {
+	t.Run("natural_single_stream_300_cap_full_lifecycle", func(t *testing.T) {
 		round := 1
 		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			switch req.URL.Path {
@@ -1612,13 +1620,13 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 			case "/repos/org/natevict/pulls", "/repositories/7301/pulls":
 				switch round {
 				case 1:
-					// Round 1: PR #1 open
+					// Round 1: PR #1 open at T1
 					body, _ := json.Marshal([]map[string]any{
 						{"number": 1, "state": "open", "draft": false, "title": "PR #1", "updated_at": now.Add(-30 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
 					})
 					return makeMockGHResp(req, 200, string(body), nil), nil
 				case 2:
-					// Round 2: PR #1 closed
+					// Round 2: PR #1 closed at T2
 					body, _ := json.Marshal([]map[string]any{
 						{"number": 1, "state": "closed", "draft": false, "title": "PR #1", "updated_at": now.Add(-20 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
 					})
@@ -1648,10 +1656,36 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 					}
 					body, _ := json.Marshal(items)
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
-				default:
-					// Round 4: PR #1 REOPENED with IDENTICAL state snapshot as Round 1!
+				case 4:
+					// Round 4: Unchanged rescan of evicted closed PR #1 (same T2 & closed snapshot) -> MUST dedup (0 new)!
+					// Note: updated_at is kept at T2 which is within stop_before overlap only if we include it, OR if server returns it on page 1:
+					// Simulate server returning PR #1 still closed at T2 (e.g. during lookback / same-window rescan).
 					body, _ := json.Marshal([]map[string]any{
-						{"number": 1, "state": "open", "draft": false, "title": "PR #1", "updated_at": now.Add(-1 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
+						{"number": 1, "state": "closed", "draft": false, "title": "PR #1", "updated_at": now.Add(-20 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
+					})
+					return makeMockGHResp(req, 200, string(body), nil), nil
+				case 5:
+					// Round 5: PR #1 REOPENED at T3 (> T2 > T1) with IDENTICAL open snapshot hash as Round 1!
+					body, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "open", "draft": false, "title": "PR #1", "updated_at": now.Add(-2 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
+					})
+					return makeMockGHResp(req, 200, string(body), nil), nil
+				case 6:
+					// Round 6: Rescan after reopen (unchanged at T3) -> MUST commit 0!
+					body, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "open", "draft": false, "title": "PR #1", "updated_at": now.Add(-2 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
+					})
+					return makeMockGHResp(req, 200, string(body), nil), nil
+				case 7:
+					// Round 7: Resident same-second transition on PR #1 (closed at SAME T3 -> k=1)!
+					body, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "closed", "draft": false, "title": "PR #1", "updated_at": now.Add(-2 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
+					})
+					return makeMockGHResp(req, 200, string(body), nil), nil
+				default:
+					// Round 8: Resident same-second A->B->A reopen on PR #1 (open at SAME T3 -> k=2)!
+					body, _ := json.Marshal([]map[string]any{
+						{"number": 1, "state": "open", "draft": false, "title": "PR #1", "updated_at": now.Add(-2 * time.Minute).Format(time.RFC3339), "html_url": "https://github.com/org/natevict/pull/1"},
 					})
 					return makeMockGHResp(req, 200, string(body), nil), nil
 				}
@@ -1667,18 +1701,18 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 			"include_releases":      false,
 		}, nil)
 
-		// Round 1: PR #1 open
+		// Round 1: PR #1 open at T1
 		s1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 		if err != nil || s1.Committed != 1 {
 			t.Fatalf("Round 1 failed: s=%+v err=%v", s1, err)
 		}
-		// Round 2: PR #1 closed
+		// Round 2: PR #1 closed at T2
 		round = 2
 		s2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 		if err != nil || s2.Committed != 1 {
 			t.Fatalf("Round 2 failed: s=%+v err=%v", s2, err)
 		}
-		// Round 3: 300 other open PRs naturally evict closed PR #1 and bump evict_gen > 0!
+		// Round 3: 300 other open PRs naturally evict closed PR #1
 		round = 3
 		s3, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 		if err != nil || s3.Committed != 300 {
@@ -1688,9 +1722,6 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 		var doc3 map[string]any
 		_ = json.Unmarshal(cp3.CheckpointJSON, &doc3)
 		pulls3 := doc3["repos"].(map[string]any)["org/natevict"].(map[string]any)["pulls"].(map[string]any)
-		if int(extractNumber(pulls3["evict_gen"])) < 1 {
-			t.Fatalf("expected pulls.evict_gen >= 1 after natural eviction, got %v", pulls3["evict_gen"])
-		}
 		items3 := pulls3["items"].(map[string]any)
 		if len(items3) != 300 {
 			t.Fatalf("expected exactly 300 items after cap enforcement, got %d", len(items3))
@@ -1699,22 +1730,49 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 			t.Fatalf("closed PR #1 should have been naturally evicted by 300 open PRs")
 		}
 
-		// Round 4: PR #1 reopened (identical open snapshot hash to Round 1!) -> MUST commit (g1 != g0), zero silent dedup!
+		// Round 4: Unchanged rescan of evicted closed PR #1 -> 0 new messages!
 		round = 4
 		s4, err := h.mgr.SyncNow(ctx, inst.InstanceID)
-		if err != nil {
-			t.Fatalf("Round 4 reopen failed: %v", err)
+		if err != nil || s4.Committed != 0 {
+			t.Fatalf("Round 4 unchanged rescan after eviction must commit 0, got s=%+v err=%v", s4, err)
 		}
-		if s4.Committed != 1 || s4.Deduplicated != 0 {
-			t.Fatalf("Round 4 naturally-evicted PR reopen MUST NOT be swallowed: committed=%d deduplicated=%d", s4.Committed, s4.Deduplicated)
+
+		// Round 5: PR #1 reopened at T3 (identical open snapshot hash to Round 1!) -> MUST commit (u<T3> != u<T1>)!
+		round = 5
+		s5, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("Round 5 reopen failed: %v", err)
+		}
+		if s5.Committed != 1 || s5.Deduplicated != 0 {
+			t.Fatalf("Round 5 naturally-evicted PR reopen MUST NOT be swallowed: committed=%d deduplicated=%d", s5.Committed, s5.Deduplicated)
+		}
+
+		// Round 6: Rescan after reopen (unchanged at T3) -> 0 new messages!
+		round = 6
+		s6, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s6.Committed != 0 {
+			t.Fatalf("Round 6 unchanged rescan after reopen must commit 0, got s=%+v err=%v", s6, err)
+		}
+
+		// Rounds 7 & 8: Resident same-second close -> reopen (k0 -> k1 -> k2) must both commit cleanly!
+		round = 7
+		s7, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s7.Committed != 1 || s7.Deduplicated != 0 {
+			t.Fatalf("Round 7 same-second close failed: s=%+v err=%v", s7, err)
+		}
+		round = 8
+		s8, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s8.Committed != 1 || s8.Deduplicated != 0 {
+			t.Fatalf("Round 8 same-second A->B->A reopen failed: s=%+v err=%v", s8, err)
 		}
 	})
 
-	t.Run("natural_global_3000_cap_across_repos_and_streams", func(t *testing.T) {
+	t.Run("natural_global_3000_cap_unchanged_rescan_and_reopen", func(t *testing.T) {
 		// 4 repos x 3 streams = 12 streams; each stream receives 260 items (total 3120 > 3000 global cap,
-		// while every individual stream stays <= 300!) -> triggers global 3000 cap eviction and bumps evict_gen!
+		// while every individual stream stays <= 300!) -> triggers global 3000 cap eviction!
+		// Then unchanged rescan -> 0 duplicates; then reopen at newer T3 -> committed=1, deduplicated=0!
 		repos := []string{"org/g1", "org/g2", "org/g3", "org/g4"}
-		reopenFirst := false
+		phase := "initial"
 		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4800"}
 			for rIdx, r := range repos {
@@ -1723,7 +1781,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 					return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":%q,"private":false}`, repoID, r), hdrs), nil
 				}
 				if req.URL.Path == "/repos/"+r+"/issues" || req.URL.Path == fmt.Sprintf("/repositories/%d/issues", repoID) {
-					if reopenFirst {
+					if phase == "reopen" {
 						if rIdx == 0 {
 							body, _ := json.Marshal([]map[string]any{
 								{"number": 1, "state": "open", "title": "Reopened after global eviction", "updated_at": now.Format(time.RFC3339), "html_url": "https://github.com/" + r + "/issues/1"},
@@ -1750,7 +1808,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
 				}
 				if req.URL.Path == "/repos/"+r+"/pulls" || req.URL.Path == fmt.Sprintf("/repositories/%d/pulls", repoID) {
-					if reopenFirst {
+					if phase == "reopen" {
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
 					items := make([]map[string]any, 260)
@@ -1768,7 +1826,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
 				}
 				if req.URL.Path == "/repos/"+r+"/releases" || req.URL.Path == fmt.Sprintf("/repositories/%d/releases", repoID) {
-					if reopenFirst {
+					if phase == "reopen" {
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
 					items := make([]map[string]any, 260)
@@ -1828,13 +1886,29 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 		if totalKept > 3000 {
 			t.Fatalf("global checkpoint items exceeded 3000 cap: got %d", totalKept)
 		}
-		g1Issues := reposMap["org/g1"].(map[string]any)["issues"].(map[string]any)
-		if int(extractNumber(g1Issues["evict_gen"])) < 1 {
-			t.Fatalf("expected org/g1 issues evict_gen >= 1 after global eviction, got %v", g1Issues["evict_gen"])
+		g1IssuesItems := reposMap["org/g1"].(map[string]any)["issues"].(map[string]any)["items"].(map[string]any)
+		if len(g1IssuesItems) >= 260 {
+			t.Fatalf("expected closed org/g1 issues to be evicted under global 3000 cap, kept=%d", len(g1IssuesItems))
 		}
 
-		// Reopen evicted issue #1 in org/g1 -> must commit cleanly!
-		reopenFirst = true
+		// Unchanged rescan of all 3120 items (120 of which were evicted!) -> MUST commit 0 duplicates!
+		rescanCommitted := 0
+		for round := 0; round < 5; round++ {
+			sumR, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+			if err != nil {
+				t.Fatalf("unchanged global rescan run %d failed: %v", round+1, err)
+			}
+			rescanCommitted += sumR.Committed
+			if sumR.NextDelay == 300*time.Second {
+				break
+			}
+		}
+		if rescanCommitted != 0 {
+			t.Fatalf("unchanged rescan after global 3000-cap eviction MUST commit 0 duplicates, got %d", rescanCommitted)
+		}
+
+		// Reopen evicted issue #1 in org/g1 at newer timestamp -> must commit cleanly!
+		phase = "reopen"
 		sum2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 		if err != nil || sum2.Committed != 1 || sum2.Deduplicated != 0 {
 			t.Fatalf("reopening globally evicted item failed: sum=%+v err=%v", sum2, err)
@@ -2357,6 +2431,347 @@ func TestOfficialGitHubSourceTestConnectionReadOnly(t *testing.T) {
 	mu.Lock()
 	if len(hitAuths) != 5 || hitAuths[0] != "Bearer "+pat {
 		t.Fatalf("expected 5 PAT-authenticated probes, got %v", hitAuths)
+	}
+	mu.Unlock()
+}
+
+// R8 · P1 regression: 301 completely unchanged open PRs (4 pages: 100+100+100+1) scanned across
+// 3 rounds spaced 1.1s apart (so checkpoint item timestamps t advance between rounds) MUST write
+// strictly 301 total messages in SQLite (Rounds 2 and 3 commit 0 duplicates!).
+func TestOfficialGitHubSourceR8Unchanged301PRsZeroDuplicatesAcrossRounds(t *testing.T) {
+	ctx := context.Background()
+	fixedUpdatedAt := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute).Format(time.RFC3339)
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		switch req.URL.Path {
+		case "/repos/org/unchanged301":
+			return makeMockGHResp(req, 200, `{"id":8801,"full_name":"org/unchanged301","private":false}`, hdrs), nil
+		case "/repos/org/unchanged301/pulls", "/repositories/8801/pulls":
+			pageNum := 1
+			if p := req.URL.Query().Get("page"); p != "" {
+				pageNum, _ = strconv.Atoi(p)
+			}
+			count := 100
+			if pageNum == 4 {
+				count = 1
+			}
+			if pageNum < 4 {
+				hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/8801/pulls?state=all&sort=updated&direction=desc&per_page=100&page=%d>; rel="next"`, pageNum+1)
+			}
+			items := make([]map[string]any, count)
+			startNum := 301 - (pageNum-1)*100
+			for i := 0; i < count; i++ {
+				num := startNum - i
+				items[i] = map[string]any{
+					"number":     num,
+					"state":      "open",
+					"draft":      false,
+					"title":      fmt.Sprintf("Unchanged Open PR #%d", num),
+					"updated_at": fixedUpdatedAt,
+					"html_url":   fmt.Sprintf("https://github.com/org/unchanged301/pull/%d", num),
+				}
+			}
+			b, _ := json.Marshal(items)
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		default:
+			return makeMockGHResp(req, 200, `[]`, hdrs), nil
+		}
+	})
+
+	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+		"repos":                 []string{"org/unchanged301"},
+		"include_issues":        false,
+		"include_pull_requests": true,
+		"include_releases":      false,
+	}, nil)
+
+	s1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil || s1.Committed != 301 {
+		t.Fatalf("Round 1 expected 301 committed, got s=%+v err=%v", s1, err)
+	}
+
+	time.Sleep(1100 * time.Millisecond)
+	s2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil || s2.Committed != 0 {
+		t.Fatalf("Round 2 unchanged 301 PRs MUST commit 0 duplicates, got s=%+v err=%v", s2, err)
+	}
+
+	time.Sleep(1100 * time.Millisecond)
+	s3, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil || s3.Committed != 0 {
+		t.Fatalf("Round 3 unchanged 301 PRs MUST commit 0 duplicates, got s=%+v err=%v", s3, err)
+	}
+
+	allMsgs := listAllSourceMessages(t, h.store, inst.InstanceID)
+	if len(allMsgs) != 301 {
+		t.Fatalf("expected strictly 301 total DB messages across 3 rounds, got %d", len(allMsgs))
+	}
+}
+
+// R9 · P1 regression: When a single repo triggers the 22s soft timeout after completing
+// meta + issues + pulls (before releases), Round 2 MUST still run unconditional metadata
+// preflight, skip already-completed issues & pulls, execute releases, complete the logical
+// sweep, and restore the configured 300s poll interval (zero trailing-stream starvation!).
+func TestOfficialGitHubSourceR9MidRepoSoftTimeoutSkipsDoneStreams(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	nowISO := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute).Format(time.RFC3339)
+
+	var (
+		mu           sync.Mutex
+		metaHits     int
+		issuesHits   int
+		pullsHits    int
+		releasesHits int
+		sawCondHdr   bool
+	)
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		// 7.6s per request -> Round 1: meta (7.6s) + issues (7.6s) + pulls (7.6s) = 22.8s >= 22s soft timeout!
+		// Round 2: meta (7.6s) + releases (7.6s) = 15.2s < 22s -> finishes sweep!
+		time.Sleep(7600 * time.Millisecond)
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		mu.Lock()
+		switch req.URL.Path {
+		case "/repos/org/r9slow":
+			metaHits++
+			if req.Header.Get("If-None-Match") != "" || req.Header.Get("If-Modified-Since") != "" {
+				sawCondHdr = true
+			}
+			mu.Unlock()
+			return makeMockGHResp(req, 200, `{"id":8901,"full_name":"org/r9slow","private":false}`, hdrs), nil
+		case "/repos/org/r9slow/issues":
+			issuesHits++
+			mu.Unlock()
+			b, _ := json.Marshal([]map[string]any{
+				{"number": 1, "state": "open", "title": "R9 Issue", "updated_at": nowISO, "html_url": "https://github.com/org/r9slow/issues/1"},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		case "/repos/org/r9slow/pulls":
+			pullsHits++
+			mu.Unlock()
+			b, _ := json.Marshal([]map[string]any{
+				{"number": 2, "state": "open", "draft": false, "title": "R9 PR", "updated_at": nowISO, "html_url": "https://github.com/org/r9slow/pull/2"},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		case "/repos/org/r9slow/releases":
+			releasesHits++
+			mu.Unlock()
+			b, _ := json.Marshal([]map[string]any{
+				{"id": 9901, "tag_name": "v1.2.3", "name": "R9 Release", "draft": false, "prerelease": false, "published_at": nowISO, "created_at": nowISO, "html_url": "https://github.com/org/r9slow/releases/tag/v1.2.3"},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		default:
+			mu.Unlock()
+			return makeMockGHResp(req, 404, `{}`, hdrs), nil
+		}
+	})
+
+	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+		"repos":                 []string{"org/r9slow"},
+		"include_issues":        true,
+		"include_pull_requests": true,
+		"include_releases":      true,
+		"poll_interval_seconds": 300,
+	}, nil)
+
+	// Round 1: meta + issues + pulls -> triggers 22s soft timeout BEFORE releases
+	s1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("Round 1 must yield smoothly on 22s soft timeout, got err: %v", err)
+	}
+	if s1.Committed != 2 || s1.NextDelay != 10*time.Second {
+		t.Fatalf("Round 1 expected committed=2 next_delay=10s, got %+v", s1)
+	}
+	mu.Lock()
+	if metaHits != 1 || issuesHits != 1 || pullsHits != 1 || releasesHits != 0 {
+		t.Fatalf("Round 1 hit counts unexpected: meta=%d issues=%d pulls=%d releases=%d", metaHits, issuesHits, pullsHits, releasesHits)
+	}
+	mu.Unlock()
+
+	cp1, found1, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+	if !found1 {
+		t.Fatalf("expected checkpoint after Round 1 yield")
+	}
+	var doc1 map[string]any
+	_ = json.Unmarshal(cp1.CheckpointJSON, &doc1)
+	doneMap1, _ := doc1["sweep_done_streams"].(map[string]any)
+	doneArr1, _ := doneMap1["org/r9slow"].([]any)
+	if len(doneArr1) != 2 || doneArr1[0] != "issues" || doneArr1[1] != "pulls" {
+		t.Fatalf("expected sweep_done_streams[org/r9slow]=[issues, pulls], got %#v", doneMap1)
+	}
+
+	// Round 2: mandatory meta preflight -> skip issues & pulls -> run releases -> complete & restore 300s!
+	s2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("Round 2 resume failed: %v", err)
+	}
+	if s2.Committed != 1 || s2.NextDelay != 300*time.Second {
+		t.Fatalf("Round 2 expected committed=1 (releases) and restored next_delay=300s, got %+v", s2)
+	}
+	mu.Lock()
+	if metaHits != 2 || issuesHits != 1 || pullsHits != 1 || releasesHits != 1 || sawCondHdr {
+		t.Fatalf("Round 2 must re-check meta (no ETag), skip issues/pulls, and execute releases: meta=%d issues=%d pulls=%d releases=%d condHdr=%v", metaHits, issuesHits, pullsHits, releasesHits, sawCondHdr)
+	}
+	mu.Unlock()
+
+	cp2, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+	var doc2 map[string]any
+	_ = json.Unmarshal(cp2.CheckpointJSON, &doc2)
+	if int(extractNumber(doc2["sweep_remaining"])) != 0 {
+		t.Fatalf("expected sweep_remaining=0 after Round 2 completion, got %v", doc2["sweep_remaining"])
+	}
+	if dm2, ok := doc2["sweep_done_streams"].(map[string]any); ok && len(dm2) != 0 {
+		t.Fatalf("expected sweep_done_streams cleared after completion, got %#v", dm2)
+	}
+}
+
+// R10 · P1 regression: Disabling a stream that holds a pending pagination resume (via real
+// Manager.UpdatePluginConfig) MUST immediately stop counting that disabled resume as pending
+// work and restore the configured 300s poll interval (while preserving its checkpoint for later
+// re-enablement).
+func TestOfficialGitHubSourceR10DisableStreamWithPendingResumeRestoresPollInterval(t *testing.T) {
+	ctx := context.Background()
+	nowISO := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute).Format(time.RFC3339)
+
+	var (
+		mu          sync.Mutex
+		pullsPages  []int
+		issuesHits  int
+		releaseHits int
+	)
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		switch req.URL.Path {
+		case "/repos/org/r10cfg":
+			return makeMockGHResp(req, 200, `{"id":9010,"full_name":"org/r10cfg","private":false}`, hdrs), nil
+		case "/repos/org/r10cfg/issues":
+			mu.Lock()
+			issuesHits++
+			mu.Unlock()
+			b, _ := json.Marshal([]map[string]any{
+				{"number": 1, "state": "open", "title": "R10 Issue", "updated_at": nowISO, "html_url": "https://github.com/org/r10cfg/issues/1"},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		case "/repos/org/r10cfg/pulls", "/repositories/9010/pulls":
+			pageNum := 1
+			if p := req.URL.Query().Get("page"); p != "" {
+				pageNum, _ = strconv.Atoi(p)
+			}
+			mu.Lock()
+			pullsPages = append(pullsPages, pageNum)
+			mu.Unlock()
+			if pageNum < 6 {
+				hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/9010/pulls?state=all&sort=updated&direction=desc&per_page=100&page=%d>; rel="next"`, pageNum+1)
+			}
+			b, _ := json.Marshal([]map[string]any{
+				{"number": pageNum, "state": "open", "draft": false, "title": fmt.Sprintf("R10 PR page %d", pageNum), "updated_at": nowISO, "html_url": fmt.Sprintf("https://github.com/org/r10cfg/pull/%d", pageNum)},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		case "/repos/org/r10cfg/releases":
+			mu.Lock()
+			releaseHits++
+			mu.Unlock()
+			b, _ := json.Marshal([]map[string]any{
+				{"id": 9101, "tag_name": "v1.0.0", "name": "v1.0.0", "draft": false, "prerelease": false, "published_at": nowISO, "created_at": nowISO, "html_url": "https://github.com/org/r10cfg/releases/tag/v1.0.0"},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		default:
+			return makeMockGHResp(req, 404, `{}`, hdrs), nil
+		}
+	})
+
+	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+		"repos":                 []string{"org/r10cfg"},
+		"include_issues":        true,
+		"include_pull_requests": true,
+		"include_releases":      true,
+		"poll_interval_seconds": 300,
+	}, nil)
+
+	// Round 1: PR stream hits 5-page cap and persists page-6 resume -> returns 10s
+	s1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("Round 1 failed: %v", err)
+	}
+	if s1.NextDelay != 10*time.Second {
+		t.Fatalf("Round 1 expected 10s short delay for pending PR page 6 resume, got %v", s1.NextDelay)
+	}
+	cp1, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+	var doc1 map[string]any
+	_ = json.Unmarshal(cp1.CheckpointJSON, &doc1)
+	if doc1["repos"].(map[string]any)["org/r10cfg"].(map[string]any)["pulls"].(map[string]any)["resume"] == nil {
+		t.Fatalf("expected non-nil pulls.resume at page 6 after Round 1")
+	}
+
+	// Disable pull_requests via real Manager.UpdatePluginConfig
+	if _, err := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID: inst.InstanceID,
+		Config: map[string]any{
+			"repos":                 []string{"org/r10cfg"},
+			"include_issues":        true,
+			"include_pull_requests": false,
+			"include_releases":      true,
+			"poll_interval_seconds": 300,
+		},
+	}); err != nil {
+		t.Fatalf("UpdatePluginConfig(include_pull_requests=false): %v", err)
+	}
+
+	mu.Lock()
+	pullsCountBeforeDisable := len(pullsPages)
+	mu.Unlock()
+
+	// Next 2 rounds: issues & releases sync cleanly, 0 PR requests, NextDelay MUST be 300s (NOT 10s)!
+	for i := 2; i <= 3; i++ {
+		s, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("Round %d after disabling pulls failed: %v", i, err)
+		}
+		if s.NextDelay != 300*time.Second {
+			t.Fatalf("Round %d expected restored 300s poll interval while pulls is disabled, got %v", i, s.NextDelay)
+		}
+	}
+	mu.Lock()
+	if len(pullsPages) != pullsCountBeforeDisable {
+		t.Fatalf("disabled pulls stream should make 0 requests, got pages=%v", pullsPages)
+	}
+	if issuesHits < 3 || releaseHits < 3 {
+		t.Fatalf("enabled issues/releases should still sync on every round: issues=%d releases=%d", issuesHits, releaseHits)
+	}
+	mu.Unlock()
+
+	// Verify historical pulls.resume is preserved for later re-enablement
+	cp3, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
+	var doc3 map[string]any
+	_ = json.Unmarshal(cp3.CheckpointJSON, &doc3)
+	if doc3["repos"].(map[string]any)["org/r10cfg"].(map[string]any)["pulls"].(map[string]any)["resume"] == nil {
+		t.Fatalf("expected historical pulls.resume to remain preserved while disabled")
+	}
+
+	// Re-enable pull_requests -> resumes seamlessly from saved page 6 and completes with 300s!
+	if _, err := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID: inst.InstanceID,
+		Config: map[string]any{
+			"repos":                 []string{"org/r10cfg"},
+			"include_issues":        true,
+			"include_pull_requests": true,
+			"include_releases":      true,
+			"poll_interval_seconds": 300,
+		},
+	}); err != nil {
+		t.Fatalf("UpdatePluginConfig(include_pull_requests=true): %v", err)
+	}
+	s4, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("Round 4 after re-enabling pulls failed: %v", err)
+	}
+	if s4.Committed != 1 || s4.NextDelay != 300*time.Second {
+		t.Fatalf("Round 4 expected page-6 PR committed=1 and next_delay=300s, got %+v", s4)
+	}
+	mu.Lock()
+	if len(pullsPages) != 6 || pullsPages[5] != 6 {
+		t.Fatalf("expected re-enabled pulls stream to resume directly at page 6, got pages=%v", pullsPages)
 	}
 	mu.Unlock()
 }

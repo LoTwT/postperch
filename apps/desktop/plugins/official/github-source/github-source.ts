@@ -144,12 +144,14 @@ interface PluginConfig {
 }
 
 interface ItemFingerprint {
-  s: number;
-  g: number;
   h: string;
   t: number;
   c: boolean;
+  u: number;
+  k: number;
 }
+
+type StreamName = "issues" | "pulls" | "releases";
 
 interface IssuesResume {
   kind: "issues";
@@ -189,7 +191,6 @@ interface StreamState {
   history_floor: string | null;
   scan_anchor: string | null;
   baseline_epoch: number;
-  evict_gen: number;
   items: Record<string, ItemFingerprint>;
 }
 
@@ -209,6 +210,7 @@ interface CheckpointState {
   next_repo_index: number;
   sweep_remaining: number;
   sweep_pending: string[];
+  sweep_done_streams: Record<string, StreamName[]>;
   sweep_failed_all: boolean;
   repos: Record<string, RepoState>;
 }
@@ -675,7 +677,6 @@ function emptyStreamState(epoch: number): StreamState {
     history_floor: null,
     scan_anchor: null,
     baseline_epoch: epoch,
-    evict_gen: 0,
     items: {},
   };
 }
@@ -733,7 +734,7 @@ function cloneStreamState(st: StreamState): StreamState {
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
     const fp = st.items[k];
-    itemsCopy[k] = { s: fp.s, g: fp.g, h: fp.h, t: fp.t, c: fp.c };
+    itemsCopy[k] = { h: fp.h, t: fp.t, c: fp.c, u: fp.u, k: fp.k };
   }
   return {
     watermark: st.watermark,
@@ -742,9 +743,20 @@ function cloneStreamState(st: StreamState): StreamState {
     history_floor: st.history_floor,
     scan_anchor: st.scan_anchor,
     baseline_epoch: st.baseline_epoch,
-    evict_gen: st.evict_gen,
     items: itemsCopy,
   };
+}
+
+function cloneSweepDoneStreams(src: Record<string, StreamName[]>): Record<string, StreamName[]> {
+  const out: Record<string, StreamName[]> = {};
+  const keys = Object.keys(src);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (src[k] && src[k].length > 0) {
+      out[k] = src[k].slice();
+    }
+  }
+  return out;
 }
 
 function cloneCheckpoint(cp: CheckpointState): CheckpointState {
@@ -769,6 +781,7 @@ function cloneCheckpoint(cp: CheckpointState): CheckpointState {
     next_repo_index: cp.next_repo_index,
     sweep_remaining: cp.sweep_remaining,
     sweep_pending: cp.sweep_pending.slice(),
+    sweep_done_streams: cloneSweepDoneStreams(cp.sweep_done_streams),
     sweep_failed_all: cp.sweep_failed_all,
     repos: reposCopy,
   };
@@ -783,22 +796,22 @@ function normalizeItemsMap(raw: unknown): Record<string, ItemFingerprint> {
     const k = keys[i];
     const entry = obj[k] as Record<string, unknown> | null;
     if (!entry || typeof entry !== "object") continue;
-    const s =
-      typeof entry["s"] === "number" && Number.isFinite(entry["s"]) && (entry["s"] as number) >= 1
-        ? Math.floor(entry["s"] as number)
-        : 1;
-    const g =
-      typeof entry["g"] === "number" && Number.isFinite(entry["g"]) && (entry["g"] as number) >= 0
-        ? Math.floor(entry["g"] as number)
-        : 0;
     const h = typeof entry["h"] === "string" ? (entry["h"] as string) : "";
     const t =
       typeof entry["t"] === "number" && Number.isFinite(entry["t"])
         ? Math.floor(entry["t"] as number)
         : 0;
     const c = Boolean(entry["c"]);
+    const u =
+      typeof entry["u"] === "number" && Number.isFinite(entry["u"]) && (entry["u"] as number) >= 0
+        ? Math.floor(entry["u"] as number)
+        : 0;
+    const sameSecSeq =
+      typeof entry["k"] === "number" && Number.isFinite(entry["k"]) && (entry["k"] as number) >= 0
+        ? Math.floor(entry["k"] as number)
+        : 0;
     if (h) {
-      out[k] = { s, g, h, t, c };
+      out[k] = { h, t, c, u, k: sameSecSeq };
     }
   }
   return out;
@@ -815,12 +828,6 @@ function normalizeStreamState(raw: unknown, defaultEpoch: number): StreamState {
     (obj["baseline_epoch"] as number) >= 1
       ? Math.floor(obj["baseline_epoch"] as number)
       : defaultEpoch;
-  const evictGen =
-    typeof obj["evict_gen"] === "number" &&
-    Number.isFinite(obj["evict_gen"]) &&
-    (obj["evict_gen"] as number) >= 0
-      ? Math.floor(obj["evict_gen"] as number)
-      : 0;
 
   let resume: StreamResume | null = null;
   if (obj["resume"] && typeof obj["resume"] === "object") {
@@ -878,9 +885,12 @@ function normalizeStreamState(raw: unknown, defaultEpoch: number): StreamState {
     history_floor: typeof obj["history_floor"] === "string" ? (obj["history_floor"] as string) : null,
     scan_anchor: typeof obj["scan_anchor"] === "string" ? (obj["scan_anchor"] as string) : null,
     baseline_epoch: epoch,
-    evict_gen: evictGen,
     items: normalizeItemsMap(obj["items"]),
   };
+}
+
+function isValidStreamName(v: unknown): v is StreamName {
+  return v === "issues" || v === "pulls" || v === "releases";
 }
 
 function loadCheckpoint(raw: unknown, configuredRepos: string[]): CheckpointState {
@@ -889,6 +899,7 @@ function loadCheckpoint(raw: unknown, configuredRepos: string[]): CheckpointStat
     next_repo_index: 0,
     sweep_remaining: 0,
     sweep_pending: [],
+    sweep_done_streams: {},
     sweep_failed_all: false,
     repos: {},
   };
@@ -901,18 +912,41 @@ function loadCheckpoint(raw: unknown, configuredRepos: string[]): CheckpointStat
     if (typeof obj["next_repo_index"] === "number" && Number.isFinite(obj["next_repo_index"])) {
       cp.next_repo_index = Math.max(0, Math.floor(obj["next_repo_index"] as number));
     }
+    const pendingSet: Record<string, boolean> = {};
     if (Array.isArray(obj["sweep_pending"])) {
-      const seenPending: Record<string, boolean> = {};
       for (let i = 0; i < (obj["sweep_pending"] as unknown[]).length; i++) {
         const entry = (obj["sweep_pending"] as unknown[])[i];
-        if (typeof entry === "string" && cfgSet[entry] && !seenPending[entry]) {
-          seenPending[entry] = true;
+        if (typeof entry === "string" && cfgSet[entry] && !pendingSet[entry]) {
+          pendingSet[entry] = true;
           cp.sweep_pending.push(entry);
         }
       }
     }
     cp.sweep_remaining = cp.sweep_pending.length;
     cp.sweep_failed_all = cp.sweep_pending.length > 0 && Boolean(obj["sweep_failed_all"]);
+
+    const rawDone = obj["sweep_done_streams"] as Record<string, unknown> | null;
+    if (cp.sweep_pending.length > 0 && rawDone && typeof rawDone === "object") {
+      const doneKeys = Object.keys(rawDone);
+      for (let i = 0; i < doneKeys.length; i++) {
+        const rk = doneKeys[i];
+        if (!pendingSet[rk]) continue;
+        const arr = rawDone[rk];
+        if (!Array.isArray(arr)) continue;
+        const seenS: Record<string, boolean> = {};
+        const clean: StreamName[] = [];
+        for (let j = 0; j < arr.length; j++) {
+          const sn = arr[j];
+          if (isValidStreamName(sn) && !seenS[sn]) {
+            seenS[sn] = true;
+            clean.push(sn);
+          }
+        }
+        if (clean.length > 0) {
+          cp.sweep_done_streams[rk] = clean;
+        }
+      }
+    }
 
     const rawRepos = obj["repos"] as Record<string, unknown> | null;
     if (rawRepos && typeof rawRepos === "object") {
@@ -965,24 +999,37 @@ function loadCheckpoint(raw: unknown, configuredRepos: string[]): CheckpointStat
   } else {
     cp.next_repo_index = 0;
     cp.sweep_pending = [];
+    cp.sweep_done_streams = {};
     cp.sweep_remaining = 0;
     cp.sweep_failed_all = false;
   }
   return cp;
 }
 
-function anyStreamHasActiveResume(cp: CheckpointState): boolean {
-  const keys = Object.keys(cp.repos);
-  for (let i = 0; i < keys.length; i++) {
-    const r = cp.repos[keys[i]];
-    if (r.issues.resume !== null || r.pulls.resume !== null || r.releases.resume !== null) {
-      return true;
+function getEnabledStreams(cfg: PluginConfig): StreamName[] {
+  const enabled: StreamName[] = [];
+  if (cfg.include_issues) enabled.push("issues");
+  if (cfg.include_pull_requests) enabled.push("pulls");
+  if (cfg.include_releases) enabled.push("releases");
+  return enabled;
+}
+
+function anyStreamHasActiveResume(cp: CheckpointState, cfg: PluginConfig): boolean {
+  const enabled = getEnabledStreams(cfg);
+  if (enabled.length === 0) return false;
+  for (let i = 0; i < cfg.repos.length; i++) {
+    const r = cp.repos[cfg.repos[i]];
+    if (!r) continue;
+    for (let s = 0; s < enabled.length; s++) {
+      if (r[enabled[s]].resume !== null) {
+        return true;
+      }
     }
   }
   return false;
 }
 
-// --- Fingerprint Capacity & Eviction (300/stream, 3000/instance) + evict_gen ---
+// --- Fingerprint Capacity & Eviction (300/stream, 3000/instance) ---
 
 interface EvictCandidate {
   repoKey: string;
@@ -1038,8 +1085,7 @@ function evictStreamMap(
 
 function enforceItemCaps(cp: CheckpointState): void {
   const repoKeys = Object.keys(cp.repos);
-  const streams: Array<"issues" | "pulls" | "releases"> = ["issues", "pulls", "releases"];
-  const evictedStreams: Record<string, boolean> = {};
+  const streams: StreamName[] = ["issues", "pulls", "releases"];
   let evictedPerStream = 0;
 
   for (let r = 0; r < repoKeys.length; r++) {
@@ -1050,7 +1096,6 @@ function enforceItemCaps(cp: CheckpointState): void {
       const removed = evictStreamMap(rk, sn, rs[sn].items, MAX_ITEMS_PER_STREAM);
       if (removed > 0) {
         evictedPerStream += removed;
-        evictedStreams[rk + "\0" + sn] = true;
       }
     }
   }
@@ -1084,17 +1129,7 @@ function enforceItemCaps(cp: CheckpointState): void {
     for (let i = 0; i < evictedTotal; i++) {
       const c = all[i];
       delete cp.repos[c.repoKey][c.streamName].items[c.itemKey];
-      evictedStreams[c.repoKey + "\0" + c.streamName] = true;
     }
-  }
-
-  // Increment monotonic evict_gen for every stream that had >= 1 item evicted.
-  const affectedKeys = Object.keys(evictedStreams);
-  for (let i = 0; i < affectedKeys.length; i++) {
-    const sep = affectedKeys[i].indexOf("\0");
-    const rk = affectedKeys[i].slice(0, sep);
-    const sn = affectedKeys[i].slice(sep + 1) as "issues" | "pulls" | "releases";
-    cp.repos[rk][sn].evict_gen += 1;
   }
 
   if (evictedPerStream > 0 || evictedTotal > 0) {
@@ -1103,9 +1138,7 @@ function enforceItemCaps(cp: CheckpointState): void {
       "github-source checkpoint fingerprint cap reached: evicted_per_stream=" +
         evictedPerStream +
         " evicted_global=" +
-        evictedTotal +
-        " affected_streams=" +
-        affectedKeys.length
+        evictedTotal
     );
   }
 }
@@ -1868,7 +1901,7 @@ function syncIssuesStream(
     const committedSt = run.committedCheckpoint.repos[canonicalRepo].issues;
     const logicalSinceMs = parseISOMs(workResume.logical_since);
     const expectedSinceISO = formatISOSeconds(logicalSinceMs - 1000);
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowTs = Date.now();
     const updates: PendingItemUpdate[] = [];
     const seenPassIds: Record<number, boolean> = {};
     for (let i = 0; i < workResume.pass_ids.length; i++) {
@@ -1881,9 +1914,11 @@ function syncIssuesStream(
       if (!item || typeof item !== "object") continue;
       const num = item["number"];
       if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-      const updatedMs = parseISOMs(item["updated_at"]);
+      const rawUpdatedMs = parseISOMs(item["updated_at"]);
+      const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(item["created_at"]);
       if (!Number.isFinite(updatedMs)) continue;
       const updatedISO = formatISOSeconds(updatedMs);
+      const eventTsSec = Math.floor(updatedMs / 1000);
 
       if (updatedMs <= logicalSinceMs) {
         pageHadAnchorItem = true;
@@ -1919,14 +1954,13 @@ function syncIssuesStream(
       if (prev && prev.h === snapHash12) {
         updates.push({
           key: itemKey,
-          fp: { s: prev.s, g: prev.g, h: prev.h, t: nowSec, c: closed },
+          fp: { h: prev.h, t: nowTs, c: closed, u: prev.u, k: prev.k },
           message: null,
         });
         continue;
       }
 
-      const itemGen = prev ? prev.g : committedSt.evict_gen;
-      const nextSeq = prev ? prev.s + 1 : 1;
+      const sameSecSeq = prev && prev.u === eventTsSec ? prev.k + 1 : 0;
       let reasonText = "新 Issue";
       if (prev) {
         if (closed) {
@@ -1968,11 +2002,11 @@ function syncIssuesStream(
       });
 
       const externalId =
-        "github:" + meta.id + ":issue:" + num + ":e" + epoch + ":g" + itemGen + ":s" + nextSeq + ":" + snapHash12;
+        "github:" + meta.id + ":issue:" + num + ":e" + epoch + ":u" + eventTsSec + ":k" + sameSecSeq + ":" + snapHash12;
 
       updates.push({
         key: itemKey,
-        fp: { s: nextSeq, g: itemGen, h: snapHash12, t: nowSec, c: closed },
+        fp: { h: snapHash12, t: nowTs, c: closed, u: eventTsSec, k: sameSecSeq },
         message: {
           external_id: externalId,
           kind: "github.issue",
@@ -1992,8 +2026,8 @@ function syncIssuesStream(
             author: author || null,
             github_labels: ghLabels,
             baseline_epoch: epoch,
-            evict_gen: itemGen,
-            seq: nextSeq,
+            event_ts: eventTsSec,
+            same_sec_seq: sameSecSeq,
           },
         },
       });
@@ -2199,7 +2233,7 @@ function syncPullsStream(
 
     const committedSt = run.committedCheckpoint.repos[canonicalRepo].pulls;
     const stopBeforeMs = parseISOMs(workResume.stop_before);
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowTs = Date.now();
     const updates: PendingItemUpdate[] = [];
     let reachedStopBefore = false;
     let nextCandidateWM = workResume.candidate_watermark;
@@ -2209,9 +2243,11 @@ function syncPullsStream(
       if (!pr || typeof pr !== "object") continue;
       const num = pr["number"];
       if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-      const updatedMs = parseISOMs(pr["updated_at"]);
+      const rawUpdatedMs = parseISOMs(pr["updated_at"]);
+      const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(pr["created_at"]);
       if (!Number.isFinite(updatedMs)) continue;
       const updatedISO = formatISOSeconds(updatedMs);
+      const eventTsSec = Math.floor(updatedMs / 1000);
 
       nextCandidateWM = maxISO(nextCandidateWM, updatedISO);
 
@@ -2241,14 +2277,13 @@ function syncPullsStream(
       if (prev && prev.h === snapHash12) {
         updates.push({
           key: itemKey,
-          fp: { s: prev.s, g: prev.g, h: prev.h, t: nowSec, c: closed },
+          fp: { h: prev.h, t: nowTs, c: closed, u: prev.u, k: prev.k },
           message: null,
         });
         continue;
       }
 
-      const itemGen = prev ? prev.g : committedSt.evict_gen;
-      const nextSeq = prev ? prev.s + 1 : 1;
+      const sameSecSeq = prev && prev.u === eventTsSec ? prev.k + 1 : 0;
       const effectiveStatus = merged ? "merged" : closed ? "closed" : draft ? "draft" : "open";
       let reasonText = draft ? "新草稿 PR" : "新 PR";
       if (prev) {
@@ -2296,11 +2331,11 @@ function syncPullsStream(
       });
 
       const externalId =
-        "github:" + meta.id + ":pr:" + num + ":e" + epoch + ":g" + itemGen + ":s" + nextSeq + ":" + snapHash12;
+        "github:" + meta.id + ":pr:" + num + ":e" + epoch + ":u" + eventTsSec + ":k" + sameSecSeq + ":" + snapHash12;
 
       updates.push({
         key: itemKey,
-        fp: { s: nextSeq, g: itemGen, h: snapHash12, t: nowSec, c: closed },
+        fp: { h: snapHash12, t: nowTs, c: closed, u: eventTsSec, k: sameSecSeq },
         message: {
           external_id: externalId,
           kind: "github.pull_request",
@@ -2323,8 +2358,8 @@ function syncPullsStream(
             github_labels: ghLabels,
             requested_reviewers: revInfo.display,
             baseline_epoch: epoch,
-            evict_gen: itemGen,
-            seq: nextSeq,
+            event_ts: eventTsSec,
+            same_sec_seq: sameSecSeq,
           },
         },
       });
@@ -2477,7 +2512,7 @@ function syncReleasesStream(
 
     const committedSt = run.committedCheckpoint.repos[canonicalRepo].releases;
     const stopBeforeMs = parseISOMs(workResume.stop_before);
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowTs = Date.now();
     const updates: PendingItemUpdate[] = [];
     let nextCandidateWM = workResume.candidate_watermark;
 
@@ -2502,6 +2537,7 @@ function syncReleasesStream(
       const effectiveMs = parseISOMs(effectiveRaw);
       if (!Number.isFinite(effectiveMs)) continue;
       const effectiveISO = formatISOSeconds(effectiveMs);
+      const eventTsSec = Math.floor(effectiveMs / 1000);
 
       validCount += 1;
       if (effectiveMs < stopBeforeMs) {
@@ -2526,14 +2562,13 @@ function syncReleasesStream(
       if (prev && prev.h === snapHash12) {
         updates.push({
           key: itemKey,
-          fp: { s: prev.s, g: prev.g, h: prev.h, t: nowSec, c: closed },
+          fp: { h: prev.h, t: nowTs, c: closed, u: prev.u, k: prev.k },
           message: null,
         });
         continue;
       }
 
-      const itemGen = prev ? prev.g : committedSt.evict_gen;
-      const nextSeq = prev ? prev.s + 1 : 1;
+      const sameSecSeq = prev && prev.u === eventTsSec ? prev.k + 1 : 0;
       const statusText = isPrerelease ? "prerelease" : "stable";
       let reasonText = isPrerelease ? "新预发布版本" : "新正式发布";
       if (prev) {
@@ -2572,11 +2607,11 @@ function syncReleasesStream(
       });
 
       const externalId =
-        "github:" + meta.id + ":release:" + relId + ":e" + epoch + ":g" + itemGen + ":s" + nextSeq + ":" + snapHash12;
+        "github:" + meta.id + ":release:" + relId + ":e" + epoch + ":u" + eventTsSec + ":k" + sameSecSeq + ":" + snapHash12;
 
       updates.push({
         key: itemKey,
-        fp: { s: nextSeq, g: itemGen, h: snapHash12, t: nowSec, c: closed },
+        fp: { h: snapHash12, t: nowTs, c: closed, u: eventTsSec, k: sameSecSeq },
         message: {
           external_id: externalId,
           kind: "github.release",
@@ -2596,8 +2631,8 @@ function syncReleasesStream(
             prerelease: isPrerelease,
             author: author || null,
             baseline_epoch: epoch,
-            evict_gen: itemGen,
-            seq: nextSeq,
+            event_ts: eventTsSec,
+            same_sec_seq: sameSecSeq,
           },
         },
       });
@@ -2809,16 +2844,27 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   const startIdx = initialCP.next_repo_index % repoCount;
   const resumingSweep = initialCP.sweep_pending.length > 0;
   const sweepQueue: string[] = [];
+  let sweepDoneStreams: Record<string, StreamName[]> = {};
   if (resumingSweep) {
     for (let i = 0; i < initialCP.sweep_pending.length; i++) {
       sweepQueue.push(initialCP.sweep_pending[i]);
     }
+    sweepDoneStreams = cloneSweepDoneStreams(initialCP.sweep_done_streams);
   } else {
     for (let offset = 0; offset < repoCount; offset++) {
       sweepQueue.push(cfg.repos[(startIdx + offset) % repoCount]);
     }
   }
   let sweepHadHealthy = resumingSweep ? !initialCP.sweep_failed_all : false;
+
+  const markStreamDoneInSweep = (repoKey: string, streamName: StreamName): void => {
+    const arr = sweepDoneStreams[repoKey] || [];
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] === streamName) return;
+    }
+    arr.push(streamName);
+    sweepDoneStreams[repoKey] = arr;
+  };
 
   let healthyReposThisRun = 0;
   let failedReposThisRun = 0;
@@ -2836,6 +2882,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     const committedRepoState = run.committedCheckpoint.repos[canonicalRepo];
     if (trigger !== "manual" && committedRepoState.backoff_until > Date.now()) {
       skippedBackoffRepos += 1;
+      delete sweepDoneStreams[canonicalRepo];
       sweepQueue.shift();
       continue;
     }
@@ -2862,6 +2909,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
         };
         run.diagErrors.push(canonicalRepo + ": HTTP 401");
         host.log("warn", "github-source auth failed (401) on " + canonicalRepo);
+        delete sweepDoneStreams[canonicalRepo];
         sweepQueue.shift();
         continue;
       }
@@ -2881,6 +2929,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       };
       run.diagErrors.push(canonicalRepo + ": " + errMsg);
       host.log("warn", "github-source skipping repo " + canonicalRepo + " after preflight failure: " + errMsg);
+      delete sweepDoneStreams[canonicalRepo];
       sweepQueue.shift();
       continue;
     }
@@ -2899,7 +2948,9 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           "); resetting stream baselines"
       );
       effectiveEpoch = 1;
+      delete sweepDoneStreams[canonicalRepo];
       const resetCand = cloneCheckpoint(run.committedCheckpoint);
+      delete resetCand.sweep_done_streams[canonicalRepo];
       const resetRS = resetCand.repos[canonicalRepo];
       resetRS.repo_id = meta.id;
       resetRS.full_name = meta.full_name;
@@ -2912,19 +2963,36 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       commitBatchSegment(run, [], resetCand);
     }
 
-    // Step 2: Run enabled streams sequentially with stream-level error isolation
+    // Step 2: Run remaining enabled streams sequentially with stream-level error isolation.
+    // Skip streams already completed for this repo in the current logical sweep, and prioritize
+    // unfinished streams with an active resume followed by remaining trailing streams.
     // (commitBatch persistence failures ALWAYS abort immediately via run.commitAborted!)
-    const enabledStreams: Array<"issues" | "pulls" | "releases"> = [];
-    if (cfg.include_issues) enabledStreams.push("issues");
-    if (cfg.include_pull_requests) enabledStreams.push("pulls");
-    if (cfg.include_releases) enabledStreams.push("releases");
+    const enabledStreams = getEnabledStreams(cfg);
+    const priorDoneList = sweepDoneStreams[canonicalRepo] || [];
+    const doneSet: Record<string, boolean> = {};
+    for (let i = 0; i < priorDoneList.length; i++) {
+      doneSet[priorDoneList[i]] = true;
+    }
+    const latestRepoState = run.committedCheckpoint.repos[canonicalRepo];
+    const remainingWithResume: StreamName[] = [];
+    const remainingFresh: StreamName[] = [];
+    for (let i = 0; i < enabledStreams.length; i++) {
+      const sn = enabledStreams[i];
+      if (doneSet[sn]) continue;
+      if (latestRepoState[sn].resume !== null) {
+        remainingWithResume.push(sn);
+      } else {
+        remainingFresh.push(sn);
+      }
+    }
+    const streamsToRun: StreamName[] = remainingWithResume.concat(remainingFresh);
 
     let streamSuccesses = 0;
     let streamFailures = 0;
     let lastStreamErr: unknown = null;
 
-    for (let s = 0; s < enabledStreams.length; s++) {
-      const streamName = enabledStreams[s];
+    for (let s = 0; s < streamsToRun.length; s++) {
+      const streamName = streamsToRun[s];
       try {
         if (streamName === "issues") {
           syncIssuesStream(run, cfg, canonicalRepo, meta, effectiveEpoch);
@@ -2937,6 +3005,9 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           break;
         }
         streamSuccesses += 1;
+        if (run.committedCheckpoint.repos[canonicalRepo][streamName].resume === null) {
+          markStreamDoneInSweep(canonicalRepo, streamName);
+        }
       } catch (err) {
         if (run.commitAborted || isCASConflictError(err) || isRunExpiredError(err)) {
           throw err;
@@ -2950,17 +3021,17 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     }
 
     if (run.rateLimited || run.budgetYielded) {
-      if (streamSuccesses > 0) {
+      if (streamSuccesses > 0 || priorDoneList.length > 0) {
         sweepHadHealthy = true;
       }
-      // Rotate this unfinished repo to the back of sweepQueue so tail repos get a fair turn
-      // while guaranteeing this repo finishes its remaining streams before the logical sweep ends!
+      // Rotate this unfinished repo to the back of sweepQueue while keeping sweepDoneStreams[canonicalRepo]
+      // so tail repos get a fair turn AND resumed rounds skip already-finished streams (no trailing-stream starvation!).
       sweepQueue.shift();
       sweepQueue.push(canonicalRepo);
       break;
     }
 
-    if (enabledStreams.length === 0 || streamSuccesses > 0) {
+    if (enabledStreams.length === 0 || streamSuccesses > 0 || priorDoneList.length > 0) {
       healthyReposThisRun += 1;
       sweepHadHealthy = true;
     } else if (streamFailures > 0) {
@@ -2974,6 +3045,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       };
     }
 
+    delete sweepDoneStreams[canonicalRepo];
     sweepQueue.shift();
   }
 
@@ -2988,14 +3060,27 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     ctrlCand.sweep_pending = finalQueue.slice();
     ctrlCand.sweep_remaining = finalQueue.length;
     ctrlCand.sweep_failed_all = finalFailedAll;
+    const prunedDone: Record<string, StreamName[]> = {};
+    if (finalQueue.length > 0) {
+      for (let i = 0; i < finalQueue.length; i++) {
+        const rk = finalQueue[i];
+        if (sweepDoneStreams[rk] && sweepDoneStreams[rk].length > 0) {
+          prunedDone[rk] = sweepDoneStreams[rk].slice();
+        }
+      }
+    }
+    ctrlCand.sweep_done_streams = prunedDone;
     const prevPendingJSON = JSON.stringify(run.committedCheckpoint.sweep_pending);
     const nextPendingJSON = JSON.stringify(ctrlCand.sweep_pending);
+    const prevDoneJSON = JSON.stringify(run.committedCheckpoint.sweep_done_streams);
+    const nextDoneJSON = JSON.stringify(ctrlCand.sweep_done_streams);
     const needsControlCommit =
       Object.keys(run.pendingBackoffs).length > 0 ||
       ctrlCand.next_repo_index !== run.committedCheckpoint.next_repo_index ||
       ctrlCand.sweep_remaining !== run.committedCheckpoint.sweep_remaining ||
       ctrlCand.sweep_failed_all !== run.committedCheckpoint.sweep_failed_all ||
-      prevPendingJSON !== nextPendingJSON;
+      prevPendingJSON !== nextPendingJSON ||
+      prevDoneJSON !== nextDoneJSON;
     if (needsControlCommit) {
       commitBatchSegment(run, [], ctrlCand);
     }
@@ -3049,7 +3134,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     finalRemaining > 0 ||
     run.budgetYielded ||
     run.hasMoreWork ||
-    anyStreamHasActiveResume(run.committedCheckpoint);
+    anyStreamHasActiveResume(run.committedCheckpoint, cfg);
   const nextDelayMs = hasPendingWork
     ? SHORT_RESUME_DELAY_MS
     : cfg.poll_interval_seconds * 1000;

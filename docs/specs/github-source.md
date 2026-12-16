@@ -48,12 +48,16 @@
    - **Releases（`github.release`）**：`effectiveAt = published_at || created_at`，始终过滤 `draft === true`，按 `include_prereleases` 过滤 `prerelease === true`；因 `/releases` 非严格单调，仅当**整页有效条目均早于 `stop_before`** 或无 `next` 页时停止翻页；条目身份绑定数字 `release.id`（非可变 `tag_name`）；`title` 在 `name` 为空或等于 `tag_name` 时不重复拼接；不承诺捕获纯正文编辑或任意历史撤回；
    - **严格三态分页校验（`Link: <...>; rel="next"`）**：解析为 `none` / `valid` / `invalid` 三态——除校验 `https://api.github.com` 源、白名单路径（含 `/repositories/<repo_id>/<stream>`）、白名单参数名、禁重复参数与禁自循环外，强制核对固定查询语义一致（`state`/`sort`/`direction`/`per_page`、Issues 的 `since` 与当前扫描锚点一致，且必须携带 `page`/`after`/`before`/`cursor` 之一）；一旦判定 `invalid`，**绝不视为到达尾页或推进 `watermark`**，而是记录诊断并中止当前流以待重试。
 
-### D4. 紧凑指纹、`evict_gen` 防吞变 `external_id` 与零标签污染
+### D4. 紧凑指纹、确定性防吞变 `external_id` 与零标签污染
 
-- **紧凑指纹与单调淘汰代数 `evict_gen`**：
-  - 每流维护单调持久化计数 `evict_gen`（初始 `0`），每当单流上限（`300` 条）或整实例总上限（`3000` 条）淘汰任一条目时，优先淘汰 `c === true` 且 `t` 最旧的条目，记录 `warn` 诊断日志，并递增每个发生淘汰的所属流的 `evict_gen`（随候选 checkpoint 同事务原子提交，失败自动回滚）；
-  - 每条指纹结构为 `{ s, g, h, t, c }`（不存正文与明文评审人列表），其中 `g` 为该条目首次进入 `items` 时的 `evict_gen`，驻留期间保持不变以维持评论噪音抑制与失败重放幂等性。
-- **防吞变 `external_id`**：`github:<repo_id>:<issue|pr|release>:<num_or_id>:e<epoch>:g<g>:s<seq>:<snapHash12>`。即使条目经历「打开 → 关闭 → 自然淘汰 → 重新打开」（新快照与首次打开 `snapHash12` 完全相同且 `seq` 重置回 `s1`），因再次进入时获得的新代数 `g = st.evict_gen` 严格大于历史淘汰前代数，生成的 `external_id` 必然不同，绝不会被 SQLite 静默去重吞并。
+- **紧凑指纹与容量淘汰**：
+  - 每条指纹结构为 `{ h, t, c, u, k }`（不存正文与明文评审人列表），其中 `h` 为关键状态快照的 12 位 SHA-256 哈希，`t` 为最近观测时间戳（用于淘汰排序），`c` 为关闭/稳定状态标记，`u` 为上次入库时的上游规范事件时间戳秒数（Issue/PR 取 `updated_at`，缺省回落 `created_at`；Release 取 `published_at || created_at`，换算为 Unix 秒整数），`k` 为同一秒 `u` 内的变迁序号（初值 `0`）；
+  - 驻留期间若 `snapHash12 === prev.h` 则跳过入库并保留原 `(u, k)`（仅刷新 `t`），维持 100% 评论噪音抑制；若状态变化且 `eventTsSec === prev.u` 则递增 `k = prev.k + 1`，否则新时间戳重置 `k = 0`；
+  - 单流上限 `300` 条、整实例总上限 `3000` 条，超限时优先淘汰 `c === true` 且 `t` 最旧的条目并记录 `warn` 诊断日志。
+- **确定性防吞变且零重复的 `external_id`**：`github:<repo_id>:<issue|pr|release>:<num_or_id>:e<epoch>:u<eventTsSec>:k<sameSecSeq>:<snapHash12>`。条目不在 `items` 中（首次发现或容量淘汰后再现）时统一以 `k = 0` 生成：
+  - **淘汰后不变重扫零重复**：301 条不变开放 PR 或整实例 3000 条淘汰后的不变条目跨轮重扫时，`u`、`k=0` 与 `snapHash12` 完全一致，由 SQLite 100% 去重（0 条重复消息）；
+  - **自然淘汰后真实重开不吞变**：PR/Issue 经历「打开(`T1`) → 关闭(`T2`) → 自然淘汰 → 重新打开(`T3 != T1`)」时，上游 `updated_at` 推进使 `u<T3>:k0:<H_open>` 与首次 `u<T1>:k0:<H_open>` 严格不同，正常入库不被静默吞并；
+  - **驻留期同秒 A→B→A 与失败回滚幂等**：驻留期同秒变迁由 `k`（`0→1→2`）严格区分；候选 checkpoint 失败回滚后重放生成的 `(u, k, h)` 完全确定，100% 幂等。
 - **消息正文、外部字段有界化与零标签污染**：
   - `content_type: "text/markdown"`（桌面端以「Markdown（纯文本安全视图）」渲染），由结构化头部（仓库、类型与编号/Tag、状态与触发原因、作者、GitHub 原仓标签、评审人、原文链接）+ `---` + 按 UTF-8 码点安全截断的正文组成（总字节 `<= max_content_bytes`）；
   - 所有不可信外部字段（`title`、`author`、`tag_name`、Release `name`、单条/总计 `github_labels` 与 `requested_reviewers`、`original_url`）均实施有界截断，并由最终单条硬上限兜底确保序列化后绝不超过 `1.5 MiB`；
@@ -67,9 +71,10 @@
   - 按精确序列化 JSON 数组字节口径（含 `JSON.stringify` 与 Go `json.Marshal` 对 `"`/`<`/`>`/`&` 的转义开销及数组括号/逗号）切分批次，保证每批严格 `<= 50` 条且 `len(json.Marshal(messages)) <= 1.5 MiB`（`1572864` 字节）；
   - 跨子批切分单页时，中间子批仅写入该子批已提交消息对应的指纹并**保持 `resume.next_url` 停留在当前页**，仅在当前页最后一个子批成功提交时才原子推进下一页断点或 `watermark`；
   - **任何 `commitBatch` 持久化异常**（含 CAS 冲突、运行过期或普通 SQLite 写入失败）均立即中止本轮并向上抛出，绝不被流级/仓级 `catch` 吞掉，杜绝未提交指纹或 `watermark` 泄漏。
-- **软超时与逻辑全量扫描公平轮转**：
-  - 在 checkpoint 维护 `next_repo_index`、`sweep_pending`（当前逻辑扫描剩余待完成仓队列）、`sweep_remaining` 与 `sweep_failed_all` 追踪每轮逻辑扫描进度；单轮耗时触达 `22s` 或请求数触达预算（PAT 模式 `60` 次、匿名模式检测到 `X-RateLimit-Limit <= 100` 自动收紧至 `16` 次）时，将中途让出的未完成仓轮转至队列尾部并落盘断点，返回 `next_delay_ms: 10000`（10 秒）；
-  - 后续轮次仅续扫 `sweep_pending` 剩余未完成仓，既不饿死尾部仓库也不遗漏中途让出仓的剩余流；完成整轮逻辑扫描且所有流均无挂起 `resume` 后立即恢复配置的正常 `poll_interval_seconds`（如 `300s`），不重扫已完成仓。
+- **软超时、仓内已完成流追踪与逻辑全量扫描公平轮转**：
+  - 在 checkpoint 维护 `next_repo_index`、`sweep_pending`（当前逻辑扫描剩余待完成仓队列）、`sweep_done_streams`（当前逻辑扫描中各未完成仓已完成且无挂起 `resume` 的流集合）、`sweep_remaining` 与 `sweep_failed_all` 追踪每轮逻辑扫描进度；单轮耗时触达 `22s` 或请求数触达预算（PAT 模式 `60` 次、匿名模式检测到 `X-RateLimit-Limit <= 100` 自动收紧至 `16` 次）时，将中途让出的未完成仓轮转至队列尾部并落盘 `sweep_pending` 与 `sweep_done_streams`，返回 `next_delay_ms: 10000`（10 秒）；
+  - 后续轮次恢复未完成仓时，仍强制执行无 ETag 的 `GET /repos/<o>/<r>` 公开性元数据预检，随后**跳过 `sweep_done_streams` 中该仓在本轮逻辑扫描已完成的流**，优先继续带 `resume` 的未完成流及尚未执行的后置流（如 `releases`），彻底避免后置流饥饿；该仓所有当前启用流完成后从 `sweep_pending` 移除并清理对应 `sweep_done_streams`，新一轮逻辑扫描开始时清零；
+  - 禁用存在挂起 `resume` 断点的流（或移除仓库）时，历史 `resume` 仍保留于 checkpoint 中供重新启用后无缝续跑，但禁用期间完全不计入 `hasPendingWork` 与仓内完成判定，确保当前所有启用流完成逻辑扫描后立即恢复配置的正常 `poll_interval_seconds`（如 `300s`），绝不永久停留在 `10s`。
 - **限流与多仓故障隔离**：
   - 检测到 `429` 或 `403` 主/次级限流（`X-RateLimit-Remaining: 0` + `X-RateLimit-Reset`、`Retry-After` 或响应体 `secondary rate limit`，缺头保底 `60s`）时立即停止后续请求，保留已提交分段，记录 `warn` 日志并**正常返回 `{ committed, deduplicated, revision, retry_after_ms }`**（不 `throw`）；
   - 单仓 `401` / `404` / 私有拒收 / `5xx` 均记录仓级诊断与短退避并继续尝试后续仓库（不因首仓 `401` 短路阻断其他健康仓，也不因前 N 仓耗尽预算而未尝试尾仓就误报全败）；仅当整轮逻辑扫描遍历完所有配置仓库且全部失败时，先安全落盘单仓退避/轮转进度再 `throw`。
