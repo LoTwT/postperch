@@ -412,6 +412,50 @@ func TestSystemProxyDetectorAllProxyRespectsStdlibNoProxyMatrix(t *testing.T) {
 		}
 	})
 
+	// Go 1.27.3 stdlib http.ProxyFromEnvironment prioritizes uppercase NO_PROXY over lowercase
+	// no_proxy. When both are set alongside HTTPS_PROXY + ALL_PROXY, ALL_PROXY fallback must follow
+	// the same uppercase-first precedence so https://api.example.org goes direct.
+	t.Run("uppercase_NO_PROXY_precedence_over_lowercase_no_proxy", func(t *testing.T) {
+		env := map[string]string{
+			"HTTPS_PROXY": "http://proxy.example:8080",
+			"ALL_PROXY":   "socks5://proxy.example:8888",
+			"NO_PROXY":    "example.org",
+			"no_proxy":    "elsewhere.example",
+		}
+		// Mirror Go 1.27.3 net/http.ProxyFromEnvironment uppercase-first lookup.
+		getUpperFirst := func(upper, lower string) string {
+			if v := env[upper]; v != "" {
+				return v
+			}
+			return env[lower]
+		}
+		stdProxyFn := (&httpproxy.Config{
+			HTTPProxy:  getUpperFirst("HTTP_PROXY", "http_proxy"),
+			HTTPSProxy: getUpperFirst("HTTPS_PROXY", "https_proxy"),
+			NoProxy:    getUpperFirst("NO_PROXY", "no_proxy"),
+		}).ProxyFunc()
+		detector := NewSystemProxyDetector(SystemProxyDetectorOptions{
+			IsDarwin:  &notDarwin,
+			EnvLookup: func(k string) string { return env[k] },
+			EnvProxyFunc: func(req *http.Request) (*url.URL, error) {
+				return stdProxyFn(req.URL)
+			},
+		})
+
+		reqDirect, _ := http.NewRequest(http.MethodGet, "https://api.example.org/repos", nil)
+		got, err := detector.ProxyForRequest(reqDirect)
+		if err != nil || got != nil {
+			t.Fatalf("https://api.example.org expected direct (nil, nil) matching uppercase NO_PROXY, got (%v, %v)", got, err)
+		}
+
+		// Lowercase no_proxy is shadowed by non-empty NO_PROXY, so elsewhere.example uses HTTPS_PROXY.
+		reqShadowed, _ := http.NewRequest(http.MethodGet, "https://api.elsewhere.example/repos", nil)
+		got, err = detector.ProxyForRequest(reqShadowed)
+		if err != nil || got == nil || got.String() != "http://proxy.example:8080" {
+			t.Fatalf("https://api.elsewhere.example expected HTTPS_PROXY, got (%v, %v)", got, err)
+		}
+	})
+
 	// Full NO_PROXY matrix for ALL_PROXY fallback matching Go stdlib httpproxy semantics.
 	cases := []struct {
 		name       string

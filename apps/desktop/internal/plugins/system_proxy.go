@@ -237,10 +237,10 @@ func (d *SystemProxyDetector) proxyFromEnv(req *http.Request) (*url.URL, error) 
 }
 
 func (d *SystemProxyDetector) getEnvCaseInsensitive(upperKey string) string {
-	if v := d.envLookup(strings.ToLower(upperKey)); v != "" {
+	if v := d.envLookup(upperKey); v != "" {
 		return v
 	}
-	return d.envLookup(upperKey)
+	return d.envLookup(strings.ToLower(upperKey))
 }
 
 func readMacOSScutilProxy(ctx context.Context) ([]byte, error) {
