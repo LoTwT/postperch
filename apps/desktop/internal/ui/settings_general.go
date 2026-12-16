@@ -27,11 +27,12 @@ type generalSettingsController struct {
 	errorMsg       *mygoui.Signal[string]
 
 	// Desktop-wide network proxy & TUN Fake-IP settings
-	proxyMode       *mygoui.Signal[domain.NetworkProxyMode]
-	proxyURL        *mygoui.Signal[string]
-	allowTUNFakeIP  *mygoui.Signal[bool]
-	networkFeedback *mygoui.Signal[string]
-	networkError    *mygoui.Signal[string]
+	persistedProxyURL string
+	proxyMode         *mygoui.Signal[domain.NetworkProxyMode]
+	proxyURL          *mygoui.Signal[string]
+	allowTUNFakeIP    *mygoui.Signal[bool]
+	networkFeedback   *mygoui.Signal[string]
+	networkError      *mygoui.Signal[string]
 }
 
 func newGeneralSettingsController(svc *application.AppService, parent *inboxController) *generalSettingsController {
@@ -67,11 +68,28 @@ func (g *generalSettingsController) init() {
 	g.autostartState = mygoui.NewSignal(initState)
 	g.feedbackMsg = mygoui.NewSignal("")
 	g.errorMsg = mygoui.NewSignal(initErr)
+	g.persistedProxyURL = initNet.ProxyURL
 	g.proxyMode = mygoui.NewSignal(initNet.ProxyMode)
 	g.proxyURL = mygoui.NewSignal(initNet.ProxyURL)
 	g.allowTUNFakeIP = mygoui.NewSignal(initNet.AllowTUNFakeIP)
 	g.networkFeedback = mygoui.NewSignal("")
 	g.networkError = mygoui.NewSignal(initNetErr)
+}
+
+// RefreshNetworkSettings reloads the persisted network settings from SQLite and resets any
+// unsaved manual proxy draft or stale banner so returning to General Settings starts clean.
+func (g *generalSettingsController) RefreshNetworkSettings() {
+	g.networkFeedback.Set("")
+	g.networkError.Set("")
+	loaded, err := g.svc.GetNetworkSettings(context.Background())
+	if err != nil {
+		g.networkError.Set("读取网络与代理设置失败：" + sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+	g.persistedProxyURL = loaded.ProxyURL
+	g.proxyMode.Set(loaded.ProxyMode)
+	g.proxyURL.Set(loaded.ProxyURL)
+	g.allowTUNFakeIP.Set(loaded.AllowTUNFakeIP)
 }
 
 func (g *generalSettingsController) SetProxyMode(mode domain.NetworkProxyMode) {
@@ -94,9 +112,24 @@ func (g *generalSettingsController) SaveNetworkSettings() {
 	g.feedbackMsg.Set("")
 	g.errorMsg.Set("")
 
+	mode := g.proxyMode.Peek()
+	submitURL := g.persistedProxyURL
+	if mode == domain.NetworkProxyModeManual {
+		submitURL = g.proxyURL.Peek()
+	} else {
+		// In system/direct mode the manual proxy URL box is disabled: keep any valid draft or
+		// fall back to the last persisted valid URL so an unsaved invalid manual draft never
+		// blocks saving system/direct mode (domain still strictly validates all persisted URLs).
+		if draft := g.proxyURL.Peek(); draft == "" {
+			submitURL = ""
+		} else if validDraft, err := domain.ValidateManualProxyURL(draft); err == nil {
+			submitURL = validDraft
+		}
+	}
+
 	in := domain.NetworkSettings{
-		ProxyMode:      g.proxyMode.Peek(),
-		ProxyURL:       g.proxyURL.Peek(),
+		ProxyMode:      mode,
+		ProxyURL:       submitURL,
 		AllowTUNFakeIP: g.allowTUNFakeIP.Peek(),
 	}
 	if _, err := domain.ValidateNetworkSettings(in); err != nil {
@@ -110,6 +143,7 @@ func (g *generalSettingsController) SaveNetworkSettings() {
 		return
 	}
 
+	g.persistedProxyURL = saved.ProxyURL
 	g.proxyMode.Set(saved.ProxyMode)
 	g.proxyURL.Set(saved.ProxyURL)
 	g.allowTUNFakeIP.Set(saved.AllowTUNFakeIP)

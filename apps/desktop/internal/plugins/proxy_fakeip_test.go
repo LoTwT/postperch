@@ -360,6 +360,168 @@ func TestSystemProxyDetectorMacOSScutilExceptionsCacheAndEnvFallback(t *testing.
 	}
 }
 
+func TestSystemProxyDetectorAllProxyRespectsStdlibNoProxyMatrix(t *testing.T) {
+	t.Parallel()
+	notDarwin := false
+
+	// Exact R3 scenario: HTTPS_PROXY + ALL_PROXY + NO_PROXY=example.org -> api.example.org MUST go direct.
+	t.Run("https_proxy_with_all_proxy_and_no_proxy_subdomain", func(t *testing.T) {
+		env := map[string]string{
+			"HTTPS_PROXY": "http://proxy.example:8080",
+			"ALL_PROXY":   "socks5://proxy.example:8888",
+			"NO_PROXY":    "example.org",
+		}
+		detector := NewSystemProxyDetector(SystemProxyDetectorOptions{
+			IsDarwin:  &notDarwin,
+			EnvLookup: func(k string) string { return env[k] },
+			// Simulate http.ProxyFromEnvironment returning (nil, nil) when NO_PROXY matches example.org.
+			EnvProxyFunc: func(req *http.Request) (*url.URL, error) {
+				if matchesEnvNoProxy(req.URL.Hostname(), effectiveURLPort(req.URL), env["NO_PROXY"]) {
+					return nil, nil
+				}
+				return url.Parse(env["HTTPS_PROXY"])
+			},
+		})
+
+		for _, directURL := range []string{
+			"https://example.org/repos",
+			"https://api.example.org/repos",
+			"https://a.b.example.org/repos",
+		} {
+			req, _ := http.NewRequest(http.MethodGet, directURL, nil)
+			got, err := detector.ProxyForRequest(req)
+			if err != nil || got != nil {
+				t.Errorf("target %s expected direct (nil, nil), got (%v, %v)", directURL, got, err)
+			}
+		}
+
+		// Non-matching domain should still use HTTPS_PROXY (not bypassed).
+		reqOther, _ := http.NewRequest(http.MethodGet, "https://notexample.org/repos", nil)
+		got, err := detector.ProxyForRequest(reqOther)
+		if err != nil || got == nil || got.String() != "http://proxy.example:8080" {
+			t.Fatalf("notexample.org proxy = (%v, %v), want http://proxy.example:8080", got, err)
+		}
+	})
+
+	// Full NO_PROXY matrix for ALL_PROXY fallback matching Go stdlib httpproxy semantics.
+	cases := []struct {
+		name       string
+		noProxy    string
+		targetURL  string
+		wantBypass bool
+	}{
+		{"bare_domain_matches_exact", "example.org", "https://example.org/a", true},
+		{"bare_domain_matches_subdomain", "example.org", "https://api.example.org/a", true},
+		{"bare_domain_matches_deep_subdomain", "example.org", "https://v2.api.example.org/a", true},
+		{"bare_domain_does_not_match_suffix_collision", "example.org", "https://notexample.org/a", false},
+		{"leading_dot_matches_subdomain", ".example.org", "https://api.example.org/a", true},
+		{"leading_dot_does_not_match_bare_domain", ".example.org", "https://example.org/a", false},
+		{"wildcard_dot_matches_subdomain", "*.example.org", "https://api.example.org/a", true},
+		{"wildcard_dot_does_not_match_bare_domain", "*.example.org", "https://example.org/a", false},
+		{"domain_with_port_matches_default_443", "example.org:443", "https://api.example.org/a", true},
+		{"domain_with_port_rejects_other_port", "example.org:443", "http://api.example.org/a", false},
+		{"domain_with_port_rejects_explicit_8443", "example.org:443", "https://api.example.org:8443/a", false},
+		{"cidr_matches_ip", "10.0.0.0/8", "http://10.1.2.3/a", true},
+		{"cidr_does_not_match_other_ip", "10.0.0.0/8", "http://11.1.2.3/a", false},
+		{"ip_with_port_matches", "192.168.1.5:8080", "http://192.168.1.5:8080/a", true},
+		{"ip_with_port_rejects_other_port", "192.168.1.5:8080", "http://192.168.1.5:9090/a", false},
+		{"star_matches_all", "*", "https://api.github.com/a", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{
+				"ALL_PROXY": "socks5://127.0.0.1:8888",
+				"NO_PROXY":  tc.noProxy,
+			}
+			detector := NewSystemProxyDetector(SystemProxyDetectorOptions{
+				IsDarwin:     &notDarwin,
+				EnvLookup:    func(k string) string { return env[k] },
+				EnvProxyFunc: func(*http.Request) (*url.URL, error) { return nil, nil },
+			})
+			req, _ := http.NewRequest(http.MethodGet, tc.targetURL, nil)
+			got, err := detector.ProxyForRequest(req)
+			if err != nil {
+				t.Fatalf("ProxyForRequest(%s): %v", tc.targetURL, err)
+			}
+			if tc.wantBypass && got != nil {
+				t.Fatalf("NO_PROXY=%q target=%s expected bypass (nil), got %v", tc.noProxy, tc.targetURL, got)
+			}
+			if !tc.wantBypass && (got == nil || got.String() != "socks5://127.0.0.1:8888") {
+				t.Fatalf("NO_PROXY=%q target=%s expected ALL_PROXY, got %v", tc.noProxy, tc.targetURL, got)
+			}
+		})
+	}
+}
+
+func TestSystemProxyDetectorInvalidatePreventsStaleScutilOverwrite(t *testing.T) {
+	t.Parallel()
+
+	isDarwin := true
+	oldScutil := `<dictionary> {
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 1111
+}`
+	newScutil := `<dictionary> {
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 9999
+}`
+
+	var callNum atomic.Int32
+	reader1Entered := make(chan struct{})
+	releaseReader1 := make(chan struct{})
+
+	detector := NewSystemProxyDetector(SystemProxyDetectorOptions{
+		CacheTTL: 30 * time.Second,
+		IsDarwin: &isDarwin,
+		ReadScutil: func(_ context.Context) ([]byte, error) {
+			n := callNum.Add(1)
+			if n == 1 {
+				close(reader1Entered)
+				<-releaseReader1
+				return []byte(oldScutil), nil
+			}
+			return []byte(newScutil), nil
+		},
+		EnvProxyFunc: func(*http.Request) (*url.URL, error) { return nil, nil },
+		EnvLookup:    func(string) string { return "" },
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/a/b", nil)
+
+	// 1. Reader 1 starts and pauses inside slow scutil read.
+	r1Done := make(chan *url.URL, 1)
+	go func() {
+		u, _ := detector.ProxyForRequest(req)
+		r1Done <- u
+	}()
+	<-reader1Entered
+
+	// 2. Invalidate() bumps cacheGen before Reader 1 returns.
+	detector.Invalidate()
+
+	// 3. Reader 2 reads new config (9999) and caches it.
+	u2, err := detector.ProxyForRequest(req)
+	if err != nil || u2 == nil || u2.String() != "http://127.0.0.1:9999" {
+		t.Fatalf("Reader 2 proxy = (%v, %v), want http://127.0.0.1:9999", u2, err)
+	}
+
+	// 4. Release stale Reader 1; its old result (1111) MUST NOT overwrite the newer cache (9999).
+	close(releaseReader1)
+	<-r1Done
+
+	// 5. Reader 3 MUST observe cached new config (9999) without invoking scutil a 3rd time.
+	u3, err := detector.ProxyForRequest(req)
+	if err != nil || u3 == nil || u3.String() != "http://127.0.0.1:9999" {
+		t.Fatalf("Reader 3 after stale Reader 1 completion = (%v, %v), want http://127.0.0.1:9999", u3, err)
+	}
+	if gotCalls := callNum.Load(); gotCalls != 2 {
+		t.Fatalf("expected exactly 2 scutil reads (cached new config preserved), got %d", gotCalls)
+	}
+}
+
 func TestNetworkGuardManualHTTPAndSOCKS5ProxiesAndSecurityInvariants(t *testing.T) {
 	t.Parallel()
 

@@ -2839,3 +2839,186 @@ func TestOfficialGitHubSourceScheduledRetryDoesNotClearErrorStatus(t *testing.T)
 		t.Fatalf("status after recovery = %q (err=%v), want idle", afterRecover.Status, err)
 	}
 }
+
+// TestOfficialGitHubSourceConsecutiveNetworkSettingsUpdatesDuringInFlightSyncAndProbe verifies R2:
+//  1. Consecutive UpdateNetworkSettings calls (system -> direct -> system -> manual) while both an
+//     official github-source SyncNow and a TestPluginConnection probe are paused in-flight refresh
+//     EVERY live NetworkGuard on every update (never losing track after the first cache eviction).
+//  2. Concurrent UpdateNetworkSettings racing in the exact buildSandbox -> publish / probe-register
+//     windows converges monotonically so no newly published/registered sandbox retains stale settings.
+func TestOfficialGitHubSourceConsecutiveNetworkSettingsUpdatesDuringInFlightSyncAndProbe(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("consecutive_updates_refresh_in_flight_sync_and_probe_every_time", func(t *testing.T) {
+		var (
+			syncPausedOnce  sync.Once
+			probePausedOnce sync.Once
+		)
+		syncPaused := make(chan struct{})
+		probePaused := make(chan struct{})
+		releaseAll := make(chan struct{})
+
+		// Distinguish SyncNow vs TestPluginConnection by checking two repos (or request arrival count):
+		// both hit /repos/org/r2live, so first arrival signals syncPaused and second signals probePaused.
+		var inflightHits atomic.Int32
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/repos/org/r2live" {
+				n := inflightHits.Add(1)
+				if n == 1 {
+					syncPausedOnce.Do(func() { close(syncPaused) })
+				} else if n == 2 {
+					probePausedOnce.Do(func() { close(probePaused) })
+				}
+				<-releaseAll
+				return makeMockGHResp(req, 200, `{"id":202,"full_name":"org/r2live","private":false}`, nil), nil
+			}
+			return makeMockGHResp(req, 200, `[]`, nil), nil
+		})
+
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos": []string{"org/r2live"},
+		}, nil)
+
+		syncDone := make(chan error, 1)
+		go func() {
+			_, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+			syncDone <- err
+		}()
+		<-syncPaused
+
+		probeDone := make(chan error, 1)
+		go func() {
+			_, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+			probeDone <- err
+		}()
+		<-probePaused
+
+		assertAllGuardsMatch := func(step string, want domain.NetworkSettings) {
+			t.Helper()
+			if gotMgr := h.mgr.NetworkSettings(); gotMgr != want {
+				t.Fatalf("%s: Manager.NetworkSettings() = %+v, want %+v", step, gotMgr, want)
+			}
+			guards := h.mgr.activeNetworkGuardsSnapshot()
+			if len(guards) < 2 {
+				t.Fatalf("%s: expected >= 2 live NetworkGuards (in-flight sync + probe), got %d", step, len(guards))
+			}
+			for i, ng := range guards {
+				if got := ng.NetworkConfig(); got != want {
+					t.Fatalf("%s: live guard[%d].NetworkConfig() = %+v, want %+v", step, i, got, want)
+				}
+			}
+		}
+
+		// Consecutive update 1: system -> direct (AllowTUNFakeIP=false).
+		step1 := domain.NetworkSettings{ProxyMode: domain.NetworkProxyModeDirect, AllowTUNFakeIP: false}
+		if err := h.mgr.UpdateNetworkSettings(step1); err != nil {
+			t.Fatalf("UpdateNetworkSettings(step1): %v", err)
+		}
+		assertAllGuardsMatch("step1(system->direct)", step1)
+
+		// Consecutive update 2: direct -> system (AllowTUNFakeIP=true).
+		step2 := domain.NetworkSettings{ProxyMode: domain.NetworkProxyModeSystem, AllowTUNFakeIP: true}
+		if err := h.mgr.UpdateNetworkSettings(step2); err != nil {
+			t.Fatalf("UpdateNetworkSettings(step2): %v", err)
+		}
+		assertAllGuardsMatch("step2(direct->system)", step2)
+
+		// Consecutive update 3: system -> manual (AllowTUNFakeIP=false).
+		step3 := domain.NetworkSettings{ProxyMode: domain.NetworkProxyModeManual, ProxyURL: "http://127.0.0.1:7897", AllowTUNFakeIP: false}
+		if err := h.mgr.UpdateNetworkSettings(step3); err != nil {
+			t.Fatalf("UpdateNetworkSettings(step3): %v", err)
+		}
+		assertAllGuardsMatch("step3(system->manual)", step3)
+
+		close(releaseAll)
+		if err := <-syncDone; err != nil {
+			t.Fatalf("paused SyncNow failed: %v", err)
+		}
+		if err := <-probeDone; err != nil {
+			t.Fatalf("paused TestPluginConnection failed: %v", err)
+		}
+	})
+
+	t.Run("update_during_build_to_publish_and_probe_register_converges", func(t *testing.T) {
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/repos/org/r2race" {
+				return makeMockGHResp(req, 200, `{"id":203,"full_name":"org/r2race","private":false}`, nil), nil
+			}
+			return makeMockGHResp(req, 200, `[]`, nil), nil
+		})
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos": []string{"org/r2race"},
+		}, nil)
+
+		wantAfterPublish := domain.NetworkSettings{
+			ProxyMode:      domain.NetworkProxyModeManual,
+			ProxyURL:       "http://127.0.0.1:7891",
+			AllowTUNFakeIP: false,
+		}
+		var publishHookRan atomic.Bool
+		h.mgr.beforePublishSandbox = func(_ string) {
+			if publishHookRan.CompareAndSwap(false, true) {
+				if err := h.mgr.UpdateNetworkSettings(wantAfterPublish); err != nil {
+					t.Errorf("UpdateNetworkSettings in beforePublishSandbox: %v", err)
+				}
+			}
+		}
+
+		if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err != nil {
+			t.Fatalf("SyncNow with publish race: %v", err)
+		}
+		if !publishHookRan.Load() {
+			t.Fatalf("expected beforePublishSandbox hook to fire")
+		}
+		guards := h.mgr.activeNetworkGuardsSnapshot()
+		if len(guards) != 1 || guards[0].NetworkConfig() != wantAfterPublish {
+			t.Fatalf("published sandbox guard mismatch: count=%d got=%+v want=%+v", len(guards), guards, wantAfterPublish)
+		}
+
+		wantAfterProbeReg := domain.NetworkSettings{
+			ProxyMode:      domain.NetworkProxyModeDirect,
+			AllowTUNFakeIP: false,
+		}
+		var probeHookRan atomic.Bool
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		h.mgr.baseTransport = schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/repos/org/r2race" {
+				select {
+				case <-probeStarted:
+				default:
+					close(probeStarted)
+				}
+				<-releaseProbe
+				return makeMockGHResp(req, 200, `{"id":203,"full_name":"org/r2race","private":false}`, nil), nil
+			}
+			return makeMockGHResp(req, 200, `[]`, nil), nil
+		})
+		h.mgr.beforeRegisterProbe = func(_ string) {
+			if probeHookRan.CompareAndSwap(false, true) {
+				if err := h.mgr.UpdateNetworkSettings(wantAfterProbeReg); err != nil {
+					t.Errorf("UpdateNetworkSettings in beforeRegisterProbe: %v", err)
+				}
+			}
+		}
+
+		probeDone := make(chan error, 1)
+		go func() {
+			_, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+			probeDone <- err
+		}()
+		<-probeStarted
+		if !probeHookRan.Load() {
+			t.Fatalf("expected beforeRegisterProbe hook to fire")
+		}
+		for i, ng := range h.mgr.activeNetworkGuardsSnapshot() {
+			if got := ng.NetworkConfig(); got != wantAfterProbeReg {
+				t.Fatalf("probe guard[%d] after register race = %+v, want %+v", i, got, wantAfterProbeReg)
+			}
+		}
+		close(releaseProbe)
+		if err := <-probeDone; err != nil {
+			t.Fatalf("TestPluginConnection with register race failed: %v", err)
+		}
+	})
+}

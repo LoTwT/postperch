@@ -118,8 +118,12 @@ func ValidateManualProxyURL(raw string) (string, error) {
 	if u.User != nil {
 		return "", InvalidArgument("代理地址禁止携带账号密码（user:pass@），桌面数据库严禁保存明文凭据")
 	}
+	prefix := scheme + "://"
+	if len(raw) < len(prefix) || !strings.EqualFold(raw[:len(prefix)], prefix) {
+		return "", InvalidArgument("代理地址格式无效，必须使用标准 scheme://host:port 形式")
+	}
 	// Defensively reject bare "@" in authority (e.g. http://@127.0.0.1:7890) as well.
-	afterScheme := raw[len(u.Scheme)+len("://"):]
+	afterScheme := raw[len(prefix):]
 	authorityEnd := strings.IndexAny(afterScheme, "/?#")
 	authority := afterScheme
 	if authorityEnd >= 0 {

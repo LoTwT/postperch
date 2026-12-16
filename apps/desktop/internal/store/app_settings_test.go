@@ -112,3 +112,40 @@ func TestNetworkSettingsPersistenceValidationAndSchemaV2Upgrade(t *testing.T) {
 		t.Fatalf("upgraded default network settings = (%+v, %v)", def, err)
 	}
 }
+
+func TestValidateManualProxyURLIncompleteInputsNoPanic(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := Open(ctx, Options{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	incompleteInputs := []string{
+		"http:",
+		"http:/",
+		"https:",
+		"https:/",
+		"socks5:",
+		"socks5:/",
+		"socks5h:",
+		"socks5h:/",
+		"://",
+		"http://",
+		"HTTP:/127.0.0.1:7890",
+	}
+	for _, raw := range incompleteInputs {
+		if _, err := domain.ValidateManualProxyURL(raw); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+			t.Errorf("ValidateManualProxyURL(%q) = %v, want ErrCodeInvalidArgument", raw, err)
+		}
+		if _, err := st.SetNetworkSettings(ctx, domain.NetworkSettings{
+			ProxyMode:      domain.NetworkProxyModeManual,
+			ProxyURL:       raw,
+			AllowTUNFakeIP: true,
+		}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+			t.Errorf("SetNetworkSettings(%q) = %v, want ErrCodeInvalidArgument", raw, err)
+		}
+	}
+}

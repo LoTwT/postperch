@@ -167,6 +167,96 @@ func TestGeneralSettingsNetworkProxyValidationSaveAndPersistenceUI(t *testing.T)
 	}
 }
 
+func TestGeneralSettingsStaleInvalidManualDraftDoesNotBlockDirectOrSystemSaveUI(t *testing.T) {
+	ctx := context.Background()
+	svc := newPR4cTestAppService(t, nil)
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+
+	// Step 1: Open General Settings, switch to manual mode, and type an invalid draft "oops".
+	if err := tt.Click("nav-通用设置"); err != nil {
+		t.Fatalf("click nav-通用设置: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("network-proxy-mode-manual"); err != nil {
+		t.Fatalf("click network-proxy-mode-manual: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("network-proxy-url-input"); err != nil {
+		t.Fatalf("focus network-proxy-url-input: %v", err)
+	}
+	tt.Type("oops")
+	tt.Frame()
+
+	// Manual mode MUST still block invalid draft clearly on save.
+	if err := tt.Click("network-settings-save-btn"); err != nil {
+		t.Fatalf("click save with invalid manual draft: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("不支持的代理协议") && !tt.HasText("代理地址格式无效") {
+		t.Fatalf("expected invalid manual proxy error banner, texts: %v", tt.Texts())
+	}
+
+	// Step 2: Navigate away to Plugins and back to General Settings (resets unsaved draft!).
+	if err := tt.Click("nav-插件管理"); err != nil {
+		t.Fatalf("click nav-插件管理: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("nav-通用设置"); err != nil {
+		t.Fatalf("return to nav-通用设置: %v", err)
+	}
+	tt.Frame()
+
+	// Step 3 & 4: Switch to Direct mode and click Save -> MUST succeed and persist direct!
+	if err := tt.Click("network-proxy-mode-direct"); err != nil {
+		t.Fatalf("click network-proxy-mode-direct: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("network-settings-save-btn"); err != nil {
+		t.Fatalf("click save direct after nav round-trip: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("已保存网络与代理设置") {
+		t.Fatalf("expected save confirmation after switching to direct, texts: %v", tt.Texts())
+	}
+	persisted, err := svc.GetNetworkSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetNetworkSettings: %v", err)
+	}
+	if persisted.ProxyMode != domain.NetworkProxyModeDirect {
+		t.Fatalf("persisted ProxyMode = %q, want %q", persisted.ProxyMode, domain.NetworkProxyModeDirect)
+	}
+
+	// Also verify same-page switching without leaving General Settings:
+	// type invalid draft "oops" in manual mode -> switch directly to system -> click Save -> succeeds!
+	if err := tt.Click("network-proxy-mode-manual"); err != nil {
+		t.Fatalf("click manual mode: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("network-proxy-url-input"); err != nil {
+		t.Fatalf("focus proxy url input: %v", err)
+	}
+	tt.Type("oops")
+	tt.Frame()
+	if err := tt.Click("network-proxy-mode-system"); err != nil {
+		t.Fatalf("switch to system mode while invalid draft in box: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("network-settings-save-btn"); err != nil {
+		t.Fatalf("click save system mode: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("已保存网络与代理设置") {
+		t.Fatalf("expected save confirmation for system mode despite discarded manual draft, texts: %v", tt.Texts())
+	}
+	persisted, err = svc.GetNetworkSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetNetworkSettings(system): %v", err)
+	}
+	if persisted.ProxyMode != domain.NetworkProxyModeSystem || persisted.ProxyURL != "" {
+		t.Fatalf("persisted after system save = %+v, want system with empty URL", persisted)
+	}
+}
+
 func TestManualSyncFailureRefreshesBothBadgesDeduplicatesErrorAndRecoversUI(t *testing.T) {
 	ctx := context.Background()
 	cst := time.FixedZone("CST", 8*3600)

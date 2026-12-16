@@ -108,6 +108,7 @@ type NetworkGuard struct {
 	proxyMode        domain.NetworkProxyMode
 	manualProxyURL   *url.URL
 	allowTUNFakeIP   bool
+	networkConfigGen uint64
 	systemProxy      *SystemProxyDetector
 	proxyTransports  map[string]*http.Transport
 	baseTransport    http.RoundTripper
@@ -323,9 +324,34 @@ func (g *NetworkGuard) CloseIdleConnections() {
 	}
 }
 
+// NetworkConfig returns a consistent snapshot of the guard's active proxy and TUN Fake-IP settings.
+func (g *NetworkGuard) NetworkConfig() domain.NetworkSettings {
+	if g == nil {
+		return domain.NetworkSettings{}
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	proxyURL := ""
+	if g.manualProxyURL != nil {
+		proxyURL = g.manualProxyURL.String()
+	}
+	return domain.NetworkSettings{
+		ProxyMode:      g.proxyMode,
+		ProxyURL:       proxyURL,
+		AllowTUNFakeIP: g.allowTUNFakeIP,
+	}
+}
+
 // UpdateNetworkConfig refreshes proxy mode, manual proxy URL, and TUN Fake-IP allowance live
 // without weakening any allowlist, credential-binding, redirect, decompression, or redaction rules.
 func (g *NetworkGuard) UpdateNetworkConfig(mode domain.NetworkProxyMode, proxyURL string, allowTUNFakeIP bool) error {
+	return g.UpdateNetworkConfigGen(0, mode, proxyURL, allowTUNFakeIP)
+}
+
+// UpdateNetworkConfigGen applies a monotonic-generation network configuration update.
+// When gen > 0 and an equal-or-newer generation has already been applied, stale out-of-order
+// updates are ignored so concurrent updates always converge to the newest settings.
+func (g *NetworkGuard) UpdateNetworkConfigGen(gen uint64, mode domain.NetworkProxyMode, proxyURL string, allowTUNFakeIP bool) error {
 	if g == nil {
 		return nil
 	}
@@ -333,9 +359,16 @@ func (g *NetworkGuard) UpdateNetworkConfig(mode domain.NetworkProxyMode, proxyUR
 		mode = domain.NetworkProxyModeDirect
 	}
 	g.mu.Lock()
+	if gen > 0 && gen < g.networkConfigGen {
+		g.mu.Unlock()
+		return nil
+	}
 	if err := g.applyNetworkConfigLocked(mode, proxyURL, allowTUNFakeIP); err != nil {
 		g.mu.Unlock()
 		return err
+	}
+	if gen > 0 {
+		g.networkConfigGen = gen
 	}
 	oldTransports := make([]*http.Transport, 0, len(g.proxyTransports))
 	for _, tr := range g.proxyTransports {

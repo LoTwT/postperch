@@ -360,7 +360,8 @@ func (s *SourceScheduler) executeLocked(
 		ctx = s.runCtx
 	}
 
-	inst, sb, runGen, expect, err := s.manager.loadVerifiedSandboxWithMeta(ctx, instanceID, 0)
+	inst, sb, runGen, expect, releaseSB, err := s.manager.acquireVerifiedSandboxWithMeta(ctx, instanceID, 0)
+	defer releaseSB()
 	if err != nil {
 		if errors.Is(err, plugins.ErrRunExpired) {
 			// N3 / R2: Generation was invalidated by a live upgrade/config/secret update (or stale
