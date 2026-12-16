@@ -1006,7 +1006,11 @@ func renderSchemaConfigField(
 				cb.OnChange(onChanged)
 			}
 			if spec.Description != "" {
-				mygoui.Text(spec.Description).Style(s.FontSize(12), s.TextColor(paperSky.TextMuted))
+				mygoui.Text(spec.Description).Style(
+					s.Width(s.Fill),
+					s.FontSize(12),
+					s.TextColor(paperSky.TextMuted),
+				)
 			}
 			return
 		}
@@ -1042,35 +1046,54 @@ func renderSchemaConfigField(
 
 		switch spec.Type {
 		case configFieldEnum:
-			mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
-				for _, opt := range spec.Enum {
-					val := opt
-					isSelected := func() bool { return strSig.Get() == val }
-					mygoui.Button(val).
-						Label(labelPrefix+"-"+val).
-						Style(
-							s.FontSize(12),
-							s.Padding(4, 10),
-							s.Radius(paperSky.RadiusControl),
-							s.Background(paperSky.SurfaceElevated),
-							s.TextColor(paperSky.TextSecondary),
-							s.BorderWidth(1),
-							s.BorderColor(paperSky.BorderDefault),
-							s.When(isSelected,
-								s.Background(paperSky.AccentSoft),
-								s.TextColor(paperSky.TextAccent),
-								s.BorderColor(paperSky.AccentPrimary),
-								s.FontWeight(s.Semibold),
-							),
-						).
-						OnClick(func() {
-							strSig.Set(val)
-							if onChanged != nil {
-								onChanged()
-							}
-						})
-				}
-			})
+			if spec.InvalidEnum || len(spec.Enum) == 0 {
+				mygoui.Text("该字段的枚举定义无效（无可用字符串选项），无法保存配置").
+					Label(labelPrefix).
+					Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.TextColor(paperSky.DangerFg),
+						s.Background(paperSky.DangerBg),
+						s.Padding(6, 10),
+						s.Radius(paperSky.RadiusControl),
+					)
+				break
+			}
+			mygoui.Row().
+				Label(labelPrefix).
+				Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(8)).
+				Children(func() {
+					for _, opt := range spec.Enum {
+						val := opt
+						optLabel := spec.EnumOptionLabel(val)
+						isSelected := func() bool { return strSig.Get() == val }
+						mygoui.Button(optLabel).
+							Label(labelPrefix+"-"+val).
+							Style(
+								s.FontSize(12),
+								s.Padding(5, 12),
+								s.Radius(paperSky.RadiusControl),
+								s.Background(paperSky.SurfaceElevated),
+								s.TextColor(paperSky.TextSecondary),
+								s.BorderWidth(1),
+								s.BorderColor(paperSky.BorderDefault),
+								s.Cursor(s.CursorPointer),
+								s.Hover(s.Background(paperSky.SurfaceSubtle)),
+								s.When(isSelected,
+									s.Background(paperSky.AccentSoft),
+									s.TextColor(paperSky.TextAccent),
+									s.BorderColor(paperSky.AccentPrimary),
+									s.FontWeight(s.Semibold),
+								),
+							).
+							OnClick(func() {
+								strSig.Set(val)
+								if onChanged != nil {
+									onChanged()
+								}
+							})
+					}
+				})
 		case configFieldStringArray:
 			ta := mygoui.TextArea(strSig).Placeholder("每行填写一项")
 			if onChanged != nil {

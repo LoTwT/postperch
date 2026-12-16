@@ -7,52 +7,70 @@
 
 ---
 
-## 第一部分：PostPerch Desktop 官方 `postperch.github-source` 插件（`M6-1`）
+## 第一部分：PostPerch Desktop 官方 `postperch.github-source` 插件（`M6-1` / `M6-2a`）
 
 ### D1. 分发边界、零预装与运行时约束
 
-- **源码与嵌入**：单文件 TypeScript 源码位于 `apps/desktop/plugins/official/github-source/github-source.ts`，在 `apps/desktop/plugins/official/catalog.go` 中经 `//go:embed` 注册为只读官方目录条目（ID `postperch.github-source`、名称 `GitHub 公开仓库来源`、版本 `1.0.0`、角色 `source`）。
-- **零预装、零特权**：全新启动时已安装插件数恒为 `0`；用户通过「插件管理 → 官方插件目录 → 审查并导入」触发内容寻址落盘，与本地插件一致走 `PreviewArtifact` 零代码执行预审、静态权限弹窗（实时展示派生五元组与 `30s` / `5 MiB` 非默认运行预算）与双哈希绑定显式授权。
+- **源码与嵌入**：单文件 TypeScript 源码位于 `apps/desktop/plugins/official/github-source/github-source.ts`，在 `apps/desktop/plugins/official/catalog.go` 中经 `//go:embed` 注册为只读官方目录条目（ID `postperch.github-source`、名称 `GitHub 公开仓库来源`、版本 **`1.1.0`**、角色 `source`）。
+- **零预装、零特权与升级兼容**：全新启动时已安装插件数恒为 `0`；用户通过「插件管理 → 官方插件目录 → 审查并导入」触发内容寻址落盘，与本地插件一致走 `PreviewArtifact` 零代码执行预审、静态权限弹窗（实时展示派生五元组与 `30s` / `5 MiB` 非默认运行预算）与双哈希绑定显式授权。已安装的 `v1.0.0` 实例通过官方目录标准升级差异审阅原子升级至 `v1.1.0`，保留原配置、凭据、暂停状态与历史 checkpoint，未配置的新字段在 UI 草稿与运行时自动采用 `v1.1.0` 预设默认值。
 - **`moejs@v0.2.0-alpha.3` 约束**：纯 type-stripping TypeScript（不使用 `enum`、带值 `namespace`、构造函数参数属性，0 模块导入）；零 Node 内置依赖，使用纯 JS UTF-8 字节计数与完整 Unicode 码点安全截断（正确处理 UTF-16 surrogate pairs，不劈裂 CJK/emoji），使用 `host.crypto.sha256` 计算哈希。
 
-### D2. Manifest 权限、预算与 `config_schema`
+### D2. Manifest 权限、预算与 `config_schema`（`v1.1.0`）
 
 - **运行预算（`limits`）**：`run_timeout_ms: 30000`（30 秒，低于宿主 60 秒天花板）、`max_response_bytes: 5242880`（5 MiB，低于宿主 16 MiB 天花板）。
 - **网络与凭据权限**：
   - `permissions.network.hosts: ["api.github.com"]`，`allow_public_redirects: false`（禁止任何 `3xx` 重定向）；
   - `permissions.secrets: ["github_pat"]`（Fine-grained PAT，显式可选凭据，仅用于将公开仓限流由 60/h 提至 5,000/h）；
   - 单条统一 `auth_bindings`：`secret_ref: "github_pat"`、`repo_config_key: "repos"`、`repo_streams: ["issues", "pulls", "releases"]`、`optional: true`、`require_public_only: true`、`scheme: "https"`、`host: "api.github.com"`、`methods: ["GET"]`、`header_name: "Authorization"`、`header_template: "Bearer {{secret}}"`、`disallow_query_on_exact: true`、`allowed_query_params: ["state","sort","direction","per_page","since","page","after","before","cursor"]`。
-- **配置 Schema（`config_schema`）**：
+- **配置 Schema（`config_schema`，按 `x-order` `1..17` 顺序渲染）**：
 
-| 字段 | 类型 | 必填 | 默认值 | 约束与说明 |
-|---|---|---|---|---|
-| `repos` | `string[]` | 是 | - | `minItems: 1`、`maxItems: 20`，每项 `<owner>/<repo>`（UI 自动去空白与空行，运行时小写规范化去重） |
-| `include_issues` | `boolean` | 否 | `true` | 是否同步 Issues（`github.issue`） |
-| `include_pull_requests` | `boolean` | 否 | `true` | 是否同步 Pull Requests（`github.pull_request`） |
-| `include_releases` | `boolean` | 否 | `true` | 是否同步 Releases（`github.release`，不含裸 Git Tags） |
-| `include_prereleases` | `boolean` | 否 | `false` | 是否包含标记为 `prerelease` 的 Release（`draft` 始终过滤） |
-| `poll_interval_seconds` | `integer` | 否 | `300` | `60..86400` 秒 |
-| `initial_lookback_hours` | `integer` | 否 | `24` | `1..168` 小时 |
-| `max_content_bytes` | `integer` | 否 | `16384` | `1024..65536` UTF-8 字节（默认 16 KiB） |
+| `x-order` | 字段 | 类型 | 必填 | 默认值 | 约束与说明 |
+|---:|---|---|---|---|---|
+| 1 | `repos` | `string[]` | 是 | - | `minItems: 1`、`maxItems: 20`，每项 `<owner>/<repo>`（UI 自动去空白与空行，运行时小写规范化去重） |
+| 2 | `include_issues` | `boolean` | 否 | `true` | 是否同步 Issues（`github.issue`） |
+| 3 | `issue_state` | `string` (`enum`) | 否 | `"open"` | 枚举 `["open", "all"]`（`x-enum-labels`：`仅开放 (open)` / `全部状态 (all)`）；仅控制未跟踪 Issue 入库范围，API 查询仍保持 `state=all` 以支持已跟踪关闭事件 |
+| 4 | `include_pull_requests` | `boolean` | 否 | `true` | 是否同步 Pull Requests（`github.pull_request`） |
+| 5 | `pr_state` | `string` (`enum`) | 否 | `"open"` | 枚举 `["open", "all"]`（`x-enum-labels`：`仅开放 (open)` / `全部状态 (all)`）；仅控制未跟踪 PR 入库范围，API 查询仍保持 `state=all` |
+| 6 | `include_draft_prs` | `boolean` | 否 | `false` | 关闭时跳过未跟踪草稿 PR 且**不写入 `items`**，待其转为 Ready for Review 时作为新开放 PR 发现 |
+| 7 | `include_releases` | `boolean` | 否 | `true` | 是否同步 Releases（`github.release`，不含裸 Git Tags） |
+| 8 | `include_prereleases` | `boolean` | 否 | `false` | 是否包含标记为 `prerelease` 的 Release（`draft` 始终过滤） |
+| 9 | `tracked_close_action` | `string` (`enum`) | 否 | `"notify"` | 枚举 `["notify", "ignore"]`（`x-enum-labels`：`推送关闭/合并更新` / `静默忽略关闭`）；控制已跟踪开放条目关闭/合并时推送更新或静默刷新指纹（均保留重开检测能力） |
+| 10 | `notify_on_metadata_changes` | `boolean` | 否 | `false` | 关闭时抑制生命周期未变、仅标题/标签/Reviewer 变动的噪音，并静默刷新指纹 `h`/`t`（避免后续切回 `true` 时重放历史编辑） |
+| 11 | `ignore_bots` | `boolean` | 否 | `true` | 跳过 `user.type === "Bot"` 或 `login` 以 `[bot]` 结尾（大小写不敏感）的账号，同时检查 Issues/PRs `user` 与 Releases `author` |
+| 12 | `include_labels` | `string[]` | 否 | `[]` | 可选；大小写不敏感命中任一标签才通过，留空不限（不影响 Releases） |
+| 13 | `exclude_labels` | `string[]` | 否 | `[]` | 可选；大小写不敏感命中任一标签则跳过，**优先级严格高于 `include_labels`**（不影响 Releases） |
+| 14 | `max_initial_items_per_stream` | `integer` | 否 | `20` | `1..200`；仅首次基准扫描（`watermark == null`）生效，按最新优先最多入库 `N` 条匹配项 |
+| 15 | `initial_lookback_hours` | `integer` | 否 | `24` | `1..168` 小时 |
+| 16 | `poll_interval_seconds` | `integer` | 否 | `300` | `60..86400` 秒 |
+| 17 | `max_content_bytes` | `integer` | 否 | `16384` | `1024..65536` UTF-8 字节（默认 16 KiB） |
 
-### D3. 公开仓双重门禁与三流状态机
+### D3. 公开仓双重门禁、首次最新 N 条策略、过滤降噪与三流状态机
 
 1. **每轮每仓全量公开性预检（无元数据 ETag 缓存）**：
    - 每轮对每个仓库执行 `GET https://api.github.com/repos/<owner_lower>/<repo_lower>`（**绝不发送 `If-None-Match` / `If-Modified-Since`**）；
    - Go 宿主 `NetworkGuard` 与插件双重校验 `200 OK`、`id > 0`、`full_name` 大小写不敏感匹配、`private === false`；验证通过后宿主原子注册 `/repositories/<repo_id>/{issues,pulls,releases}` 派生分页路径；
    - 若为私有、异常、公转私或 `3xx`，宿主立即撤销运行期核验态与派生绑定（0 流请求），插件记录诊断与仓级退避并跳过该仓；私转公后下轮自动恢复。若仓库 `repo_id` 变更则重置流基线。
-2. **三流显式状态机**：
-   - 每仓每流维护 `{ watermark, candidate_watermark, resume, history_floor, scan_anchor, baseline_epoch, items }`；达到页预算（每流每轮最多 `5` 页）、限流、软超时或中途失败时**绝不提前推进 `watermark`**；
-   - **Issues（`github.issue`）**：`since = logical_since - 1s` 缓冲 + `resume` + 跨页同秒 `pass_ids`（有界上限 `2000`，触达上限记录 `warn` 与 `pass_ids_overflow` 保护防死循环）双轮不动点校验，过滤 `pull_request != null`；快照跟踪 `(state, state_reason)`；
-   - **PRs（`github.pull_request`）**：按 `updated` 降序分页，首页记录 `candidate_watermark`，仅触达 `updated_at < stop_before` 或无 `next` 页时推进 `watermark` 并清除 `resume`；快照跟踪 `(state, draft, merged, requested_reviewers, requested_teams)`；
-   - **Releases（`github.release`）**：`effectiveAt = published_at || created_at`，始终过滤 `draft === true`，按 `include_prereleases` 过滤 `prerelease === true`；因 `/releases` 非严格单调，仅当**整页有效条目均早于 `stop_before`** 或无 `next` 页时停止翻页；条目身份绑定数字 `release.id`（非可变 `tag_name`）；`title` 在 `name` 为空或等于 `tag_name` 时不重复拼接；不承诺捕获纯正文编辑或任意历史撤回；
-   - **严格三态分页校验（`Link: <...>; rel="next"`）**：解析为 `none` / `valid` / `invalid` 三态——除校验 `https://api.github.com` 源、白名单路径（含 `/repositories/<repo_id>/<stream>`）、白名单参数名、禁重复参数与禁自循环外，强制核对固定查询语义一致（`state`/`sort`/`direction`/`per_page`、Issues 的 `since` 与当前扫描锚点一致，且必须携带 `page`/`after`/`before`/`cursor` 之一）；一旦判定 `invalid`，**绝不视为到达尾页或推进 `watermark`**，而是记录诊断并中止当前流以待重试。
+2. **首次基准扫描上限（`max_initial_items_per_stream`，默认 `20`）与方向切换**：
+   - 仅在 `st.watermark == null` 的首次基准扫描生效，后续增量同步不受该上限约束；
+   - **Issues 首次扫描（`watermark == null`）采用 `sort=updated&direction=desc`**（附带 `since = history_floor - 1s`），按最新优先收集满 `max_initial_items_per_stream` 条匹配项（被过滤项不占用配额）即停止翻页，将 `watermark` 推进到已扫描最新时间戳并收紧 `history_floor` 以防止后续增量回补被截断的更旧条目；进入增量阶段（`watermark != null`）后自动切回 `direction=asc` + `since = max(watermark - 60s, history_floor) - 1s` + 跨页同秒 `pass_ids`（上限 `2000`，溢出保护）双轮不动点校验；
+   - **PRs**（`direction=desc`）与 **Releases**（最新在前）同样在首次扫描收集满 `max_initial_items_per_stream` 条匹配项即停止翻页、推进 `watermark` 并收紧 `history_floor`；
+   - 若首次扫描全部条目均被过滤（0 条匹配），正常结束扫描并按已扫描最新时间戳或当前扫描锚点推进 `watermark`，避免下轮反复全量回扫。
+3. **过滤、降噪与未跟踪/已跟踪语义分离**：
+   - **API 查询保持 `state=all`**：即便 `issue_state="open"` 或 `pr_state="open"`，请求 `/issues` 与 `/pulls` 仍保持 `state=all`，确保已跟踪的开放条目被关闭或合并时可被及时捕获；
+   - **未跟踪条目（`!prev`）过滤**：依次执行 `ignore_bots`、`include_draft_prs`（草稿 PR 跳过且不写入 `items`，转为 Ready 后作为新开放 PR 入库）、`issue_state`/`pr_state`（非 `open` 条目跳过且不占用 `items` 300 条容量预算）以及 `exclude_labels`（优先）/`include_labels` 标签过滤（Releases 不受标签过滤影响）；
+   - **已跟踪条目（`prev` 已在 `items` 中）更新**：通过指纹中的独立生命周期短码 `ls`（Issue：`o`/`c`/`cn`/`cd`；PR：`o`/`d`/`c`/`m`；Release：`p`/`s`）分离生命周期变迁与纯元数据变化：
+     - **关闭/合并（`!prev.c && isClosed`）**：`tracked_close_action === "notify"`（且未被 `ignore_bots`/`exclude_labels` 拦截）时推送更新；`tracked_close_action === "ignore"` 时静默更新 `c=true`/`ls`/`h`/`t` 而不发消息，同时保留后续重开检测能力；
+     - **重开（`prev.c && !isClosed`）与 Draft 转正式**：按当前过滤条件（`include_draft_prs`、`ignore_bots`、标签过滤）判断是否推送；
+     - **纯元数据变化（`ls` 未变，仅标题/标签/Reviewer 变化）**：仅在 `notify_on_metadata_changes === true` 且满足当前过滤条件时推送；当为 `false` 时静默刷新指纹 `h`/`t`（不发消息），确保后续开启该选项时不会重放历史编辑；
+     - **向后兼容 `v1.0.0` 旧 checkpoint**：缺少 `ls` 的旧指纹先比对 `v1.0.0` 规范快照哈希，未变则静默原地升级补充 `ls`（0 误报），有变则结合 `prev.c` 安全推断生命周期变化；
+   - **三流状态机与严格三态分页校验**：每仓每流维护 `{ watermark, candidate_watermark, resume, history_floor, scan_anchor, baseline_epoch, items }`，每流每轮最多 `5` 页；`parseNextLink` 同步按本次请求实际 `direction`（首次 Issues 为 `desc`，增量 Issues 为 `asc`，PRs 为 `desc`）校验 `Link: rel="next"` 查询语义一致性，任一漂移立即判定 `invalid` 并中止当前流而不推进 `watermark`。
+   - **后续底座实体归并演进位（`M6-2b` 预留）**：当前 `v1.1.0` 保持每条生命周期/更新事件独立追加（零底座 Schema 变更），已在 `metadata` 中完整保留 `(provider, repo_id, stream, number/release_id, state, effective_status)` 等稳定实体标识，供后续步骤（`M6-2b` 底座实体归并 `update_entity` + 分拣状态联动）平滑衔接。
 
 ### D4. 紧凑指纹、确定性防吞变 `external_id` 与零标签污染
 
 - **紧凑指纹与容量淘汰**：
-  - 每条指纹结构为 `{ h, t, c, u, k }`（不存正文与明文评审人列表），其中 `h` 为关键状态快照的 12 位 SHA-256 哈希，`t` 为最近观测时间戳（用于淘汰排序），`c` 为关闭/稳定状态标记，`u` 为上次入库时的上游规范事件时间戳秒数（Issue/PR 取 `updated_at`，缺省回落 `created_at`；Release 取 `published_at || created_at`，换算为 Unix 秒整数），`k` 为同一秒 `u` 内的变迁序号（初值 `0`）；
-  - 驻留期间若 `snapHash12 === prev.h` 则跳过入库并保留原 `(u, k)`（仅刷新 `t`），维持 100% 评论噪音抑制；若状态变化且 `eventTsSec === prev.u` 则递增 `k = prev.k + 1`，否则新时间戳重置 `k = 0`；
+  - 每条指纹结构为 `{ h, ls, t, c, u, k }`（不存正文与明文评审人列表），其中 `h` 为含生命周期与元数据（标题/规范化标签/评审人）快照的 12 位 SHA-256 哈希，`ls` 为生命周期状态短码（`o`/`d`/`c`/`cn`/`cd`/`m`/`p`/`s`），`t` 为最近观测时间戳（用于淘汰排序），`c` 为关闭/稳定状态标记，`u` 为上次入库时的上游规范事件时间戳秒数（Issue/PR 取 `updated_at`，缺省回落 `created_at`；Release 取 `published_at || created_at`，换算为 Unix 秒整数），`k` 为同一秒 `u` 内的变迁序号（初值 `0`）；
+  - 驻留期间若 `snapHash12 === prev.h` 则跳过入库并保留原 `(u, k)`（仅刷新 `t`），维持 100% 评论与纯正文编辑噪音抑制；若静默更新指纹（如 `tracked_close_action="ignore"` 或 `notify_on_metadata_changes=false`）亦保留原 `(u, k)` 并持久化更新后的 `h`/`ls`/`c`；若触发新消息入库且 `eventTsSec === prev.u` 则递增 `k = prev.k + 1`，否则新时间戳重置 `k = 0`；
   - 单流上限 `300` 条、整实例总上限 `3000` 条，超限时优先淘汰 `c === true` 且 `t` 最旧的条目并记录 `warn` 诊断日志。
 - **确定性防吞变 `external_id` 与有界缓存边界**：`github:<repo_id>:<issue|pr|release>:<num_or_id>:e<epoch>:u<eventTsSec>:k<sameSecSeq>:<snapHash12>`。在单流 `300` 条、整实例 `3000` 条指纹驻留期内，严格保证评论零噪音与同秒多变迁不冲突；条目不在 `items` 中（首次发现或容量淘汰后再现）时统一以 `k = 0` 生成：
   - **常规淘汰后不变重扫零重复**：301 条不变开放 PR 或整实例 3000 条淘汰后的常规不变条目跨轮重扫时，`u`、`k=0` 与 `snapHash12` 完全一致，由 SQLite 100% 去重（0 条重复消息）；

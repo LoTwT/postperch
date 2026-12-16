@@ -455,6 +455,7 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 		"repos":                 []string{"LoTwT/PostPerch"},
 		"include_issues":        true,
 		"include_pull_requests": true,
+		"include_draft_prs":     true,
 		"include_releases":      true,
 		"include_prereleases":   includePrerel,
 		"max_content_bytes":     1024,
@@ -552,6 +553,7 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 			"repos":                 []string{"LoTwT/PostPerch"},
 			"include_issues":        true,
 			"include_pull_requests": true,
+			"include_draft_prs":     true,
 			"include_releases":      true,
 			"include_prereleases":   true,
 			"max_content_bytes":     1024,
@@ -621,6 +623,7 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 
 	var (
 		mu                sync.Mutex
+		seedIssuesDone    bool
 		firstAnchorSince  string
 		anchorPassCount   int
 		reanchorPassCount int
@@ -646,6 +649,14 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 			return makeMockGHResp(req, 200, `{"id":20002,"full_name":"octo/state-test","private":false}`, hdrs), nil
 
 		case "/repos/octo/state-test/issues", "/repositories/20002/issues":
+			mu.Lock()
+			seeded := seedIssuesDone
+			mu.Unlock()
+			if !seeded {
+				// Seed round (watermark == null -> initial direction=desc): return empty so
+				// issues advances watermark=history_floor and Run 1 exercises incremental direction=asc.
+				return makeMockGHResp(req, 200, `[]`, hdrs), nil
+			}
 			page := q.Get("page")
 			sinceVal := q.Get("since")
 			mu.Lock()
@@ -771,8 +782,31 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 
 	h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
 		"repos":                  []string{"octo/state-test"},
+		"include_issues":         true,
+		"include_pull_requests":  false,
+		"include_releases":       false,
 		"initial_lookback_hours": 24,
 	}, nil)
+
+	// Seed round: establish issues watermark (empty initial desc scan) while pulls/releases remain uninitialized.
+	if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err != nil {
+		t.Fatalf("Seed issues SyncNow: %v", err)
+	}
+	mu.Lock()
+	seedIssuesDone = true
+	mu.Unlock()
+	if _, err := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID: inst.InstanceID,
+		Config: map[string]any{
+			"repos":                  []string{"octo/state-test"},
+			"include_issues":         true,
+			"include_pull_requests":  true,
+			"include_releases":       true,
+			"initial_lookback_hours": 24,
+		},
+	}); err != nil {
+		t.Fatalf("UpdatePluginConfig enable all streams: %v", err)
+	}
 
 	// Run 1: Issues runs 2 anchor passes (2+2=4 pages) + re-anchor pass (1 page = 5 pages total!) and completes;
 	// PRs hits MAX_PAGES_PER_STREAM=5 with resume != nil & watermark == nil; Releases completes via whole-page-old page 2.
@@ -871,12 +905,19 @@ func TestOfficialGitHubSourcePassIDsCap2000(t *testing.T) {
 	// 2000 hard cap cleanly without triggering 2100 issue inserts; verify pass_ids never exceeds 2000
 	// and overflow protection finishes cleanly without looping.
 	var anchorSince string
+	var seeded bool
 	var mu sync.Mutex
 	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
 		case "/repos/octo/passcap":
 			return makeMockGHResp(req, 200, `{"id":20999,"full_name":"octo/passcap","private":false}`, nil), nil
 		case "/repos/octo/passcap/issues", "/repositories/20999/issues":
+			mu.Lock()
+			isSeeded := seeded
+			mu.Unlock()
+			if !isSeeded {
+				return makeMockGHResp(req, 200, `[]`, nil), nil
+			}
 			q := req.URL.Query()
 			sinceVal := q.Get("since")
 			mu.Lock()
@@ -925,6 +966,12 @@ func TestOfficialGitHubSourcePassIDsCap2000(t *testing.T) {
 		"include_releases":      false,
 	}
 	sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-passcap", cfg, nil, transport, obs)
+	if _, err := callOfficialSyncDirect(t, h.store, sb, "inst-passcap"); err != nil {
+		t.Fatalf("seed pass_ids cap sync failed: %v", err)
+	}
+	mu.Lock()
+	seeded = true
+	mu.Unlock()
 	res, err := callOfficialSyncDirect(t, h.store, sb, "inst-passcap")
 	if err != nil {
 		t.Fatalf("pass_ids cap sync failed: %v", err)
@@ -1455,10 +1502,11 @@ func TestOfficialGitHubSourceR1MidPageSplitFailureNoDataLoss(t *testing.T) {
 	})
 
 	cfg := map[string]any{
-		"repos":                 []string{"org/r1split"},
-		"include_issues":        false,
-		"include_pull_requests": true,
-		"include_releases":      false,
+		"repos":                        []string{"org/r1split"},
+		"include_issues":               false,
+		"include_pull_requests":        true,
+		"include_releases":             false,
+		"max_initial_items_per_stream": 100,
 	}
 	sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-r1", cfg, nil, transport, obs)
 
@@ -1773,7 +1821,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 		// while every individual stream stays <= 300!) -> triggers global 3000 cap eviction!
 		// Then unchanged rescan -> 0 duplicates; then reopen at newer T3 -> committed=1, deduplicated=0!
 		repos := []string{"org/g1", "org/g2", "org/g3", "org/g4"}
-		phase := "initial"
+		phase := "seed"
 		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4800"}
 			for rIdx, r := range repos {
@@ -1782,6 +1830,9 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 					return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":%q,"private":false}`, repoID, r), hdrs), nil
 				}
 				if req.URL.Path == "/repos/"+r+"/issues" || req.URL.Path == fmt.Sprintf("/repositories/%d/issues", repoID) {
+					if phase == "seed" {
+						return makeMockGHResp(req, 200, `[]`, hdrs), nil
+					}
 					if phase == "reopen" {
 						if rIdx == 0 {
 							body, _ := json.Marshal([]map[string]any{
@@ -1809,7 +1860,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
 				}
 				if req.URL.Path == "/repos/"+r+"/pulls" || req.URL.Path == fmt.Sprintf("/repositories/%d/pulls", repoID) {
-					if phase == "reopen" {
+					if phase == "seed" || phase == "reopen" {
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
 					items := make([]map[string]any, 260)
@@ -1827,7 +1878,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
 				}
 				if req.URL.Path == "/repos/"+r+"/releases" || req.URL.Path == fmt.Sprintf("/repositories/%d/releases", repoID) {
-					if phase == "reopen" {
+					if phase == "seed" || phase == "reopen" {
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
 					items := make([]map[string]any, 260)
@@ -1852,8 +1903,15 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 
 		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
 			"repos":               repos,
+			"issue_state":         "all",
 			"include_prereleases": true,
 		}, nil)
+
+		// Seed watermarks for all 4 repos so the subsequent 260-item/stream incremental burst is not capped at 200.
+		if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err != nil {
+			t.Fatalf("seed global 3000 cap run failed: %v", err)
+		}
+		phase = "initial"
 
 		totalCommitted := 0
 		for round := 0; round < 5; round++ {
@@ -1964,10 +2022,11 @@ func TestOfficialGitHubSourceR4ExactJSONBatchCapAndUntrustedBounds(t *testing.T)
 		})
 
 		cfg := map[string]any{
-			"repos":                 []string{"org/batch"},
-			"include_issues":        true,
-			"include_pull_requests": false,
-			"include_releases":      false,
+			"repos":                        []string{"org/batch"},
+			"include_issues":               true,
+			"include_pull_requests":        false,
+			"include_releases":             false,
+			"max_initial_items_per_stream": 100,
 		}
 		sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-batch50", cfg, map[string]string{"github_pat": secretPAT}, transport, obs)
 		res, err := callOfficialSyncDirect(t, h.store, sb, "inst-batch50")
@@ -2047,11 +2106,12 @@ func TestOfficialGitHubSourceR4ExactJSONBatchCapAndUntrustedBounds(t *testing.T)
 		})
 
 		cfg := map[string]any{
-			"repos":                 []string{"org/esc"},
-			"include_issues":        true,
-			"include_pull_requests": false,
-			"include_releases":      false,
-			"max_content_bytes":     65536,
+			"repos":                        []string{"org/esc"},
+			"include_issues":               true,
+			"include_pull_requests":        false,
+			"include_releases":             false,
+			"max_initial_items_per_stream": 50,
+			"max_content_bytes":            65536,
 		}
 		sb := buildRealOfficialGitHubSandbox(t, h.store, "inst-esc", cfg, nil, transport, obs)
 		res, err := callOfficialSyncDirect(t, h.store, sb, "inst-esc")
@@ -2144,11 +2204,16 @@ func TestOfficialGitHubSourceR4ExactJSONBatchCapAndUntrustedBounds(t *testing.T)
 			case "/repos/org/cas/issues", "/repositories/7002/issues":
 				q := req.URL.Query()
 				sinceVal := q.Get("since")
+				dirVal := q.Get("direction")
+				if dirVal == "" {
+					dirVal = "desc"
+				}
 				page := q.Get("page")
 				if page == "" || page == "1" {
 					hdrs := map[string]string{
 						"Link": fmt.Sprintf(
-							`<https://api.github.com/repositories/7002/issues?state=all&sort=updated&direction=asc&per_page=100&since=%s&page=2>; rel="next"`,
+							`<https://api.github.com/repositories/7002/issues?state=all&sort=updated&direction=%s&per_page=100&since=%s&page=2>; rel="next"`,
+							dirVal,
 							url.QueryEscape(sinceVal),
 						),
 					}
@@ -2168,7 +2233,8 @@ func TestOfficialGitHubSourceR4ExactJSONBatchCapAndUntrustedBounds(t *testing.T)
 					}
 					hdrs := map[string]string{
 						"Link": fmt.Sprintf(
-							`<https://api.github.com/repositories/7002/issues?state=all&sort=updated&direction=asc&per_page=100&since=%s&page=3>; rel="next"`,
+							`<https://api.github.com/repositories/7002/issues?state=all&sort=updated&direction=%s&per_page=100&since=%s&page=3>; rel="next"`,
+							dirVal,
 							url.QueryEscape(sinceVal),
 						),
 					}
@@ -2443,12 +2509,16 @@ func TestOfficialGitHubSourceR8Unchanged301PRsZeroDuplicatesAcrossRounds(t *test
 	ctx := context.Background()
 	fixedUpdatedAt := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute).Format(time.RFC3339)
 
+	seeded := false
 	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
 		switch req.URL.Path {
 		case "/repos/org/unchanged301":
 			return makeMockGHResp(req, 200, `{"id":8801,"full_name":"org/unchanged301","private":false}`, hdrs), nil
 		case "/repos/org/unchanged301/pulls", "/repositories/8801/pulls":
+			if !seeded {
+				return makeMockGHResp(req, 200, `[]`, hdrs), nil
+			}
 			pageNum := 1
 			if p := req.URL.Query().Get("page"); p != "" {
 				pageNum, _ = strconv.Atoi(p)
@@ -2486,6 +2556,12 @@ func TestOfficialGitHubSourceR8Unchanged301PRsZeroDuplicatesAcrossRounds(t *test
 		"include_pull_requests": true,
 		"include_releases":      false,
 	}, nil)
+
+	// Seed watermark first so incremental mode ingests all 301 PRs without initial 200-item cap.
+	if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err != nil {
+		t.Fatalf("Seed round failed: %v", err)
+	}
+	seeded = true
 
 	s1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 	if err != nil || s1.Committed != 301 {

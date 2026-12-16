@@ -37,6 +37,8 @@ type configFieldSpec struct {
 	Format      string
 	Required    bool
 	Enum        []string
+	EnumLabels  map[string]string
+	InvalidEnum bool
 	Default     any
 	Minimum     *float64
 	Maximum     *float64
@@ -47,6 +49,18 @@ type configFieldSpec struct {
 	DerivesAuth bool
 }
 
+func (sp configFieldSpec) EnumOptionLabel(val string) string {
+	if len(sp.EnumLabels) > 0 {
+		if lbl := strings.TrimSpace(sp.EnumLabels[val]); lbl != "" {
+			return lbl
+		}
+	}
+	if val == "" {
+		return "（空值）"
+	}
+	return val
+}
+
 type jsonSchemaDoc struct {
 	Type       string                       `json:"type"`
 	Required   []string                     `json:"required"`
@@ -54,17 +68,18 @@ type jsonSchemaDoc struct {
 }
 
 type jsonSchemaPropDoc struct {
-	Type        string            `json:"type"`
-	Title       string            `json:"title"`
-	Description string            `json:"description"`
-	Format      string            `json:"format"`
-	Enum        []json.RawMessage `json:"enum"`
-	Default     any               `json:"default"`
-	Minimum     *float64          `json:"minimum"`
-	Maximum     *float64          `json:"maximum"`
-	MinItems    *int              `json:"minItems"`
-	MaxItems    *int              `json:"maxItems"`
-	Order       *int              `json:"x-order"`
+	Type        string          `json:"type"`
+	Title       string          `json:"title"`
+	Description string          `json:"description"`
+	Format      string          `json:"format"`
+	Enum        json.RawMessage `json:"enum"`
+	EnumLabels  json.RawMessage `json:"x-enum-labels"`
+	Default     any             `json:"default"`
+	Minimum     *float64        `json:"minimum"`
+	Maximum     *float64        `json:"maximum"`
+	MinItems    *int            `json:"minItems"`
+	MaxItems    *int            `json:"maxItems"`
+	Order       json.RawMessage `json:"x-order"`
 	Items       *struct {
 		Type string `json:"type"`
 	} `json:"items"`
@@ -135,17 +150,13 @@ func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, aut
 			label = key
 		}
 		ft := resolveConfigFieldType(prop)
-		var enumOpts []string
-		if len(prop.Enum) > 0 {
-			for _, rawOpt := range prop.Enum {
-				var sOpt string
-				if err := json.Unmarshal(rawOpt, &sOpt); err == nil {
-					enumOpts = append(enumOpts, sOpt)
-				} else {
-					enumOpts = append(enumOpts, strings.TrimSpace(string(rawOpt)))
-				}
-			}
-			if len(enumOpts) > 0 && ft != configFieldBoolean {
+		enumDeclared, enumOpts := parseSchemaEnum(prop.Enum, ft)
+		invalidEnum := false
+		if enumDeclared && ft != configFieldBoolean {
+			if ft == configFieldString {
+				ft = configFieldEnum
+				invalidEnum = len(enumOpts) == 0
+			} else if len(enumOpts) > 0 {
 				ft = configFieldEnum
 			}
 		}
@@ -157,12 +168,14 @@ func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, aut
 			Format:      strings.ToLower(strings.TrimSpace(prop.Format)),
 			Required:    req,
 			Enum:        enumOpts,
+			EnumLabels:  parseSchemaEnumLabels(prop.EnumLabels),
+			InvalidEnum: invalidEnum,
 			Default:     prop.Default,
 			Minimum:     cloneFloat64Ptr(prop.Minimum),
 			Maximum:     cloneFloat64Ptr(prop.Maximum),
 			MinItems:    cloneIntPtr(prop.MinItems),
 			MaxItems:    cloneIntPtr(prop.MaxItems),
-			Order:       cloneIntPtr(prop.Order),
+			Order:       parseSchemaOrder(prop.Order),
 			DerivesHost: derives,
 			DerivesAuth: derivesAuth,
 		})
@@ -199,6 +212,83 @@ func cloneIntPtr(v *int) *int {
 	}
 	cp := *v
 	return &cp
+}
+
+func parseSchemaEnum(raw json.RawMessage, ft configFieldType) (declared bool, opts []string) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || !strings.HasPrefix(trimmed, "[") {
+		return false, nil
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawItems); err != nil {
+		return false, nil
+	}
+	for _, rawOpt := range rawItems {
+		optTrim := strings.TrimSpace(string(rawOpt))
+		if optTrim == "" || optTrim == "null" {
+			continue
+		}
+		if ft == configFieldString {
+			// Strictly accept only JSON string tokens (starting with '"'); discard null/number/bool/object/array
+			// while preserving explicitly declared empty string "".
+			if !strings.HasPrefix(optTrim, "\"") {
+				continue
+			}
+			var sOpt string
+			if err := json.Unmarshal([]byte(optTrim), &sOpt); err == nil && !slices.Contains(opts, sOpt) {
+				opts = append(opts, sOpt)
+			}
+			continue
+		}
+		if strings.HasPrefix(optTrim, "\"") {
+			var sOpt string
+			if err := json.Unmarshal([]byte(optTrim), &sOpt); err == nil && !slices.Contains(opts, sOpt) {
+				opts = append(opts, sOpt)
+			}
+			continue
+		}
+		if !slices.Contains(opts, optTrim) {
+			opts = append(opts, optTrim)
+		}
+	}
+	return true, opts
+}
+
+func parseSchemaOrder(raw json.RawMessage) *int {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var order int
+	if err := json.Unmarshal([]byte(trimmed), &order); err != nil {
+		return nil
+	}
+	return &order
+}
+
+func parseSchemaEnumLabels(raw json.RawMessage) map[string]string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawMap); err != nil || len(rawMap) == 0 {
+		return nil
+	}
+	labels := make(map[string]string, len(rawMap))
+	for k, v := range rawMap {
+		var sVal string
+		if err := json.Unmarshal(v, &sVal); err != nil {
+			continue
+		}
+		if clean := strings.TrimSpace(sVal); clean != "" {
+			labels[k] = clean
+		}
+	}
+	if len(labels) == 0 {
+		return nil
+	}
+	return labels
 }
 
 func resolveConfigFieldType(prop jsonSchemaPropDoc) configFieldType {
@@ -240,12 +330,22 @@ func configValuesToDraft(specs []configFieldSpec, cfg map[string]any) (map[strin
 				boolVals[sp.Key] = false
 			}
 		case configFieldEnum:
-			if val != nil {
-				strVals[sp.Key] = fmt.Sprint(val)
-			} else if len(sp.Enum) > 0 {
-				strVals[sp.Key] = sp.Enum[0]
-			} else {
+			if sp.InvalidEnum || len(sp.Enum) == 0 {
 				strVals[sp.Key] = ""
+			} else if val != nil {
+				sVal := fmt.Sprint(val)
+				if sVal == "" && !slices.Contains(sp.Enum, "") {
+					if defVal, ok := schemaEnumDefaultValue(sp); ok {
+						sVal = defVal
+					} else {
+						sVal = sp.Enum[0]
+					}
+				}
+				strVals[sp.Key] = sVal
+			} else if defVal, ok := schemaEnumDefaultValue(sp); ok {
+				strVals[sp.Key] = defVal
+			} else {
+				strVals[sp.Key] = sp.Enum[0]
 			}
 		case configFieldStringArray:
 			strVals[sp.Key] = formatStringArrayDraft(val)
@@ -329,15 +429,23 @@ func parseDraftToConfigMap(
 		case configFieldBoolean:
 			out[sp.Key] = boolVals[sp.Key]
 		case configFieldEnum:
-			v := strVals[sp.Key]
-			if v == "" {
-				if sp.Required {
-					return nil, fmt.Errorf("请为「%s」选择有效值", sp.Label)
-				}
-				delete(out, sp.Key)
-				continue
+			if sp.InvalidEnum || len(sp.Enum) == 0 {
+				return nil, fmt.Errorf("「%s」的枚举配置无效（缺少可用字符串选项）", sp.Label)
 			}
-			if len(sp.Enum) > 0 && !slices.Contains(sp.Enum, v) {
+			v, hasDraft := strVals[sp.Key]
+			hasEmptyOption := slices.Contains(sp.Enum, "")
+			if !hasDraft || (v == "" && !hasEmptyOption) {
+				if defVal, ok := schemaEnumDefaultValue(sp); ok {
+					v = defVal
+				} else if !hasEmptyOption {
+					if sp.Required {
+						return nil, fmt.Errorf("请为「%s」选择有效值", sp.Label)
+					}
+					delete(out, sp.Key)
+					continue
+				}
+			}
+			if !slices.Contains(sp.Enum, v) {
 				return nil, fmt.Errorf("「%s」的取值不在允许枚举范围内", sp.Label)
 			}
 			out[sp.Key] = v
@@ -453,6 +561,20 @@ func formatSchemaBound(v float64) string {
 		return strconv.FormatInt(int64(v), 10)
 	}
 	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func schemaEnumDefaultValue(sp configFieldSpec) (string, bool) {
+	if sp.InvalidEnum || len(sp.Enum) == 0 || sp.Default == nil {
+		return "", false
+	}
+	defStr, ok := sp.Default.(string)
+	if !ok {
+		return "", false
+	}
+	if !slices.Contains(sp.Enum, defStr) {
+		return "", false
+	}
+	return defStr, true
 }
 
 func validateConfigURLValue(label, raw string) error {

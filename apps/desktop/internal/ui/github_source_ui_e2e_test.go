@@ -161,12 +161,16 @@ func TestOfficialGitHubSourceDesktopUIEndToEnd(t *testing.T) {
 
 	modalTexts := strings.Join(tt.Texts(), "\n")
 	for _, want := range []string{
-		"GitHub 公开仓库来源 · v1.0.0",
+		"GitHub 公开仓库来源 · v1.1.0",
 		"零代码执行预审",
 		"非默认运行预算",
 		"30 秒（默认 15 秒）",
 		"5 MiB（默认 4 MiB）",
 		"实时解析的具体派生目标与凭据路径",
+		"仅开放 (open)",
+		"全部状态 (all)",
+		"推送关闭/合并更新",
+		"静默忽略关闭",
 	} {
 		if !strings.Contains(modalTexts, want) {
 			t.Fatalf("review modal missing %q;\ntexts:\n%s", want, modalTexts)
