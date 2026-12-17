@@ -184,6 +184,9 @@ const (
 	MaxEntityKeyBytes                   = 512
 	MaxEntityLookupKeys                 = 100
 	MaxEntityLookupInputBytes           = 64 << 10 // 64 KiB
+	MaxEntitySearchQueryRunes           = 200
+	MaxEntitySearchQueryTerms           = 10
+	MaxEntityBatchSize                  = 100
 )
 
 // Source represents a durable logical source identity that outlives plugin uninstall/reinstall.
@@ -277,6 +280,7 @@ type EntityListInput struct {
 	TriageStatus *TriageStatus `json:"triage_status,omitempty"`
 	TriagedBy    *TriageActor  `json:"triaged_by,omitempty"`
 	Label        *string       `json:"label,omitempty"`
+	Query        string        `json:"query,omitempty"`
 	Limit        *int          `json:"limit,omitempty"`
 	Cursor       *string       `json:"cursor,omitempty"`
 }
@@ -339,6 +343,42 @@ type EntityTriageInput struct {
 	// When false and TriageStatus == current.TriageStatus, human saves never alter status
 	// ownership or human_dismiss_protected.
 	ExplicitStatus bool `json:"-"`
+}
+
+// EntityBatchTriageItem binds a target entity_id to the triage_revision locked at selection time.
+type EntityBatchTriageItem struct {
+	EntityID         string `json:"entity_id"`
+	ExpectedRevision int64  `json:"expected_revision"`
+}
+
+// EntityBatchTriageInput requests a human-only multi-select batch triage status update.
+// Never exposed to external MCP agents.
+type EntityBatchTriageInput struct {
+	Items        []EntityBatchTriageItem `json:"items"`
+	TriageStatus TriageStatus            `json:"triage_status"`
+	Actor        TriageActor             `json:"actor"`
+}
+
+// EntityBatchSetReadInput requests a human-only multi-select batch read/unread update.
+// Never exposed to external MCP agents.
+type EntityBatchSetReadInput struct {
+	EntityIDs []string    `json:"entity_ids"`
+	Read      bool        `json:"read"`
+	Actor     TriageActor `json:"actor"`
+}
+
+// EntityBatchFailure records a per-item recoverable failure (such as triage_conflict or not_found).
+type EntityBatchFailure struct {
+	EntityID string    `json:"entity_id"`
+	Code     ErrorCode `json:"code"`
+	Message  string    `json:"message"`
+}
+
+// EntityBatchResult reports succeeded, idempotent no-op, and per-item recoverable failures.
+type EntityBatchResult struct {
+	SucceededIDs   []string             `json:"succeeded_ids"`
+	SkippedNoOpIDs []string             `json:"skipped_noop_ids"`
+	Failed         []EntityBatchFailure `json:"failed"`
 }
 
 // EntityObserveEmit carries an immutable observation snapshot to append to an entity.
@@ -546,10 +586,12 @@ type EventListInput struct {
 }
 
 type EventListOutput struct {
-	Events       []DomainEvent `json:"events"`
-	NextAfterSeq int64         `json:"next_after_seq"`
-	HasMore      bool          `json:"has_more"`
-	LatestSeq    int64         `json:"latest_seq"`
+	Events           []DomainEvent `json:"events"`
+	NextAfterSeq     int64         `json:"next_after_seq"`
+	HasMore          bool          `json:"has_more"`
+	LatestSeq        int64         `json:"latest_seq"`
+	PrunedThroughSeq int64         `json:"pruned_through_seq"`
+	GapDetected      bool          `json:"gap_detected"`
 }
 
 // TargetConfig represents a delivery target identity and versioned configuration (R5-a).

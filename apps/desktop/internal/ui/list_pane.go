@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	s "github.com/egoist/mygo/style"
@@ -58,15 +59,51 @@ func renderEntityListPane(ctrl *inboxController) {
 						)
 					})
 
-					// Overlay filter toolbar: "仅未读" + "标签筛选"
-					mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).Children(func() {
+					// Full-text search box (200ms debounce, Enter immediate, one-click clear)
+					mygoui.Row().
+						Label("inbox-search-bar").
+						Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).
+						Children(func() {
+							searchTI := mygoui.TextInput(ctrl.searchInput).
+								Placeholder("搜索标题、正文、摘要或标签…").
+								OnChange(ctrl.OnSearchInputChanged).
+								OnSubmit(ctrl.SubmitSearchQuery)
+							searchTI.Label("inbox-search-input").Style(
+								s.Grow(1),
+								s.Width(0),
+								s.FontSize(12),
+								s.Padding(5, 8),
+								s.Radius(paperSky.RadiusControl),
+								s.Background(paperSky.SurfaceElevated),
+								s.TextColor(paperSky.TextPrimary),
+								s.BorderWidth(1),
+								s.BorderColor(paperSky.BorderDefault),
+								s.When(func() bool { return ctrl.activeSearchQuery.Get() != "" },
+									s.BorderColor(paperSky.AccentPrimary),
+								),
+							)
+							mygoui.Show(
+								func() bool {
+									return ctrl.searchInput.Get() != "" || ctrl.activeSearchQuery.Get() != ""
+								},
+								func() {
+									mygoui.Button("清空").
+										Label("inbox-search-clear-btn").
+										Style(subtleTinyButtonStyle(), s.NoShrink(true)).
+										OnClick(ctrl.ClearSearchQuery)
+								},
+							)
+						})
+
+					// Overlay filter toolbar: "仅未读" + "按标签筛选" + "批量"
+					mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
 						unreadActive := func() bool { return ctrl.unreadOnly.Get() }
 						mygoui.Button("仅未读").
 							Label("仅未读筛选").
 							Style(
 								s.FontSize(12),
 								s.FontWeight(s.Medium),
-								s.Padding(4, 10),
+								s.Padding(4, 9),
 								s.Radius(paperSky.RadiusControl),
 								s.Background(paperSky.SurfaceElevated),
 								s.TextColor(paperSky.TextSecondary),
@@ -84,7 +121,7 @@ func renderEntityListPane(ctrl *inboxController) {
 						labelActive := func() bool { return ctrl.labelFilter.Get() != "" }
 						mygoui.Button(func() string {
 							if lbl := ctrl.labelFilter.Get(); lbl != "" {
-								return "标签：" + truncateForPill(lbl, 14)
+								return "标签：" + truncateForPill(lbl, 12)
 							}
 							return "按标签筛选"
 						}).
@@ -92,7 +129,7 @@ func renderEntityListPane(ctrl *inboxController) {
 							Style(
 								s.FontSize(12),
 								s.FontWeight(s.Medium),
-								s.Padding(4, 10),
+								s.Padding(4, 9),
 								s.Radius(paperSky.RadiusControl),
 								s.Background(paperSky.SurfaceElevated),
 								s.TextColor(paperSky.TextSecondary),
@@ -105,13 +142,40 @@ func renderEntityListPane(ctrl *inboxController) {
 									s.BorderColor(paperSky.AccentPrimary),
 								),
 							).
-							OnClick(func() {
-								ctrl.showLabelFilterUI.Set(!ctrl.showLabelFilterUI.Peek())
-							})
+							OnClick(ctrl.ToggleLabelFilterUI)
+
+						batchActive := func() bool { return ctrl.batchMode.Get() }
+						mygoui.Button(func() string {
+							if ctrl.batchMode.Get() {
+								return "退出批量"
+							}
+							return "批量"
+						}).
+							Label("batch-mode-toggle-btn").
+							Style(
+								s.FontSize(12),
+								s.FontWeight(s.Medium),
+								s.Padding(4, 9),
+								s.Radius(paperSky.RadiusControl),
+								s.Background(paperSky.SurfaceElevated),
+								s.TextColor(paperSky.TextSecondary),
+								s.BorderWidth(1),
+								s.BorderColor(paperSky.BorderDefault),
+								s.Hover(s.Background(paperSky.SurfaceSubtle)),
+								s.When(batchActive,
+									s.Background(paperSky.AccentSoft),
+									s.TextColor(paperSky.TextAccent),
+									s.BorderColor(paperSky.AccentPrimary),
+								),
+							).
+							OnClick(ctrl.ToggleBatchMode)
 
 						mygoui.Show(
 							func() bool {
-								return ctrl.unreadOnly.Get() || ctrl.sourceFilter.Get() != "" || ctrl.labelFilter.Get() != ""
+								return ctrl.unreadOnly.Get() ||
+									ctrl.sourceFilter.Get() != "" ||
+									ctrl.labelFilter.Get() != "" ||
+									ctrl.activeSearchQuery.Get() != ""
 							},
 							func() {
 								mygoui.Button("清除筛选").
@@ -119,6 +183,11 @@ func renderEntityListPane(ctrl *inboxController) {
 									OnClick(ctrl.ClearAllOverlayFilters)
 							},
 						)
+					})
+
+					// Human-only multi-select batch toolbar (mutually exclusive with label filter panel)
+					mygoui.Show(func() bool { return ctrl.batchMode.Get() }, func() {
+						renderBatchActionBar(ctrl)
 					})
 
 					// Active source filter chip using readable sources.display_name (never raw UUID)
@@ -290,9 +359,129 @@ func renderEntityListPane(ctrl *inboxController) {
 		})
 }
 
+func renderBatchActionBar(ctrl *inboxController) {
+	isSubmitting := func() bool { return ctrl.batchSubmitting.Get() }
+	hasSelection := func() bool { return len(ctrl.batchSelected.Get()) > 0 }
+	actionDisabled := func() bool { return isSubmitting() || !hasSelection() }
+
+	mygoui.Column().
+		Label("batch-action-bar").
+		Style(
+			s.Width(s.Fill),
+			s.Padding(8, 10),
+			s.Gap(6),
+			s.Radius(paperSky.RadiusSurface),
+			s.Background(paperSky.SurfaceElevated),
+			s.BorderWidth(1),
+			s.BorderColor(paperSky.BorderDefault),
+		).
+		Children(func() {
+			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+				mygoui.Text(func() string {
+					return fmt.Sprintf("已选 %d 项", len(ctrl.batchSelected.Get()))
+				}).
+					Label("batch-selected-count").
+					Style(
+						s.FontSize(12),
+						s.FontWeight(s.Semibold),
+						s.FontFeatures("tnum"),
+						s.TextColor(paperSky.TextPrimary),
+					)
+				mygoui.Spacer()
+				mygoui.Button("全选").
+					Label("batch-select-all-btn").
+					Disabled(isSubmitting).
+					Style(subtleTinyButtonStyle()).
+					OnClick(ctrl.BatchSelectAllLoaded)
+				mygoui.Show(hasSelection, func() {
+					mygoui.Button("取消选择").
+						Label("batch-clear-selection-btn").
+						Disabled(isSubmitting).
+						Style(subtleTinyButtonStyle()).
+						OnClick(ctrl.BatchClearSelection)
+				})
+			})
+
+			mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(4)).Children(func() {
+				renderBatchCompactBtn("跟进中", "batch-triage-triaged-btn", actionDisabled, func() {
+					ctrl.BatchTriage(domain.TriageStatusTriaged)
+				})
+				renderBatchCompactBtn("归档", "batch-triage-archived-btn", actionDisabled, func() {
+					ctrl.BatchTriage(domain.TriageStatusArchived)
+				})
+				renderBatchCompactBtn("忽略", "batch-triage-dismissed-btn", actionDisabled, func() {
+					ctrl.BatchTriage(domain.TriageStatusDismissed)
+				})
+				renderBatchCompactBtn("待分拣", "batch-triage-untriaged-btn", actionDisabled, func() {
+					ctrl.BatchTriage(domain.TriageStatusUntriaged)
+				})
+				renderBatchCompactBtn("标已读", "batch-mark-read-btn", actionDisabled, func() {
+					ctrl.BatchSetRead(true)
+				})
+				renderBatchCompactBtn("标未读", "batch-mark-unread-btn", actionDisabled, func() {
+					ctrl.BatchSetRead(false)
+				})
+			})
+
+			mygoui.Show(func() bool { return strings.TrimSpace(ctrl.batchNotice.Get()) != "" }, func() {
+				mygoui.Text(func() string { return ctrl.batchNotice.Get() }).
+					Label("batch-notice-text").
+					Style(
+						s.Width(s.Fill),
+						s.FontSize(11),
+						s.TextColor(paperSky.WarningFg),
+					)
+			})
+			mygoui.Show(func() bool { return strings.TrimSpace(ctrl.batchFeedback.Get()) != "" }, func() {
+				mygoui.Text(func() string { return ctrl.batchFeedback.Get() }).
+					Label("batch-feedback-text").
+					Style(
+						s.Width(s.Fill),
+						s.FontSize(11),
+						s.TextColor(paperSky.SuccessFg),
+					)
+			})
+			mygoui.Show(func() bool { return strings.TrimSpace(ctrl.batchError.Get()) != "" }, func() {
+				mygoui.Text(func() string { return ctrl.batchError.Get() }).
+					Label("batch-error-text").
+					Style(
+						s.Width(s.Fill),
+						s.FontSize(11),
+						s.TextColor(paperSky.DangerFg),
+					)
+			})
+		})
+}
+
+func renderBatchCompactBtn(title, label string, disabled func() bool, onClick func()) {
+	mygoui.Button(title).
+		Label(label).
+		Disabled(disabled).
+		Style(
+			s.FontSize(11),
+			s.FontWeight(s.Medium),
+			s.Padding(3, 7),
+			s.Radius(paperSky.RadiusControl),
+			s.Background(paperSky.SurfaceCanvas),
+			s.TextColor(paperSky.TextPrimary),
+			s.BorderWidth(1),
+			s.BorderColor(paperSky.BorderDefault),
+			s.Hover(s.Background(paperSky.AccentSoft), s.BorderColor(paperSky.AccentPrimary), s.TextColor(paperSky.TextAccent)),
+			s.When(disabled,
+				s.Background(paperSky.SurfaceSubtle),
+				s.TextColor(paperSky.TextMuted),
+				s.BorderColor(paperSky.BorderSubtle),
+			),
+		).
+		OnClick(onClick)
+}
+
 func renderListEmptyState(ctrl *inboxController) {
 	hasOverlayFilter := func() bool {
-		return ctrl.unreadOnly.Get() || ctrl.sourceFilter.Get() != "" || ctrl.labelFilter.Get() != ""
+		return ctrl.unreadOnly.Get() ||
+			ctrl.sourceFilter.Get() != "" ||
+			ctrl.labelFilter.Get() != "" ||
+			ctrl.activeSearchQuery.Get() != ""
 	}
 	needsSourceOnboarding := func() bool {
 		return !hasOverlayFilter() && ctrl.sourcePluginCount.Get() == 0
@@ -307,12 +496,20 @@ func renderListEmptyState(ctrl *inboxController) {
 			s.Gap(10),
 		).
 		Children(func() {
-			mygoui.Text("收件箱暂无消息").Style(
+			mygoui.Text(func() string {
+				if ctrl.activeSearchQuery.Get() != "" {
+					return "未找到匹配事项"
+				}
+				return "收件箱暂无消息"
+			}).Style(
 				s.FontSize(15),
 				s.FontWeight(s.Semibold),
 				s.TextColor(paperSky.TextPrimary),
 			)
 			mygoui.Text(func() string {
+				if q := ctrl.activeSearchQuery.Get(); q != "" {
+					return fmt.Sprintf("当前分组与搜索词「%s」下没有匹配的事项。", truncateForPill(q, 24))
+				}
 				if hasOverlayFilter() {
 					return "当前筛选条件下没有匹配的消息。"
 				}
@@ -343,161 +540,215 @@ func renderListEmptyState(ctrl *inboxController) {
 
 // renderEntityRow draws a flat Paper · Sky entity card with zero left colored vertical stripe.
 // Selected rows use rounded AccentSoft (#ddecff); unread items show a crisp Sky dot (#1d65bd).
+// Batch selection state is read reactively without placing it in mygoui.For keys.
 func renderEntityRow(ctrl *inboxController, item domain.EntityListItem) {
 	entityID := item.ID
 	headMsgID := item.HeadMessageID
+	itemRevision := item.TriageRevision
 	isSelected := func() bool { return ctrl.selectedEntityID.Get() == entityID }
+	isBatchChecked := func() bool {
+		if !ctrl.batchMode.Get() {
+			return false
+		}
+		_, ok := ctrl.batchSelected.Get()[entityID]
+		return ok
+	}
 	triagedUpstreamEnded := item.TriageStatus == domain.TriageStatusTriaged && isTerminalObservedState(item.ObservedState)
 	obsStateLabel := formatObservedStateLabel(item.ObservedState)
 
-	mygoui.Column().
-		Label("entity-row-"+entityID).
+	mygoui.Row().
 		Style(
 			s.Width(s.Fill),
+			s.Align(s.Start),
 			s.Padding(10, 12),
-			s.Gap(5),
+			s.Gap(8),
 			s.Radius(paperSky.RadiusSurface),
-			s.Cursor(s.CursorPointer),
 			s.Hover(s.Background(paperSky.SurfaceSubtle)),
+			s.When(isBatchChecked, s.Background(paperSky.AccentSoft)),
 			s.When(isSelected, s.Background(paperSky.AccentSoft)),
 		).
-		OnClick(func() {
-			ctrl.SelectEntity(entityID)
-		}).
 		Children(func() {
-			// Top line: unread dot + head title (also carries msg-row-<headMsgID> for ergonomic click lookup)
-			mygoui.Row().
-				Label("msg-row-"+headMsgID).
-				Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).
-				Children(func() {
-					if item.ReadStatus == domain.ReadStatusUnread {
-						mygoui.Box().Style(
-							s.Width(8),
-							s.Height(8),
-							s.Radius(4),
+			// Batch checkbox slot (only rendered in batch mode; separate click target from row body)
+			mygoui.Show(func() bool { return ctrl.batchMode.Get() }, func() {
+				mygoui.Button(func() string {
+					if isBatchChecked() {
+						return "✓"
+					}
+					return ""
+				}).
+					Label("batch-check-"+entityID).
+					Disabled(func() bool { return ctrl.batchSubmitting.Get() }).
+					Style(
+						s.Width(18),
+						s.Height(18),
+						s.Padding(0),
+						s.NoShrink(true),
+						s.Radius(4),
+						s.FontSize(11),
+						s.FontWeight(s.Bold),
+						s.TextAlign(s.Center),
+						s.Background(paperSky.SurfaceElevated),
+						s.TextColor(paperSky.SurfaceElevated),
+						s.BorderWidth(1),
+						s.BorderColor(paperSky.BorderDefault),
+						s.Cursor(s.CursorPointer),
+						s.When(isBatchChecked,
 							s.Background(paperSky.AccentPrimary),
-							s.NoShrink(true),
-						)
-					}
-					titleWeight := s.Medium
-					if item.ReadStatus == domain.ReadStatusUnread {
-						titleWeight = s.Semibold
-					}
-					mygoui.Text(item.HeadTitle).Style(
-						s.Grow(1),
-						s.Width(0),
-						s.FontSize(14),
-						s.FontWeight(titleWeight),
-						s.TextColor(paperSky.TextPrimary),
-						s.MaxLines(1),
-						s.Ellipsis("…"),
-						s.When(isSelected, s.TextColor(paperSky.TextAccent)),
-					)
-				})
-
-			// Optional summary preview (1 line)
-			if item.Summary != nil && *item.Summary != "" {
-				mygoui.Text(*item.Summary).Style(
-					s.Width(s.Fill),
-					s.FontSize(12),
-					s.TextColor(paperSky.TextSecondary),
-					s.MaxLines(1),
-					s.Ellipsis("…"),
-				)
-			}
-
-			// Compact status & observation badges row
-			mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(4)).Children(func() {
-				// Triage status badge
-				renderEntityTriageBadge(item.TriageStatus)
-
-				// Actor badge (Ink for Agent, subtle for system)
-				if item.TriagedBy != nil && *item.TriagedBy == domain.TriageActorAgent {
-					mygoui.Text("Agent").Style(
-						s.FontSize(12),
-						s.TextColor(paperSky.AgentFg),
-						s.Background(paperSky.AgentBg),
-						s.Padding(0, 6),
-						s.Radius(4),
-						s.NoShrink(true),
-					)
-				} else if item.TriagedBy != nil && *item.TriagedBy == domain.TriageActorSystem {
-					mygoui.Text("系统").Style(
-						s.FontSize(12),
-						s.TextColor(paperSky.TextMuted),
-						s.Background(paperSky.SurfaceSubtle),
-						s.Padding(0, 6),
-						s.Radius(4),
-						s.NoShrink(true),
-					)
-				}
-
-				// Upstream observed_state badge + explicit "上游已结束" highlight for triaged entities
-				if triagedUpstreamEnded {
-					mygoui.Text("上游已结束").Style(
-						s.FontSize(12),
-						s.FontWeight(s.Semibold),
-						s.TextColor(paperSky.WarningFg),
-						s.Background(paperSky.WarningBg),
-						s.Padding(0, 6),
-						s.Radius(4),
-						s.NoShrink(true),
-					)
-				}
-				if obsStateLabel != "" {
-					renderObservedStateBadge(item.ObservedState, obsStateLabel)
-				}
-
-				// Compact observation count badge when observation_seq > 1
-				if item.ObservationSeq > 1 {
-					mygoui.Text(fmt.Sprintf("%d 条观测", item.ObservationSeq)).Style(
-						s.FontSize(12),
-						s.FontFeatures("tnum"),
-						s.TextColor(paperSky.TextAccent),
-						s.Background(paperSky.AccentSoft),
-						s.Padding(0, 6),
-						s.Radius(4),
-						s.NoShrink(true),
-					)
-				}
+							s.BorderColor(paperSky.AccentPrimary),
+							s.TextColor(paperSky.SurfaceElevated),
+						),
+					).
+					OnClick(func() {
+						ctrl.ToggleBatchSelectEntity(entityID, itemRevision)
+					})
 			})
 
-			// Metadata bottom line: readable sources.display_name + tombstoned hint + localized last_activity_at
-			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-				mygoui.Text(func() string {
-					name, _ := ctrl.resolveSourceDisplayReactive(item.SourceKey, item.SourceDisplayName)
-					return name
-				}).Style(
+			mygoui.Column().
+				Label("entity-row-"+entityID).
+				Style(
 					s.Grow(1),
 					s.Width(0),
-					s.FontSize(12),
-					s.TextColor(paperSky.TextMuted),
-					s.MaxLines(1),
-					s.Ellipsis("…"),
-				)
-				mygoui.Show(
-					func() bool {
-						_, tomb := ctrl.resolveSourceDisplayReactive(item.SourceKey, item.SourceDisplayName)
-						return tomb
-					},
-					func() {
-						mygoui.Text("已卸载").Style(
+					s.Gap(5),
+					s.Cursor(s.CursorPointer),
+				).
+				OnClick(func() {
+					ctrl.SelectEntity(entityID)
+				}).
+				Children(func() {
+					// Top line: unread dot + head title (also carries msg-row-<headMsgID> for ergonomic click lookup)
+					mygoui.Row().
+						Label("msg-row-"+headMsgID).
+						Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).
+						Children(func() {
+							if item.ReadStatus == domain.ReadStatusUnread {
+								mygoui.Box().Style(
+									s.Width(8),
+									s.Height(8),
+									s.Radius(4),
+									s.Background(paperSky.AccentPrimary),
+									s.NoShrink(true),
+								)
+							}
+							titleWeight := s.Medium
+							if item.ReadStatus == domain.ReadStatusUnread {
+								titleWeight = s.Semibold
+							}
+							mygoui.Text(item.HeadTitle).Style(
+								s.Grow(1),
+								s.Width(0),
+								s.FontSize(14),
+								s.FontWeight(titleWeight),
+								s.TextColor(paperSky.TextPrimary),
+								s.MaxLines(1),
+								s.Ellipsis("…"),
+								s.When(isSelected, s.TextColor(paperSky.TextAccent)),
+							)
+						})
+
+					// Optional summary preview (1 line)
+					if item.Summary != nil && *item.Summary != "" {
+						mygoui.Text(*item.Summary).Style(
+							s.Width(s.Fill),
+							s.FontSize(12),
+							s.TextColor(paperSky.TextSecondary),
+							s.MaxLines(1),
+							s.Ellipsis("…"),
+						)
+					}
+
+					// Compact status & observation badges row
+					mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(4)).Children(func() {
+						// Triage status badge
+						renderEntityTriageBadge(item.TriageStatus)
+
+						// Actor badge (Ink for Agent, subtle for system)
+						if item.TriagedBy != nil && *item.TriagedBy == domain.TriageActorAgent {
+							mygoui.Text("Agent").Style(
+								s.FontSize(12),
+								s.TextColor(paperSky.AgentFg),
+								s.Background(paperSky.AgentBg),
+								s.Padding(0, 6),
+								s.Radius(4),
+								s.NoShrink(true),
+							)
+						} else if item.TriagedBy != nil && *item.TriagedBy == domain.TriageActorSystem {
+							mygoui.Text("系统").Style(
+								s.FontSize(12),
+								s.TextColor(paperSky.TextMuted),
+								s.Background(paperSky.SurfaceSubtle),
+								s.Padding(0, 6),
+								s.Radius(4),
+								s.NoShrink(true),
+							)
+						}
+
+						// Upstream observed_state badge + explicit "上游已结束" highlight for triaged entities
+						if triagedUpstreamEnded {
+							mygoui.Text("上游已结束").Style(
+								s.FontSize(12),
+								s.FontWeight(s.Semibold),
+								s.TextColor(paperSky.WarningFg),
+								s.Background(paperSky.WarningBg),
+								s.Padding(0, 6),
+								s.Radius(4),
+								s.NoShrink(true),
+							)
+						}
+						if obsStateLabel != "" {
+							renderObservedStateBadge(item.ObservedState, obsStateLabel)
+						}
+
+						// Compact observation count badge when observation_seq > 1
+						if item.ObservationSeq > 1 {
+							mygoui.Text(fmt.Sprintf("%d 条观测", item.ObservationSeq)).Style(
+								s.FontSize(12),
+								s.FontFeatures("tnum"),
+								s.TextColor(paperSky.TextAccent),
+								s.Background(paperSky.AccentSoft),
+								s.Padding(0, 6),
+								s.Radius(4),
+								s.NoShrink(true),
+							)
+						}
+					})
+
+					// Metadata bottom line: readable sources.display_name + tombstoned hint + localized last_activity_at
+					mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						mygoui.Text(func() string {
+							name, _ := ctrl.resolveSourceDisplayReactive(item.SourceKey, item.SourceDisplayName)
+							return name
+						}).Style(
+							s.Grow(1),
+							s.Width(0),
 							s.FontSize(12),
 							s.TextColor(paperSky.TextMuted),
-							s.Background(paperSky.SurfaceSubtle),
-							s.Padding(0, 5),
-							s.Radius(4),
+							s.MaxLines(1),
+							s.Ellipsis("…"),
+						)
+						mygoui.Show(
+							func() bool {
+								_, tomb := ctrl.resolveSourceDisplayReactive(item.SourceKey, item.SourceDisplayName)
+								return tomb
+							},
+							func() {
+								mygoui.Text("已卸载").Style(
+									s.FontSize(12),
+									s.TextColor(paperSky.TextMuted),
+									s.Background(paperSky.SurfaceSubtle),
+									s.Padding(0, 5),
+									s.Radius(4),
+									s.NoShrink(true),
+								)
+							},
+						)
+						mygoui.Text(formatCompactTimestamp(item.LastActivityAt)).Style(
+							s.FontSize(12),
+							s.FontFeatures("tnum"),
+							s.TextColor(paperSky.TextMuted),
 							s.NoShrink(true),
 						)
-					},
-				)
-				mygoui.Text(formatCompactTimestamp(item.LastActivityAt)).Style(
-					s.FontSize(12),
-					s.FontFeatures("tnum"),
-					s.TextColor(paperSky.TextMuted),
-					s.NoShrink(true),
-				)
-			})
+					})
+				})
 		})
 }
 

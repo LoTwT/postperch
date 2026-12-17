@@ -2,7 +2,10 @@ package ui
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -33,6 +36,15 @@ type generalSettingsController struct {
 	allowTUNFakeIP    *mygoui.Signal[bool]
 	networkFeedback   *mygoui.Signal[string]
 	networkError      *mygoui.Signal[string]
+
+	// Controlled data retention & storage pruning settings
+	retentionEventDaysInput    *mygoui.Signal[string]
+	retentionEventMinKeepInput *mygoui.Signal[string]
+	retentionArchiveEnabled    *mygoui.Signal[bool]
+	retentionArchiveDaysInput  *mygoui.Signal[string]
+	retentionRunning           *mygoui.Signal[bool]
+	retentionFeedback          *mygoui.Signal[string]
+	retentionError             *mygoui.Signal[string]
 }
 
 func newGeneralSettingsController(svc *application.AppService, parent *inboxController) *generalSettingsController {
@@ -65,6 +77,14 @@ func (g *generalSettingsController) init() {
 		initNet = loaded
 	}
 
+	initRet := domain.DefaultRetentionSettings()
+	initRetErr := ""
+	if loaded, err := g.svc.GetRetentionSettings(context.Background()); err != nil {
+		initRetErr = "读取数据保留策略失败：" + sanitizeUserVisibleSummary(err.Error())
+	} else {
+		initRet = loaded
+	}
+
 	g.autostartState = mygoui.NewSignal(initState)
 	g.feedbackMsg = mygoui.NewSignal("")
 	g.errorMsg = mygoui.NewSignal(initErr)
@@ -74,6 +94,14 @@ func (g *generalSettingsController) init() {
 	g.allowTUNFakeIP = mygoui.NewSignal(initNet.AllowTUNFakeIP)
 	g.networkFeedback = mygoui.NewSignal("")
 	g.networkError = mygoui.NewSignal(initNetErr)
+
+	g.retentionEventDaysInput = mygoui.NewSignal(strconv.Itoa(initRet.EventRetentionDays))
+	g.retentionEventMinKeepInput = mygoui.NewSignal(strconv.Itoa(initRet.EventMinKeepCount))
+	g.retentionArchiveEnabled = mygoui.NewSignal(initRet.EntityArchiveRetentionEnabled)
+	g.retentionArchiveDaysInput = mygoui.NewSignal(strconv.Itoa(initRet.EntityArchiveRetentionDays))
+	g.retentionRunning = mygoui.NewSignal(false)
+	g.retentionFeedback = mygoui.NewSignal("")
+	g.retentionError = mygoui.NewSignal(initRetErr)
 }
 
 // RefreshNetworkSettings reloads the persisted network settings from SQLite and resets any
@@ -148,6 +176,117 @@ func (g *generalSettingsController) SaveNetworkSettings() {
 	g.proxyURL.Set(saved.ProxyURL)
 	g.allowTUNFakeIP.Set(saved.AllowTUNFakeIP)
 	g.networkFeedback.Set("已保存网络与代理设置，所有插件连接将立即生效（无需重启应用）。")
+}
+
+// RefreshRetentionSettings reloads persisted retention settings from SQLite.
+func (g *generalSettingsController) RefreshRetentionSettings() {
+	g.retentionFeedback.Set("")
+	g.retentionError.Set("")
+	loaded, err := g.svc.GetRetentionSettings(context.Background())
+	if err != nil {
+		g.retentionError.Set("读取数据保留策略失败：" + sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+	g.retentionEventDaysInput.Set(strconv.Itoa(loaded.EventRetentionDays))
+	g.retentionEventMinKeepInput.Set(strconv.Itoa(loaded.EventMinKeepCount))
+	g.retentionArchiveEnabled.Set(loaded.EntityArchiveRetentionEnabled)
+	g.retentionArchiveDaysInput.Set(strconv.Itoa(loaded.EntityArchiveRetentionDays))
+}
+
+func (g *generalSettingsController) OnRetentionFieldChanged() {
+	g.retentionFeedback.Set("")
+	g.retentionError.Set("")
+}
+
+func (g *generalSettingsController) parseRetentionDraft() (domain.RetentionSettings, error) {
+	eventDays, err := strconv.Atoi(strings.TrimSpace(g.retentionEventDaysInput.Peek()))
+	if err != nil {
+		return domain.RetentionSettings{}, fmt.Errorf("事件日志保留天数必须为 %d–%d 之间的整数", domain.MinEventRetentionDays, domain.MaxEventRetentionDays)
+	}
+	minKeep, err := strconv.Atoi(strings.TrimSpace(g.retentionEventMinKeepInput.Peek()))
+	if err != nil {
+		return domain.RetentionSettings{}, fmt.Errorf("事件最少保留条数必须为 %d–%d 之间的整数", domain.MinEventMinKeepCount, domain.MaxEventMinKeepCount)
+	}
+	archiveDays, err := strconv.Atoi(strings.TrimSpace(g.retentionArchiveDaysInput.Peek()))
+	if err != nil {
+		return domain.RetentionSettings{}, fmt.Errorf("归档/已忽略保留天数必须为 %d–%d 之间的整数", domain.MinEntityArchiveRetentionDays, domain.MaxEntityArchiveRetentionDays)
+	}
+	return domain.ValidateRetentionSettings(domain.RetentionSettings{
+		EventRetentionDays:            eventDays,
+		EventMinKeepCount:             minKeep,
+		EntityArchiveRetentionEnabled: g.retentionArchiveEnabled.Peek(),
+		EntityArchiveRetentionDays:    archiveDays,
+	})
+}
+
+func (g *generalSettingsController) SaveRetentionSettings() {
+	g.retentionFeedback.Set("")
+	g.retentionError.Set("")
+	parsed, err := g.parseRetentionDraft()
+	if err != nil {
+		g.retentionError.Set(sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+	saved, err := g.svc.UpdateRetentionSettings(context.Background(), parsed)
+	if err != nil {
+		g.retentionError.Set("保存数据保留策略失败：" + sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+	g.retentionEventDaysInput.Set(strconv.Itoa(saved.EventRetentionDays))
+	g.retentionEventMinKeepInput.Set(strconv.Itoa(saved.EventMinKeepCount))
+	g.retentionArchiveEnabled.Set(saved.EntityArchiveRetentionEnabled)
+	g.retentionArchiveDaysInput.Set(strconv.Itoa(saved.EntityArchiveRetentionDays))
+	g.retentionFeedback.Set("已保存数据保留与清理策略，将应用于后续自动清理与手动立即清理。")
+}
+
+func (g *generalSettingsController) RunRetentionNow() {
+	if g.retentionRunning.Peek() || g.parent.closed.Load() {
+		return
+	}
+	g.retentionFeedback.Set("")
+	g.retentionError.Set("")
+	g.retentionRunning.Set(true)
+
+	g.parent.asyncInFlight.Add(1)
+	g.parent.bgWG.Add(1)
+	go func() {
+		defer g.parent.bgWG.Done()
+		ctx, cancel := context.WithTimeout(g.parent.bgCtx, 30*time.Second)
+		defer cancel()
+
+		summary, err := g.svc.RunRetentionNow(ctx)
+		if g.parent.closed.Load() {
+			g.parent.finishAsyncOp()
+			return
+		}
+		g.parent.uiCtx.Post(func() {
+			defer g.parent.finishAsyncOp()
+			g.retentionRunning.Set(false)
+			if g.parent.closed.Load() {
+				return
+			}
+			if err != nil {
+				g.retentionError.Set("执行清理失败：" + sanitizeUserVisibleSummary(err.Error()))
+				return
+			}
+			if summary.EventsDeleted == 0 && summary.EntitiesDeleted == 0 {
+				g.retentionFeedback.Set("已完成检查：当前没有符合保留策略条件的超期事件或可清理事项。")
+				return
+			}
+			msg := fmt.Sprintf(
+				"清理完成：移除 %d 条超期事件、%d 项归档/忽略事项（%d 条历史快照、%d 条终态交付记录）。",
+				summary.EventsDeleted,
+				summary.EntitiesDeleted,
+				summary.MessagesDeleted,
+				summary.DeliveriesDeleted,
+			)
+			if summary.ReachedBatchCap {
+				msg += " 本轮已达单次微批上限，可稍后再次执行或等待自动清理继续推进。"
+			}
+			g.retentionFeedback.Set(msg)
+		})
+		g.parent.notifyAsyncWake()
+	}()
 }
 
 func formatNetworkProxyModeSummary(mode domain.NetworkProxyMode) string {
@@ -529,6 +668,9 @@ func renderGeneralSettingsWorkspace(ctrl *inboxController) {
 
 								// Section 4: Network & Proxy
 								renderGeneralNetworkProxySection(gc)
+
+								// Section 5: Data Retention & Storage Pruning
+								renderGeneralRetentionSection(gc)
 							})
 						})
 				})
@@ -713,5 +855,195 @@ func renderGeneralNetworkProxySection(gc *generalSettingsController) {
 					s.TextColor(paperSky.TextMuted),
 				)
 			})
+		})
+}
+
+func renderGeneralRetentionSection(gc *generalSettingsController) {
+	isRunning := func() bool { return gc.retentionRunning.Get() }
+	archiveEnabled := func() bool { return gc.retentionArchiveEnabled.Get() }
+
+	mygoui.Column().
+		Label("general-retention-section").
+		Style(
+			s.Width(s.Fill),
+			s.Padding(14, 16),
+			s.Gap(10),
+			s.Radius(paperSky.RadiusSurface),
+			s.Background(paperSky.SurfaceCanvas),
+		).
+		Children(func() {
+			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(10)).Children(func() {
+				mygoui.Column().Style(s.Grow(1), s.Width(0), s.Gap(4)).Children(func() {
+					mygoui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+						mygoui.Text("数据保留与存储清理").Style(
+							s.FontSize(14),
+							s.FontWeight(s.Semibold),
+							s.TextColor(paperSky.TextPrimary),
+						)
+						mygoui.Text(func() string {
+							if gc.retentionArchiveEnabled.Get() {
+								return "事件 + 归档老化清理已开启"
+							}
+							return "仅清理超期事件（归档清理关闭）"
+						}).
+							Label("retention-status-badge").
+							Style(
+								s.FontSize(12),
+								s.FontWeight(s.Semibold),
+								s.Padding(2, 8),
+								s.Radius(paperSky.RadiusControl),
+								s.TextColor(paperSky.TextAccent),
+								s.Background(paperSky.AccentSoft),
+							)
+					})
+					mygoui.Text("后台每 24 小时按微批执行受控清理，也可随时手动触发；不会中断正常同步与阅读。").Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.TextColor(paperSky.TextSecondary),
+					)
+				})
+
+				mygoui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+					mygoui.Button(func() string {
+						if gc.retentionRunning.Get() {
+							return "清理中…"
+						}
+						return "立即清理"
+					}).
+						Label("retention-run-now-btn").
+						Disabled(isRunning).
+						Style(secondaryCompactButtonStyle()).
+						OnClick(gc.RunRetentionNow)
+
+					mygoui.Button("保存清理策略").
+						Label("retention-save-btn").
+						Disabled(isRunning).
+						Style(primaryCompactButtonStyle()).
+						OnClick(gc.SaveRetentionSettings)
+				})
+			})
+
+			mygoui.Show(func() bool { return strings.TrimSpace(gc.retentionError.Get()) != "" }, func() {
+				mygoui.Row().
+					Label("retention-settings-error").
+					Style(
+						s.Width(s.Fill),
+						s.Padding(8, 12),
+						s.Radius(paperSky.RadiusControl),
+						s.Background(paperSky.DangerBg),
+					).
+					Children(func() {
+						mygoui.Text(func() string { return gc.retentionError.Get() }).Style(
+							s.Grow(1), s.Width(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(paperSky.DangerFg),
+						)
+					})
+			})
+			mygoui.Show(func() bool { return strings.TrimSpace(gc.retentionFeedback.Get()) != "" }, func() {
+				mygoui.Row().
+					Label("retention-settings-feedback").
+					Style(
+						s.Width(s.Fill),
+						s.Padding(8, 12),
+						s.Radius(paperSky.RadiusControl),
+						s.Background(paperSky.SuccessBg),
+					).
+					Children(func() {
+						mygoui.Text(func() string { return gc.retentionFeedback.Get() }).Style(
+							s.Grow(1), s.Width(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(paperSky.SuccessFg),
+						)
+					})
+			})
+
+			// Event log retention controls
+			mygoui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(12)).Children(func() {
+				mygoui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(4)).Children(func() {
+					mygoui.Text("事件日志保留天数（7–365 天）").Style(
+						s.FontSize(12),
+						s.FontWeight(s.Medium),
+						s.TextColor(paperSky.TextPrimary),
+					)
+					ti := mygoui.TextInput(gc.retentionEventDaysInput).
+						Placeholder("30").
+						OnChange(gc.OnRetentionFieldChanged).
+						OnSubmit(gc.SaveRetentionSettings)
+					ti.Label("retention-event-days-input").Style(textFieldStyle(), s.Width(s.Fill))
+				})
+
+				mygoui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(4)).Children(func() {
+					mygoui.Text("事件最少保留条数（500–100000 条）").Style(
+						s.FontSize(12),
+						s.FontWeight(s.Medium),
+						s.TextColor(paperSky.TextPrimary),
+					)
+					ti := mygoui.TextInput(gc.retentionEventMinKeepInput).
+						Placeholder("5000").
+						OnChange(gc.OnRetentionFieldChanged).
+						OnSubmit(gc.SaveRetentionSettings)
+					ti.Label("retention-event-min-keep-input").Style(textFieldStyle(), s.Width(s.Fill))
+				})
+			})
+
+			// Opt-in archived/dismissed entity pruning controls
+			mygoui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				mygoui.Checkbox(
+					gc.retentionArchiveEnabled,
+					"允许自动清理超期的「已归档 / 已忽略」事项及历史快照（默认关闭）",
+				).
+					Label("retention-archive-enabled-checkbox").
+					OnChange(gc.OnRetentionFieldChanged).
+					Style(s.Width(s.Fill), s.FontSize(13), s.TextColor(paperSky.TextPrimary))
+
+				mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(10)).Children(func() {
+					mygoui.Text("归档/已忽略保留天数（7–3650 天）").Style(
+						s.FontSize(12),
+						s.FontWeight(s.Medium),
+						s.TextColor(paperSky.TextPrimary),
+					)
+					ti := mygoui.TextInput(gc.retentionArchiveDaysInput).
+						Placeholder("90").
+						OnChange(gc.OnRetentionFieldChanged).
+						OnSubmit(gc.SaveRetentionSettings).
+						Disabled(func() bool { return !archiveEnabled() })
+					ti.Label("retention-archive-days-input").Style(
+						textFieldStyle(),
+						s.Width(120),
+						s.When(func() bool { return !archiveEnabled() },
+							s.Background(paperSky.SurfaceSubtle),
+							s.TextColor(paperSky.TextMuted),
+							s.BorderColor(paperSky.BorderSubtle),
+						),
+					)
+					mygoui.Show(func() bool { return !archiveEnabled() }, func() {
+						mygoui.Text("勾选上方开关后可编辑").Style(
+							s.FontSize(11),
+							s.TextColor(paperSky.TextMuted),
+						)
+					})
+				})
+			})
+
+			// Honest product boundary explanation
+			mygoui.Column().
+				Style(
+					s.Width(s.Fill),
+					s.Padding(8, 10),
+					s.Gap(3),
+					s.Radius(paperSky.RadiusControl),
+					s.Background(paperSky.SurfaceElevated),
+					s.BorderWidth(1),
+					s.BorderColor(paperSky.BorderSubtle),
+				).
+				Children(func() {
+					mygoui.Text("说明：清理按记录条数移除超期事件与超期归档/已忽略事项及历史快照（不会必然立即缩小磁盘文件体积）；绝不自动删除待分拣、跟进中或存在未决外发交付的事项。").Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.TextColor(paperSky.TextSecondary),
+					)
+					mygoui.Text("若上游来源（如无本地跳过基线的全量源）仍持续返回已清理旧条目，后续同步可能重新发现该事项。").Style(
+						s.Width(s.Fill),
+						s.FontSize(11),
+						s.TextColor(paperSky.TextMuted),
+					)
+				})
 		})
 }

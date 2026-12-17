@@ -291,6 +291,10 @@ func registerGlobalShortcuts(uiCtx *mygoui.Context, ctrl *inboxController) {
 			ctrl.showLabelFilterUI.Set(false)
 			return
 		}
+		if ctrl.batchMode.Peek() {
+			ctrl.exitBatchMode()
+			return
+		}
 		if ctrl.editingLabelIndex.Peek() >= 0 {
 			ctrl.CancelEditLabel()
 		}

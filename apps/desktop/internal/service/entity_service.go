@@ -49,6 +49,14 @@ func (s *EntityService) TriageEntity(ctx context.Context, in domain.EntityTriage
 	return s.store.EntityTriage(ctx, in)
 }
 
+func (s *EntityService) BatchTriageEntities(ctx context.Context, in domain.EntityBatchTriageInput) (domain.EntityBatchResult, error) {
+	return s.store.EntityBatchTriage(ctx, in)
+}
+
+func (s *EntityService) BatchSetEntitiesRead(ctx context.Context, in domain.EntityBatchSetReadInput) (domain.EntityBatchResult, error) {
+	return s.store.EntityBatchSetRead(ctx, in)
+}
+
 func (s *EntityService) ObserveEntity(ctx context.Context, in domain.EntityObserveInput) (domain.EntityObserveOutput, error) {
 	return s.store.EntityObserve(ctx, in)
 }

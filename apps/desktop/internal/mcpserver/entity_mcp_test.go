@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -239,5 +240,153 @@ func TestMCP5ToolsEntityPaginationBoundedMessageDeliveriesErrorPriorityAndEntity
 		if !seenTypes[want] {
 			t.Fatalf("event_list(entity.*) missing %q; got types=%v", want, seenTypes)
 		}
+	}
+}
+
+func TestMCPEntityListQueryStrictValidationAndEventListGapDetected(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	// Seed two entities for Chinese/English/short-term search tests.
+	m1, err := h.store.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-q",
+		ExternalID:  "q-1",
+		Kind:        "note",
+		Title:       "代理设置网络诊断",
+		Content:     "Fake-IP 代理检查 Go",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate #1: %v", err)
+	}
+	if _, err := h.store.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-q",
+		ExternalID:  "q-2",
+		Kind:        "note",
+		Title:       "无关标题",
+		Content:     "普通文本",
+		ContentType: domain.ContentTypePlain,
+	}); err != nil {
+		t.Fatalf("MessageCreate #2: %v", err)
+	}
+
+	st, err := h.ctrl.Enable(ctx, EnableOptions{})
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	token, _ := h.ctrl.Token()
+	session, cleanup := connectGoMCPClient(t, st.Endpoint, token, nil)
+	defer cleanup()
+
+	// 1. Verify exact 5-tool whitelist (NO batch tools exposed on MCP).
+	toolsRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	wantTools := map[string]bool{
+		ToolEntityList:   true,
+		ToolEntityGet:    true,
+		ToolEntityTriage: true,
+		ToolMessageGet:   true,
+		ToolEventList:    true,
+	}
+	if len(toolsRes.Tools) != len(wantTools) {
+		t.Fatalf("MCP tool count = %d, want exact 5 whitelist", len(toolsRes.Tools))
+	}
+	for _, tool := range toolsRes.Tools {
+		if !wantTools[tool.Name] {
+			t.Fatalf("unexpected MCP tool exposed: %q", tool.Name)
+		}
+	}
+
+	// 2. Valid query (Chinese trigram + 2-rune short term + English).
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolEntityList,
+		Arguments: map[string]any{"query": "代理设置 Go Fake-IP"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("entity_list(query) failed: res=%+v err=%v", res, err)
+	}
+	listOut := parseToolJSON[domain.EntityListOutput](t, res)
+	if len(listOut.Entities) != 1 || listOut.Entities[0].ID != m1.Message.EntityID {
+		t.Fatalf("entity_list(query) = %+v, want m1", listOut.Entities)
+	}
+
+	// 3. Strict JSON validation on entity_list(query): reject null, non-string, duplicate keys, case-folded aliases, unknown keys, >200 runes, >10 terms.
+	invalidPayloads := []string{
+		`{"query": null}`,
+		`{"query": 123}`,
+		`{"query": ["代理"]}`,
+		`{"query": "a", "query": "b"}`,
+		`{"Query": "代理"}`,
+		`{"QUERY": "代理"}`,
+		`{"query": "代理", "unknown_field": true}`,
+		fmt.Sprintf(`{"query": %q}`, strings.Repeat("字", 201)),
+		`{"query": "a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11"}`,
+	}
+	for _, raw := range invalidPayloads {
+		err := decodeStrictJSONObject(json.RawMessage(raw), entityListAllowedKeys, nil, &domain.EntityListInput{}, true)
+		if err == nil {
+			// If decode passed (e.g., >200 runes or >10 terms), ValidateEntityListInput must reject it via CallTool.
+			var parsed map[string]any
+			_ = json.Unmarshal([]byte(raw), &parsed)
+			callRes, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+				Name:      ToolEntityList,
+				Arguments: parsed,
+			})
+			if callErr != nil {
+				t.Fatalf("CallTool(%s) transport error: %v", raw, callErr)
+			}
+			domErr := parseToolError(t, callRes)
+			if domErr.Code != domain.ErrCodeInvalidArgument {
+				t.Fatalf("CallTool(%s) code = %q, want invalid_argument", raw, domErr.Code)
+			}
+			continue
+		}
+		if !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+			t.Fatalf("decodeStrictJSONObject(%s) err = %v, want invalid_argument", raw, err)
+		}
+	}
+
+	// 4. event_list exposes pruned_through_seq and gap_detected when older events have been pruned.
+	for i := 0; i < 6; i++ {
+		_, _ = h.store.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID:    "src-ev-gap",
+			ExternalID:  fmt.Sprintf("ev-%d", i),
+			Kind:        "note",
+			Title:       fmt.Sprintf("Ev %d", i),
+			Content:     "c",
+			ContentType: domain.ContentTypePlain,
+		})
+	}
+	// Prune older events with a future cutoff and keep floor 4 -> prunes oldest contiguous prefix.
+	futureCutoff := domain.FormatUTC(time.Now().UTC().Add(24 * time.Hour))
+	pruned, err := h.store.PruneExpiredEventsBatch(ctx, futureCutoff, 4, 500)
+	if err != nil || pruned.EventsDeleted == 0 || pruned.PrunedThroughSeq <= 0 {
+		t.Fatalf("PruneExpiredEventsBatch = (%+v, %v), want deleted > 0", pruned, err)
+	}
+
+	gapRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolEventList,
+		Arguments: map[string]any{"after_seq": 1},
+	})
+	if err != nil || gapRes.IsError {
+		t.Fatalf("event_list(after_seq=1) failed: %+v, %v", gapRes, err)
+	}
+	gapOut := parseToolJSON[domain.EventListOutput](t, gapRes)
+	if gapOut.PrunedThroughSeq != pruned.PrunedThroughSeq || !gapOut.GapDetected {
+		t.Fatalf("event_list gap output = (pruned=%d, gap=%v), want (%d, true)", gapOut.PrunedThroughSeq, gapOut.GapDetected, pruned.PrunedThroughSeq)
+	}
+
+	okRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolEventList,
+		Arguments: map[string]any{"after_seq": pruned.PrunedThroughSeq},
+	})
+	if err != nil || okRes.IsError {
+		t.Fatalf("event_list(after_seq=pruned) failed: %+v, %v", okRes, err)
+	}
+	okOut := parseToolJSON[domain.EventListOutput](t, okRes)
+	if okOut.PrunedThroughSeq != pruned.PrunedThroughSeq || okOut.GapDetected {
+		t.Fatalf("event_list caught-up output = (pruned=%d, gap=%v), want (%d, false)", okOut.PrunedThroughSeq, okOut.GapDetected, pruned.PrunedThroughSeq)
 	}
 }

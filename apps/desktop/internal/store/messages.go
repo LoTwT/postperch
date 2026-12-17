@@ -222,6 +222,10 @@ func (s *SQLiteStore) MessageCreate(
 			return fmt.Errorf("link message %q to entity %q: %w", msgID, entityID, err)
 		}
 
+		if err := upsertEntitySearchIndexTx(ctx, wtx.conn, entityID, input.Title, input.Content, "", nil); err != nil {
+			return err
+		}
+
 		msg := domain.Message{
 			ID:             msgID,
 			EntityID:       entityID,
@@ -489,7 +493,7 @@ func (s *SQLiteStore) MessageSetRead(
 			return fmt.Errorf("message %q missing entity_id", input.MessageID)
 		}
 
-		if _, err := s.entitySetReadTx(ctx, wtx, entityID.String, input.Read); err != nil {
+		if _, _, err := s.entitySetReadTx(ctx, wtx, entityID.String, input.Read); err != nil {
 			return err
 		}
 
@@ -552,7 +556,7 @@ func (s *SQLiteStore) MessageTriage(
 			Labels:           validated.Labels,
 			ExplicitStatus:   validated.ExplicitStatus,
 		}
-		if _, triageErr := s.entityTriageTx(ctx, wtx, entIn); triageErr != nil {
+		if _, _, triageErr := s.entityTriageTx(ctx, wtx, entIn); triageErr != nil {
 			var domErr *domain.Error
 			if errors.As(triageErr, &domErr) && domErr.CurrentEntity != nil {
 				projected, projErr := scanProjectedMessage(

@@ -26,6 +26,7 @@ var (
 		"triage_status": {},
 		"triaged_by":    {},
 		"label":         {},
+		"query":         {},
 		"limit":         {},
 		"cursor":        {},
 	}
@@ -127,7 +128,7 @@ type toolErrorEnvelope struct {
 func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 	server.AddTool(&mcp.Tool{
 		Name:        ToolEntityList,
-		Description: "List inbox entities with optional filters and stable keyset pagination ordered by (last_activity_at DESC, id DESC).",
+		Description: "List inbox entities with optional filters, full-text search query, and stable keyset pagination ordered by (last_activity_at DESC, id DESC).",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"additionalProperties": false,
@@ -137,6 +138,7 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 				"triage_status": { "type": "string", "enum": ["untriaged", "triaged", "archived", "dismissed"] },
 				"triaged_by": { "type": "string", "enum": ["human", "agent", "system"] },
 				"label": { "type": "string" },
+				"query": { "type": "string", "maxLength": 200, "description": "Optional full-text search query across title, content, summary, and labels (max 200 runes, max 10 distinct terms, space-separated AND)." },
 				"limit": { "type": "integer", "minimum": 1, "maximum": 100 },
 				"cursor": { "type": "string" }
 			}
@@ -268,7 +270,7 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 
 	server.AddTool(&mcp.Tool{
 		Name:        ToolEventList,
-		Description: "Read durable domain events after a sequence cursor within a single read-only snapshot transaction.",
+		Description: "Read durable domain events after a sequence cursor within a single read-only snapshot transaction, including pruned_through_seq and gap_detected when older history has been pruned.",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"additionalProperties": false,

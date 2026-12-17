@@ -60,10 +60,13 @@ type SQLiteStore struct {
 	nextHookID uint64
 	hooks      []hookEntry
 
-	// Test-only hooks for verifying R1-a rollback behavior and EventList snapshot isolation.
+	// Test-only hooks for verifying R1-a rollback behavior, EventList snapshot isolation,
+	// batch rollback atomicity, and retention foreign-key step rollback.
 	rollbackFunc             func(ctx context.Context, conn *sql.Conn) error
 	onRollbackFailure        func(err error)
 	beforeEventListQueryHook func()
+	beforeBatchItemHook      func(index int, entityID string) error
+	beforeRetentionStepHook  func(step string) error
 }
 
 // Open opens (and initializes if new) the independent Desktop SQLite database.

@@ -42,6 +42,10 @@ type Options struct {
 	PluginResolver         plugins.IPResolver
 	PluginSchedulerOptions *scheduler.ManagerOptions
 	OfficialCatalog        *official.Catalog
+	RetentionInitialDelay  time.Duration
+	RetentionInterval      time.Duration
+	DisableAutoRetention   bool
+	OnRetentionError       func(error)
 	OnTimerError           func(error)
 	OnEventPanic           service.PanicHandler
 	OnStoreHookPanic       func(any)
@@ -69,6 +73,11 @@ type shutdownHookEntry struct {
 	fn func(context.Context)
 }
 
+type retentionPrunedHookEntry struct {
+	id uint64
+	fn func(domain.RetentionRunSummary)
+}
+
 // AppService is the single-process composition root owning PostPerch Desktop's SQLite store,
 // post-commit EventBus, single-alarm lease deadline timer, secrets store, power hooks,
 // login autostart controller, single-instance lock, and product build metadata.
@@ -80,6 +89,7 @@ type AppService struct {
 	entityService  *service.EntityService
 	eventBus       *service.ResourceEventBus
 	leaseTimer     *service.NextDeadlineTimer
+	retention      *retentionRunner
 	pluginManager  *scheduler.Manager
 	secrets        secrets.SecretsStore
 	mcp            *mcpserver.Controller
@@ -98,6 +108,7 @@ type AppService struct {
 	resumeHooks        []resumeHookEntry
 	shutdownHooks      []shutdownHookEntry
 	secondInstanceSubs []secondInstanceEntry
+	retentionHooks     []retentionPrunedHookEntry
 
 	closeOnce sync.Once
 	closeErr  error
@@ -318,6 +329,16 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 		releaseKeepRunning: releaseKeep,
 	}
 
+	svc.retention = newRetentionRunner(retentionRunnerOptions{
+		Store:        st,
+		Clock:        opts.Clock,
+		InitialDelay: opts.RetentionInitialDelay,
+		Interval:     opts.RetentionInterval,
+		DisableAuto:  opts.DisableAutoRetention,
+		OnPruned:     svc.handleRetentionPruned,
+		OnError:      opts.OnRetentionError,
+	})
+
 	svc.RegisterResumeHook(pluginMgr.OnResume)
 	svc.RegisterShutdownHook(pluginMgr.Close)
 
@@ -326,6 +347,9 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 
 	// Perform immediate startup recovery of expired leases and arm the single alarm.
 	leaseTimer.Start()
+
+	// Start controlled background retention scheduler (shares single-flight executor with manual RunRetentionNow).
+	svc.retention.Start()
 
 	// Start plugin manager (loads persisted plugin_instances only; empty by default per §5.3).
 	if err := pluginMgr.Start(ctx); err != nil {
@@ -686,6 +710,80 @@ func (a *AppService) TriageEntity(ctx context.Context, in domain.EntityTriageInp
 	return a.entityService.TriageEntity(ctx, in)
 }
 
+// BatchTriageEntities executes a human-only multi-select batch triage update inside one transaction.
+func (a *AppService) BatchTriageEntities(ctx context.Context, in domain.EntityBatchTriageInput) (domain.EntityBatchResult, error) {
+	return a.entityService.BatchTriageEntities(ctx, in)
+}
+
+// BatchSetEntitiesRead executes a human-only multi-select batch read/unread update inside one transaction.
+func (a *AppService) BatchSetEntitiesRead(ctx context.Context, in domain.EntityBatchSetReadInput) (domain.EntityBatchResult, error) {
+	return a.entityService.BatchSetEntitiesRead(ctx, in)
+}
+
+// GetRetentionSettings reads the persisted controlled retention & pruning policy.
+func (a *AppService) GetRetentionSettings(ctx context.Context) (domain.RetentionSettings, error) {
+	if a == nil || a.store == nil {
+		return domain.DefaultRetentionSettings(), nil
+	}
+	return a.store.GetRetentionSettings(ctx)
+}
+
+// UpdateRetentionSettings validates and persists the desktop retention & pruning policy.
+func (a *AppService) UpdateRetentionSettings(ctx context.Context, in domain.RetentionSettings) (domain.RetentionSettings, error) {
+	if a == nil || a.store == nil {
+		return domain.RetentionSettings{}, domain.InvalidArgument("application store unavailable")
+	}
+	return a.store.SetRetentionSettings(ctx, in)
+}
+
+// RunRetentionNow triggers an immediate controlled pruning cycle through the shared single-flight runner.
+func (a *AppService) RunRetentionNow(ctx context.Context) (domain.RetentionRunSummary, error) {
+	if a == nil || a.retention == nil {
+		return domain.RetentionRunSummary{}, domain.InvalidArgument("retention runner unavailable")
+	}
+	return a.retention.RunNow(ctx)
+}
+
+// OnRetentionPruned registers an internal UI refresh signal notified whenever a retention run
+// actually deletes entities (without emitting synthetic business events).
+func (a *AppService) OnRetentionPruned(fn func(domain.RetentionRunSummary)) func() {
+	if a == nil || fn == nil {
+		return func() {}
+	}
+	a.hookMu.Lock()
+	a.nextHookID++
+	id := a.nextHookID
+	a.retentionHooks = append(a.retentionHooks, retentionPrunedHookEntry{id: id, fn: fn})
+	a.hookMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.hookMu.Lock()
+			defer a.hookMu.Unlock()
+			for i, entry := range a.retentionHooks {
+				if entry.id == id {
+					a.retentionHooks = append(a.retentionHooks[:i], a.retentionHooks[i+1:]...)
+					break
+				}
+			}
+		})
+	}
+}
+
+func (a *AppService) handleRetentionPruned(summary domain.RetentionRunSummary) {
+	a.hookMu.RLock()
+	hooks := make([]func(domain.RetentionRunSummary), len(a.retentionHooks))
+	for i, entry := range a.retentionHooks {
+		hooks[i] = entry.fn
+	}
+	a.hookMu.RUnlock()
+
+	for _, fn := range hooks {
+		invokeSafe(func() { fn(summary) })
+	}
+}
+
 // ObserveEntity applies either a silent observed update or appends a new observation with 7x4 triage linkage.
 func (a *AppService) ObserveEntity(ctx context.Context, in domain.EntityObserveInput) (domain.EntityObserveOutput, error) {
 	return a.entityService.ObserveEntity(ctx, in)
@@ -828,6 +926,7 @@ func (a *AppService) Close() error {
 		a.shutdownHooks = nil
 		a.resumeHooks = nil
 		a.secondInstanceSubs = nil
+		a.retentionHooks = nil
 		a.hookMu.Unlock()
 
 		if len(shutdownHooks) > 0 {
@@ -859,6 +958,9 @@ func (a *AppService) Close() error {
 		if a.leaseTimer != nil {
 			a.leaseTimer.Stop()
 			a.leaseTimer.Wait()
+		}
+		if a.retention != nil {
+			a.retention.Stop()
 		}
 		if a.detachEventBus != nil {
 			a.detachEventBus()

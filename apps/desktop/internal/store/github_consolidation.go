@@ -1002,7 +1002,10 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 			return fmt.Errorf("update consolidated github entity %q (%q): %w", survivorID, targetKey, err)
 		}
 
-		// Phase 3: Delete now-empty transition msg:% entity rows.
+		// Phase 3: Delete search index entries and now-empty transition msg:% entity rows.
+		if err := deleteEntitySearchIndexBatchTx(ctx, conn, deleteEntityIDs); err != nil {
+			return fmt.Errorf("delete search index for consolidated transition entities: %w", err)
+		}
 		for _, delID := range deleteEntityIDs {
 			if _, err := conn.ExecContext(ctx, `DELETE FROM entities WHERE id = ?`, delID); err != nil {
 				return fmt.Errorf("delete consolidated transition entity %q: %w", delID, err)
@@ -1033,6 +1036,31 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 			); err != nil {
 				return fmt.Errorf("finalize consolidated message %q seq=%d: %w", m.id, seq, err)
 			}
+		}
+
+		// Phase 5: Rebuild the FTS5 search index entry for the surviving consolidated entity.
+		var headTitle, headContent string
+		if err := conn.QueryRowContext(
+			ctx,
+			`SELECT title, content FROM messages WHERE id = ?`,
+			headMsg.id,
+		).Scan(&headTitle, &headContent); err != nil {
+			return fmt.Errorf("load head message %q for consolidated search index: %w", headMsg.id, err)
+		}
+		summaryStr := ""
+		if sVal, ok := summaryArg.(string); ok {
+			summaryStr = sVal
+		}
+		if err := upsertEntitySearchIndexTx(
+			ctx,
+			conn,
+			survivorID,
+			headTitle,
+			headContent,
+			summaryStr,
+			decodeLabelsForSearch(labelsJSON),
+		); err != nil {
+			return fmt.Errorf("rebuild search index for consolidated entity %q: %w", survivorID, err)
 		}
 	}
 

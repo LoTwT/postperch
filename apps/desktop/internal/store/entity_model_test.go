@@ -143,10 +143,10 @@ func TestSchemaV3ToV4OrderedMigrationGitHubGroupingCheckpointAbsorptionAndOrphan
 	}
 	defer func() { _ = st.Close() }()
 
-	// Verify user_version == 4 and zero migration events/watermark bumps.
+	// Verify user_version == SupportedSchemaVersion and zero migration events/watermark bumps.
 	var userVer int
-	if err := st.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVer); err != nil || userVer != 4 {
-		t.Fatalf("user_version = (%d, %v), want (4, nil)", userVer, err)
+	if err := st.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVer); err != nil || userVer != SupportedSchemaVersion {
+		t.Fatalf("user_version = (%d, %v), want (%d, nil)", userVer, err, SupportedSchemaVersion)
 	}
 	if got := mustCountRows(t, st.db, "events"); got != 1 {
 		t.Fatalf("migration must emit 0 business events; got total %d events, want 1", got)
