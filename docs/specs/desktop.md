@@ -1,6 +1,6 @@
 # PostPerch Desktop 正式规格
 
-> **状态**：已定稿并持续随实现同步。M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）、M6-1 官方插件目录与受控代理/枚举 UI（`PR #25–#29`）、阶段 A 解耦与稳定性加固（`PR-A1`/`PR-A2` #30–#31）以及阶段 B 一等事项实体模型、`github-source v1.2.0` 与异步单飞实体收件箱 UI（`PR-B1`–`PR-B3`）均已落实；桌面端通过 `apps/desktop/VERSION` 与 `.github/workflows/desktop-ci.yml` 解耦旧 TS 栈。
+> **状态**：已定稿并持续随实现同步。M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）、M6-1 官方插件目录与受控代理/枚举 UI（`PR #25–#29`）、阶段 A 解耦与稳定性加固（`PR-A1`/`PR-A2` #30–#31）、阶段 B 一等事项实体模型、`github-source v1.2.0` 与异步单飞实体收件箱 UI（`PR-B1`–`PR-B3`）以及阶段 C `PR-C1`（Schema v5 FTS5 中英文全文搜索、UI 人工多选批量分拣与受控数据保留清理）均已落实；桌面端通过 `apps/desktop/VERSION` 与 `.github/workflows/desktop-ci.yml` 解耦旧 TS 栈。
 > **当前版本**：`apps/desktop/VERSION` 为 `0.0.1-dev.0`（暂不创建 Tag、GitHub Release 或公开发布；M0-B 初始立项基线为 `bc2075fdc9ee9c49cc6f5e0cd9504a7344ea28b8`）。
 > **关联文档**：插件宿主与安全沙箱细则见 [moejs 全插件化底座规格](moejs-plugins.md)；产品版本治理见 [版本管理与发布说明](../release.md)；现有 TS 核心架构与开发基线见 [架构说明](../architecture.md) 与 [开发与验证指南](../development.md)。
 
@@ -40,9 +40,9 @@ PostPerch Desktop 是面向 macOS 的纯 Go 单二进制原生桌面应用，集
 | 分类 | 能力与行为范围 |
 |---|---|
 | **保持与 TS 相同语义的行为** | • `message_create` 按 `(source_id, external_id)` 直接去重返回 `deduplicated: true`，不比较新旧消息内容<br>• 固定 3 位毫秒 UTC 时间戳（`2006-01-02T15:04:05.000Z`）与 `(received_at DESC, id DESC)` 文本键集分页<br>• `delivery_id` 目标按剩余尝试次数重试 vs `unknown` 目标不自动重试、`max_attempts` 上限与错误码<br>• 迟到 `delivery_report` 遇已过期租约时先提交过期结算及 Outbox 事件再返 `claim_not_active`<br>• 收件箱 5 分组（待分拣 / 跟进中 / 已归档 / 已忽略 / **Agent 忽略**）+ 可叠加「仅未读」与来源/标签筛选<br>• 打开消息不自动标为已读；无损标签保护；外发幂等 `request_id` 持久化恢复与 `unknown` 二次确认<br>• Paper · Sky 亮色视觉色板与防误操作护栏（对齐 [PostPerch v0.4 规格](postperch-v0.4.md)） |
-| **Desktop 主动强化的行为** | • **唯一核心所有权**：原生 UI 与内置插件进程内直调 Go Application Service，单实例常驻菜单栏<br>• **一等事项实体（`sources` / `entities`）与分拣联动矩阵（Schema v4）**：`entities` 作为分拣/已读/标签/摘要唯一真源，支持 7×4 上游观测分拣联动（含可选 `auto_archive_on_terminal`、静默快照零副作用、`system` 内部状态机身份）、跨重装原子来源恢复与 `human_dismiss_protected` 防多步绕过保护<br>• **原子分拣保护与三态补丁**：写事务内严格按人工保护/`human_dismiss_protected` → `triage_revision` CAS → `based_on_seq` 顺序校验；区分 `preserve`/`clear`/`set`；冲突返最新快照且确认覆盖仍走 CAS<br>• **交付目标强绑定（R5-a / R5-b）**：`target_configs` tombstone 软删 + 不可复用 `instance_id` + 事务内单调递增 `config_revision` + 持久化单调「可能已发送」事实 `send_attempted`<br>• **高精度 JSON 等价校验**：`delivery_report` 重复/冲突载荷与空写幂等保留大整数精度（防 `float64` 精度丢失）<br>• **外部 MCP 默认关闭与最小权限**：独立高熵 Bearer Token、轮换即断旧 SSE、仅 5 工具（`entity_list`/`entity_get`/`entity_triage`/`message_get`/`event_list`）与 2 资源 URI 白名单<br>• **统一 `moejs` 插件宿主**：静态 Manifest 预审 + SHA-256 哈希绑定授权、IP 级 SSRF、R2-a 宿主受控解压与全出口脱敏<br>• **桌面系统能力**：登录自启（第一期底座必选）、`Power.OnResume` + `KeepRunning` 休眠保活、编译期生产/开发凭据隔离 |
-| **明确停止支持或破坏性变更的能力** | • **破坏性独立 Desktop Schema（无旧 TS `v1` 导入）**：PostPerch 此前未投入真实使用，Desktop 从头建立独立数据目录与干净 Schema，**不实现旧 TS `v1` SQLite 数据库导入或双向共写**<br>• **取消直连 SQLite 的 `stdio` MCP**：杜绝多进程争抢写锁及分裂 EventBus / 租约闹钟（若远期确有需要，仅允许极薄的 `stdio → local HTTP` 代理）<br>• **取消外部 Agent `override_human`**：外部 MCP 工具白名单彻底排除 `override_human`，且不向外部 Agent 暴露 `message_create`、`message_set_read`、`delivery_create`、`delivery_claim`、`delivery_report` |
-| **M6+ 后续与延后能力** | • 官方插件目录与只读公开 GitHub 来源插件 `postperch.github-source v1.1.0` 已在 `PR #25–#29` 交付；官方 RSS 与 Webhook / ntfy 插件在后续 M6 分期中逐一实施（底座验收继续使用外置 Canary 插件夹具）<br>• GitHub 私有仓隔离、插件市场与在线 npm 安装<br>• 深色模式、多语言、全文搜索（FTS5）、精准未读数字红点角标、收藏、批量分拣、自主无人值守常驻分拣 Agent<br>• 自动更新、Windows / Linux 分发、SQLite 在线备份与恢复 UI、正式发布 Tag / GitHub Release |
+| **Desktop 主动强化的行为** | • **唯一核心所有权**：原生 UI 与内置插件进程内直调 Go Application Service，单实例常驻菜单栏<br>• **一等事项实体（`sources` / `entities`）与分拣联动矩阵（Schema v4→v5）**：`entities` 作为分拣/已读/标签/摘要唯一真源，支持 7×4 上游观测分拣联动（含可选 `auto_archive_on_terminal`、静默快照零副作用、`system` 内部状态机身份）、跨重装原子来源恢复与 `human_dismiss_protected` 防多步绕过保护<br>• **中英文全文搜索（Schema v5 FTS5）**：基于 `entity_search_docs` 稳定 `doc_id` 映射表 + `entity_search_fts`（FTS5 `trigram`），全部 7 处实体写路径事务内强一致维护；`>=3` rune 词项走双引号纯字面短语防语法注入，`1–2` rune 短词走字面量子串匹配，多词 `AND` 并与分组/来源/未读/标签筛选及键集分页无缝组合（同时覆盖 UI 与 MCP `entity_list`）<br>• **UI 人工多选批量分拣（仅限人工，不暴露 MCP）**：单 `BEGIN IMMEDIATE` 事务按锁定的 `{entity_id, expected_revision}` 逐项校验（仅 `triage_conflict`/`not_found` 记入部分失败，任何 SQL/FTS/事件写错或取消整批回滚），与标签筛选面板互斥收起守住 `900×600` 高度预算<br>• **受控数据保留与清理**：默认自动保留 30 天事件日志（至少保留 5,000 条实际记录），超期归档/已忽略实体老化清理默认关闭可按需开启；全程 `foreign_keys = ON` 破环微批删除并严格保护待分拣/跟进中/未决交付项；事件连续前缀清理单调推进 `events_pruned_through_seq` 并在 `event_list` 声明 `gap_detected`<br>• **原子分拣保护与三态补丁**：写事务内严格按人工保护/`human_dismiss_protected` → `triage_revision` CAS → `based_on_seq` 顺序校验；区分 `preserve`/`clear`/`set`；冲突返最新快照且确认覆盖仍走 CAS<br>• **交付目标强绑定（R5-a / R5-b）**：`target_configs` tombstone 软删 + 不可复用 `instance_id` + 事务内单调递增 `config_revision` + 持久化单调「可能已发送」事实 `send_attempted`<br>• **高精度 JSON 等价校验**：`delivery_report` 重复/冲突载荷与空写幂等保留大整数精度（防 `float64` 精度丢失）<br>• **外部 MCP 默认关闭与最小权限**：独立高熵 Bearer Token、轮换即断旧 SSE、仅 5 工具（`entity_list`/`entity_get`/`entity_triage`/`message_get`/`event_list`）与 2 资源 URI 白名单<br>• **统一 `moejs` 插件宿主**：静态 Manifest 预审 + SHA-256 哈希绑定授权、IP 级 SSRF、R2-a 宿主受控解压与全出口脱敏<br>• **桌面系统能力**：登录自启（第一期底座必选）、`Power.OnResume` + `KeepRunning` 休眠保活、编译期生产/开发凭据隔离 |
+| **明确停止支持或破坏性变更的能力** | • **破坏性独立 Desktop Schema（无旧 TS `v1` 导入）**：PostPerch 此前未投入真实使用，Desktop 从头建立独立数据目录与干净 Schema，**不实现旧 TS `v1` SQLite 数据库导入或双向共写**<br>• **取消直连 SQLite 的 `stdio` MCP**：杜绝多进程争抢写锁及分裂 EventBus / 租约闹钟（若远期确有需要，仅允许极薄的 `stdio → local HTTP` 代理）<br>• **取消外部 Agent `override_human`**：外部 MCP 工具白名单彻底排除 `override_human`，且不向外部 Agent 暴露 `message_create`、`message_set_read`、`delivery_create`、`delivery_claim`、`delivery_report` 或任何批量写工具 |
+| **M6+ / 阶段 C 后续与延后能力** | • 官方插件目录与只读公开 GitHub 来源插件 `postperch.github-source v1.2.0` 已交付；官方 Webhook / ntfy 与 RSS 插件将在阶段 C `PR-C2` / `PR-C3` 逐一实施（底座验收继续使用外置 Canary 插件夹具）<br>• GitHub 私有仓隔离、插件市场与在线 npm 安装<br>• 深色模式、多语言、精准未读数字红点角标、收藏、自主无人值守常驻分拣 Agent<br>• 自动更新、Windows / Linux 分发、SQLite 在线备份与恢复 UI、正式发布 Tag / GitHub Release |
 
 ---
 
@@ -149,15 +149,15 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 
 ## 4. Desktop 独立 SQLite Schema、事务纪律与核心状态机
 
-### 4.1 破坏性独立 Desktop Schema（v4）与有序迁移校验
+### 4.1 破坏性独立 Desktop Schema（v5）与有序迁移校验
 
-由于 PostPerch 此前未投入真实生产使用，Desktop 从头建立干净的独立 SQLite Schema（当前 **`SupportedSchemaVersion = 4`**，文件头身份标识 `PRAGMA application_id = 0x50504431` 即 ASCII `"PPD1"`，仅服务 Desktop 独立库，不兼容旧 TS `v1` 库）：
+由于 PostPerch 此前未投入真实生产使用，Desktop 从头建立干净的独立 SQLite Schema（当前 **`SupportedSchemaVersion = 5`**，文件头身份标识 `PRAGMA application_id = 0x50504431` 即 ASCII `"PPD1"`，仅服务 Desktop 独立库，不兼容旧 TS `v1` 库）：
 
-- **版本、身份校验与单事务有序迁移（`v1 → v2 → v3 → v4`）**：打开数据库时在单个 `BEGIN IMMEDIATE` 事务内检查 `PRAGMA user_version` 与 `PRAGMA application_id`，迁移期绝不发出业务事件、推进原水位或触发历史交付：
-  1. **版本越界拒绝**：若 `user_version > 4` 或 `user_version < 0`，立即拒绝启动并返回 `unsupported_schema_version`，绝不以低版本代码强行读写高版本库；
-  2. **非 Desktop 库拒绝**：若 `user_version ∈ {1, 2, 3, 4}` 但 `application_id != 0x50504431`（包括旧 TS `v1` 数据库），立即拒绝启动并返回 `unsupported_schema`；
+- **版本、身份校验与单事务有序迁移（`v1 → v2 → v3 → v4 → v5`）**：打开数据库时在单个 `BEGIN IMMEDIATE` 事务内检查 `PRAGMA user_version` 与 `PRAGMA application_id`，迁移期绝不发出业务事件、推进原水位或触发历史交付：
+  1. **版本越界拒绝**：若 `user_version > 5` 或 `user_version < 0`，立即拒绝启动并返回 `unsupported_schema_version`，绝不以低版本代码强行读写高版本库；
+  2. **非 Desktop 库拒绝**：若 `user_version ∈ {1, 2, 3, 4, 5}` 但 `application_id != 0x50504431`（包括旧 TS `v1` 数据库），立即拒绝启动并返回 `unsupported_schema`；
   3. **非空 `v0` 库拒绝**：若 `user_version == 0`，要求 `application_id == 0` 且 `sqlite_master` 中不存在任何非 `sqlite_*` 对象（按字面转义下划线 `name NOT LIKE 'sqlite\_%' ESCAPE '\'`），否则立即返回 `unsupported_schema`，杜绝误写陌生数据库；
-  4. **v1 / v2 / v3 → v4 单事务有序无损升级**：按有序迁移表依次执行各版本前置校验、结构升级与后置校验；v3 → v4 阶段两步回填 `sources`（活跃 `kind='source'` 实例回填 `active` 并排除 Target 与未激活安装占位；孤儿 `messages.source_id` 回填 `tombstoned` 且 `plugin_id=''` 不可恢复）、确定性归并存量 `postperch.github-source` 实体（按 `(source_key, "github:<repo_id>:<kind>:<num>")` 编排 `observation_seq` `1..N`，分拣状态按人工 > Agent > 最新继承，优先吸收活跃 `source_checkpoints.checkpoint_json.items` 静默状态，缺失时从 head `metadata_json` 推导）并对非 GitHub 消息按 1:1 回填 `entity_key = "msg:" || id`；迁移末尾强制核验 `messages.entity_id IS NULL == 0`、`head_message_id` 同实体归属、`messages.source_id == entities.source_key` 与 `PRAGMA foreign_key_check` 零违例后写 `PRAGMA user_version = 4`；任一步失败整事务回滚。
+  4. **v1 / v2 / v3 / v4 → v5 单事务有序无损升级**：按有序迁移表依次执行各版本前置校验、结构升级与后置校验；v3 → v4 阶段两步回填 `sources`、确定性归并存量 `postperch.github-source` 实体并对非 GitHub 消息按 1:1 回填 `entity_key = "msg:" || id`；v4 → v5 阶段建立 `entity_search_docs(doc_id, entity_id UNIQUE, labels_text)` 与 `entity_search_fts USING fts5(title, content, summary, labels_text, tokenize='trigram')`，从 `entities JOIN messages ON messages.id = entities.head_message_id` 一次性回填全部存量实体（`labels_text` 存解码后空格拼接纯文本）；迁移与重开统一经 `verifyDesktopSchemaV5` 强制核验 `messages.entity_id IS NULL == 0`、`head_message_id` 同实体归属、`messages.source_id == entities.source_key`、`entity_search_docs` 唯一性与双向 1:1 完整性及 `PRAGMA foreign_key_check` 零违例后写 `PRAGMA user_version = 5`；任一步失败整事务回滚。
 - **核心与底座表蓝图**（完整 DDL 见 `apps/desktop/internal/store/schema.go`）：
 
 | 表名 | 职责与核心约束 |
@@ -168,13 +168,14 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | `messages` | 不可变观测快照表。保留不可变正文与元数据列（`id`、`source_id`、`external_id`、`kind`、`title`、`content`、`content_type`、`received_at`、`occurred_at`、`original_url`、`metadata_json`），v4 新增 **`entity_id REFERENCES entities(id)`**、**`change`**（`created`/`terminal`/`revive`/`lifecycle_other`/`update`）与 **`observation_seq`**（`UNIQUE(entity_id, observation_seq)`）；强约束 `UNIQUE(source_id, external_id)`。旧分拣/已读列自 v4 起冻结废弃，**严禁双写**——过渡期 `MessageTriage`/`MessageSetRead` 直接委托给 `EntityTriage`/`EntitySetRead`，`MessageList`/`MessageGet` 与 `DeliveryClaim` 均通过 `JOIN entities` 投影实时分拣/已读/标签/摘要（`MessageList` 仅投影 `m.id = e.head_message_id`） |
 | `target_configs` | 交付目标配置与身份表。主键为不可复用 **`instance_id TEXT PRIMARY KEY`**，含 `target_id TEXT NOT NULL`（活跃未软删目标 `target_id` 唯一，经部分唯一索引 `WHERE deleted_at IS NULL` 保障）、`plugin_instance_id`、`destination_meta_json`（非敏感执行策略快照）、`idempotency`（`delivery_id` / `unknown`）、`max_attempts`、**严格单调递增 `config_revision INTEGER NOT NULL`**、**tombstone 软删列 `deleted_at TEXT`**、`updated_at` |
 | `deliveries` | 交付任务与状态机记录。含 `id`、`message_id REFERENCES messages(id)`、`target_id`、`request_id UNIQUE`、`status`（`pending`/`claimed`/`delivered`/`failed`/`unknown`）、`attempt_count`、`max_attempts`、`claim_id`、`lease_expires_at`、`finalized_by`、`receipt_json`、`error_json`、`created_at`、`updated_at`；新增强绑定列 **`target_instance_id TEXT NOT NULL REFERENCES target_configs(instance_id)`**、**`config_revision INTEGER NOT NULL`**、**`target_idempotency TEXT NOT NULL`** 以及持久化单调发送事实 **`send_attempted INTEGER NOT NULL DEFAULT 0`** |
-| `events` | 同事务 Outbox 事件表（第一期保持只追加 append-only）：`seq INTEGER PRIMARY KEY AUTOINCREMENT`、`type`（含 `message.*`、`entity.observed`/`entity.triaged`/`entity.resurfaced`/`entity.read_changed` 与 `delivery.*`）、`recorded_at`、`entity_id`、`source_id`、`target_id`、`payload_json` |
-| `resource_watermarks` | 持久化全局及分资源单调高水位表：`resource_key TEXT PRIMARY KEY`、`latest_seq INTEGER NOT NULL DEFAULT 0`、`updated_at TEXT NOT NULL`；与 `events` 写入在同一事务内按资源归属原子推进 `MAX(latest_seq, new_seq)`——**`postperch://events` 随全部事件推进，`postperch://inbox` 随全部 `domain.IsInboxEvent`（`message.*` + `entity.*`）事件推进**，确保跳号或删行场景下严格单调不回退 |
+| `events` | 同事务 Outbox 事件表（支持按连续历史前缀受控清理）：`seq INTEGER PRIMARY KEY AUTOINCREMENT`、`type`（含 `message.*`、`entity.observed`/`entity.triaged`/`entity.resurfaced`/`entity.read_changed` 与 `delivery.*`）、`recorded_at`、`entity_id`、`source_id`、`target_id`、`payload_json` |
+| `resource_watermarks` | 持久化全局及分资源单调高水位表：`resource_key TEXT PRIMARY KEY`、`latest_seq INTEGER NOT NULL DEFAULT 0`、`updated_at TEXT NOT NULL`；与 `events` 写入在同一事务内按资源归属原子推进 `MAX(latest_seq, new_seq)`——**`postperch://events` 随全部事件推进，`postperch://inbox` 随全部 `domain.IsInboxEvent`（`message.*` + `entity.*`）事件推进**，确保跳号或清理删行场景下严格单调不回退 |
 | `plugin_instances` | （v2 新增）已安装插件实例与授权记录表：主键 `instance_id`，含 `plugin_id`、`kind`、`display_name`、`artifact_path`、**`approved_sha256`**（制品 SHA-256 哈希绑定）、**`approved_manifest_json`**（静态 Manifest 快照）、**`approval_record_json`**（已授权域名/回环/派生认证绑定记录）、`config_json`（不含明文密钥）、`enabled`、`paused`、`status`、`last_run_at`、`last_error_summary`、`next_run_at`、`created_at`、`updated_at`（详细契约见 [moejs-plugins.md](moejs-plugins.md)） |
 | `source_checkpoints` | Source 插件检查点：`instance_id PRIMARY KEY`、`revision INTEGER NOT NULL DEFAULT 0`、`checkpoint_json`、`updated_at`（严格按新 `instance_id` 隔离，与批次提交同事务原子落盘） |
 | `plugin_kv` | 按 `instance_id` 强隔离的轻量键值表：`(instance_id, key)` 主键、`value`、`updated_at`（用于 `ETag`/`Last-Modified` 等非关键缓存） |
 | `pending_dispatches` | Desktop 本地外发未决意图持久化表：以 `request_id` 为主键，记录 `(message_id, target_id, target_instance_id, created_at, status)`，支持同一 `(message_id, target_id)` 并存多笔独立未决意图与跨重启恢复核对 |
-| `app_settings` | （v3 新增）桌面端通用键值设置表：`key TEXT PRIMARY KEY`、`value TEXT NOT NULL`、`updated_at TEXT NOT NULL`；用于持久化桌面级非敏感配置（当前包含 `network_proxy_mode`、`network_proxy_url`、`network_allow_tun_fake_ip`，严禁存明文凭据） |
+| `app_settings` | （v3 新增）桌面端通用键值设置表：`key TEXT PRIMARY KEY`、`value TEXT NOT NULL`、`updated_at TEXT NOT NULL`；用于持久化桌面级非敏感配置（`network_proxy_mode`、`network_proxy_url`、`network_allow_tun_fake_ip`、`retention_settings` 以及单调清理水位 `events_pruned_through_seq`，严禁存明文凭据） |
+| `entity_search_docs` & `entity_search_fts` | （v5 新增）全文搜索稳定整数映射表与 FTS5 虚表：`entity_search_docs(doc_id INTEGER PRIMARY KEY AUTOINCREMENT, entity_id TEXT NOT NULL UNIQUE REFERENCES entities(id), labels_text TEXT NOT NULL DEFAULT '')` 与 `entity_search_fts USING fts5(title, content, summary, labels_text, tokenize = 'trigram')`（`entity_search_fts.rowid == entity_search_docs.doc_id`，`VACUUM` 安全）；仅索引 `entities`（`summary`、`labels_text`）与当前 head 消息（`title`、`content`），由全部 7 处实体写路径事务内强一致维护 |
 
 ### 4.2 连接、事务、清理回滚与 EventBus 纪律
 
@@ -283,16 +284,16 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 
 明确区分**工具（Tools）**与**资源协议（Resources）**两个独立白名单：
 
-- **工具白名单（精确 5 个，已一次性破坏性移除 `message_list` 与 `message_triage`）**：
-  1. `entity_list`：只读实体列表查询（支持 `source_key` / `read_status` / `triage_status` / `triaged_by` / `label` 过滤与 `(last_activity_at DESC, id DESC)` 稳定键集游标分页，默认 `20`、上限 `100`）。
+- **工具白名单（精确 5 个，已一次性破坏性移除 `message_list` 与 `message_triage`，且绝不暴露任何批量写工具）**：
+  1. `entity_list`：只读实体列表查询（支持 `source_key` / `read_status` / `triage_status` / `triaged_by` / `label` 过滤、可选 `query` 全文搜索——空白等价无搜索，上限 200 runes / 10 去重词项，严格拒绝 `null`/非字符串/重复键/大小写别名/未知键——以及 `(last_activity_at DESC, id DESC)` 稳定键集游标分页，默认 `20`、上限 `100`）。
   2. `entity_get`：按 `entity_id` 返回实体状态、head 快照及有界最近观测摘要（默认 `10`、上限 `50`，支持 `before_observation_seq` 倒序翻页；纯读零副作用）。
   3. `entity_triage`（唯一写工具）：宿主硬编码强制 `actor = "agent"`、Schema 排除 `override_human`、拒绝非 `"agent"` 的 `actor`（含 `"human"`/`"system"`/`null`）；必填 `expected_revision`、可选 `based_on_seq` 与 `summary`/`labels` 三态补丁；按 §4.4 固定顺序返回 `human_triage_protected` / `triage_conflict` / `stale_observation`（附 `CurrentEntity`）。
   4. `message_get`：按 `message_id` 直接主键查询单条不可变观测快照及有界脱敏交付摘要（`LIMIT 50` + `has_more`；纯读零副作用）。
-  5. `event_list`：单只读快照事务（`BEGIN`）按 `after_seq` 增量读取事件（覆盖 `message.*`、`entity.observed`/`entity.triaged`/`entity.resurfaced`/`entity.read_changed`、`delivery.*`，上限 `100`）并返回同快照 `latest_seq`、`next_after_seq`、`has_more`。
-  - **明确禁止暴露的工具**：`message_list`、`message_triage`、`message_create`、`message_set_read`、`entity_set_read`、`delivery_create`、`delivery_get`、`delivery_list`、`delivery_claim`、`delivery_report`。
+  5. `event_list`：单只读快照事务（`BEGIN`）按 `after_seq` 增量读取事件（覆盖 `message.*`、`entity.observed`/`entity.triaged`/`entity.resurfaced`/`entity.read_changed`、`delivery.*`，上限 `100`）并返回同快照 `latest_seq`、`next_after_seq`、`has_more`、以及受控事件清理后的 `pruned_through_seq` 与 `gap_detected`（当 `after_seq > 0 && after_seq < pruned_through_seq` 时为 `true`，提示离线消费者通过 `entity_list` 重建快照再从 `latest_seq` 续跑）。
+  - **明确禁止暴露的工具**：`message_list`、`message_triage`、`message_create`、`message_set_read`、`entity_set_read`、批量分拣/批量已读、`delivery_create`、`delivery_get`、`delivery_list`、`delivery_claim`、`delivery_report`。
 - **资源 URI 白名单（`resources/list`、`resources/read`、`resources/subscribe`、`resources/unsubscribe`）**：
   - 仅开放 `postperch://events` 与 `postperch://inbox`（不向外部 Agent 暴露 `postperch://targets/.../pending`）；
-  - **真实持久化单调资源水位（`F13`）**：`events` 表第一期保持只追加（append-only），并由 `resource_watermarks` 表在与事件写入同一事务内按资源归属原子持久化单调高水位——**`postperch://events` 随全部事件原子推进，`postperch://inbox` 随全部 `domain.IsInboxEvent`（`message.*` 与 `entity.*`）事件原子推进**；`resources/read` 返回 `{ "uri": ..., "latest_seq": <int64> }` 直接读取对应资源的持久化高水位（**严禁使用 `COUNT(*)`，也不依赖删除最大序号行即会回退的裸 `MAX(seq)`**），确保即使在跳号或删行场景下资源水位亦严格单调不回退；
+  - **真实持久化单调资源水位（`F13`）**：`resource_watermarks` 表在与事件写入同一事务内按资源归属原子持久化单调高水位——**`postperch://events` 随全部事件原子推进，`postperch://inbox` 随全部 `domain.IsInboxEvent`（`message.*` 与 `entity.*`）事件原子推进**；`resources/read` 返回 `{ "uri": ..., "latest_seq": <int64> }` 直接读取对应资源的持久化高水位（**严禁使用 `COUNT(*)`，也不依赖删除最大序号行即会回退的裸 `MAX(seq)`**），确保在跳号或受控事件前缀清理后资源水位亦严格单调不回退；
   - **统一事件驱动与防泄漏清理**：`resources/updated` 通知统一订阅核心提交后 EventBus（覆盖原生 UI、内置插件与外部 MCP 全部写入）；按 `Mcp-Session-Id` 登记订阅并在客户端异常断连、会话关闭或 Token 轮换时自动退订清理，确保零订阅句柄泄漏。
 
 ---
@@ -334,7 +335,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
   └── 设置与管理
       ├── 插件管理      (导入本地单文件、静态 Manifest 权限审查、重装恢复历史来源/新建独立来源显式选择、配置、来源 `auto_archive_on_terminal` 开关、凭据只写不回显、启停/暂停/立即同步、状态诊断)
       ├── MCP 接入      (外部 Agent 开关、回环地址、高熵 Token 生成/轮换、5 工具最小权限白名单说明、一键复制配置)
-      ├── 通用          (登录自启开关、关窗常驻菜单栏说明、应用数据目录位置)
+      ├── 通用          (登录自启开关、关窗常驻菜单栏说明、应用数据目录位置、网络与代理、数据保留与存储清理策略及手动立即清理)
       └── 运行诊断      (核心状态、最近插件执行记录、脱敏错误摘要)
 
   macOS 菜单栏（常驻后台入口）
@@ -465,4 +466,4 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | **第 3 批** | **`PR-4c`** | M4-3 | 依赖 `PR-4b` | Manifest 驱动的插件授权导入与管理 UI（导入本地单文件、静态权限审查、制品变更重授、配置表单、凭据只写不回显、在途配置变更提示、启停/暂停/立即同步、状态诊断）+ 外部 MCP 设置（开关/地址/Token 轮换/复制配置）+ 通用设置（含**登录自启**、关窗隐藏、数据目录）+ 运行诊断页（脱敏日志）+ 首次引导空态 + 完整菜单栏状态联动 |
 | **第 3 批** | **`PR-5`** | M5 | 依赖 `PR-4c` | 补齐完整 `THIRD_PARTY_NOTICES`、同步更新 `docs/architecture.md` 与 `docs/development.md`、在干净最终 Head 构建本地 `.app`（`CGO_ENABLED=0`、`vcs.modified=false`）并用外置 Canary 跑通完整底座端到端实机验收（同口径资源基线复测、实机中文 IME 与 macOS 系统剪贴板点验；保持 `0.0.1-dev.0` 不发布） |
 
-- **M6+ 交付进展与后续阶段**：M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）已验收交付；`PR #25–#29`（M6-1）已落地只读官方插件目录（`apps/desktop/plugins/official`）、官方公开仓库来源插件 `postperch.github-source v1.1.0`、受控网络代理/HTTPS TUN Fake-IP 与 JSON Schema 枚举分段选择 UI；后续 M6 阶段将继续交付官方 RSS、Webhook/ntfy 插件，待全部业务插件验收完成后由用户评估 TS 旧栈退场。
+- **M6+ / 阶段 C 交付进展与后续阶段**：M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）已验收交付；`PR #25–#29`（M6-1）已落地只读官方插件目录（`apps/desktop/plugins/official`）、受控网络代理/HTTPS TUN Fake-IP 与 JSON Schema 枚举分段选择 UI；阶段 A–B（`PR-A1`–`PR-B3`）已交付 `apps/desktop/VERSION` 解耦、一等实体模型、官方 `postperch.github-source v1.2.0` 与异步单飞实体收件箱 UI；阶段 C `PR-C1` 已交付 Schema v5 FTS5 中英文全文搜索、UI 人工多选批量分拣与受控数据保留清理；后续 `PR-C2`–`PR-C4` 将继续交付官方 Webhook/ntfy 与 RSS 插件，并完成自包含 TS 互操作夹具与旧 TS 栈退场。

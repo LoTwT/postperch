@@ -362,6 +362,10 @@ func (s *SQLiteStore) CommitSourceBatch(
 				return fmt.Errorf("link batch message[%d] to entity %q: %w", idx, entityID, err)
 			}
 
+			if err := upsertEntitySearchIndexTx(ctx, wtx.conn, entityID, msgInput.Title, msgInput.Content, "", nil); err != nil {
+				return err
+			}
+
 			persisted := domain.Message{
 				ID:             msgID,
 				EntityID:       entityID,

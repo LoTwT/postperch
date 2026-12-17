@@ -17,8 +17,8 @@ import (
 
 // SupportedSchemaVersion is the current independent Desktop SQLite schema version.
 // Desktop intentionally does not migrate or import legacy TypeScript v1 databases.
-// Baseline Desktop v1/v2/v3 databases (with DesktopApplicationID) upgrade transactionally to v4.
-const SupportedSchemaVersion = 4
+// Baseline Desktop v1/v2/v3/v4 databases (with DesktopApplicationID) upgrade transactionally to v5.
+const SupportedSchemaVersion = 5
 
 // DesktopApplicationID identifies SQLite files created by PostPerch Desktop ("PPD1" in ASCII).
 // Together with SupportedSchemaVersion and schema verification, this prevents opening legacy
@@ -261,6 +261,22 @@ CREATE UNIQUE INDEX idx_messages_entity_observation_seq
   ON messages (entity_id, observation_seq);
 `
 
+const desktopSchemaV4ToV5DDL = `
+CREATE TABLE entity_search_docs (
+  doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity_id TEXT NOT NULL UNIQUE REFERENCES entities(id),
+  labels_text TEXT NOT NULL DEFAULT ''
+);
+
+CREATE VIRTUAL TABLE entity_search_fts USING fts5(
+  title,
+  content,
+  summary,
+  labels_text,
+  tokenize = 'trigram'
+);
+`
+
 type schemaMigration struct {
 	fromVersion int
 	toVersion   int
@@ -300,6 +316,13 @@ var desktopSchemaMigrations = []schemaMigration{
 		verifyFrom:  verifyDesktopSchemaV3,
 		apply:       applyDesktopSchemaV3ToV4,
 		verifyTo:    verifyDesktopSchemaV4,
+	},
+	{
+		fromVersion: 4,
+		toVersion:   5,
+		verifyFrom:  verifyDesktopSchemaV4,
+		apply:       applyDesktopSchemaV4ToV5,
+		verifyTo:    verifyDesktopSchemaV5,
 	},
 }
 
@@ -353,7 +376,7 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 					),
 				)
 			}
-			return verifyDesktopSchemaV4(ctx, wtx.conn)
+			return verifyDesktopSchemaV5(ctx, wtx.conn)
 		}
 
 		// version == 0: reject non-desktop application_id or any pre-existing user schema object
@@ -549,6 +572,55 @@ func applyDesktopSchemaV3ToV4(ctx context.Context, s *SQLiteStore, conn *sql.Con
 		return err
 	}
 
+	return nil
+}
+
+func applyDesktopSchemaV4ToV5(ctx context.Context, _ *SQLiteStore, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, desktopSchemaV4ToV5DDL); err != nil {
+		return fmt.Errorf("upgrade desktop schema v4 -> v5 DDL: %w", err)
+	}
+
+	type searchBackfillRow struct {
+		entityID   string
+		title      string
+		content    string
+		summary    string
+		labelsJSON string
+	}
+
+	rows, err := conn.QueryContext(
+		ctx,
+		`SELECT e.id, m.title, m.content, COALESCE(e.summary, ''), e.labels_json
+		 FROM entities e
+		 JOIN messages m ON m.id = e.head_message_id
+		 ORDER BY e.id ASC`,
+	)
+	if err != nil {
+		return fmt.Errorf("v4->v5 load entities for FTS5 backfill: %w", err)
+	}
+	var pending []searchBackfillRow
+	for rows.Next() {
+		var r searchBackfillRow
+		if err := rows.Scan(&r.entityID, &r.title, &r.content, &r.summary, &r.labelsJSON); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("v4->v5 scan entity search row: %w", err)
+		}
+		pending = append(pending, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("v4->v5 iterate entity search rows: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("v4->v5 close entity search rows: %w", err)
+	}
+
+	for _, r := range pending {
+		labels := decodeLabelsForSearch(r.labelsJSON)
+		if err := upsertEntitySearchIndexTx(ctx, conn, r.entityID, r.title, r.content, r.summary, labels); err != nil {
+			return fmt.Errorf("v4->v5 backfill entity %q: %w", r.entityID, err)
+		}
+	}
 	return nil
 }
 
@@ -1347,6 +1419,237 @@ func verifyDesktopSchemaV4(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 	return verifyDesktopSchemaV4Integrity(ctx, conn)
+}
+
+func verifyDesktopSchemaV5(ctx context.Context, conn *sql.Conn) error {
+	if err := verifyDesktopSchemaV4(ctx, conn); err != nil {
+		return err
+	}
+	if err := verifyRequiredTables(ctx, conn, []string{"entity_search_docs", "entity_search_fts"}); err != nil {
+		return err
+	}
+	if err := verifyTableHasColumns(ctx, conn, "entity_search_docs", []string{"doc_id", "entity_id", "labels_text"}); err != nil {
+		return err
+	}
+	if err := verifyTableHasColumns(ctx, conn, "entity_search_fts", []string{"title", "content", "summary", "labels_text"}); err != nil {
+		return err
+	}
+
+	var ftsDDL sql.NullString
+	if err := conn.QueryRowContext(
+		ctx,
+		"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'entity_search_fts'",
+	).Scan(&ftsDDL); err != nil {
+		return fmt.Errorf("inspect entity_search_fts definition: %w", err)
+	}
+	lowerDDL := strings.ToLower(ftsDDL.String)
+	if !strings.Contains(lowerDDL, "fts5") || !strings.Contains(lowerDDL, "trigram") {
+		return domain.UnsupportedSchema("desktop schema v5 entity_search_fts must use fts5 with trigram tokenizer")
+	}
+
+	// Verify entity_search_docs.doc_id is a single-column INTEGER PRIMARY KEY.
+	if err := verifyTableHasSingleIntegerPrimaryKey(ctx, conn, "entity_search_docs", "doc_id"); err != nil {
+		return err
+	}
+
+	// Verify entity_search_docs enforces UNIQUE(entity_id).
+	hasUniqueEntityID, err := verifyTableHasUniqueSingleColumnIndex(ctx, conn, "entity_search_docs", "entity_id")
+	if err != nil {
+		return err
+	}
+	if !hasUniqueEntityID {
+		return domain.UnsupportedSchema("desktop schema v5 entity_search_docs missing UNIQUE constraint on entity_id")
+	}
+
+	return verifyDesktopSchemaV5Integrity(ctx, conn)
+}
+
+func verifyTableHasSingleIntegerPrimaryKey(ctx context.Context, conn *sql.Conn, table, column string) error {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("inspect %s primary key: %w", table, err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	foundTargetPK := false
+	pkCount := 0
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return fmt.Errorf("scan %s table_info for primary key: %w", table, err)
+		}
+		if pk > 0 {
+			pkCount++
+			if name == column && pk == 1 && strings.EqualFold(strings.TrimSpace(colType), "INTEGER") {
+				foundTargetPK = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate %s table_info for primary key: %w", table, err)
+	}
+	if !foundTargetPK || pkCount != 1 {
+		return domain.UnsupportedSchema(
+			fmt.Sprintf("desktop schema v5 %s.%s must be a single-column INTEGER PRIMARY KEY", table, column),
+		)
+	}
+	return nil
+}
+
+func verifyTableHasUniqueSingleColumnIndex(ctx context.Context, conn *sql.Conn, table, column string) (bool, error) {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA index_list(%s)", table))
+	if err != nil {
+		return false, fmt.Errorf("inspect %s index_list: %w", table, err)
+	}
+	var uniqueIndexes []string
+	for rows.Next() {
+		var (
+			seq     int
+			name    string
+			unique  int
+			origin  string
+			partial int
+		)
+		if err := rows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+			_ = rows.Close()
+			return false, fmt.Errorf("scan %s index_list: %w", table, err)
+		}
+		if unique == 1 && partial == 0 {
+			uniqueIndexes = append(uniqueIndexes, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, fmt.Errorf("iterate %s index_list: %w", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		return false, fmt.Errorf("close %s index_list: %w", table, err)
+	}
+
+	for _, idxName := range uniqueIndexes {
+		infoRows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA index_info(%q)", idxName))
+		if err != nil {
+			return false, fmt.Errorf("inspect index_info(%q): %w", idxName, err)
+		}
+		var cols []string
+		for infoRows.Next() {
+			var (
+				seqno int
+				cid   int
+				cname sql.NullString
+			)
+			if err := infoRows.Scan(&seqno, &cid, &cname); err != nil {
+				_ = infoRows.Close()
+				return false, fmt.Errorf("scan index_info(%q): %w", idxName, err)
+			}
+			if cname.Valid {
+				cols = append(cols, cname.String)
+			}
+		}
+		if err := infoRows.Err(); err != nil {
+			_ = infoRows.Close()
+			return false, fmt.Errorf("iterate index_info(%q): %w", idxName, err)
+		}
+		if err := infoRows.Close(); err != nil {
+			return false, fmt.Errorf("close index_info(%q): %w", idxName, err)
+		}
+		if len(cols) == 1 && cols[0] == column {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func verifyDesktopSchemaV5Integrity(ctx context.Context, conn *sql.Conn) error {
+	var (
+		totalDocs    int
+		distinctDocs int
+		nullDocIDs   int
+		totalFTS     int
+	)
+	if err := conn.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*), COUNT(DISTINCT doc_id), COALESCE(SUM(CASE WHEN doc_id IS NULL THEN 1 ELSE 0 END), 0)
+		 FROM entity_search_docs`,
+	).Scan(&totalDocs, &distinctDocs, &nullDocIDs); err != nil {
+		return fmt.Errorf("verify entity_search_docs doc_id uniqueness: %w", err)
+	}
+	if nullDocIDs > 0 || totalDocs != distinctDocs {
+		return domain.UnsupportedSchema(
+			fmt.Sprintf("desktop schema v5 integrity error: entity_search_docs doc_id not unique/non-null (total=%d distinct=%d null=%d)", totalDocs, distinctDocs, nullDocIDs),
+		)
+	}
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM entity_search_fts").Scan(&totalFTS); err != nil {
+		return fmt.Errorf("verify entity_search_fts count: %w", err)
+	}
+	if totalFTS != totalDocs {
+		return domain.UnsupportedSchema(
+			fmt.Sprintf("desktop schema v5 integrity error: entity_search_docs count (%d) != entity_search_fts count (%d)", totalDocs, totalFTS),
+		)
+	}
+
+	var missingDocCount int
+	if err := conn.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM entities e
+		 LEFT JOIN entity_search_docs d ON d.entity_id = e.id
+		 WHERE d.entity_id IS NULL`,
+	).Scan(&missingDocCount); err != nil {
+		return fmt.Errorf("verify entities -> entity_search_docs completeness: %w", err)
+	}
+	if missingDocCount > 0 {
+		return domain.UnsupportedSchema(fmt.Sprintf("desktop schema v5 integrity error: %d entities missing entity_search_docs row", missingDocCount))
+	}
+
+	var orphanDocCount int
+	if err := conn.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM entity_search_docs d
+		 LEFT JOIN entities e ON e.id = d.entity_id
+		 WHERE e.id IS NULL`,
+	).Scan(&orphanDocCount); err != nil {
+		return fmt.Errorf("verify entity_search_docs -> entities completeness: %w", err)
+	}
+	if orphanDocCount > 0 {
+		return domain.UnsupportedSchema(fmt.Sprintf("desktop schema v5 integrity error: %d orphan entity_search_docs rows", orphanDocCount))
+	}
+
+	var missingFTSCount int
+	if err := conn.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM entity_search_docs d
+		 LEFT JOIN entity_search_fts f ON f.rowid = d.doc_id
+		 WHERE f.rowid IS NULL`,
+	).Scan(&missingFTSCount); err != nil {
+		return fmt.Errorf("verify entity_search_docs -> entity_search_fts completeness: %w", err)
+	}
+	if missingFTSCount > 0 {
+		return domain.UnsupportedSchema(fmt.Sprintf("desktop schema v5 integrity error: %d entity_search_docs rows missing FTS entry", missingFTSCount))
+	}
+
+	var orphanFTSCount int
+	if err := conn.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM entity_search_fts f
+		 LEFT JOIN entity_search_docs d ON d.doc_id = f.rowid
+		 WHERE d.doc_id IS NULL`,
+	).Scan(&orphanFTSCount); err != nil {
+		return fmt.Errorf("verify entity_search_fts -> entity_search_docs completeness: %w", err)
+	}
+	if orphanFTSCount > 0 {
+		return domain.UnsupportedSchema(fmt.Sprintf("desktop schema v5 integrity error: %d orphan entity_search_fts rows", orphanFTSCount))
+	}
+
+	return nil
 }
 
 func verifyDesktopSchemaV4Integrity(ctx context.Context, conn *sql.Conn) error {

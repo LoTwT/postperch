@@ -213,6 +213,25 @@ func (s *SQLiteStore) EntityList(
 			)
 			args = append(args, *validated.Label)
 		}
+		if len(validated.FTSTerms) > 0 {
+			matchExpr := buildFTS5PhraseMatchExpr(validated.FTSTerms)
+			conditions = append(
+				conditions,
+				"e.id IN (SELECT d.entity_id FROM entity_search_fts f JOIN entity_search_docs d ON d.doc_id = f.rowid WHERE entity_search_fts MATCH ?)",
+			)
+			args = append(args, matchExpr)
+		}
+		joinSearchDocs := ""
+		if len(validated.ShortTerms) > 0 {
+			joinSearchDocs = " JOIN entity_search_docs d ON d.entity_id = e.id"
+			for _, term := range validated.ShortTerms {
+				conditions = append(
+					conditions,
+					"(INSTR(LOWER(m.title), LOWER(?)) > 0 OR INSTR(LOWER(m.content), LOWER(?)) > 0 OR INSTR(LOWER(COALESCE(e.summary, '')), LOWER(?)) > 0 OR INSTR(LOWER(d.labels_text), LOWER(?)) > 0)",
+				)
+				args = append(args, term, term, term, term)
+			}
+		}
 		if validated.Cursor != nil {
 			conditions = append(conditions, "(e.last_activity_at < ? OR (e.last_activity_at = ? AND e.id < ?))")
 			args = append(args, validated.CursorTSUTC, validated.CursorTSUTC, validated.Cursor.ID)
@@ -226,6 +245,7 @@ func (s *SQLiteStore) EntityList(
 		query := "SELECT " + entityListItemSelectColumns +
 			" FROM entities e" +
 			" JOIN messages m ON m.id = e.head_message_id" +
+			joinSearchDocs +
 			" LEFT JOIN sources s ON s.source_key = e.source_key" +
 			whereClause +
 			" ORDER BY e.last_activity_at DESC, e.id DESC LIMIT ?"
@@ -401,7 +421,7 @@ func (s *SQLiteStore) EntitySetRead(
 
 	var result domain.Entity
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		updated, err := s.entitySetReadTx(ctx, wtx, input.EntityID, input.Read)
+		updated, _, err := s.entitySetReadTx(ctx, wtx, input.EntityID, input.Read)
 		if err != nil {
 			return err
 		}
@@ -419,7 +439,7 @@ func (s *SQLiteStore) entitySetReadTx(
 	wtx *writeTx,
 	entityID string,
 	read bool,
-) (domain.Entity, error) {
+) (domain.Entity, bool, error) {
 	current, err := scanEntity(
 		wtx.conn.QueryRowContext(
 			ctx,
@@ -428,10 +448,10 @@ func (s *SQLiteStore) entitySetReadTx(
 		),
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Entity{}, domain.NotFound(fmt.Sprintf("entity %q not found", entityID))
+		return domain.Entity{}, false, domain.NotFound(fmt.Sprintf("entity %q not found", entityID))
 	}
 	if err != nil {
-		return domain.Entity{}, fmt.Errorf("query entity %q: %w", entityID, err)
+		return domain.Entity{}, false, fmt.Errorf("query entity %q: %w", entityID, err)
 	}
 
 	targetStatus := domain.ReadStatusUnread
@@ -439,7 +459,7 @@ func (s *SQLiteStore) entitySetReadTx(
 		targetStatus = domain.ReadStatusRead
 	}
 	if current.ReadStatus == targetStatus {
-		return current, nil
+		return current, false, nil
 	}
 
 	nowISO := domain.FormatUTC(s.clock.Now())
@@ -459,7 +479,7 @@ func (s *SQLiteStore) entitySetReadTx(
 		nowISO,
 		current.ID,
 	); err != nil {
-		return domain.Entity{}, fmt.Errorf("update entity read status: %w", err)
+		return domain.Entity{}, false, fmt.Errorf("update entity read status: %w", err)
 	}
 
 	updated := current.Clone()
@@ -469,13 +489,66 @@ func (s *SQLiteStore) entitySetReadTx(
 
 	ev, err := domain.NewEntityReadChangedEvent(updated, nowISO)
 	if err != nil {
-		return domain.Entity{}, fmt.Errorf("build entity.read_changed event: %w", err)
+		return domain.Entity{}, false, fmt.Errorf("build entity.read_changed event: %w", err)
 	}
 	if _, err := wtx.appendEvent(ctx, ev); err != nil {
-		return domain.Entity{}, err
+		return domain.Entity{}, false, err
 	}
 
-	return updated, nil
+	return updated, true, nil
+}
+
+// EntityBatchSetRead applies a human-only multi-select read/unread update inside a single
+// BEGIN IMMEDIATE transaction. Recoverable per-item not_found errors are recorded in Failed
+// while any SQL/event/context error aborts and rolls back the entire batch.
+func (s *SQLiteStore) EntityBatchSetRead(
+	ctx context.Context,
+	input domain.EntityBatchSetReadInput,
+) (domain.EntityBatchResult, error) {
+	validated, err := domain.ValidateEntityBatchSetReadInput(input)
+	if err != nil {
+		return domain.EntityBatchResult{}, err
+	}
+
+	result := domain.EntityBatchResult{
+		SucceededIDs:   []string{},
+		SkippedNoOpIDs: []string{},
+		Failed:         []domain.EntityBatchFailure{},
+	}
+	err = s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		for i, entityID := range validated.EntityIDs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if s.beforeBatchItemHook != nil {
+				if err := s.beforeBatchItemHook(i, entityID); err != nil {
+					return err
+				}
+			}
+			_, changed, itemErr := s.entitySetReadTx(ctx, wtx, entityID, validated.Read)
+			if itemErr != nil {
+				if domErr := asRecoverableBatchError(itemErr); domErr != nil {
+					result.Failed = append(result.Failed, domain.EntityBatchFailure{
+						EntityID: entityID,
+						Code:     domErr.Code,
+						Message:  domErr.Message,
+					})
+					continue
+				}
+				return itemErr
+			}
+			if changed {
+				result.SucceededIDs = append(result.SucceededIDs, entityID)
+			} else {
+				result.SkippedNoOpIDs = append(result.SkippedNoOpIDs, entityID)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.EntityBatchResult{}, err
+	}
+	return result, nil
 }
 
 // EntityTriage enforces the fixed 7-step transaction order (§2.2):
@@ -498,7 +571,7 @@ func (s *SQLiteStore) EntityTriage(
 
 	var result domain.Entity
 	err = s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		updated, err := s.entityTriageTx(ctx, wtx, validated)
+		updated, _, err := s.entityTriageTx(ctx, wtx, validated)
 		if err != nil {
 			return err
 		}
@@ -511,11 +584,87 @@ func (s *SQLiteStore) EntityTriage(
 	return result, nil
 }
 
+// EntityBatchTriage applies a human-only multi-select triage status update inside a single
+// BEGIN IMMEDIATE transaction using per-item expected_revision CAS and ExplicitStatus=true.
+// Only side-effect-free recoverable errors (triage_conflict / not_found) are recorded in Failed;
+// any SQL/FTS/event/context error rolls back the entire batch atomically.
+func (s *SQLiteStore) EntityBatchTriage(
+	ctx context.Context,
+	input domain.EntityBatchTriageInput,
+) (domain.EntityBatchResult, error) {
+	validated, err := domain.ValidateEntityBatchTriageInput(input)
+	if err != nil {
+		return domain.EntityBatchResult{}, err
+	}
+
+	result := domain.EntityBatchResult{
+		SucceededIDs:   []string{},
+		SkippedNoOpIDs: []string{},
+		Failed:         []domain.EntityBatchFailure{},
+	}
+	err = s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		for i, item := range validated.Items {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if s.beforeBatchItemHook != nil {
+				if err := s.beforeBatchItemHook(i, item.EntityID); err != nil {
+					return err
+				}
+			}
+			itemIn := domain.ValidatedEntityTriageInput{
+				EntityID:         item.EntityID,
+				TriageStatus:     validated.TriageStatus,
+				Actor:            domain.TriageActorHuman,
+				ExpectedRevision: item.ExpectedRevision,
+				Summary:          domain.Preserve[string](),
+				Labels:           domain.Preserve[[]string](),
+				ExplicitStatus:   true,
+			}
+			_, changed, itemErr := s.entityTriageTx(ctx, wtx, itemIn)
+			if itemErr != nil {
+				if domErr := asRecoverableBatchError(itemErr); domErr != nil {
+					result.Failed = append(result.Failed, domain.EntityBatchFailure{
+						EntityID: item.EntityID,
+						Code:     domErr.Code,
+						Message:  domErr.Message,
+					})
+					continue
+				}
+				return itemErr
+			}
+			if changed {
+				result.SucceededIDs = append(result.SucceededIDs, item.EntityID)
+			} else {
+				result.SkippedNoOpIDs = append(result.SkippedNoOpIDs, item.EntityID)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.EntityBatchResult{}, err
+	}
+	return result, nil
+}
+
+func asRecoverableBatchError(err error) *domain.Error {
+	var domErr *domain.Error
+	if !errors.As(err, &domErr) {
+		return nil
+	}
+	switch domErr.Code {
+	case domain.ErrCodeNotFound, domain.ErrCodeTriageConflict:
+		return domErr
+	default:
+		return nil
+	}
+}
+
 func (s *SQLiteStore) entityTriageTx(
 	ctx context.Context,
 	wtx *writeTx,
 	validated domain.ValidatedEntityTriageInput,
-) (domain.Entity, error) {
+) (domain.Entity, bool, error) {
 	// Step 2: Entity existence.
 	current, err := scanEntity(
 		wtx.conn.QueryRowContext(
@@ -525,10 +674,10 @@ func (s *SQLiteStore) entityTriageTx(
 		),
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Entity{}, domain.NotFound(fmt.Sprintf("entity %q not found", validated.EntityID))
+		return domain.Entity{}, false, domain.NotFound(fmt.Sprintf("entity %q not found", validated.EntityID))
 	}
 	if err != nil {
-		return domain.Entity{}, fmt.Errorf("query entity %q: %w", validated.EntityID, err)
+		return domain.Entity{}, false, fmt.Errorf("query entity %q: %w", validated.EntityID, err)
 	}
 
 	// Step 3: Double human protection BEFORE expected_revision CAS and based_on_seq.
@@ -537,14 +686,14 @@ func (s *SQLiteStore) entityTriageTx(
 		if current.TriagedBy != nil &&
 			*current.TriagedBy == domain.TriageActorHuman &&
 			current.TriageStatus != domain.TriageStatusUntriaged {
-			return domain.Entity{}, domain.EntityHumanTriageProtected(
+			return domain.Entity{}, false, domain.EntityHumanTriageProtected(
 				fmt.Sprintf("entity %q was already triaged by human", current.ID),
 				&current,
 			)
 		}
 		// Rule 2: Multi-step bypass protection via human_dismiss_protected.
 		if current.HumanDismissProtected && validated.TriageStatus == domain.TriageStatusDismissed {
-			return domain.Entity{}, domain.EntityHumanTriageProtected(
+			return domain.Entity{}, false, domain.EntityHumanTriageProtected(
 				fmt.Sprintf("entity %q has human_dismiss_protected active; agent cannot dismiss it", current.ID),
 				&current,
 			)
@@ -553,7 +702,7 @@ func (s *SQLiteStore) entityTriageTx(
 
 	// Step 4: expected_revision CAS.
 	if validated.ExpectedRevision != current.TriageRevision {
-		return domain.Entity{}, domain.EntityTriageConflict(
+		return domain.Entity{}, false, domain.EntityTriageConflict(
 			fmt.Sprintf(
 				"entity %q triage_revision mismatch: expected %d, actual %d",
 				current.ID,
@@ -567,7 +716,7 @@ func (s *SQLiteStore) entityTriageTx(
 	// Step 5: Optional based_on_seq staleness check.
 	if validated.BasedOnSeq != nil {
 		if *validated.BasedOnSeq < current.ObservationSeq {
-			return domain.Entity{}, domain.StaleObservation(
+			return domain.Entity{}, false, domain.StaleObservation(
 				fmt.Sprintf(
 					"entity %q has newer observations: based_on_seq %d < current observation_seq %d",
 					current.ID,
@@ -578,7 +727,7 @@ func (s *SQLiteStore) entityTriageTx(
 			)
 		}
 		if *validated.BasedOnSeq > current.ObservationSeq {
-			return domain.Entity{}, domain.InvalidArgument(
+			return domain.Entity{}, false, domain.InvalidArgument(
 				fmt.Sprintf(
 					"based_on_seq %d exceeds current entity observation_seq %d",
 					*validated.BasedOnSeq,
@@ -629,7 +778,7 @@ func (s *SQLiteStore) entityTriageTx(
 			// preserve triage_status, triaged_by, triaged_at, last_human_status, and
 			// human_dismiss_protected verbatim.
 			if !summaryChanged && !labelsChanged {
-				return current, nil
+				return current, false, nil
 			}
 		} else {
 			actor := domain.TriageActorHuman
@@ -658,13 +807,13 @@ func (s *SQLiteStore) entityTriageTx(
 		!labelsChanged &&
 		current.HumanDismissProtected == nextHumanDismissProtected &&
 		equalTriageStatusPtr(current.LastHumanStatus, nextLastHumanStatus) {
-		return current, nil
+		return current, false, nil
 	}
 
-	// Step 7: Persist, increment triage_revision, emit entity.triaged event.
+	// Step 7: Persist, increment triage_revision, maintain FTS5 when summary/labels changed, emit event.
 	labelsJSON, err := json.Marshal(nextLabels)
 	if err != nil {
-		return domain.Entity{}, fmt.Errorf("marshal entity triage labels: %w", err)
+		return domain.Entity{}, false, fmt.Errorf("marshal entity triage labels: %w", err)
 	}
 
 	nextRevision := current.TriageRevision + 1
@@ -712,17 +861,35 @@ func (s *SQLiteStore) entityTriageTx(
 		current.TriageRevision,
 	)
 	if err != nil {
-		return domain.Entity{}, fmt.Errorf("update entity triage: %w", err)
+		return domain.Entity{}, false, fmt.Errorf("update entity triage: %w", err)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
-		return domain.Entity{}, fmt.Errorf("check entity triage rows affected: %w", err)
+		return domain.Entity{}, false, fmt.Errorf("check entity triage rows affected: %w", err)
 	}
 	if affected != 1 {
-		return domain.Entity{}, domain.EntityTriageConflict(
+		return domain.Entity{}, false, domain.EntityTriageConflict(
 			fmt.Sprintf("entity %q triage_revision changed concurrently", current.ID),
 			current,
 		)
+	}
+
+	if summaryChanged || labelsChanged {
+		var headTitle, headContent string
+		if err := wtx.conn.QueryRowContext(
+			ctx,
+			"SELECT title, content FROM messages WHERE id = ?",
+			current.HeadMessageID,
+		).Scan(&headTitle, &headContent); err != nil {
+			return domain.Entity{}, false, fmt.Errorf("load head message %q for FTS update: %w", current.HeadMessageID, err)
+		}
+		summaryStr := ""
+		if nextSummary != nil {
+			summaryStr = *nextSummary
+		}
+		if err := upsertEntitySearchIndexTx(ctx, wtx.conn, current.ID, headTitle, headContent, summaryStr, nextLabels); err != nil {
+			return domain.Entity{}, false, err
+		}
 	}
 
 	updated := current.Clone()
@@ -738,13 +905,13 @@ func (s *SQLiteStore) entityTriageTx(
 
 	ev, err := domain.NewEntityTriagedEvent(updated, validated.Actor, "", nowISO)
 	if err != nil {
-		return domain.Entity{}, fmt.Errorf("build entity.triaged event: %w", err)
+		return domain.Entity{}, false, fmt.Errorf("build entity.triaged event: %w", err)
 	}
 	if _, err := wtx.appendEvent(ctx, ev); err != nil {
-		return domain.Entity{}, err
+		return domain.Entity{}, false, err
 	}
 
-	return updated, nil
+	return updated, true, nil
 }
 
 // LookupEntitiesByBoundInstance resolves the active source bound to instanceID and returns
@@ -1072,6 +1239,10 @@ func (s *SQLiteStore) observeEntityTx(
 			return domain.EntityObserveOutput{}, fmt.Errorf("link initial message %q to entity %q: %w", msgID, entityID, err)
 		}
 
+		if err := upsertEntitySearchIndexTx(ctx, wtx.conn, entityID, emit.Title, emit.Content, "", nil); err != nil {
+			return domain.EntityObserveOutput{}, err
+		}
+
 		ent := domain.Entity{
 			ID:             entityID,
 			SourceKey:      input.SourceKey,
@@ -1274,6 +1445,14 @@ func (s *SQLiteStore) observeEntityTx(
 		existing.ID,
 	); err != nil {
 		return domain.EntityObserveOutput{}, fmt.Errorf("update entity %q after observation: %w", existing.ID, err)
+	}
+
+	summaryStr := ""
+	if existing.Summary != nil {
+		summaryStr = *existing.Summary
+	}
+	if err := upsertEntitySearchIndexTx(ctx, wtx.conn, existing.ID, emit.Title, emit.Content, summaryStr, existing.Labels); err != nil {
+		return domain.EntityObserveOutput{}, err
 	}
 
 	updated := existing.Clone()

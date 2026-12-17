@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -49,6 +50,10 @@ func (s *SQLiteStore) EventList(
 	var output domain.EventListOutput
 	err = s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		latestSeq, err := readSnapshotLatestEventsSeq(ctx, conn)
+		if err != nil {
+			return err
+		}
+		prunedThroughSeq, err := readSnapshotEventsPrunedThroughSeq(ctx, conn)
 		if err != nil {
 			return err
 		}
@@ -113,11 +118,15 @@ func (s *SQLiteStore) EventList(
 			nextAfterSeq = max(validated.AfterSeq, latestSeq)
 		}
 
+		gapDetected := validated.AfterSeq > 0 && validated.AfterSeq < prunedThroughSeq
+
 		output = domain.EventListOutput{
-			Events:       events,
-			NextAfterSeq: nextAfterSeq,
-			HasMore:      hasMore,
-			LatestSeq:    latestSeq,
+			Events:           events,
+			NextAfterSeq:     nextAfterSeq,
+			HasMore:          hasMore,
+			LatestSeq:        latestSeq,
+			PrunedThroughSeq: prunedThroughSeq,
+			GapDetected:      gapDetected,
 		}
 		return nil
 	})
@@ -146,6 +155,26 @@ func readSnapshotLatestEventsSeq(ctx context.Context, conn *sql.Conn) (int64, er
 		return 0, fmt.Errorf("read max event seq in snapshot: %w", err)
 	}
 	return max(watermark, maxSeq), nil
+}
+
+func readSnapshotEventsPrunedThroughSeq(ctx context.Context, conn *sql.Conn) (int64, error) {
+	var raw string
+	err := conn.QueryRowContext(
+		ctx,
+		"SELECT value FROM app_settings WHERE key = ?",
+		domain.SettingKeyEventsPrunedThroughSeq,
+	).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read events_pruned_through_seq in snapshot: %w", err)
+	}
+	parsed, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || parsed < 0 {
+		return 0, nil
+	}
+	return parsed, nil
 }
 
 // GetResourceWatermark returns the persisted monotonic high-water mark for resourceKey

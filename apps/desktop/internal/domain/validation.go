@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type ValidatedMessageListInput struct {
@@ -273,6 +274,9 @@ type ValidatedEntityListInput struct {
 	TriageStatus *TriageStatus
 	TriagedBy    *TriageActor
 	Label        *string
+	Query        string
+	FTSTerms     []string
+	ShortTerms   []string
 	Limit        int
 	Cursor       *KeysetCursor
 	CursorTSUTC  string
@@ -315,6 +319,37 @@ func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, erro
 			return ValidatedEntityListInput{}, err
 		}
 		out.Label = clonePtr(in.Label)
+	}
+	if in.Query != "" {
+		if utf8.RuneCountInString(in.Query) > MaxEntitySearchQueryRunes {
+			return ValidatedEntityListInput{}, InvalidArgument(
+				fmt.Sprintf("query exceeds maximum length of %d runes", MaxEntitySearchQueryRunes),
+			)
+		}
+		trimmed := strings.TrimSpace(in.Query)
+		if trimmed != "" {
+			rawTerms := strings.Fields(trimmed)
+			seen := make(map[string]struct{}, len(rawTerms))
+			distinctCount := 0
+			for _, term := range rawTerms {
+				if _, exists := seen[term]; exists {
+					continue
+				}
+				seen[term] = struct{}{}
+				distinctCount++
+				if distinctCount > MaxEntitySearchQueryTerms {
+					return ValidatedEntityListInput{}, InvalidArgument(
+						fmt.Sprintf("query must contain at most %d distinct terms", MaxEntitySearchQueryTerms),
+					)
+				}
+				if utf8.RuneCountInString(term) >= 3 {
+					out.FTSTerms = append(out.FTSTerms, term)
+				} else {
+					out.ShortTerms = append(out.ShortTerms, term)
+				}
+			}
+			out.Query = trimmed
+		}
 	}
 	if in.Cursor != nil {
 		cursor, err := DecodeKeysetCursor(CursorKindEntity, *in.Cursor)
@@ -451,6 +486,100 @@ func ValidateEntityTriageInput(in EntityTriageInput) (ValidatedEntityTriageInput
 		Summary:          summaryPatch,
 		Labels:           labelsPatch,
 		ExplicitStatus:   in.ExplicitStatus,
+	}, nil
+}
+
+type ValidatedEntityBatchTriageInput struct {
+	Items        []EntityBatchTriageItem
+	TriageStatus TriageStatus
+	Actor        TriageActor
+}
+
+// ValidateEntityBatchTriageInput enforces human-only actor, 1..100 items, valid status,
+// deduplication of identical (entity_id, expected_revision) entries, and rejection of
+// conflicting expected_revision values for the same entity_id.
+func ValidateEntityBatchTriageInput(in EntityBatchTriageInput) (ValidatedEntityBatchTriageInput, error) {
+	if in.Actor != TriageActorHuman {
+		return ValidatedEntityBatchTriageInput{}, InvalidArgument(`batch triage is restricted to actor "human"`)
+	}
+	if !in.TriageStatus.IsValid() {
+		return ValidatedEntityBatchTriageInput{}, InvalidArgument(`triage_status must be "untriaged", "triaged", "archived", or "dismissed"`)
+	}
+	if len(in.Items) < 1 || len(in.Items) > MaxEntityBatchSize {
+		return ValidatedEntityBatchTriageInput{}, InvalidArgument(
+			fmt.Sprintf("items must contain between 1 and %d entries", MaxEntityBatchSize),
+		)
+	}
+
+	deduped := make([]EntityBatchTriageItem, 0, len(in.Items))
+	seen := make(map[string]int64, len(in.Items))
+	for i, item := range in.Items {
+		if err := requireNonEmptyString(fmt.Sprintf("items[%d].entity_id", i), item.EntityID); err != nil {
+			return ValidatedEntityBatchTriageInput{}, err
+		}
+		if item.ExpectedRevision < 0 {
+			return ValidatedEntityBatchTriageInput{}, InvalidArgument(
+				fmt.Sprintf("items[%d].expected_revision must be a non-negative integer", i),
+			)
+		}
+		if prevRev, exists := seen[item.EntityID]; exists {
+			if prevRev != item.ExpectedRevision {
+				return ValidatedEntityBatchTriageInput{}, InvalidArgument(
+					fmt.Sprintf(
+						"duplicate entity_id %q carries conflicting expected_revision values (%d vs %d)",
+						item.EntityID,
+						prevRev,
+						item.ExpectedRevision,
+					),
+				)
+			}
+			continue
+		}
+		seen[item.EntityID] = item.ExpectedRevision
+		deduped = append(deduped, item)
+	}
+
+	return ValidatedEntityBatchTriageInput{
+		Items:        deduped,
+		TriageStatus: in.TriageStatus,
+		Actor:        in.Actor,
+	}, nil
+}
+
+type ValidatedEntityBatchSetReadInput struct {
+	EntityIDs []string
+	Read      bool
+	Actor     TriageActor
+}
+
+// ValidateEntityBatchSetReadInput enforces human-only actor, 1..100 entity IDs, and deduplication.
+func ValidateEntityBatchSetReadInput(in EntityBatchSetReadInput) (ValidatedEntityBatchSetReadInput, error) {
+	if in.Actor != TriageActorHuman {
+		return ValidatedEntityBatchSetReadInput{}, InvalidArgument(`batch set_read is restricted to actor "human"`)
+	}
+	if len(in.EntityIDs) < 1 || len(in.EntityIDs) > MaxEntityBatchSize {
+		return ValidatedEntityBatchSetReadInput{}, InvalidArgument(
+			fmt.Sprintf("entity_ids must contain between 1 and %d entries", MaxEntityBatchSize),
+		)
+	}
+
+	deduped := make([]string, 0, len(in.EntityIDs))
+	seen := make(map[string]struct{}, len(in.EntityIDs))
+	for i, id := range in.EntityIDs {
+		if err := requireNonEmptyString(fmt.Sprintf("entity_ids[%d]", i), id); err != nil {
+			return ValidatedEntityBatchSetReadInput{}, err
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		deduped = append(deduped, id)
+	}
+
+	return ValidatedEntityBatchSetReadInput{
+		EntityIDs: deduped,
+		Read:      in.Read,
+		Actor:     in.Actor,
 	}, nil
 }
 

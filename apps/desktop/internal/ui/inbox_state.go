@@ -20,6 +20,7 @@ import (
 const (
 	defaultInboxPageLimit          = 50
 	defaultDetailObservationsLimit = 10
+	defaultSearchDebounceDelay     = 200 * time.Millisecond
 	eventBusRefreshTimeout         = 5 * time.Second
 	defaultInboxRetryBackoff       = 250 * time.Millisecond
 	defaultInboxMaxRetryBackoff    = 5 * time.Second
@@ -268,11 +269,15 @@ type MainViewOptions struct {
 	listEntities          func(ctx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error)
 	getEntity             func(ctx context.Context, in domain.EntityGetInput) (domain.EntityGetOutput, error)
 	getMessage            func(ctx context.Context, messageID string) (domain.MessageGetOutput, error)
+	listPlugins           func(ctx context.Context, kind *domain.PluginKind) ([]domain.PluginInstance, error)
+	listSources           func(ctx context.Context, in domain.SourceListInput) ([]domain.Source, error)
+	searchDebounceDelay   time.Duration
 	inboxRefreshTimeout   time.Duration
 	inboxRetryBackoff     time.Duration
 	inboxMaxRetryBackoff  time.Duration
 	beforeDeliveryCreate  func(pd domain.PendingDispatch) error
 	deletePendingDispatch func(ctx context.Context, requestID string) error
+	runRetentionNow       func(ctx context.Context) (domain.RetentionRunSummary, error)
 }
 
 type sourceOption struct {
@@ -455,6 +460,7 @@ type inboxFilterKey struct {
 	unreadOnly bool
 	sourceKey  string
 	label      string
+	query      string
 }
 
 // inboxController manages all reactive state and AppService interactions for the desktop shell.
@@ -484,22 +490,28 @@ type inboxController struct {
 	// Monotonic generation counters (UI-thread owned) to discard out-of-order async responses.
 	// detailReqGen tracks user-initiated entity/observation navigation; bgDetailReqGen tracks
 	// passive background refreshes so background refreshes never cancel or supersede user navigation.
-	listReqGen           uint64
-	listResetGen         uint64
-	listResetInFlight    bool
-	activeFilterKey      inboxFilterKey
-	detailReqGen         uint64
-	activeUserDetailGen  uint64
-	userDetailInFlight   bool
-	detailRefreshPending atomic.Bool
-	bgDetailReqGen       uint64
-	listCancel           context.CancelFunc
-	detailCancel         context.CancelFunc
+	listReqGen               uint64
+	listResetGen             uint64
+	listResetInFlight        bool
+	activeFilterKey          inboxFilterKey
+	detailReqGen             uint64
+	earlierObsReqGen         uint64
+	activeUserDetailGen      uint64
+	userDetailInFlight       bool
+	detailRefreshPending     atomic.Bool
+	resetObsHistoryOnRefresh atomic.Bool
+	bgDetailReqGen           uint64
+	listCancel               context.CancelFunc
+	detailCancel             context.CancelFunc
 
 	inboxRetryMu       sync.Mutex
 	inboxRetryCancel   func()
 	inboxRetryAttempts int
 	inboxRetryGen      uint64
+
+	searchDebounceMu     sync.Mutex
+	searchDebounceCancel func()
+	searchDebounceGen    uint64
 
 	// Outbound dispatch, cross-restart pending_dispatches recovery, and Deliveries view controller
 	deliveries *deliveriesController
@@ -521,17 +533,31 @@ type inboxController struct {
 	cachedPluginSources []sourceOption
 	knownLabels         *mygoui.Signal[[]string]
 
-	// Inbox filters
-	activeGroup       *mygoui.Signal[InboxGroup]
-	unreadOnly        *mygoui.Signal[bool]
-	sourceFilter      *mygoui.Signal[string]
-	labelFilter       *mygoui.Signal[string]
-	labelFilterInput  *mygoui.Signal[string]
-	showLabelFilterUI *mygoui.Signal[bool]
+	// Inbox filters & search
+	activeGroup           *mygoui.Signal[InboxGroup]
+	unreadOnly            *mygoui.Signal[bool]
+	sourceFilter          *mygoui.Signal[string]
+	labelFilter           *mygoui.Signal[string]
+	labelFilterInput      *mygoui.Signal[string]
+	showLabelFilterUI     *mygoui.Signal[bool]
+	searchInput           *mygoui.Signal[string]
+	activeSearchQuery     *mygoui.Signal[string]
+	searchDebouncePending *mygoui.Signal[bool]
+
+	// Human-only multi-select batch triage mode (never exposed to MCP)
+	batchMode       *mygoui.Signal[bool]
+	batchSelected   *mygoui.Signal[map[string]int64]
+	batchSubmitting *mygoui.Signal[bool]
+	batchFeedback   *mygoui.Signal[string]
+	batchError      *mygoui.Signal[string]
+	batchNotice     *mygoui.Signal[string]
+	batchSessionGen uint64
 
 	// List & keyset pagination
-	listState   *mygoui.Signal[inboxListState]
-	loadedPages int
+	listState            *mygoui.Signal[inboxListState]
+	listItemsFilterKey   *mygoui.Signal[inboxFilterKey]
+	listResetInFlightSig *mygoui.Signal[bool]
+	loadedPages          int
 
 	// Dual selection state (selectedEntityID + selectedMessageID) & reader.
 	// bodyContent is kept in a dedicated string signal so background metadata refreshes
@@ -654,7 +680,23 @@ func (c *inboxController) bumpListReqGen() uint64 {
 
 func (c *inboxController) bumpDetailReqGen() uint64 {
 	c.detailReqGen++
+	c.bumpEarlierObsReqGen()
 	return c.detailReqGen
+}
+
+func (c *inboxController) bumpEarlierObsReqGen() uint64 {
+	c.earlierObsReqGen++
+	if c.loadingMoreObs != nil {
+		c.loadingMoreObs.Set(false)
+	}
+	return c.earlierObsReqGen
+}
+
+func (c *inboxController) setListResetInFlight(inFlight bool) {
+	c.listResetInFlight = inFlight
+	if c.listResetInFlightSig != nil {
+		c.listResetInFlightSig.Set(inFlight)
+	}
 }
 
 func (c *inboxController) bumpBgDetailReqGen() uint64 {
@@ -668,7 +710,40 @@ func (c *inboxController) currentFilterKey() inboxFilterKey {
 		unreadOnly: c.unreadOnly.Peek(),
 		sourceKey:  c.sourceFilter.Peek(),
 		label:      c.labelFilter.Peek(),
+		query:      c.activeSearchQuery.Peek(),
 	}
+}
+
+func (c *inboxController) currentFilterKeyReactive() inboxFilterKey {
+	return inboxFilterKey{
+		group:      c.activeGroup.Get(),
+		unreadOnly: c.unreadOnly.Get(),
+		sourceKey:  c.sourceFilter.Get(),
+		label:      c.labelFilter.Get(),
+		query:      c.activeSearchQuery.Get(),
+	}
+}
+
+func (c *inboxController) isBatchSelectionBlocked() bool {
+	if c.batchSubmitting.Get() || c.listResetInFlightSig.Get() || c.searchDebouncePending.Get() {
+		return true
+	}
+	curKey := c.currentFilterKeyReactive()
+	if strings.TrimSpace(c.searchInput.Get()) != curKey.query {
+		return true
+	}
+	return c.listItemsFilterKey.Get() != curKey
+}
+
+func (c *inboxController) isBatchSelectionBlockedPeek() bool {
+	if c.batchSubmitting.Peek() || c.listResetInFlight || c.searchDebouncePending.Peek() {
+		return true
+	}
+	curKey := c.currentFilterKey()
+	if strings.TrimSpace(c.searchInput.Peek()) != curKey.query {
+		return true
+	}
+	return c.listItemsFilterKey.Peek() != curKey
 }
 
 func (c *inboxController) init() {
@@ -751,6 +826,22 @@ func (c *inboxController) init() {
 			c.plugins.scheduleRefreshFromEvent()
 		}
 	})
+	unsubRetention := c.svc.OnRetentionPruned(func(summary domain.RetentionRunSummary) {
+		if c.closed.Load() || (summary.EntitiesDeleted <= 0 && summary.MessagesDeleted <= 0) {
+			return
+		}
+		c.resetObsHistoryOnRefresh.Store(true)
+		if !c.ready.Load() {
+			c.pendingReload.Store(true)
+			if !c.ready.Load() {
+				return
+			}
+			if !c.pendingReload.Swap(false) {
+				return
+			}
+		}
+		c.scheduleInboxEventBusRefresh()
+	})
 	unsubShutdown := c.svc.RegisterShutdownHook(func(ctx context.Context) {
 		c.Close()
 		c.waitBackground(ctx)
@@ -762,13 +853,14 @@ func (c *inboxController) init() {
 		unsubDeliveryEvents()
 		unsubMCP()
 		unsubPluginState()
+		unsubRetention()
 	})
 
 	if c.opts.afterSubscribe != nil {
 		c.opts.afterSubscribe()
 	}
 
-	initialList := c.queryListPagesCtx(context.Background(), GroupUntriaged, false, "", "", 1)
+	initialList := c.queryListPagesCtx(context.Background(), GroupUntriaged, false, "", "", "", 1)
 	initialCat := c.loadSourcesAndPluginCountCtx(context.Background(), initialList.entities, "")
 	c.cachedPluginSources = initialCat.pluginSources
 	c.activeFilterKey = inboxFilterKey{group: GroupUntriaged}
@@ -793,8 +885,20 @@ func (c *inboxController) init() {
 	c.labelFilter = mygoui.NewSignal("")
 	c.labelFilterInput = mygoui.NewSignal("")
 	c.showLabelFilterUI = mygoui.NewSignal(false)
+	c.searchInput = mygoui.NewSignal("")
+	c.activeSearchQuery = mygoui.NewSignal("")
+	c.searchDebouncePending = mygoui.NewSignal(false)
+
+	c.batchMode = mygoui.NewSignal(false)
+	c.batchSelected = mygoui.NewSignalFunc(map[string]int64{}, batchSelectedEqual)
+	c.batchSubmitting = mygoui.NewSignal(false)
+	c.batchFeedback = mygoui.NewSignal("")
+	c.batchError = mygoui.NewSignal("")
+	c.batchNotice = mygoui.NewSignal("")
 
 	c.listState = mygoui.NewSignalFunc(initialList, inboxListStateEqual)
+	c.listItemsFilterKey = mygoui.NewSignal(inboxFilterKey{group: GroupUntriaged})
+	c.listResetInFlightSig = mygoui.NewSignal(false)
 
 	c.selectedEntityID = mygoui.NewSignal("")
 	c.selectedMessageID = mygoui.NewSignal("")
@@ -915,6 +1019,7 @@ func (c *inboxController) NavigateToSection(sec ShellSection) {
 	}
 	if c.generalSettings != nil && prev == SectionGeneral && sec != SectionGeneral {
 		c.generalSettings.RefreshNetworkSettings()
+		c.generalSettings.RefreshRetentionSettings()
 	}
 	c.activeSection.Set(sec)
 	switch sec {
@@ -930,6 +1035,7 @@ func (c *inboxController) NavigateToSection(sec ShellSection) {
 		if c.generalSettings != nil {
 			c.generalSettings.RefreshAutostartStatus(false)
 			c.generalSettings.RefreshNetworkSettings()
+			c.generalSettings.RefreshRetentionSettings()
 		}
 	case SectionDiagnostics:
 		if c.diagnostics != nil {
@@ -946,11 +1052,12 @@ func (c *inboxController) writeClipboardText(text string) error {
 	return nil
 }
 
-func (c *inboxController) buildEntityListInput(group InboxGroup, unreadOnly bool, sourceKey, label string, cursor *string) domain.EntityListInput {
+func (c *inboxController) buildEntityListInput(group InboxGroup, unreadOnly bool, sourceKey, label, query string, cursor *string) domain.EntityListInput {
 	spec := groupSpecByID(group)
 	in := domain.EntityListInput{
 		TriageStatus: domain.Ptr(spec.TriageStatus),
 		TriagedBy:    spec.TriagedBy,
+		Query:        query,
 		Limit:        domain.Ptr(c.pageLimit),
 		Cursor:       cursor,
 	}
@@ -988,7 +1095,21 @@ func (c *inboxController) getMessageFn(ctx context.Context, messageID string) (d
 	return c.svc.GetMessage(ctx, messageID)
 }
 
-func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGroup, unreadOnly bool, sourceKey, label string, pages int) inboxListState {
+func (c *inboxController) listPluginsFn(ctx context.Context, kind *domain.PluginKind) ([]domain.PluginInstance, error) {
+	if c.opts.listPlugins != nil {
+		return c.opts.listPlugins(ctx, kind)
+	}
+	return c.svc.ListPlugins(ctx, kind)
+}
+
+func (c *inboxController) listSourcesFn(ctx context.Context, in domain.SourceListInput) ([]domain.Source, error) {
+	if c.opts.listSources != nil {
+		return c.opts.listSources(ctx, in)
+	}
+	return c.svc.ListSources(ctx, in)
+}
+
+func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGroup, unreadOnly bool, sourceKey, label, query string, pages int) inboxListState {
 	if pages < 1 {
 		pages = 1
 	}
@@ -999,7 +1120,7 @@ func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGrou
 		nextCursor *string
 	)
 	for page := 0; page < pages; page++ {
-		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(group, unreadOnly, sourceKey, label, cursor))
+		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(group, unreadOnly, sourceKey, label, query, cursor))
 		if err != nil {
 			return inboxListState{
 				errMsg: "读取收件箱失败：" + err.Error(),
@@ -1030,6 +1151,8 @@ type sourceCatalogSnapshot struct {
 	pluginCount       int
 	sourcePluginCount int
 	reapprovalCount   int
+	pluginsOK         bool
+	sourcesOK         bool
 }
 
 func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, entities []domain.EntityListItem, activeFilter string) sourceCatalogSnapshot {
@@ -1038,10 +1161,13 @@ func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, enti
 	var pluginCount int
 	var sourcePluginCount int
 	var reapprovalCount int
+	pluginsOK := false
+	sourcesOK := false
 
 	enabledInstances := make(map[string]bool)
 	instanceDisplayNames := make(map[string]string)
-	if allPlugins, err := c.svc.ListPlugins(ctx, nil); err == nil {
+	if allPlugins, err := c.listPluginsFn(ctx, nil); err == nil {
+		pluginsOK = true
 		pluginCount = len(allPlugins)
 		for _, inst := range allPlugins {
 			if inst.Status == domain.PluginStatusReapprovalRequired {
@@ -1059,7 +1185,8 @@ func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, enti
 		}
 	}
 
-	if allSources, err := c.svc.ListSources(ctx, domain.SourceListInput{}); err == nil {
+	if allSources, err := c.listSourcesFn(ctx, domain.SourceListInput{}); err == nil {
+		sourcesOK = true
 		for _, src := range allSources {
 			name := strings.TrimSpace(src.DisplayName)
 			if name == "" && src.BoundInstanceID != nil {
@@ -1075,7 +1202,7 @@ func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, enti
 			}
 			catalog[src.SourceKey] = info
 
-			if src.Status == domain.SourceStatusActive && src.BoundInstanceID != nil && enabledInstances[*src.BoundInstanceID] {
+			if pluginsOK && src.Status == domain.SourceStatusActive && src.BoundInstanceID != nil && enabledInstances[*src.BoundInstanceID] {
 				pluginSources = append(pluginSources, sourceOption{
 					ID:          src.SourceKey,
 					DisplayName: name,
@@ -1094,6 +1221,8 @@ func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, enti
 		pluginCount:       pluginCount,
 		sourcePluginCount: sourcePluginCount,
 		reapprovalCount:   reapprovalCount,
+		pluginsOK:         pluginsOK,
+		sourcesOK:         sourcesOK,
 	}
 }
 
@@ -1190,19 +1319,29 @@ func (c *inboxController) resolveSourceDisplayPeek(sourceKey, fallbackDisplayNam
 }
 
 func (c *inboxController) applySourceCatalogSnapshot(snap sourceCatalogSnapshot, entities []domain.EntityListItem) {
-	c.cachedPluginSources = snap.pluginSources
-	c.pluginCount.Set(snap.pluginCount)
-	c.sourcePluginCount.Set(snap.sourcePluginCount)
-	c.reapprovalCount.Set(snap.reapprovalCount)
-	c.sourceCatalog.Set(snap.catalog)
-	c.sourceOptions.Set(buildSourceOptions(snap.pluginSources, snap.catalog, entities, c.sourceFilter.Peek()))
+	if snap.pluginsOK {
+		c.pluginCount.Set(snap.pluginCount)
+		c.sourcePluginCount.Set(snap.sourcePluginCount)
+		c.reapprovalCount.Set(snap.reapprovalCount)
+	}
+	effectiveCatalog := c.sourceCatalog.Peek()
+	if snap.sourcesOK {
+		effectiveCatalog = snap.catalog
+		c.sourceCatalog.Set(snap.catalog)
+	}
+	effectivePluginSources := c.cachedPluginSources
+	if snap.pluginsOK && snap.sourcesOK {
+		effectivePluginSources = snap.pluginSources
+		c.cachedPluginSources = snap.pluginSources
+	}
+	c.sourceOptions.Set(buildSourceOptions(effectivePluginSources, effectiveCatalog, entities, c.sourceFilter.Peek()))
 
 	var detailEnt *domain.Entity
 	if det := c.detail.Peek(); det.loaded {
 		e := det.entity
 		detailEnt = &e
 		// Refresh detail header display name / tombstoned status if the source catalog changed.
-		dispName, tomb := resolveSourceDisplayFromCatalog(snap.catalog, det.entity.SourceKey, det.sourceDisplayName)
+		dispName, tomb := resolveSourceDisplayFromCatalog(effectiveCatalog, det.entity.SourceKey, det.sourceDisplayName)
 		if dispName != det.sourceDisplayName || tomb != det.sourceTombstoned {
 			updatedDet := det
 			updatedDet.sourceDisplayName = dispName
@@ -1264,6 +1403,7 @@ func (c *inboxController) Close() {
 	unregisterActiveInboxController(c)
 	c.bgCancel()
 	c.stopInboxRetryTimer()
+	c.stopSearchDebounceTimer()
 	c.inboxReloadQueued.Store(false)
 	c.inboxReloadInFlight.Store(false)
 	c.detailRefreshPending.Store(false)
@@ -1478,6 +1618,7 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 	unreadOnly := fk.unreadOnly
 	sourceFilter := fk.sourceKey
 	labelFilter := fk.label
+	searchQuery := fk.query
 	pages := c.loadedPages
 	selEntityID := c.selectedEntityID.Peek()
 	selMsgID := c.selectedMessageID.Peek()
@@ -1511,9 +1652,16 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 	}
 	var snapDetailGen uint64
 	var bgDetailGen uint64
+	resetObsHistory := false
 	if shouldFetchDetail {
 		snapDetailGen = c.detailReqGen
 		bgDetailGen = c.bumpBgDetailReqGen()
+		resetObsHistory = c.resetObsHistoryOnRefresh.Swap(false)
+		if resetObsHistory {
+			c.bumpEarlierObsReqGen()
+		}
+	} else if selEntityID == "" {
+		c.resetObsHistoryOnRefresh.Store(false)
 	}
 
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
@@ -1525,7 +1673,7 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 		ctx, cancel := context.WithTimeout(c.bgCtx, timeout)
 		defer cancel()
 
-		nextList := c.queryListPagesCtx(ctx, group, unreadOnly, sourceFilter, labelFilter, pages)
+		nextList := c.queryListPagesCtx(ctx, group, unreadOnly, sourceFilter, labelFilter, searchQuery, pages)
 
 		// Refresh source catalog only if any returned entity references an unknown source_key.
 		var refreshedCatalog map[string]sourceDisplayInfo
@@ -1538,7 +1686,7 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 				}
 			}
 			if needsSourceRefresh && ctx.Err() == nil {
-				if allSources, sErr := c.svc.ListSources(ctx, domain.SourceListInput{}); sErr == nil {
+				if allSources, sErr := c.listSourcesFn(ctx, domain.SourceListInput{}); sErr == nil {
 					refreshedCatalog = make(map[string]sourceDisplayInfo, len(allSources))
 					for _, src := range allSources {
 						name := strings.TrimSpace(src.DisplayName)
@@ -1580,7 +1728,7 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 			}
 
 			if listGen == c.listResetGen {
-				c.listResetInFlight = false
+				c.setListResetInFlight(false)
 			}
 
 			listOK := true
@@ -1592,7 +1740,12 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 					}
 					listOK = false
 				} else {
+					prevItemsFK := c.listItemsFilterKey.Peek()
 					c.activeFilterKey = fk
+					c.listItemsFilterKey.Set(fk)
+					if prevItemsFK != fk {
+						c.clearBatchSelection()
+					}
 					c.listState.Set(nextList)
 					c.syncEntityDerivedCatalogs(nextList.entities, refreshedCatalog)
 					c.notifyInitialInboxReady(nextList)
@@ -1605,14 +1758,22 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 					snapDetailGen == c.detailReqGen &&
 					!c.userDetailInFlight &&
 					c.selectedEntityID.Peek() == detRes.entityID {
-					detailOK = c.applyBackgroundDetailResult(*detRes, selEntityID, selMsgID, followLatest)
+					detailOK = c.applyBackgroundDetailResult(*detRes, selEntityID, selMsgID, followLatest, resetObsHistory)
+					if !detailOK && resetObsHistory {
+						c.resetObsHistoryOnRefresh.Store(true)
+					}
 				} else if c.selectedEntityID.Peek() != "" && (c.userDetailInFlight || snapDetailGen != c.detailReqGen) {
+					if resetObsHistory && c.selectedEntityID.Peek() == detRes.entityID {
+						c.resetObsHistoryOnRefresh.Store(true)
+					}
 					if c.userDetailInFlight {
 						c.detailRefreshPending.Store(true)
 					} else if c.selectedEntityID.Peek() == detRes.entityID {
 						c.detailRefreshPending.Store(true)
 						c.flushPendingDetailRefresh()
 					}
+				} else if resetObsHistory && c.selectedEntityID.Peek() == detRes.entityID {
+					c.resetObsHistoryOnRefresh.Store(true)
 				}
 			}
 
@@ -1645,9 +1806,27 @@ func (c *inboxController) applyBackgroundDetailResult(
 	targetEntityID string,
 	targetMessageID string,
 	followLatest bool,
+	resetObsHistory bool,
 ) bool {
 	if res.err != nil {
 		if res.notFound {
+			if c.selectedEntityID.Peek() == targetEntityID {
+				c.bumpEarlierObsReqGen()
+				c.selectedEntityID.Set("")
+				c.selectedMessageID.Set("")
+				c.detail.Set(detailState{loaded: false})
+				c.bodyContent.Set("")
+				c.serverLatest.Set(nil)
+				c.serverUpdateNotice.Set("")
+				c.staleObservationNotice.Set("")
+				delete(c.drafts, targetEntityID)
+				if c.conflictOpen.Peek() {
+					if cs := c.conflictState.Peek(); cs != nil && cs.EntityID == targetEntityID {
+						c.conflictOpen.Set(false)
+						c.conflictState.Set(nil)
+					}
+				}
+			}
 			return true
 		}
 		return false
@@ -1673,7 +1852,24 @@ func (c *inboxController) applyBackgroundDetailResult(
 		}
 	}
 
+	prevDetail := c.detail.Peek()
 	obs := cloneObservations(res.entOut.Observations)
+	hasMoreObs := res.entOut.HasMoreObservations
+	nextBeforeSeq := cloneInt64Ptr(res.entOut.NextBeforeSeq)
+	gapReset := false
+	if !resetObsHistory && prevDetail.loaded && prevDetail.entity.ID == freshEnt.ID {
+		obs, hasMoreObs, nextBeforeSeq, gapReset = mergeBackgroundObservations(
+			prevDetail.observations,
+			obs,
+			prevDetail.hasMoreObservations,
+			prevDetail.nextBeforeSeq,
+			hasMoreObs,
+			nextBeforeSeq,
+		)
+	}
+	if resetObsHistory || gapReset || !equalOptInt64(prevDetail.nextBeforeSeq, nextBeforeSeq) {
+		c.bumpEarlierObsReqGen()
+	}
 
 	dispName, tomb := c.resolveSourceDisplayPeek(freshEnt.SourceKey, "")
 	if res.sourceInfo != nil {
@@ -1687,12 +1883,17 @@ func (c *inboxController) applyBackgroundDetailResult(
 	if draft != nil && draft.IsDirty() {
 		// Never overwrite unsaved draft, active text selection, or in-flight label inputs!
 		// Refresh read status, timeline observations, head pointer, observed_state, and deliveries.
-		prevDetail := c.detail.Peek()
+		// If the currently viewed historical observation was pruned (fellBackToHead), safely fall
+		// back to head while keeping the unsaved triage draft intact.
 		mergedEnt := prevDetail.entity.Clone()
 		viewingMsg := prevDetail.viewingMessage.Clone()
 		if !prevDetail.loaded || prevDetail.entity.ID != freshEnt.ID || viewingMsg.EntityID != freshEnt.ID {
 			mergedEnt = freshEnt.Clone()
 			viewingMsg = freshViewing.Clone()
+			if res.fellBackToHead {
+				c.selectedMessageID.Set(freshViewing.ID)
+				c.bodyContent.Set(freshViewing.Content)
+			}
 		} else {
 			mergedEnt.ReadStatus = freshEnt.ReadStatus
 			mergedEnt.ReadAt = cloneStringPtr(freshEnt.ReadAt)
@@ -1701,8 +1902,14 @@ func (c *inboxController) applyBackgroundDetailResult(
 			mergedEnt.ObservationSeq = freshEnt.ObservationSeq
 			mergedEnt.HeadMessageID = freshEnt.HeadMessageID
 			mergedEnt.LastActivityAt = freshEnt.LastActivityAt
-			viewingMsg.ReadStatus = freshEnt.ReadStatus
-			viewingMsg.ReadAt = cloneStringPtr(freshEnt.ReadAt)
+			if res.fellBackToHead {
+				viewingMsg = freshViewing.Clone()
+				c.selectedMessageID.Set(freshViewing.ID)
+				c.bodyContent.Set(freshViewing.Content)
+			} else {
+				viewingMsg.ReadStatus = freshEnt.ReadStatus
+				viewingMsg.ReadAt = cloneStringPtr(freshEnt.ReadAt)
+			}
 		}
 		c.detail.Set(detailState{
 			loaded:              true,
@@ -1710,8 +1917,8 @@ func (c *inboxController) applyBackgroundDetailResult(
 			headMessage:         freshHead,
 			viewingMessage:      viewingMsg,
 			observations:        obs,
-			hasMoreObservations: res.entOut.HasMoreObservations,
-			nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+			hasMoreObservations: hasMoreObs,
+			nextBeforeSeq:       nextBeforeSeq,
 			deliveries:          res.msgOut.Deliveries,
 			sourceDisplayName:   dispName,
 			sourceTombstoned:    tomb,
@@ -1767,15 +1974,14 @@ func (c *inboxController) applyBackgroundDetailResult(
 	c.bodyContent.Set(freshViewing.Content)
 
 	if draft != nil && draft.HasInFlightLabelInput() {
-		prevDetail := c.detail.Peek()
 		c.detail.Set(detailState{
 			loaded:              true,
 			entity:              freshEnt,
 			headMessage:         freshHead,
 			viewingMessage:      freshViewing,
 			observations:        obs,
-			hasMoreObservations: res.entOut.HasMoreObservations,
-			nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+			hasMoreObservations: hasMoreObs,
+			nextBeforeSeq:       nextBeforeSeq,
 			deliveries:          res.msgOut.Deliveries,
 			sourceDisplayName:   dispName,
 			sourceTombstoned:    tomb,
@@ -1791,15 +1997,14 @@ func (c *inboxController) applyBackgroundDetailResult(
 	}
 
 	// Clean state (no unsaved draft or in-flight label edits).
-	prevDetail := c.detail.Peek()
 	c.detail.Set(detailState{
 		loaded:              true,
 		entity:              freshEnt,
 		headMessage:         freshHead,
 		viewingMessage:      freshViewing,
 		observations:        obs,
-		hasMoreObservations: res.entOut.HasMoreObservations,
-		nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+		hasMoreObservations: hasMoreObs,
+		nextBeforeSeq:       nextBeforeSeq,
 		deliveries:          res.msgOut.Deliveries,
 		sourceDisplayName:   dispName,
 		sourceTombstoned:    tomb,
@@ -1810,6 +2015,66 @@ func (c *inboxController) applyBackgroundDetailResult(
 	c.serverUpdateNotice.Set("")
 	c.staleObservationNotice.Set("")
 	return true
+}
+
+// mergeBackgroundObservations merges the latest background observation page with previously
+// paginated history when sequence continuity holds (freshMinSeq <= prevMaxSeq + 1).
+// When a large burst creates a sequence gap (freshMinSeq > prevMaxSeq + 1), stale tail pages
+// are discarded in favor of fresh pagination cursors so intermediate observations remain reachable,
+// and gapReset is reported as true so in-flight earlier-observation pages are invalidated.
+func mergeBackgroundObservations(
+	prevObs []domain.EntityObservationSummary,
+	freshObs []domain.EntityObservationSummary,
+	prevHasMore bool,
+	prevNextBefore *int64,
+	freshHasMore bool,
+	freshNextBefore *int64,
+) ([]domain.EntityObservationSummary, bool, *int64, bool) {
+	if len(prevObs) == 0 || len(freshObs) == 0 {
+		return cloneObservations(freshObs), freshHasMore, cloneInt64Ptr(freshNextBefore), false
+	}
+	prevMaxSeq := prevObs[0].ObservationSeq
+	for _, o := range prevObs[1:] {
+		if o.ObservationSeq > prevMaxSeq {
+			prevMaxSeq = o.ObservationSeq
+		}
+	}
+	freshMinSeq := freshObs[len(freshObs)-1].ObservationSeq
+	for _, o := range freshObs {
+		if o.ObservationSeq < freshMinSeq {
+			freshMinSeq = o.ObservationSeq
+		}
+	}
+	if freshMinSeq > prevMaxSeq+1 {
+		return cloneObservations(freshObs), freshHasMore, cloneInt64Ptr(freshNextBefore), true
+	}
+
+	seen := make(map[int64]struct{}, len(freshObs)+len(prevObs))
+	merged := make([]domain.EntityObservationSummary, 0, len(freshObs)+len(prevObs))
+	for _, o := range freshObs {
+		if _, ok := seen[o.ObservationSeq]; !ok {
+			seen[o.ObservationSeq] = struct{}{}
+			merged = append(merged, o.Clone())
+		}
+	}
+	keptOlderHistory := false
+	for _, o := range prevObs {
+		if _, ok := seen[o.ObservationSeq]; ok {
+			continue
+		}
+		seen[o.ObservationSeq] = struct{}{}
+		merged = append(merged, o.Clone())
+		if o.ObservationSeq < freshMinSeq {
+			keptOlderHistory = true
+		}
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		return merged[i].ObservationSeq > merged[j].ObservationSeq
+	})
+	if keptOlderHistory {
+		return merged, prevHasMore, cloneInt64Ptr(prevNextBefore), false
+	}
+	return merged, freshHasMore, cloneInt64Ptr(freshNextBefore), false
 }
 
 // reloadListResetPagination asynchronously reloads page 1 for the active filters,
@@ -1827,7 +2092,7 @@ func (c *inboxController) reloadListResetPagination() {
 	fk := c.currentFilterKey()
 	c.activeFilterKey = fk
 	gen := c.bumpListReqGen()
-	c.listResetInFlight = true
+	c.setListResetInFlight(true)
 	c.listResetGen = gen
 
 	// Immediately clear stale nextCursor on the UI thread so LoadMore cannot run against old filter pages.
@@ -1844,7 +2109,7 @@ func (c *inboxController) reloadListResetPagination() {
 	go func() {
 		defer c.bgWG.Done()
 		defer cancel()
-		next := c.queryListPagesCtx(ctx, fk.group, fk.unreadOnly, fk.sourceKey, fk.label, 1)
+		next := c.queryListPagesCtx(ctx, fk.group, fk.unreadOnly, fk.sourceKey, fk.label, fk.query, 1)
 		var catSnap *sourceCatalogSnapshot
 		if next.errMsg == "" && ctx.Err() == nil {
 			s := c.loadSourcesAndPluginCountCtx(ctx, next.entities, fk.sourceKey)
@@ -1858,12 +2123,19 @@ func (c *inboxController) reloadListResetPagination() {
 		c.uiCtx.Post(func() {
 			defer c.finishAsyncOp()
 			if gen == c.listResetGen {
-				c.listResetInFlight = false
+				c.setListResetInFlight(false)
 			}
 			if c.closed.Load() || gen != c.listReqGen || fk != c.currentFilterKey() {
 				return
 			}
 			c.activeFilterKey = fk
+			if next.errMsg == "" {
+				prevItemsFK := c.listItemsFilterKey.Peek()
+				c.listItemsFilterKey.Set(fk)
+				if prevItemsFK != fk {
+					c.clearBatchSelection()
+				}
+			}
 			c.listState.Set(next)
 			if catSnap != nil {
 				c.applySourceCatalogSnapshot(*catSnap, next.entities)
@@ -1884,7 +2156,7 @@ func (c *inboxController) LoadMore() {
 		return
 	}
 	fk := c.currentFilterKey()
-	if fk != c.activeFilterKey {
+	if fk != c.activeFilterKey || fk != c.listItemsFilterKey.Peek() || strings.TrimSpace(c.searchInput.Peek()) != fk.query {
 		return
 	}
 	cursorVal := *cur.nextCursor
@@ -1901,14 +2173,14 @@ func (c *inboxController) LoadMore() {
 	go func() {
 		defer c.bgWG.Done()
 		defer cancel()
-		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(fk.group, fk.unreadOnly, fk.sourceKey, fk.label, &cursorVal))
+		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(fk.group, fk.unreadOnly, fk.sourceKey, fk.label, fk.query, &cursorVal))
 		if c.closed.Load() {
 			c.finishAsyncOp()
 			return
 		}
 		c.uiCtx.Post(func() {
 			defer c.finishAsyncOp()
-			if c.closed.Load() || c.listResetInFlight || gen != c.listReqGen || fk != c.currentFilterKey() || fk != c.activeFilterKey {
+			if c.closed.Load() || c.listResetInFlight || gen != c.listReqGen || fk != c.currentFilterKey() || fk != c.activeFilterKey || fk != c.listItemsFilterKey.Peek() || strings.TrimSpace(c.searchInput.Peek()) != fk.query {
 				return
 			}
 			if err != nil {
@@ -1945,12 +2217,14 @@ func (c *inboxController) SelectGroup(group InboxGroup) {
 	if c.activeGroup.Peek() == group {
 		return
 	}
+	c.clearBatchSelection()
 	c.activeGroup.Set(group)
 	c.reloadListResetPagination()
 }
 
 // ToggleUnreadOnly overlays or clears read_status=unread on the active group.
 func (c *inboxController) ToggleUnreadOnly() {
+	c.clearBatchSelection()
 	c.unreadOnly.Set(!c.unreadOnly.Peek())
 	c.reloadListResetPagination()
 }
@@ -1961,8 +2235,19 @@ func (c *inboxController) SetSourceFilter(sourceKey string) {
 	if c.sourceFilter.Peek() == sourceKey {
 		return
 	}
+	c.clearBatchSelection()
 	c.sourceFilter.Set(sourceKey)
 	c.reloadListResetPagination()
+}
+
+// ToggleLabelFilterUI toggles the exact label filter panel and collapses batch mode
+// mutually exclusively so 900x600 height budget is preserved.
+func (c *inboxController) ToggleLabelFilterUI() {
+	next := !c.showLabelFilterUI.Peek()
+	if next && c.batchMode.Peek() {
+		c.exitBatchMode()
+	}
+	c.showLabelFilterUI.Set(next)
 }
 
 // ApplyLabelFilter applies an exact (untrimmed) label filter.
@@ -1975,6 +2260,7 @@ func (c *inboxController) ApplyLabelFilter(label string) {
 		c.actionError.Set("标签筛选条件不能全为空白字符")
 		return
 	}
+	c.clearBatchSelection()
 	c.actionError.Set("")
 	c.labelFilter.Set(label)
 	c.labelFilterInput.Set(label)
@@ -1983,20 +2269,443 @@ func (c *inboxController) ApplyLabelFilter(label string) {
 
 // ClearLabelFilter removes any active label filter.
 func (c *inboxController) ClearLabelFilter() {
+	c.clearBatchSelection()
 	c.labelFilter.Set("")
 	c.labelFilterInput.Set("")
 	c.showLabelFilterUI.Set(false)
 	c.reloadListResetPagination()
 }
 
-// ClearAllOverlayFilters resets unread, source, and label filters.
+// ClearAllOverlayFilters resets unread, source, label, and search query filters.
 func (c *inboxController) ClearAllOverlayFilters() {
+	c.cancelSearchDebounceUI()
+	c.clearBatchSelection()
 	c.unreadOnly.Set(false)
 	c.sourceFilter.Set("")
 	c.labelFilter.Set("")
 	c.labelFilterInput.Set("")
 	c.showLabelFilterUI.Set(false)
+	c.searchInput.Set("")
+	c.activeSearchQuery.Set("")
 	c.reloadListResetPagination()
+}
+
+func (c *inboxController) searchDebounceDelay() time.Duration {
+	if c.opts.searchDebounceDelay > 0 {
+		return c.opts.searchDebounceDelay
+	}
+	return defaultSearchDebounceDelay
+}
+
+func (c *inboxController) stopSearchDebounceTimer() {
+	c.searchDebounceMu.Lock()
+	cancel := c.searchDebounceCancel
+	c.searchDebounceCancel = nil
+	c.searchDebounceGen++
+	c.searchDebounceMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *inboxController) cancelSearchDebounceUI() {
+	c.stopSearchDebounceTimer()
+	if c.searchDebouncePending != nil {
+		c.searchDebouncePending.Set(false)
+	}
+}
+
+// OnSearchInputChanged schedules a 200ms debounced search refresh when the user edits the query box.
+func (c *inboxController) OnSearchInputChanged() {
+	if c.closed.Load() {
+		return
+	}
+	c.searchDebounceMu.Lock()
+	prevCancel := c.searchDebounceCancel
+	c.searchDebounceCancel = nil
+	c.searchDebounceGen++
+	gen := c.searchDebounceGen
+	delay := c.searchDebounceDelay()
+	if c.searchDebouncePending != nil {
+		c.searchDebouncePending.Set(true)
+	}
+	cancelFn := c.uiCtx.After(delay, func() {
+		c.searchDebounceMu.Lock()
+		if c.closed.Load() || c.searchDebounceGen != gen {
+			c.searchDebounceMu.Unlock()
+			return
+		}
+		c.searchDebounceCancel = nil
+		c.searchDebounceMu.Unlock()
+		if c.searchDebouncePending != nil {
+			c.searchDebouncePending.Set(false)
+		}
+		c.applySearchQuery(c.searchInput.Peek())
+	})
+	c.searchDebounceCancel = cancelFn
+	c.searchDebounceMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
+// SubmitSearchQuery cancels any pending debounce timer and queries immediately on Enter.
+func (c *inboxController) SubmitSearchQuery() {
+	c.cancelSearchDebounceUI()
+	c.applySearchQuery(c.searchInput.Peek())
+}
+
+// ClearSearchQuery cancels debounce, clears the search box, and reloads the active group.
+func (c *inboxController) ClearSearchQuery() {
+	c.cancelSearchDebounceUI()
+	wasNonEmpty := c.searchInput.Peek() != "" || c.activeSearchQuery.Peek() != ""
+	c.searchInput.Set("")
+	if !wasNonEmpty {
+		return
+	}
+	c.applySearchQuery("")
+}
+
+func (c *inboxController) applySearchQuery(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == c.activeSearchQuery.Peek() {
+		return
+	}
+	c.clearBatchSelection()
+	c.activeSearchQuery.Set(trimmed)
+	c.reloadListResetPagination()
+}
+
+// ToggleBatchMode enters or exits human-only multi-select batch mode, collapsing the label
+// filter panel mutually exclusively to preserve the 900x600 height budget.
+func (c *inboxController) ToggleBatchMode() {
+	if c.batchMode.Peek() {
+		c.exitBatchMode()
+		return
+	}
+	c.showLabelFilterUI.Set(false)
+	c.batchMode.Set(true)
+	c.batchFeedback.Set("")
+	c.batchError.Set("")
+	c.batchNotice.Set("")
+}
+
+func (c *inboxController) exitBatchMode() {
+	c.batchMode.Set(false)
+	c.clearBatchSelection()
+	c.batchFeedback.Set("")
+	c.batchError.Set("")
+}
+
+func (c *inboxController) clearBatchSelection() {
+	c.batchSessionGen++
+	if c.batchSelected != nil && len(c.batchSelected.Peek()) > 0 {
+		c.batchSelected.Set(map[string]int64{})
+	}
+	if c.batchNotice != nil {
+		c.batchNotice.Set("")
+	}
+}
+
+// ToggleBatchSelectEntity locks {entityID, selectedRevision} at click time so background refreshes
+// never silently swap the selected revision behind the user's back.
+func (c *inboxController) ToggleBatchSelectEntity(entityID string, revision int64) {
+	if entityID == "" || c.isBatchSelectionBlockedPeek() {
+		return
+	}
+	cur := c.batchSelected.Peek()
+	next := cloneBatchSelected(cur)
+	if _, exists := next[entityID]; exists {
+		delete(next, entityID)
+		c.batchNotice.Set("")
+	} else {
+		if len(next) >= domain.MaxEntityBatchSize {
+			c.batchNotice.Set(fmt.Sprintf("单次批量操作最多选择 %d 项。", domain.MaxEntityBatchSize))
+			return
+		}
+		next[entityID] = revision
+		c.batchNotice.Set("")
+	}
+	c.batchSelected.Set(next)
+	c.batchFeedback.Set("")
+	c.batchError.Set("")
+}
+
+// BatchSelectAllLoaded selects up to MaxEntityBatchSize (100) currently loaded entities (locking
+// each item's current triage_revision), or clears selection when all target items are already selected.
+func (c *inboxController) BatchSelectAllLoaded() {
+	if c.isBatchSelectionBlockedPeek() {
+		return
+	}
+	entities := c.listState.Peek().entities
+	if len(entities) == 0 {
+		return
+	}
+	targetCount := len(entities)
+	truncated := false
+	if targetCount > domain.MaxEntityBatchSize {
+		targetCount = domain.MaxEntityBatchSize
+		truncated = true
+	}
+
+	cur := c.batchSelected.Peek()
+	allAlreadySelected := len(cur) == targetCount
+	if allAlreadySelected {
+		for i := 0; i < targetCount; i++ {
+			if _, ok := cur[entities[i].ID]; !ok {
+				allAlreadySelected = false
+				break
+			}
+		}
+	}
+	if allAlreadySelected {
+		c.batchSelected.Set(map[string]int64{})
+		c.batchNotice.Set("")
+		return
+	}
+
+	next := make(map[string]int64, targetCount)
+	for i := 0; i < targetCount; i++ {
+		next[entities[i].ID] = entities[i].TriageRevision
+	}
+	c.batchSelected.Set(next)
+	c.batchFeedback.Set("")
+	c.batchError.Set("")
+	if truncated {
+		c.batchNotice.Set(fmt.Sprintf("单次批量操作最多支持 %d 项，已选中当前列表前 %d 项。", domain.MaxEntityBatchSize, domain.MaxEntityBatchSize))
+	} else {
+		c.batchNotice.Set("")
+	}
+}
+
+// BatchClearSelection empties the active multi-select set without leaving batch mode.
+func (c *inboxController) BatchClearSelection() {
+	if c.batchSubmitting.Peek() {
+		return
+	}
+	c.clearBatchSelection()
+	c.batchFeedback.Set("")
+	c.batchError.Set("")
+}
+
+// BatchTriage submits a human-only batch triage status update under single-flight locking,
+// freezing the locked {entity_id, selected_revision} snapshot and guarding callbacks against
+// concurrent filter/mode transitions.
+func (c *inboxController) BatchTriage(targetStatus domain.TriageStatus) {
+	if c.closed.Load() || c.isBatchSelectionBlockedPeek() {
+		return
+	}
+	sel := c.batchSelected.Peek()
+	if len(sel) == 0 {
+		c.batchError.Set("请先勾选至少一条事项")
+		return
+	}
+
+	// Deterministic order matching current list order (with fallback sort for off-page items).
+	items := make([]domain.EntityBatchTriageItem, 0, len(sel))
+	added := make(map[string]struct{}, len(sel))
+	for _, ent := range c.listState.Peek().entities {
+		if rev, ok := sel[ent.ID]; ok {
+			items = append(items, domain.EntityBatchTriageItem{
+				EntityID:         ent.ID,
+				ExpectedRevision: rev,
+			})
+			added[ent.ID] = struct{}{}
+		}
+	}
+	var remaining []string
+	for id := range sel {
+		if _, ok := added[id]; !ok {
+			remaining = append(remaining, id)
+		}
+	}
+	sort.Strings(remaining)
+	for _, id := range remaining {
+		items = append(items, domain.EntityBatchTriageItem{
+			EntityID:         id,
+			ExpectedRevision: sel[id],
+		})
+	}
+
+	submitSessionGen := c.batchSessionGen
+	c.batchSubmitting.Set(true)
+	c.batchFeedback.Set("")
+	c.batchError.Set("")
+	c.batchNotice.Set("")
+
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+		defer cancel()
+
+		res, err := c.svc.BatchTriageEntities(ctx, domain.EntityBatchTriageInput{
+			Items:        items,
+			TriageStatus: targetStatus,
+			Actor:        domain.TriageActorHuman,
+		})
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
+		}
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			c.batchSubmitting.Set(false)
+			if c.closed.Load() {
+				return
+			}
+			if err != nil {
+				c.batchError.Set("批量分拣失败：" + sanitizeUserVisibleSummary(err.Error()))
+				return
+			}
+			if submitSessionGen == c.batchSessionGen {
+				c.pruneCompletedBatchSelection(res)
+			}
+			c.batchFeedback.Set(formatBatchResultSummary("设为"+formatTriageStatusLabel(targetStatus), res))
+			c.scheduleInboxEventBusRefresh()
+		})
+		c.notifyAsyncWake()
+	}()
+}
+
+// BatchSetRead submits a human-only batch read/unread update under single-flight locking.
+func (c *inboxController) BatchSetRead(read bool) {
+	if c.closed.Load() || c.isBatchSelectionBlockedPeek() {
+		return
+	}
+	sel := c.batchSelected.Peek()
+	if len(sel) == 0 {
+		c.batchError.Set("请先勾选至少一条事项")
+		return
+	}
+
+	entityIDs := make([]string, 0, len(sel))
+	added := make(map[string]struct{}, len(sel))
+	for _, ent := range c.listState.Peek().entities {
+		if _, ok := sel[ent.ID]; ok {
+			entityIDs = append(entityIDs, ent.ID)
+			added[ent.ID] = struct{}{}
+		}
+	}
+	var remaining []string
+	for id := range sel {
+		if _, ok := added[id]; !ok {
+			remaining = append(remaining, id)
+		}
+	}
+	sort.Strings(remaining)
+	entityIDs = append(entityIDs, remaining...)
+
+	submitSessionGen := c.batchSessionGen
+	c.batchSubmitting.Set(true)
+	c.batchFeedback.Set("")
+	c.batchError.Set("")
+	c.batchNotice.Set("")
+
+	actionLabel := "标为未读"
+	if read {
+		actionLabel = "标为已读"
+	}
+
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+		defer cancel()
+
+		res, err := c.svc.BatchSetEntitiesRead(ctx, domain.EntityBatchSetReadInput{
+			EntityIDs: entityIDs,
+			Read:      read,
+			Actor:     domain.TriageActorHuman,
+		})
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
+		}
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			c.batchSubmitting.Set(false)
+			if c.closed.Load() {
+				return
+			}
+			if err != nil {
+				c.batchError.Set("批量更新已读状态失败：" + sanitizeUserVisibleSummary(err.Error()))
+				return
+			}
+			if submitSessionGen == c.batchSessionGen {
+				c.pruneCompletedBatchSelection(res)
+			}
+			c.batchFeedback.Set(formatBatchResultSummary(actionLabel, res))
+			c.scheduleInboxEventBusRefresh()
+		})
+		c.notifyAsyncWake()
+	}()
+}
+
+func (c *inboxController) pruneCompletedBatchSelection(res domain.EntityBatchResult) {
+	next := cloneBatchSelected(c.batchSelected.Peek())
+	for _, id := range res.SucceededIDs {
+		delete(next, id)
+	}
+	for _, id := range res.SkippedNoOpIDs {
+		delete(next, id)
+	}
+	c.batchSelected.Set(next)
+}
+
+func formatBatchResultSummary(actionLabel string, res domain.EntityBatchResult) string {
+	var parts []string
+	if len(res.SucceededIDs) > 0 {
+		parts = append(parts, fmt.Sprintf("已%s %d 项", actionLabel, len(res.SucceededIDs)))
+	}
+	if len(res.SkippedNoOpIDs) > 0 {
+		parts = append(parts, fmt.Sprintf("跳过 %d 项（无变更）", len(res.SkippedNoOpIDs)))
+	}
+	if len(res.Failed) > 0 {
+		conflictCount := 0
+		notFoundCount := 0
+		for _, f := range res.Failed {
+			switch f.Code {
+			case domain.ErrCodeTriageConflict:
+				conflictCount++
+			case domain.ErrCodeNotFound:
+				notFoundCount++
+			}
+		}
+		if conflictCount > 0 && notFoundCount == 0 {
+			parts = append(parts, fmt.Sprintf("%d 项版本冲突已跳过（已保留勾选）", conflictCount))
+		} else if notFoundCount > 0 && conflictCount == 0 {
+			parts = append(parts, fmt.Sprintf("%d 项已不存在", notFoundCount))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d 项未完成", len(res.Failed)))
+		}
+	}
+	if len(parts) == 0 {
+		return "未产生变更"
+	}
+	return strings.Join(parts, "，")
+}
+
+func cloneBatchSelected(in map[string]int64) map[string]int64 {
+	out := make(map[string]int64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func batchSelectedEqual(a, b map[string]int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 // SelectEntity asynchronously loads the entity's latest head snapshot and observation timeline
@@ -2366,6 +3075,7 @@ func (c *inboxController) LoadEarlierObservations() {
 	entityID := det.entity.ID
 	beforeSeq := *det.nextBeforeSeq
 	gen := c.detailReqGen
+	obsGen := c.bumpEarlierObsReqGen()
 	c.loadingMoreObs.Set(true)
 
 	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
@@ -2385,8 +3095,10 @@ func (c *inboxController) LoadEarlierObservations() {
 		}
 		c.uiCtx.Post(func() {
 			defer c.finishAsyncOp()
-			c.loadingMoreObs.Set(false)
-			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
+			if obsGen == c.earlierObsReqGen {
+				c.loadingMoreObs.Set(false)
+			}
+			if c.closed.Load() || obsGen != c.earlierObsReqGen || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
 				return
 			}
 			if err != nil {
@@ -2394,7 +3106,7 @@ func (c *inboxController) LoadEarlierObservations() {
 				return
 			}
 			curDet := c.detail.Peek()
-			if !curDet.loaded || curDet.entity.ID != entityID {
+			if !curDet.loaded || curDet.entity.ID != entityID || !curDet.hasMoreObservations || curDet.nextBeforeSeq == nil || *curDet.nextBeforeSeq != beforeSeq {
 				return
 			}
 			seen := make(map[string]struct{}, len(curDet.observations)+len(out.Observations))
@@ -3273,6 +3985,7 @@ func (c *inboxController) NavigateToMessage(messageID string) {
 		targetGroup = GroupUntriaged
 	}
 
+	c.clearBatchSelection()
 	c.unreadOnly.Set(false)
 	c.sourceFilter.Set("")
 	c.labelFilter.Set("")
