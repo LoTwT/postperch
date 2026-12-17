@@ -97,20 +97,20 @@ func assertReactiveHygiene(t *testing.T, tt *mygoui.Tester) {
 
 func TestMainViewRendersVersionEmptyStateAndRefreshesOnPostCommitEvent(t *testing.T) {
 	ctx := context.Background()
-	repoRoot := filepath.Clean(filepath.Join("..", "..", "..", ".."))
-	rootVersion, err := buildinfo.ReadRootPackageVersion(repoRoot)
+	desktopDir := filepath.Clean(filepath.Join("..", ".."))
+	desktopVersion, err := buildinfo.ReadDesktopVersion(desktopDir)
 	if err != nil {
-		t.Fatalf("ReadRootPackageVersion: %v", err)
+		t.Fatalf("ReadDesktopVersion: %v", err)
 	}
 
-	svc := newTestAppService(t, rootVersion)
+	svc := newTestAppService(t, desktopVersion)
 	tt := mygoui.NewTester(NewMainView(svc), 960, 640)
 
 	if !tt.HasText("PostPerch") {
 		t.Fatalf("expected PostPerch title, got texts: %v", tt.Texts())
 	}
-	if !tt.HasText("v" + rootVersion) {
-		t.Fatalf("expected version badge v%s, got texts: %v", rootVersion, tt.Texts())
+	if !tt.HasText("v" + desktopVersion) {
+		t.Fatalf("expected version badge v%s, got texts: %v", desktopVersion, tt.Texts())
 	}
 	if !tt.HasText("已载入 0 条") {
 		t.Fatalf("expected loaded count 0, got texts: %v", tt.Texts())
