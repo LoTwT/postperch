@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -998,5 +999,198 @@ func TestR5RetentionUIPartialCompletionErrorCopy(t *testing.T) {
 		!strings.Contains(errMsg, "2 项归档/忽略事项") ||
 		!strings.Contains(errMsg, "5 条历史快照") {
 		t.Fatalf("partial retention error copy = %q, want partial completion counts", errMsg)
+	}
+}
+
+func TestR7UIResetsPrunedObservationHistoryFallsBackToHeadAndPreservesDraft(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clk := newMutableTestClock(base)
+
+	svc, err := application.NewAppService(ctx, application.Options{
+		Paths:                application.PathOptions{DataDir: t.TempDir()},
+		Clock:                clk,
+		SecretsOptions:       secrets.Options{Keychain: &stubKeychain{}},
+		Power:                application.NoopPowerController{},
+		Autostart:            stubAutostart{},
+		DisableKeepRunning:   true,
+		DisableAutoRetention: true,
+	})
+	if err != nil {
+		t.Fatalf("NewAppService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	const nonHeadCount = 20004 // total = 20005 observations; 20 micro-batches prune oldest 20000 -> leaves 5 (20005..20001)
+	const headSeq = nonHeadCount + 1
+	const headBody = "R7 最新 head 正文内容"
+
+	m, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r7-ui",
+		ExternalID:  "r7-ui-head",
+		Kind:        "note",
+		Title:       "R7 超大归档事项",
+		Content:     headBody,
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	entityID := m.Message.EntityID
+	headMsgID := m.Message.ID
+	if _, err := svc.TriageEntity(ctx, domain.EntityTriageInput{
+		EntityID:         entityID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+		ExplicitStatus:   true,
+	}); err != nil {
+		t.Fatalf("TriageEntity archived: %v", err)
+	}
+
+	// Bulk-seed 20,004 non-head historical observations (seq 1..20004) with head at seq 20005.
+	oldTS := domain.FormatUTC(base)
+	var targetPrunedHistID string
+	raw, err := sql.Open("sqlite", svc.Paths().DBPath)
+	if err != nil {
+		t.Fatalf("sql.Open app db: %v", err)
+	}
+	tx, err := raw.BeginTx(ctx, nil)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE messages SET observation_seq = ? WHERE id = ?", headSeq, headMsgID); err != nil {
+		_ = tx.Rollback()
+		_ = raw.Close()
+		t.Fatalf("update head observation_seq: %v", err)
+	}
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT INTO messages (
+			id, entity_id, source_id, external_id, kind, title, content, content_type,
+			received_at, read_status, triage_status, triage_revision, labels_json,
+			observation_seq, change, metadata_json
+		) VALUES (?, ?, 'src-r7-ui', ?, 'note', ?, ?, 'plain', ?, 'read', 'archived', 1, '[]', ?, 'updated', '{}')`,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		_ = raw.Close()
+		t.Fatalf("prepare hist insert: %v", err)
+	}
+	for seq := 1; seq <= nonHeadCount; seq++ {
+		id := fmt.Sprintf("r7-ui-hist-%06d", seq)
+		ext := fmt.Sprintf("r7-ui-ext-%06d", seq)
+		if seq == 19990 {
+			targetPrunedHistID = id
+		}
+		if _, err := stmt.ExecContext(ctx, id, entityID, ext, fmt.Sprintf("历史快照 #%d", seq), fmt.Sprintf("历史正文 #%d", seq), oldTS, seq); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			_ = raw.Close()
+			t.Fatalf("insert hist %d: %v", seq, err)
+		}
+	}
+	_ = stmt.Close()
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE entities SET observation_seq = ?, last_activity_at = ?, updated_at = ?, triaged_at = ? WHERE id = ?`,
+		headSeq, oldTS, oldTS, oldTS, entityID,
+	); err != nil {
+		_ = tx.Rollback()
+		_ = raw.Close()
+		t.Fatalf("update entity timestamps: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		_ = raw.Close()
+		t.Fatalf("commit seed tx: %v", err)
+	}
+	_ = raw.Close()
+
+	settings := domain.DefaultRetentionSettings()
+	settings.EntityArchiveRetentionEnabled = true
+	settings.EntityArchiveRetentionDays = 7
+	if _, err := svc.UpdateRetentionSettings(ctx, settings); err != nil {
+		t.Fatalf("UpdateRetentionSettings: %v", err)
+	}
+	clk.Set(base.Add(30 * 24 * time.Hour))
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{}, 1280, 800)
+	ctrl := view.controller()
+	ctrl.SelectGroup(GroupArchived)
+	waitForInboxIdle(t, tt, view)
+
+	// Select the oversized archived entity and page earlier observations (now 20 loaded: 20005..19986).
+	ctrl.SelectEntity(entityID)
+	waitForInboxIdle(t, tt, view)
+	ctrl.LoadEarlierObservations()
+	waitForInboxIdle(t, tt, view)
+	detBefore := ctrl.detail.Peek()
+	if len(detBefore.observations) != 20 || !detBefore.hasMoreObservations {
+		t.Fatalf("before retention got len=%d hasMore=%v, want 20 true", len(detBefore.observations), detBefore.hasMoreObservations)
+	}
+
+	// View historical observation #19990 (which WILL be deleted by the 20-batch retention trim)
+	// and write an unsaved local triage draft.
+	ctrl.SelectObservation(targetPrunedHistID)
+	waitForInboxIdle(t, tt, view)
+	if ctrl.selectedMessageID.Peek() != targetPrunedHistID || !ctrl.detail.Peek().IsViewingHistorical() {
+		t.Fatalf("expected viewing historical %q, got selected=%q", targetPrunedHistID, ctrl.selectedMessageID.Peek())
+	}
+
+	const unsavedSummary = "本地未保存草稿摘要必须保留"
+	ctrl.editorSummary.Set(unsavedSummary)
+	ctrl.OnSummaryInputChanged()
+	tt.Frame()
+	if !ctrl.editorDirty.Peek() {
+		t.Fatalf("expected editorDirty=true before retention")
+	}
+
+	// Run retention: hits 20-batch cap with EntitiesDeleted=0 && MessagesDeleted=20000 (deletes obs 1..20000).
+	summary, err := svc.RunRetentionNow(ctx)
+	if err != nil {
+		t.Fatalf("RunRetentionNow: %v", err)
+	}
+	if summary.EntitiesDeleted != 0 || summary.MessagesDeleted != 20000 || !summary.ReachedBatchCap {
+		t.Fatalf("retention summary = %+v, want EntitiesDeleted=0 MessagesDeleted=20000 ReachedBatchCap=true", summary)
+	}
+
+	// Wait for OnRetentionPruned -> UI single-flight refresh to finish.
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	// 1. Deleted historical observation MUST safely fall back to head snapshot.
+	detAfter := ctrl.detail.Peek()
+	if !detAfter.loaded || detAfter.entity.ID != entityID {
+		t.Fatalf("detail unexpectedly lost entity after non-head trim: loaded=%v id=%q", detAfter.loaded, detAfter.entity.ID)
+	}
+	if ctrl.selectedMessageID.Peek() != headMsgID || detAfter.viewingMessage.ID != headMsgID || detAfter.IsViewingHistorical() {
+		t.Fatalf("deleted historical snapshot did not fall back to head: selected=%q viewing=%q head=%q",
+			ctrl.selectedMessageID.Peek(), detAfter.viewingMessage.ID, headMsgID)
+	}
+	if ctrl.bodyContent.Peek() != headBody {
+		t.Fatalf("bodyContent = %q, want head body %q", ctrl.bodyContent.Peek(), headBody)
+	}
+
+	// 2. Timeline observations & hasMoreObservations MUST match DB exactly (5 observations 20005..20001, hasMore=false, nextBefore=nil).
+	if len(detAfter.observations) != 5 {
+		t.Fatalf("timeline retained deleted observations: len=%d, want 5", len(detAfter.observations))
+	}
+	if detAfter.observations[0].ObservationSeq != 20005 || detAfter.observations[4].ObservationSeq != 20001 {
+		t.Fatalf("timeline range = [%d..%d], want [20005..20001]",
+			detAfter.observations[0].ObservationSeq, detAfter.observations[4].ObservationSeq)
+	}
+	if detAfter.hasMoreObservations || detAfter.nextBeforeSeq != nil {
+		t.Fatalf("pagination cursor = (hasMore=%v, next=%v), want (false, nil)",
+			detAfter.hasMoreObservations, detAfter.nextBeforeSeq)
+	}
+
+	// 3. Unsaved local triage draft MUST be preserved intact.
+	if !ctrl.editorDirty.Peek() || ctrl.editorSummary.Peek() != unsavedSummary {
+		t.Fatalf("unsaved draft lost after head fallback: dirty=%v summary=%q",
+			ctrl.editorDirty.Peek(), ctrl.editorSummary.Peek())
+	}
+	if d := ctrl.drafts[entityID]; d == nil || d.SummaryText != unsavedSummary {
+		t.Fatalf("draft map entry corrupted: %+v", d)
 	}
 }

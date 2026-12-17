@@ -140,7 +140,7 @@ func (r *retentionRunner) runAutoCycle() {
 		return
 	}
 	summary, err := r.executeCycle(r.stopCtx)
-	if summary.EntitiesDeleted > 0 && r.onPruned != nil {
+	if (summary.EntitiesDeleted > 0 || summary.MessagesDeleted > 0) && r.onPruned != nil {
 		r.onPruned(summary)
 	}
 	if err != nil {
@@ -180,7 +180,7 @@ func (r *retentionRunner) RunNow(ctx context.Context) (domain.RetentionRunSummar
 	}
 
 	summary, err := r.executeCycle(runCtx)
-	if summary.EntitiesDeleted > 0 && r.onPruned != nil {
+	if (summary.EntitiesDeleted > 0 || summary.MessagesDeleted > 0) && r.onPruned != nil {
 		r.onPruned(summary)
 	}
 	if err != nil {

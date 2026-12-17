@@ -490,18 +490,19 @@ type inboxController struct {
 	// Monotonic generation counters (UI-thread owned) to discard out-of-order async responses.
 	// detailReqGen tracks user-initiated entity/observation navigation; bgDetailReqGen tracks
 	// passive background refreshes so background refreshes never cancel or supersede user navigation.
-	listReqGen           uint64
-	listResetGen         uint64
-	listResetInFlight    bool
-	activeFilterKey      inboxFilterKey
-	detailReqGen         uint64
-	earlierObsReqGen     uint64
-	activeUserDetailGen  uint64
-	userDetailInFlight   bool
-	detailRefreshPending atomic.Bool
-	bgDetailReqGen       uint64
-	listCancel           context.CancelFunc
-	detailCancel         context.CancelFunc
+	listReqGen               uint64
+	listResetGen             uint64
+	listResetInFlight        bool
+	activeFilterKey          inboxFilterKey
+	detailReqGen             uint64
+	earlierObsReqGen         uint64
+	activeUserDetailGen      uint64
+	userDetailInFlight       bool
+	detailRefreshPending     atomic.Bool
+	resetObsHistoryOnRefresh atomic.Bool
+	bgDetailReqGen           uint64
+	listCancel               context.CancelFunc
+	detailCancel             context.CancelFunc
 
 	inboxRetryMu       sync.Mutex
 	inboxRetryCancel   func()
@@ -826,9 +827,10 @@ func (c *inboxController) init() {
 		}
 	})
 	unsubRetention := c.svc.OnRetentionPruned(func(summary domain.RetentionRunSummary) {
-		if c.closed.Load() || summary.EntitiesDeleted <= 0 {
+		if c.closed.Load() || (summary.EntitiesDeleted <= 0 && summary.MessagesDeleted <= 0) {
 			return
 		}
+		c.resetObsHistoryOnRefresh.Store(true)
 		if !c.ready.Load() {
 			c.pendingReload.Store(true)
 			if !c.ready.Load() {
@@ -1650,9 +1652,16 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 	}
 	var snapDetailGen uint64
 	var bgDetailGen uint64
+	resetObsHistory := false
 	if shouldFetchDetail {
 		snapDetailGen = c.detailReqGen
 		bgDetailGen = c.bumpBgDetailReqGen()
+		resetObsHistory = c.resetObsHistoryOnRefresh.Swap(false)
+		if resetObsHistory {
+			c.bumpEarlierObsReqGen()
+		}
+	} else if selEntityID == "" {
+		c.resetObsHistoryOnRefresh.Store(false)
 	}
 
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
@@ -1749,14 +1758,22 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 					snapDetailGen == c.detailReqGen &&
 					!c.userDetailInFlight &&
 					c.selectedEntityID.Peek() == detRes.entityID {
-					detailOK = c.applyBackgroundDetailResult(*detRes, selEntityID, selMsgID, followLatest)
+					detailOK = c.applyBackgroundDetailResult(*detRes, selEntityID, selMsgID, followLatest, resetObsHistory)
+					if !detailOK && resetObsHistory {
+						c.resetObsHistoryOnRefresh.Store(true)
+					}
 				} else if c.selectedEntityID.Peek() != "" && (c.userDetailInFlight || snapDetailGen != c.detailReqGen) {
+					if resetObsHistory && c.selectedEntityID.Peek() == detRes.entityID {
+						c.resetObsHistoryOnRefresh.Store(true)
+					}
 					if c.userDetailInFlight {
 						c.detailRefreshPending.Store(true)
 					} else if c.selectedEntityID.Peek() == detRes.entityID {
 						c.detailRefreshPending.Store(true)
 						c.flushPendingDetailRefresh()
 					}
+				} else if resetObsHistory && c.selectedEntityID.Peek() == detRes.entityID {
+					c.resetObsHistoryOnRefresh.Store(true)
 				}
 			}
 
@@ -1789,6 +1806,7 @@ func (c *inboxController) applyBackgroundDetailResult(
 	targetEntityID string,
 	targetMessageID string,
 	followLatest bool,
+	resetObsHistory bool,
 ) bool {
 	if res.err != nil {
 		if res.notFound {
@@ -1839,7 +1857,7 @@ func (c *inboxController) applyBackgroundDetailResult(
 	hasMoreObs := res.entOut.HasMoreObservations
 	nextBeforeSeq := cloneInt64Ptr(res.entOut.NextBeforeSeq)
 	gapReset := false
-	if prevDetail.loaded && prevDetail.entity.ID == freshEnt.ID {
+	if !resetObsHistory && prevDetail.loaded && prevDetail.entity.ID == freshEnt.ID {
 		obs, hasMoreObs, nextBeforeSeq, gapReset = mergeBackgroundObservations(
 			prevDetail.observations,
 			obs,
@@ -1849,7 +1867,7 @@ func (c *inboxController) applyBackgroundDetailResult(
 			nextBeforeSeq,
 		)
 	}
-	if gapReset || !equalOptInt64(prevDetail.nextBeforeSeq, nextBeforeSeq) {
+	if resetObsHistory || gapReset || !equalOptInt64(prevDetail.nextBeforeSeq, nextBeforeSeq) {
 		c.bumpEarlierObsReqGen()
 	}
 
@@ -1865,11 +1883,17 @@ func (c *inboxController) applyBackgroundDetailResult(
 	if draft != nil && draft.IsDirty() {
 		// Never overwrite unsaved draft, active text selection, or in-flight label inputs!
 		// Refresh read status, timeline observations, head pointer, observed_state, and deliveries.
+		// If the currently viewed historical observation was pruned (fellBackToHead), safely fall
+		// back to head while keeping the unsaved triage draft intact.
 		mergedEnt := prevDetail.entity.Clone()
 		viewingMsg := prevDetail.viewingMessage.Clone()
 		if !prevDetail.loaded || prevDetail.entity.ID != freshEnt.ID || viewingMsg.EntityID != freshEnt.ID {
 			mergedEnt = freshEnt.Clone()
 			viewingMsg = freshViewing.Clone()
+			if res.fellBackToHead {
+				c.selectedMessageID.Set(freshViewing.ID)
+				c.bodyContent.Set(freshViewing.Content)
+			}
 		} else {
 			mergedEnt.ReadStatus = freshEnt.ReadStatus
 			mergedEnt.ReadAt = cloneStringPtr(freshEnt.ReadAt)
@@ -1878,8 +1902,14 @@ func (c *inboxController) applyBackgroundDetailResult(
 			mergedEnt.ObservationSeq = freshEnt.ObservationSeq
 			mergedEnt.HeadMessageID = freshEnt.HeadMessageID
 			mergedEnt.LastActivityAt = freshEnt.LastActivityAt
-			viewingMsg.ReadStatus = freshEnt.ReadStatus
-			viewingMsg.ReadAt = cloneStringPtr(freshEnt.ReadAt)
+			if res.fellBackToHead {
+				viewingMsg = freshViewing.Clone()
+				c.selectedMessageID.Set(freshViewing.ID)
+				c.bodyContent.Set(freshViewing.Content)
+			} else {
+				viewingMsg.ReadStatus = freshEnt.ReadStatus
+				viewingMsg.ReadAt = cloneStringPtr(freshEnt.ReadAt)
+			}
 		}
 		c.detail.Set(detailState{
 			loaded:              true,
