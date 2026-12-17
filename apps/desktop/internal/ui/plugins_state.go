@@ -53,6 +53,7 @@ type pluginReviewState struct {
 	ResolvedDerivedHosts []string
 	ResolvedLoopbacks    []string
 	ResolvedDerivedAuth  []plugins.AuthBinding
+	TombstonedSources    []domain.Source
 	Generation           int
 }
 
@@ -63,6 +64,7 @@ type pluginDetailEditState struct {
 	Approval       *plugins.ApprovalRecord
 	BaseConfig     map[string]any
 	ConfigSpecs    []configFieldSpec
+	BoundSource    *domain.Source
 	TargetConfig   *domain.TargetConfig
 	InFlightCount  int
 	SecretPresence map[string]bool
@@ -94,6 +96,9 @@ type pluginsController struct {
 	approvedDerivedFingerprint *mygoui.Signal[string]
 	derivedDiff                *mygoui.Signal[derivedTargetsDiff]
 
+	// Source auto_archive_on_terminal toggle signal for selected active source instance
+	sourceAutoArchive *mygoui.Signal[bool]
+
 	// Target delivery strategy signals for selected target instance
 	targetIdemSig        *mygoui.Signal[string]
 	targetMaxAttemptsSig *mygoui.Signal[string]
@@ -119,6 +124,8 @@ type pluginsController struct {
 	reviewOpen              *mygoui.Signal[bool]
 	reviewState             *mygoui.Signal[*pluginReviewState]
 	reviewDisplayName       *mygoui.Signal[string]
+	reviewRestoreMode       *mygoui.Signal[string] // "new" (default) | "restore"
+	reviewRestoreSourceKey  *mygoui.Signal[string]
 	reviewTargetID          *mygoui.Signal[string]
 	reviewTargetIdem        *mygoui.Signal[string]
 	reviewTargetMaxAttempts *mygoui.Signal[string]
@@ -162,12 +169,16 @@ func (p *pluginsController) init() {
 	}
 	initSelID := ""
 	var initEdit *pluginDetailEditState
+	initSourceAutoArchive := false
 	initTargetIdem := string(domain.TargetIdempotencyUnknown)
 	initTargetMaxAttempts := "1"
 	if len(initList) > 0 {
 		first := initList[0].Clone()
 		initSelID = first.InstanceID
 		initEdit = p.buildInitialEditState(first)
+		if initEdit != nil && initEdit.BoundSource != nil {
+			initSourceAutoArchive = initEdit.BoundSource.AutoArchiveOnTerminal
+		}
 		if initEdit != nil && initEdit.TargetConfig != nil {
 			initTargetIdem = string(initEdit.TargetConfig.Idempotency)
 			initTargetMaxAttempts = strconv.Itoa(initEdit.TargetConfig.MaxAttempts)
@@ -186,6 +197,7 @@ func (p *pluginsController) init() {
 	p.syncingInstances = mygoui.NewSignalFunc(map[string]bool{}, stringBoolMapEqual)
 	p.testingInstances = mygoui.NewSignalFunc(map[string]bool{}, stringBoolMapEqual)
 
+	p.sourceAutoArchive = mygoui.NewSignal(initSourceAutoArchive)
 	p.targetIdemSig = mygoui.NewSignal(initTargetIdem)
 	p.targetMaxAttemptsSig = mygoui.NewSignal(initTargetMaxAttempts)
 
@@ -200,6 +212,8 @@ func (p *pluginsController) init() {
 	p.reviewOpen = mygoui.NewSignal(false)
 	p.reviewState = mygoui.NewSignal[*pluginReviewState](nil)
 	p.reviewDisplayName = mygoui.NewSignal("")
+	p.reviewRestoreMode = mygoui.NewSignal("new")
+	p.reviewRestoreSourceKey = mygoui.NewSignal("")
 	p.reviewTargetID = mygoui.NewSignal("")
 	p.reviewTargetIdem = mygoui.NewSignal(string(domain.TargetIdempotencyDeliveryID))
 	p.reviewTargetMaxAttempts = mygoui.NewSignal("3")
@@ -254,6 +268,11 @@ func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *p
 		specs = parseConfigSchemaForManifest(manifest)
 	}
 
+	var boundSource *domain.Source
+	if inst.Kind == domain.PluginKindSource {
+		boundSource = p.loadBoundSourceForInstance(inst.InstanceID)
+	}
+
 	var boundTC *domain.TargetConfig
 	var inFlight int
 	if inst.Kind == domain.PluginKindTarget {
@@ -294,13 +313,18 @@ func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *p
 	if boundTC != nil {
 		targetRev = boundTC.ConfigRevision
 	}
+	sourceKeyPart := ""
+	if boundSource != nil {
+		sourceKeyPart = fmt.Sprintf("%s:%t", boundSource.SourceKey, boundSource.AutoArchiveOnTerminal)
+	}
 	return &pluginDetailEditState{
 		InstanceID:     inst.InstanceID,
-		RevisionKey:    fmt.Sprintf("%s|%s|%s|%d|%d|%s", inst.InstanceID, inst.ApprovedSHA256, inst.UpdatedAt, targetRev, inFlight, formatSecretPresenceKey(secretPresence)),
+		RevisionKey:    fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s", inst.InstanceID, inst.ApprovedSHA256, inst.UpdatedAt, targetRev, inFlight, sourceKeyPart, formatSecretPresenceKey(secretPresence)),
 		Manifest:       manifest,
 		Approval:       approval,
 		BaseConfig:     baseCfg,
 		ConfigSpecs:    specs,
+		BoundSource:    boundSource,
 		TargetConfig:   boundTC,
 		InFlightCount:  inFlight,
 		SecretPresence: secretPresence,
@@ -342,7 +366,7 @@ func (p *pluginsController) Refresh(forceReloadDraft bool) {
 
 	// Keep parent sidebar/inbox/deliveries catalogs synchronized.
 	if p.parent != nil && p.parent.ready.Load() {
-		p.parent.syncDerivedCatalogs(p.parent.listState.Peek().messages)
+		p.parent.syncDerivedCatalogs(p.parent.listState.Peek().entities)
 		if p.parent.deliveries != nil {
 			p.parent.deliveries.refreshTargetCatalog()
 		}
@@ -436,6 +460,11 @@ func (p *pluginsController) loadEditState(inst domain.PluginInstance, resetForm 
 		specs = parseConfigSchemaForManifest(manifest)
 	}
 
+	var boundSource *domain.Source
+	if inst.Kind == domain.PluginKindSource {
+		boundSource = p.loadBoundSourceForInstance(inst.InstanceID)
+	}
+
 	var boundTC *domain.TargetConfig
 	var inFlight int
 	if inst.Kind == domain.PluginKindTarget {
@@ -456,6 +485,12 @@ func (p *pluginsController) loadEditState(inst domain.PluginInstance, resetForm 
 	secretPresence, err := p.svc.PluginSecretStatus(context.Background(), inst.InstanceID)
 	if err != nil {
 		secretPresence = make(map[string]bool)
+	}
+
+	if boundSource != nil {
+		p.sourceAutoArchive.Set(boundSource.AutoArchiveOnTerminal)
+	} else {
+		p.sourceAutoArchive.Set(false)
 	}
 
 	if resetForm {
@@ -489,13 +524,18 @@ func (p *pluginsController) loadEditState(inst domain.PluginInstance, resetForm 
 	if boundTC != nil {
 		targetRev = boundTC.ConfigRevision
 	}
+	sourceKeyPart := ""
+	if boundSource != nil {
+		sourceKeyPart = fmt.Sprintf("%s:%t", boundSource.SourceKey, boundSource.AutoArchiveOnTerminal)
+	}
 	p.editState.Set(&pluginDetailEditState{
 		InstanceID:     inst.InstanceID,
-		RevisionKey:    fmt.Sprintf("%s|%s|%s|%d|%d|%s", inst.InstanceID, inst.ApprovedSHA256, inst.UpdatedAt, targetRev, inFlight, formatSecretPresenceKey(secretPresence)),
+		RevisionKey:    fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s", inst.InstanceID, inst.ApprovedSHA256, inst.UpdatedAt, targetRev, inFlight, sourceKeyPart, formatSecretPresenceKey(secretPresence)),
 		Manifest:       manifest,
 		Approval:       approval,
 		BaseConfig:     baseCfg,
 		ConfigSpecs:    specs,
+		BoundSource:    boundSource,
 		TargetConfig:   boundTC,
 		InFlightCount:  inFlight,
 		SecretPresence: secretPresence,
@@ -760,7 +800,16 @@ func (p *pluginsController) OpenInstallPreview(artifactPath string) {
 		p.reviewSecretInputs[ref] = mygoui.NewSignal("")
 	}
 
+	var tombstoned []domain.Source
+	if preview.Manifest.Role == plugins.RoleSource {
+		if ts, tErr := p.svc.ListTombstonedSources(context.Background(), preview.Manifest.ID); tErr == nil {
+			tombstoned = ts
+		}
+	}
+
 	p.reviewDisplayName.Set(preview.Manifest.Name)
+	p.reviewRestoreMode.Set("new")
+	p.reviewRestoreSourceKey.Set("")
 	p.reviewTargetID.Set(defaultTargetIDFromManifest(preview.Manifest))
 	p.reviewTargetIdem.Set(string(domain.TargetIdempotencyDeliveryID))
 	p.reviewTargetMaxAttempts.Set("3")
@@ -769,13 +818,101 @@ func (p *pluginsController) OpenInstallPreview(artifactPath string) {
 
 	p.reviewGen++
 	p.reviewState.Set(&pluginReviewState{
-		Mode:        reviewModeInstall,
-		Preview:     preview,
-		ConfigSpecs: specs,
-		Generation:  p.reviewGen,
+		Mode:              reviewModeInstall,
+		Preview:           preview,
+		ConfigSpecs:       specs,
+		TombstonedSources: tombstoned,
+		Generation:        p.reviewGen,
 	})
 	p.recomputeReviewDerivedTargets()
 	p.reviewOpen.Set(true)
+}
+
+func (p *pluginsController) loadBoundSourceForInstance(instanceID string) *domain.Source {
+	if strings.TrimSpace(instanceID) == "" {
+		return nil
+	}
+	sources, err := p.svc.ListSources(context.Background(), domain.SourceListInput{
+		Status: domain.Ptr(domain.SourceStatusActive),
+	})
+	if err != nil {
+		return nil
+	}
+	for i := range sources {
+		if sources[i].BoundInstanceID != nil && *sources[i].BoundInstanceID == instanceID {
+			cp := sources[i].Clone()
+			return &cp
+		}
+	}
+	return nil
+}
+
+// OnSourceAutoArchiveChanged persists the opt-in auto_archive_on_terminal setting for the
+// selected active source plugin instance via AppService.SetSourceAutoArchiveOnTerminal.
+func (p *pluginsController) OnSourceAutoArchiveChanged() {
+	es := p.editState.Peek()
+	if es == nil || es.BoundSource == nil {
+		return
+	}
+	want := p.sourceAutoArchive.Peek()
+	p.errorMsg.Set("")
+	p.feedbackMsg.Set("")
+	updated, err := p.svc.SetSourceAutoArchiveOnTerminal(context.Background(), es.BoundSource.SourceKey, want)
+	if err != nil {
+		p.sourceAutoArchive.Set(es.BoundSource.AutoArchiveOnTerminal)
+		p.errorMsg.Set("更新上游终态自动归档设置失败：" + sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+	p.sourceAutoArchive.Set(updated.AutoArchiveOnTerminal)
+	if updated.AutoArchiveOnTerminal {
+		p.feedbackMsg.Set("已开启上游关闭/合并时自动归档待分拣事项（不影响跟进中与人工决定）。")
+	} else {
+		p.feedbackMsg.Set("已关闭上游终态自动归档。")
+	}
+	p.Refresh(false)
+}
+
+// SelectReviewRestoreMode switches the Source install dialog between "new" (新建独立来源)
+// and "restore" (恢复历史来源).
+func (p *pluginsController) SelectReviewRestoreMode(mode string) {
+	if mode != "restore" {
+		p.reviewRestoreMode.Set("new")
+		p.reviewRestoreSourceKey.Set("")
+		p.reviewError.Set("")
+		return
+	}
+	rs := p.reviewState.Peek()
+	if rs == nil || len(rs.TombstonedSources) == 0 {
+		p.reviewRestoreMode.Set("new")
+		p.reviewRestoreSourceKey.Set("")
+		return
+	}
+	p.reviewRestoreMode.Set("restore")
+	p.reviewError.Set("")
+	if p.reviewRestoreSourceKey.Peek() == "" {
+		first := rs.TombstonedSources[0]
+		p.reviewRestoreSourceKey.Set(first.SourceKey)
+		if curName := strings.TrimSpace(p.reviewDisplayName.Peek()); (curName == "" || curName == rs.Preview.Manifest.Name) && strings.TrimSpace(first.DisplayName) != "" {
+			p.reviewDisplayName.Set(first.DisplayName)
+		}
+	}
+}
+
+// SelectReviewRestoreSource selects a specific tombstoned historical source to restore on install.
+func (p *pluginsController) SelectReviewRestoreSource(sourceKey string) {
+	rs := p.reviewState.Peek()
+	if rs == nil {
+		return
+	}
+	p.reviewRestoreMode.Set("restore")
+	p.reviewRestoreSourceKey.Set(sourceKey)
+	p.reviewError.Set("")
+	for _, src := range rs.TombstonedSources {
+		if src.SourceKey == sourceKey && strings.TrimSpace(src.DisplayName) != "" {
+			p.reviewDisplayName.Set(src.DisplayName)
+			break
+		}
+	}
 }
 
 // recomputeReviewDerivedTargets dynamically resolves concrete derived hosts, loopback targets,
@@ -994,6 +1131,15 @@ func (p *pluginsController) ConfirmReview() {
 		Secrets:                secretsMap,
 	}
 
+	if preview.Manifest.Role == plugins.RoleSource && p.reviewRestoreMode.Peek() == "restore" {
+		restoreKey := strings.TrimSpace(p.reviewRestoreSourceKey.Peek())
+		if restoreKey == "" {
+			p.reviewError.Set("请选择要恢复的历史来源")
+			return
+		}
+		in.RestoreSourceKey = restoreKey
+	}
+
 	if preview.Manifest.Role == plugins.RoleTarget {
 		idem := domain.TargetIdempotency(strings.TrimSpace(p.reviewTargetIdem.Peek()))
 		if !idem.IsValid() {
@@ -1031,7 +1177,11 @@ func (p *pluginsController) ConfirmReview() {
 	p.showImportBar.Set(false)
 	p.importPathInput.Set("")
 	p.switchSelectedInstance(inst.InstanceID, true)
-	p.feedbackMsg.Set(fmt.Sprintf("已授权并安装插件「%s」。", inst.DisplayName))
+	if in.RestoreSourceKey != "" {
+		p.feedbackMsg.Set(fmt.Sprintf("已授权安装插件「%s」并恢复历史来源。", inst.DisplayName))
+	} else {
+		p.feedbackMsg.Set(fmt.Sprintf("已授权并安装插件「%s」。", inst.DisplayName))
+	}
 	p.Refresh(true)
 }
 

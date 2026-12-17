@@ -718,6 +718,9 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 							}
 							renderPluginMetaRow("最近运行时间", lastRun, true)
 							if inst.Kind == domain.PluginKindSource {
+								if es.BoundSource != nil {
+									renderPluginMetaRow("绑定来源名称", es.BoundSource.DisplayName, false)
+								}
 								nextRun := "未计划"
 								if inst.NextRunAt != nil && *inst.NextRunAt != "" {
 									nextRun = formatCompactTimestamp(*inst.NextRunAt)
@@ -759,6 +762,42 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 									})
 							}
 						})
+
+					// 3b. Source Inbox Linkage Toggle (auto_archive_on_terminal)
+					if inst.Kind == domain.PluginKindSource && es.BoundSource != nil {
+						mygoui.Column().
+							Label("source-linkage-section").
+							Style(
+								s.Width(s.Fill),
+								s.Padding(12, 14),
+								s.Gap(8),
+								s.Radius(paperSky.RadiusSurface),
+								s.Background(paperSky.SurfaceCanvas),
+							).
+							Children(func() {
+								mygoui.Text("收件箱联动设置").Style(
+									s.FontSize(13),
+									s.FontWeight(s.Semibold),
+									s.TextColor(paperSky.TextPrimary),
+								)
+								mygoui.Checkbox(
+									pc.sourceAutoArchive,
+									"上游关闭/合并时自动归档待分拣事项（不影响跟进中与人工决定）",
+								).
+									Label("source-auto-archive-checkbox").
+									OnChange(pc.OnSourceAutoArchiveChanged).
+									Style(
+										s.Width(s.Fill),
+										s.FontSize(13),
+										s.TextColor(paperSky.TextPrimary),
+									)
+								mygoui.Text("默认关闭。开启后，仅对仍处于「待分拣」且未被人工决定保护的事项在上游进入终态（如关闭或合并）时由系统自动归档。").Style(
+									s.Width(s.Fill),
+									s.FontSize(12),
+									s.TextColor(paperSky.TextMuted),
+								)
+							})
+					}
 
 					renderSubtleHorizontalRule()
 

@@ -256,11 +256,11 @@ func TestOfficialGitHubSourceDesktopUIEndToEnd(t *testing.T) {
 	if err := tt.Click("nav-待分拣"); err != nil {
 		t.Fatalf("click nav-待分拣: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("msg-row-" + issueMsg.ID); err != nil {
 		t.Fatalf("click synced GitHub issue row msg-row-%s: %v", issueMsg.ID, err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	detailTexts := strings.Join(tt.Texts(), "\n")
 	for _, want := range []string{

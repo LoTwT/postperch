@@ -338,6 +338,7 @@ func TestInboxFiveGroupsOverlayFiltersAndKeysetPagination(t *testing.T) {
 	if err := tt.Click("msg-row-" + u5.ID); err != nil {
 		t.Fatalf("click u5: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("分拣摘要输入"); err != nil {
 		t.Fatalf("click summary: %v", err)
 	}
@@ -345,6 +346,7 @@ func TestInboxFiveGroupsOverlayFiltersAndKeysetPagination(t *testing.T) {
 	if err := tt.Click("加载更多消息"); err != nil {
 		t.Fatalf("click load more: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasExactText("已载入最近 4+ 条") {
 		t.Fatalf("expected 4+ loaded after LoadMore, got texts: %v", tt.Texts())
 	}
@@ -359,6 +361,7 @@ func TestInboxFiveGroupsOverlayFiltersAndKeysetPagination(t *testing.T) {
 	if err := tt.Click("仅未读筛选"); err != nil {
 		t.Fatalf("click unread filter: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if tt.HasText("Untriaged Five") {
 		// Note: u5 may still be displayed as detail title on right, check list row specifically.
 		if _, found := tt.Find("msg-row-" + u5.ID); found {
@@ -370,6 +373,7 @@ func TestInboxFiveGroupsOverlayFiltersAndKeysetPagination(t *testing.T) {
 	if err := tt.Click("nav-src-alpha"); err != nil {
 		t.Fatalf("click src-alpha filter: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("标签筛选开关"); err != nil {
 		t.Fatalf("open label filter: %v", err)
 	}
@@ -380,6 +384,7 @@ func TestInboxFiveGroupsOverlayFiltersAndKeysetPagination(t *testing.T) {
 	if err := tt.Click("应用"); err != nil {
 		t.Fatalf("apply label filter: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasExactText("已载入 1 条") {
 		t.Fatalf("expected exact 1 match for unread + src-alpha + lossless label, got texts: %v", tt.Texts())
 	}
@@ -391,9 +396,11 @@ func TestInboxFiveGroupsOverlayFiltersAndKeysetPagination(t *testing.T) {
 	if err := tt.Click("清除筛选"); err != nil {
 		t.Fatalf("clear filters: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("nav-跟进中"); err != nil {
 		t.Fatalf("click 跟进中: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasText("Triaged Followup Item") || !tt.HasExactText("已载入 1 条") {
 		t.Fatalf("expected triaged group to show Triaged Followup Item, got texts: %v", tt.Texts())
 	}
@@ -401,6 +408,7 @@ func TestInboxFiveGroupsOverlayFiltersAndKeysetPagination(t *testing.T) {
 	if err := tt.Click("nav-已归档"); err != nil {
 		t.Fatalf("click 已归档: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasText("Archived Done Item") || !tt.HasExactText("已载入 1 条") {
 		t.Fatalf("expected archived group to show Archived Done Item, got texts: %v", tt.Texts())
 	}
@@ -408,6 +416,7 @@ func TestInboxFiveGroupsOverlayFiltersAndKeysetPagination(t *testing.T) {
 	if err := tt.Click("nav-已忽略"); err != nil {
 		t.Fatalf("click 已忽略: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasText("Human Dismissed Item") || !tt.HasText("Agent Dismissed Audit Item") || !tt.HasExactText("已载入 2 条") {
 		t.Fatalf("expected dismissed group to show both human and agent dismissed items, got texts: %v", tt.Texts())
 	}
@@ -415,6 +424,7 @@ func TestInboxFiveGroupsOverlayFiltersAndKeysetPagination(t *testing.T) {
 	if err := tt.Click("nav-Agent 忽略"); err != nil {
 		t.Fatalf("click Agent 忽略: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasText("Agent Dismissed Audit Item") || !tt.HasExactText("已载入 1 条") {
 		t.Fatalf("expected Agent 忽略 to show only agent-dismissed item, got texts: %v", tt.Texts())
 	}
@@ -448,9 +458,11 @@ func TestOpenMessageNeverAutoMarksReadAndExplicitToggleWorks(t *testing.T) {
 	if err := tt.Click("仅未读筛选"); err != nil {
 		t.Fatalf("click unread filter: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("open message: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 
 	// Verify in SQLite: STILL unread!
 	got, err := svc.GetMessage(ctx, msgID)
@@ -468,7 +480,7 @@ func TestOpenMessageNeverAutoMarksReadAndExplicitToggleWorks(t *testing.T) {
 	if err := tt.Click("标为已读"); err != nil {
 		t.Fatalf("click mark read: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	got, err = svc.GetMessage(ctx, msgID)
 	if err != nil {
 		t.Fatalf("GetMessage after mark read: %v", err)
@@ -484,7 +496,7 @@ func TestOpenMessageNeverAutoMarksReadAndExplicitToggleWorks(t *testing.T) {
 	if err := tt.Click("标为未读"); err != nil {
 		t.Fatalf("click mark unread: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	got, err = svc.GetMessage(ctx, msgID)
 	if err != nil {
 		t.Fatalf("GetMessage after mark unread: %v", err)
@@ -526,6 +538,7 @@ func TestAgentDismissedAuditClosureAndReturnToUntriaged(t *testing.T) {
 	if err := tt.Click("nav-Agent 忽略"); err != nil {
 		t.Fatalf("open Agent 忽略: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if _, found := tt.Find("msg-row-" + msgID); !found {
 		t.Fatalf("expected agent-dismissed message in Agent 忽略")
 	}
@@ -534,10 +547,11 @@ func TestAgentDismissedAuditClosureAndReturnToUntriaged(t *testing.T) {
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("select message: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("快捷分拣-跟进中"); err != nil {
 		t.Fatalf("click quick triage 跟进中: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	got, err := svc.GetMessage(ctx, msgID)
 	if err != nil {
@@ -557,7 +571,7 @@ func TestAgentDismissedAuditClosureAndReturnToUntriaged(t *testing.T) {
 	if err := tt.Click("快捷分拣-退回待分拣"); err != nil {
 		t.Fatalf("click 退回待分拣: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	got, err = svc.GetMessage(ctx, msgID)
 	if err != nil {
@@ -670,6 +684,7 @@ func TestLongBody50KBScrollSelectionPreservedAcrossEventBusRefreshAndSafeLinks(t
 	if err := tt.Click("msg-row-" + longOut.Message.ID); err != nil {
 		t.Fatalf("click long message: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 
 	// Zero remote image fetches for text/markdown!
 	if imgFetches.Load() != 0 {
@@ -737,7 +752,7 @@ func TestLongBody50KBScrollSelectionPreservedAcrossEventBusRefreshAndSafeLinks(t
 	}); err != nil {
 		t.Fatalf("Agent update on same 55KB message: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	tt.SetClipboard("sentinel")
 	tt.Key(mygoui.Cmd, mygoui.KeyC)
@@ -758,7 +773,7 @@ func TestLongBody50KBScrollSelectionPreservedAcrossEventBusRefreshAndSafeLinks(t
 	if err := tt.Click("快捷分拣-跟进中"); err != nil {
 		t.Fatalf("quick triage on 55KB article failed: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	triagedLong, err := svc.GetMessage(ctx, longOut.Message.ID)
 	if err != nil || triagedLong.Message.TriageStatus != domain.TriageStatusTriaged {
 		t.Fatalf("expected 55KB article triaged via pinned F4 bar, got status=%v err=%v", triagedLong.Message.TriageStatus, err)
@@ -768,7 +783,7 @@ func TestLongBody50KBScrollSelectionPreservedAcrossEventBusRefreshAndSafeLinks(t
 	if err := tt.Click("msg-row-" + unsafeOut.Message.ID); err != nil {
 		t.Fatalf("click unsafe message: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	tt.SetClipboard("cleared-check")
 	tt.Key(mygoui.Cmd, mygoui.KeyC)
 	if tt.Clipboard() != "cleared-check" {
@@ -821,6 +836,7 @@ func TestDraftProtectionPerMessageIsolationAndAtomicThreeWayCASConflict(t *testi
 	if err := tt.Click("msg-row-" + idA); err != nil {
 		t.Fatalf("select A: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("草稿状态-跟进中"); err != nil {
 		t.Fatalf("set draft status A: %v", err)
 	}
@@ -847,7 +863,7 @@ func TestDraftProtectionPerMessageIsolationAndAtomicThreeWayCASConflict(t *testi
 	}); err != nil {
 		t.Fatalf("external agent update rev 1: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// Draft MUST NOT be overwritten, and update notice appears!
 	if err := tt.Focus("分拣摘要输入"); err != nil {
@@ -856,7 +872,7 @@ func TestDraftProtectionPerMessageIsolationAndAtomicThreeWayCASConflict(t *testi
 	if tt.TextInputState().Text != "Human draft for Alpha" || !tt.HasText("human-tag-a") {
 		t.Fatalf("background EventBus refresh overwrote unsaved draft for A: summary=%q", tt.TextInputState().Text)
 	}
-	if !tt.HasText("此消息在后台已更新至版本 #1") {
+	if !tt.HasText("此事项在后台已更新至版本 #1") {
 		t.Fatalf("expected non-destructive background update notice, got texts: %v", tt.Texts())
 	}
 
@@ -864,6 +880,7 @@ func TestDraftProtectionPerMessageIsolationAndAtomicThreeWayCASConflict(t *testi
 	if err := tt.Click("msg-row-" + idB); err != nil {
 		t.Fatalf("select B: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("分拣摘要输入"); err != nil {
 		t.Fatalf("focus summary B: %v", err)
 	}
@@ -876,9 +893,11 @@ func TestDraftProtectionPerMessageIsolationAndAtomicThreeWayCASConflict(t *testi
 	if err := tt.Click("nav-已忽略"); err != nil {
 		t.Fatalf("switch to 已忽略 where A moved: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("msg-row-" + idA); err != nil {
 		t.Fatalf("re-select A: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Focus("分拣摘要输入"); err != nil {
 		t.Fatalf("focus summary A restored check: %v", err)
 	}
@@ -951,9 +970,11 @@ func TestDraftProtectionPerMessageIsolationAndAtomicThreeWayCASConflict(t *testi
 	if err := tt.Click("nav-待分拣"); err != nil {
 		t.Fatalf("switch back to 待分拣: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("msg-row-" + idB); err != nil {
 		t.Fatalf("select B again: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	// External update advances B rev 0 -> rev 1.
 	if _, err := svc.TriageMessage(ctx, domain.MessageTriageInput{
 		MessageID:        idB,
@@ -1041,6 +1062,7 @@ func TestLosslessLabelEditorSpecialCharsLongLabelAndNarrow900(t *testing.T) {
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("select message: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 
 	// Verify 900px pane bounds remain intact with ultra-long label displayed.
 	nav, _ := tt.Find("nav-pane")
@@ -1163,24 +1185,24 @@ func TestKeyboardNavigationFocusTakesTextAndIMEIsolation(t *testing.T) {
 
 	// No text input focused -> j selects first item (ids[2]), second j moves to ids[1], k returns to ids[2].
 	tt.Key(0, mygoui.KeyJ)
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasExactText("Body 3") {
 		t.Fatalf("first 'j' should select newest item (Body 3), got texts: %v", tt.Texts())
 	}
 	tt.Key(0, mygoui.KeyJ)
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasExactText("Body 2") {
 		t.Fatalf("second 'j' should select Body 2, got texts: %v", tt.Texts())
 	}
 	tt.Key(0, mygoui.KeyK)
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasExactText("Body 3") {
 		t.Fatalf("'k' should navigate back to Body 3, got texts: %v", tt.Texts())
 	}
 
 	// 'm' toggles read status when not in text input.
 	tt.Key(0, mygoui.KeyM)
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	got3, err := svc.GetMessage(ctx, ids[2])
 	if err != nil || got3.Message.ReadStatus != domain.ReadStatusRead {
 		t.Fatalf("'m' shortcut should mark Body 3 read, got status=%v err=%v", got3.Message.ReadStatus, err)
@@ -1330,7 +1352,7 @@ func TestRenderPaperSkyScreenshots(t *testing.T) {
 		if err := tt.Click("msg-row-" + m2.Message.ID); err != nil {
 			t.Fatalf("select m2: %v", err)
 		}
-		tt.Frame()
+		waitForInboxIdle(t, tt, nil)
 		saveTesterPNG(t, tt, outDir, "01_inbox_1280x800.png")
 		assertReactiveHygiene(t, tt)
 	}
@@ -1367,6 +1389,7 @@ func TestRenderPaperSkyScreenshots(t *testing.T) {
 		if err := tt.Click("msg-row-" + m.Message.ID); err != nil {
 			t.Fatalf("select narrow m: %v", err)
 		}
+		waitForInboxIdle(t, tt, nil)
 		// Scroll triage editor to showcase space, newline, and ultra-long unbroken labels clearly in 900x600.
 		if edRect, ok := tt.Find("triage-editor-scroll"); ok {
 			tt.Scroll(mygoui.Point{X: edRect.X + edRect.W/2, Y: edRect.Y + edRect.H/2}, 0, 175)
@@ -1394,6 +1417,7 @@ func TestRenderPaperSkyScreenshots(t *testing.T) {
 		if err := tt.Click("msg-row-" + m.Message.ID); err != nil {
 			t.Fatalf("select conflict m: %v", err)
 		}
+		waitForInboxIdle(t, tt, nil)
 		if err := tt.Click("草稿状态-跟进中"); err != nil {
 			t.Fatalf("set draft status: %v", err)
 		}
@@ -1468,6 +1492,7 @@ func TestRenderPaperSkyScreenshots(t *testing.T) {
 		if err := tt.Click("msg-row-" + m.Message.ID); err != nil {
 			t.Fatalf("select r4 review msg: %v", err)
 		}
+		waitForInboxIdle(t, tt, nil)
 		if err := tt.Click("分拣摘要输入"); err != nil {
 			t.Fatalf("focus summary for r4 screenshot: %v", err)
 		}
@@ -1481,7 +1506,7 @@ func TestRenderPaperSkyScreenshots(t *testing.T) {
 			ExpectedRevision: 1,
 			Summary:          domain.Set("Agent 后台补充摘要"),
 		})
-		tt.Frame()
+		waitForInboxIdle(t, tt, nil)
 
 		// Open inline editing on the ultra-long label and scroll it neatly into view.
 		if edRect, ok := tt.Find("triage-editor-scroll"); ok {
@@ -1531,6 +1556,7 @@ func TestR1QuickTriageConflictRebasesNonDirtyServerLabels(t *testing.T) {
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("select message: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 
 	// Step 2: User edits ONLY summary (labels remain non-dirty).
 	if err := tt.Click("分拣摘要输入"); err != nil {
@@ -1548,7 +1574,7 @@ func TestR1QuickTriageConflictRebasesNonDirtyServerLabels(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("agent update label to B: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// Step 4: User triggers quick triage -> hits CAS conflict -> confirms overwrite.
 	if err := tt.Click("快捷分拣-跟进中"); err != nil {
@@ -1642,6 +1668,7 @@ func TestR2InFlightLabelEditsSurviveBackgroundRefreshSwitchAndQuickTriage(t *tes
 	if err := tt.Click("msg-row-" + idA); err != nil {
 		t.Fatalf("select A: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("新增标签输入"); err != nil {
 		t.Fatalf("focus new label input A: %v", err)
 	}
@@ -1667,7 +1694,7 @@ func TestR2InFlightLabelEditsSurviveBackgroundRefreshSwitchAndQuickTriage(t *tes
 	}); err != nil {
 		t.Fatalf("CreateMessage unrelated: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	if _, ok := tt.Find("编辑标签-0"); !ok {
 		t.Fatalf("R2 case 1 failed: background EventBus refresh closed inline label editor")
@@ -1689,6 +1716,7 @@ func TestR2InFlightLabelEditsSurviveBackgroundRefreshSwitchAndQuickTriage(t *tes
 	if err := tt.Click("msg-row-" + idB); err != nil {
 		t.Fatalf("switch to B: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if _, ok := tt.Find("编辑标签-0"); ok {
 		t.Fatalf("R2 case 2 failed: A's inline edit box leaked into B")
 	}
@@ -1703,6 +1731,7 @@ func TestR2InFlightLabelEditsSurviveBackgroundRefreshSwitchAndQuickTriage(t *tes
 	if err := tt.Click("msg-row-" + idA); err != nil {
 		t.Fatalf("switch back to A: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if _, ok := tt.Find("编辑标签-0"); !ok {
 		t.Fatalf("R2 case 2 failed: inline label editor for A was not restored on switch back")
 	}
@@ -1723,7 +1752,7 @@ func TestR2InFlightLabelEditsSurviveBackgroundRefreshSwitchAndQuickTriage(t *tes
 	if err := tt.Click("快捷分拣-跟进中"); err != nil {
 		t.Fatalf("quick triage A while editing label: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	gotA, err := svc.GetMessage(ctx, idA)
 	if err != nil || gotA.Message.TriageStatus != domain.TriageStatusTriaged {
@@ -1749,6 +1778,7 @@ func TestR2InFlightLabelEditsSurviveBackgroundRefreshSwitchAndQuickTriage(t *tes
 	if err := tt.Click("msg-row-" + idB); err != nil {
 		t.Fatalf("switch back to B: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Focus("新增标签输入"); err != nil {
 		t.Fatalf("focus new label input B again: %v", err)
 	}
@@ -1849,6 +1879,7 @@ func TestR4Narrow900x600StressLayoutBodyReadableAndNonInverted(t *testing.T) {
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("select stress message: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	// Modify summary draft, then have Agent update message in background to display server-update-banner.
 	if err := tt.Click("分拣摘要输入"); err != nil {
 		t.Fatalf("focus summary: %v", err)
@@ -1864,7 +1895,7 @@ func TestR4Narrow900x600StressLayoutBodyReadableAndNonInverted(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("agent background update: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	if _, ok := tt.Find("server-update-banner"); !ok {
 		t.Fatalf("expected server-update-banner to be visible")
@@ -1912,6 +1943,7 @@ func TestR5CollapsedTriagePanelShortcutEExpandsAndFocusesSummaryImmediately(t *t
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("select message: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 
 	// Collapse triage panel first.
 	if err := tt.Click("收起分拣"); err != nil {
@@ -1994,6 +2026,7 @@ func TestR2OrphanedInlineLabelPreservedAlongsideNewLabelInput(t *testing.T) {
 	if err := tt.Click("msg-row-" + id1); err != nil {
 		t.Fatalf("select M1: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 
 	// 1. Type "pending-new" in NewLabelInput AND edit label "A" inline to "edited-A".
 	if err := tt.Click("新增标签输入"); err != nil {
@@ -2020,7 +2053,7 @@ func TestR2OrphanedInlineLabelPreservedAlongsideNewLabelInput(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("agent replace label A -> B: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// 3. BOTH "pending-new" AND "edited-A" MUST be preserved simultaneously alongside server's "B"!
 	if _, ok := tt.Find("orphaned-label-recovery"); !ok {
@@ -2046,6 +2079,7 @@ func TestR2OrphanedInlineLabelPreservedAlongsideNewLabelInput(t *testing.T) {
 	if err := tt.Click("msg-row-" + id2); err != nil {
 		t.Fatalf("switch to M2: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if _, ok := tt.Find("orphaned-label-recovery"); ok {
 		t.Fatalf("R2: orphaned label recovery leaked from M1 into M2")
 	}
@@ -2059,11 +2093,12 @@ func TestR2OrphanedInlineLabelPreservedAlongsideNewLabelInput(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateMessage bg 3: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	if err := tt.Click("msg-row-" + id1); err != nil {
 		t.Fatalf("switch back to M1: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if _, ok := tt.Find("orphaned-label-recovery"); !ok {
 		t.Fatalf("R2: orphaned label recovery not restored after switching back to M1")
 	}
@@ -2166,6 +2201,7 @@ func TestR4SmoothHeightBudgetAcrossSixWindowSizesLastLabelClickable(t *testing.T
 			if err := tt.Click("msg-row-" + msgID); err != nil {
 				t.Fatalf("select message: %v", err)
 			}
+			waitForInboxIdle(t, tt, nil)
 			// Edit summary draft and trigger concurrent Agent update to display server-update-banner.
 			if err := tt.Click("分拣摘要输入"); err != nil {
 				t.Fatalf("focus summary: %v", err)
@@ -2181,7 +2217,7 @@ func TestR4SmoothHeightBudgetAcrossSixWindowSizesLastLabelClickable(t *testing.T
 			}); err != nil {
 				t.Fatalf("agent update: %v", err)
 			}
-			tt.Frame()
+			waitForInboxIdle(t, tt, nil)
 
 			if _, ok := tt.Find("server-update-banner"); !ok {
 				t.Fatalf("%s: expected server-update-banner visible", sz.name)
@@ -2262,13 +2298,13 @@ func TestInboxEventBusRefreshCoalescesBurstAndPreservesFinalState(t *testing.T) 
 
 	opts := MainViewOptions{
 		PageLimit: 50,
-		listMessages: func(callCtx context.Context, in domain.MessageListInput) (domain.MessageListOutput, error) {
+		listEntities: func(callCtx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
 			if burstActive.Load() {
 				burstRefreshCount.Add(1)
 				if _, ok := callCtx.Deadline(); !ok {
 					missingDeadline.Add(1)
 				}
-				// Inject a new commit DURING the first coalesced refresh to prove the dirty
+				// Inject a new commit DURING the first coalesced refresh to prove the queued
 				// re-check schedules one follow-up pass and never drops the last-arriving state.
 				if midRefreshFired.CompareAndSwap(false, true) {
 					_, _ = svc.CreateMessage(context.Background(), domain.MessageCreateInput{
@@ -2281,7 +2317,7 @@ func TestInboxEventBusRefreshCoalescesBurstAndPreservesFinalState(t *testing.T) 
 					})
 				}
 			}
-			return svc.ListMessages(callCtx, in)
+			return svc.ListEntities(callCtx, in)
 		},
 	}
 
@@ -2289,7 +2325,7 @@ func TestInboxEventBusRefreshCoalescesBurstAndPreservesFinalState(t *testing.T) 
 	if err := tt.Click("msg-row-" + initial.Message.ID); err != nil {
 		t.Fatalf("select initial message: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// Push 18 back-to-back message.received commits + 1 read-status mutation before pumping UI frames.
 	burstActive.Store(true)
@@ -2313,10 +2349,8 @@ func TestInboxEventBusRefreshCoalescesBurstAndPreservesFinalState(t *testing.T) 
 		t.Fatalf("SetMessageRead: %v", err)
 	}
 
-	// Pump frames so the coalesced refresh + mid-refresh dirty follow-up both complete.
-	tt.Frame()
-	tt.Frame()
-	tt.Frame()
+	// Deterministically drain the async single-flight refresh + mid-refresh queued follow-up.
+	waitForInboxIdle(t, tt, nil)
 
 	if missing := missingDeadline.Load(); missing != 0 {
 		t.Fatalf("expected all EventBus refreshes to use bounded timeout context; %d calls lacked deadline", missing)
@@ -2355,19 +2389,18 @@ func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.
 		var failNextList atomic.Bool
 		var listFailures atomic.Int32
 		opts := MainViewOptions{
-			inboxRetryBackoff:    20 * time.Millisecond,
-			inboxMaxRetryBackoff: 80 * time.Millisecond,
-			listMessages: func(callCtx context.Context, in domain.MessageListInput) (domain.MessageListOutput, error) {
+			inboxRetryBackoff:    100 * time.Millisecond,
+			inboxMaxRetryBackoff: 400 * time.Millisecond,
+			listEntities: func(callCtx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
 				if failNextList.Swap(false) {
 					listFailures.Add(1)
-					return domain.MessageListOutput{}, context.DeadlineExceeded
+					return domain.EntityListOutput{}, context.DeadlineExceeded
 				}
-				return svc.ListMessages(callCtx, in)
+				return svc.ListEntities(callCtx, in)
 			},
 		}
 
-		tt := mygoui.NewTester(NewMainViewWithOptions(svc, opts), 1280, 800)
-		tt.Frame()
+		tt, view := mountObservableMainView(t, svc, opts, 1280, 800)
 		if !tt.HasText("Initial Good Message") {
 			t.Fatalf("expected initial message before timeout")
 		}
@@ -2384,7 +2417,8 @@ func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.
 		}); err != nil {
 			t.Fatalf("CreateMessage final: %v", err)
 		}
-		tt.Frame()
+		// Drain the single-flight attempt that fails with timeout and arms the retry timer.
+		waitForSingleFlightAttemptDone(t, tt, view)
 
 		if listFailures.Load() != 1 {
 			t.Fatalf("expected 1 injected list timeout failure, got %d", listFailures.Load())
@@ -2401,9 +2435,8 @@ func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.
 		}
 
 		// Advance past backoff delay: retry runs, succeeds, shows final message, and disarms timer.
-		tt.Advance(25 * time.Millisecond)
-		tt.Frame()
-		tt.Frame()
+		tt.Advance(110 * time.Millisecond)
+		waitForInboxIdle(t, tt, view)
 
 		if !tt.HasText("Final Message After Timeout") {
 			t.Fatalf("R2 regression: final message missing after backoff retry recovery")
@@ -2431,8 +2464,8 @@ func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.
 		var failNextGet atomic.Bool
 		var getFailures atomic.Int32
 		opts := MainViewOptions{
-			inboxRetryBackoff:    20 * time.Millisecond,
-			inboxMaxRetryBackoff: 80 * time.Millisecond,
+			inboxRetryBackoff:    100 * time.Millisecond,
+			inboxMaxRetryBackoff: 400 * time.Millisecond,
 			getMessage: func(callCtx context.Context, messageID string) (domain.MessageGetOutput, error) {
 				if failNextGet.Swap(false) {
 					getFailures.Add(1)
@@ -2442,11 +2475,11 @@ func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.
 			},
 		}
 
-		tt := mygoui.NewTester(NewMainViewWithOptions(svc, opts), 1280, 800)
+		tt, view := mountObservableMainView(t, svc, opts, 1280, 800)
 		if err := tt.Click("msg-row-" + msgOut.Message.ID); err != nil {
 			t.Fatalf("select message: %v", err)
 		}
-		tt.Frame()
+		waitForInboxIdle(t, tt, view)
 		if !tt.HasText("标为已读") {
 			t.Fatalf("expected initial unread state button '标为已读'")
 		}
@@ -2459,7 +2492,7 @@ func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.
 		}); err != nil {
 			t.Fatalf("SetMessageRead: %v", err)
 		}
-		tt.Frame()
+		waitForSingleFlightAttemptDone(t, tt, view)
 
 		if getFailures.Load() != 1 {
 			t.Fatalf("expected 1 injected GetMessage timeout failure, got %d", getFailures.Load())
@@ -2472,9 +2505,8 @@ func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.
 		}
 
 		// Advance past backoff delay: detail retry succeeds and reflects latest read status.
-		tt.Advance(25 * time.Millisecond)
-		tt.Frame()
-		tt.Frame()
+		tt.Advance(110 * time.Millisecond)
+		waitForInboxIdle(t, tt, view)
 
 		if !tt.HasText("标为未读") {
 			t.Fatalf("R2 regression: detail did not recover to latest read status '标为未读' after retry")
@@ -2502,25 +2534,27 @@ func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.
 		var postCloseCalls atomic.Int32
 		var closed atomic.Bool
 
+		view := newInboxViewHandle()
 		mounted := mygoui.NewSignal(true)
 		opts := MainViewOptions{
+			viewHandle:           view,
 			inboxRetryBackoff:    20 * time.Millisecond,
 			inboxMaxRetryBackoff: 80 * time.Millisecond,
-			listMessages: func(callCtx context.Context, in domain.MessageListInput) (domain.MessageListOutput, error) {
+			listEntities: func(callCtx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
 				if closed.Load() {
 					postCloseCalls.Add(1)
 				}
 				if alwaysFail.Load() {
-					return domain.MessageListOutput{}, context.DeadlineExceeded
+					return domain.EntityListOutput{}, context.DeadlineExceeded
 				}
-				return svc.ListMessages(callCtx, in)
+				return svc.ListEntities(callCtx, in)
 			},
 		}
 
 		tt := mygoui.NewTester(func() {
 			mygoui.Show(mounted.Get, NewMainViewWithOptions(svc, opts))
 		}, 1280, 800)
-		tt.Frame()
+		waitForInboxIdle(t, tt, view)
 
 		alwaysFail.Store(true)
 		if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
@@ -2533,7 +2567,7 @@ func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.
 		}); err != nil {
 			t.Fatalf("CreateMessage trigger: %v", err)
 		}
-		tt.Frame()
+		waitForSingleFlightAttemptDone(t, tt, view)
 		if tt.Timers() == 0 {
 			t.Fatalf("expected armed retry timer before close")
 		}
@@ -2598,8 +2632,7 @@ func TestR3PluginInstalledDuringInitWindowShowsDisplayNameInQuickSources(t *test
 	if hookErr != nil {
 		t.Fatalf("afterInitialLoad hook failed: %v", hookErr)
 	}
-	tt.Frame()
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	if !tt.HasText("Init Window Source Message") {
 		t.Fatalf("expected message committed during init window to appear in inbox list")
@@ -2684,11 +2717,11 @@ func TestR1UIConsecutiveSaveDraftPreservesHumanDismissProtection(t *testing.T) {
 	// 2. Mount real MainView via mygoui.NewTester, select the resurfaced head message,
 	//    type summary "memo", and click "保存分拣" TWICE consecutively.
 	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("msg-row-" + revived.Message.ID); err != nil {
 		t.Fatalf("select revived message row: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("分拣摘要输入"); err != nil {
 		t.Fatalf("focus summary input: %v", err)
 	}
@@ -2696,7 +2729,7 @@ func TestR1UIConsecutiveSaveDraftPreservesHumanDismissProtection(t *testing.T) {
 	if err := tt.Click("保存分拣"); err != nil {
 		t.Fatalf("click 保存分拣 #1: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	afterFirst, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
 	if err != nil {

@@ -152,11 +152,11 @@ func TestM5StartupFirstInteractiveErrorGatingAndOrderR3(t *testing.T) {
 	tt := mygoui.NewTester(NewMainViewWithOptions(svc, MainViewOptions{
 		Startup:             tracker,
 		OnInitialInboxReady: coord.NotifyInboxReady,
-		listMessages: func(c context.Context, in domain.MessageListInput) (domain.MessageListOutput, error) {
+		listEntities: func(c context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
 			if failFirst.Load() {
-				return domain.MessageListOutput{}, errors.New("simulated sqlite busy")
+				return domain.EntityListOutput{}, errors.New("simulated sqlite busy")
 			}
-			return svc.ListMessages(c, in)
+			return svc.ListEntities(c, in)
 		},
 	}), 1280, 800)
 	tt.Frame()
@@ -179,7 +179,7 @@ func TestM5StartupFirstInteractiveErrorGatingAndOrderR3(t *testing.T) {
 	if err := tt.Click("重试"); err != nil {
 		t.Fatalf("click 重试: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	snap := tracker.Snapshot()
 	if !snap.FirstInteractiveOK || snap.LoadedMessages != 2 || snap.FirstInteractive != 340*time.Millisecond {
@@ -535,7 +535,7 @@ func TestM5FullBaseEndToEndAcceptance(t *testing.T) {
 	if err := tt.Click("nav-待分拣"); err != nil {
 		t.Fatalf("click nav-待分拣: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasText("M5 Agent Triage Candidate") || !tt.HasText("M5 Human Protected Item") {
 		t.Fatalf("expected ingested Canary messages in Inbox UI, got texts: %v", tt.Texts())
 	}
@@ -767,11 +767,11 @@ func TestM5FullBaseEndToEndAcceptance(t *testing.T) {
 	if err := tt.Click("nav-跟进中"); err != nil {
 		t.Fatalf("click nav-跟进中: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("M5 Agent Triage Candidate"); err != nil {
 		t.Fatalf("select M5 Agent Triage Candidate: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("发起外发"); err != nil {
 		t.Fatalf("click 发起外发: %v", err)
 	}
