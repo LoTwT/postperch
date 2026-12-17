@@ -161,6 +161,8 @@ type rssCheckpointView struct {
 	LastModified        *string  `json:"last_modified"`
 	BaselineInitialized bool     `json:"baseline_initialized"`
 	SuppressedKeys      []string `json:"suppressed_keys"`
+	InitialScanCutoffMS *int64   `json:"initial_scan_cutoff_ms"`
+	InitialScanEmitted  *int     `json:"initial_scan_emitted"`
 }
 
 func readRSSCheckpoint(t *testing.T, st *store.SQLiteStore, instanceID string) (rssCheckpointView, int64, bool) {
@@ -1514,4 +1516,574 @@ func TestOfficialRSSSourceTestConnectionReadOnly(t *testing.T) {
 	if ents, _ := h.store.EntityList(ctx, domain.EntityListInput{SourceKey: &inst.InstanceID}); len(ents.Entities) != 0 {
 		t.Fatalf("testConnection must remain strictly read-only, got %d entities", len(ents.Entities))
 	}
+}
+
+// --- Round 1 Review Required Regression Tests (R1–R6) ---
+
+// R1: 51 items with identical timestamp near the 1h lookback edge; Batch 1 commits 50, Batch 2 fails,
+// wall clock advances past the original 1h lookback window -> retry MUST reuse locked initial_scan_cutoff_ms
+// and initial_scan_emitted so the 51st item is committed (total 51, 0 dropped into suppressed_keys),
+// and final batch clears the intermediate fields.
+func TestOfficialRSSSourceR1InitialMultiBatchLookbackDriftRecovery(t *testing.T) {
+	ctx := context.Background()
+	// Place all 51 items 2 seconds inside the 1-hour lookback window so sleeping 3 seconds pushes them
+	// past a freshly recomputed (Date.now() - 1h) cutoff, while staying >= the locked initial_scan_cutoff_ms.
+	edgeTS := time.Now().UTC().Add(-1*time.Hour + 2*time.Second).Truncate(time.Second)
+	edgeStr := edgeTS.Format(time.RFC3339)
+
+	var itemsBuf strings.Builder
+	for i := 1; i <= 51; i++ {
+		fmt.Fprintf(
+			&itemsBuf,
+			`<item><guid>r1-edge-%02d</guid><title>Edge Item %02d</title><description>Body %d</description><dc:date>%s</dc:date></item>`,
+			i, i, i, edgeStr,
+		)
+	}
+	xml51 := makeRSS2FeedXML("R1 Edge 51", itemsBuf.String())
+	const feedETag = `"r1-etag-51"`
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return makeMockRSSResp(req, 200, []byte(xml51), map[string]string{
+			"Content-Type": "application/rss+xml; charset=utf-8",
+			"ETag":         feedETag,
+		}), nil
+	})
+
+	h := newTestHarness(t, nil)
+	obs := &observingFaultCommitter{
+		inner: NewSQLiteBatchCommitter(h.store),
+		beforeReq: func(callIndex int, req plugins.BatchCommitRequest) error {
+			if callIndex == 2 {
+				return errors.New("injected r1 batch-2 failure")
+			}
+			return nil
+		},
+	}
+
+	const instID = "rss-r1-lookback-drift"
+	sb := buildRealOfficialRSSSandbox(t, h.store, instID, map[string]any{
+		"feed_url":               "https://r1.example.com/feed.xml",
+		"max_initial_items":      51,
+		"initial_lookback_hours": 1,
+	}, transport, obs, nil)
+
+	// Round 1: Batch 1 commits 50 items, Batch 2 (1 item) fails.
+	_, err := callOfficialSyncDirect(t, h.store, sb, instID)
+	if err == nil || !strings.Contains(err.Error(), "injected r1 batch-2 failure") {
+		t.Fatalf("Round 1 expected injected batch-2 failure, got: %v", err)
+	}
+
+	cpMid, revMid, found := readRSSCheckpoint(t, h.store, instID)
+	if !found || revMid != 1 {
+		t.Fatalf("expected revision=1 after batch 1, got found=%v rev=%d", found, revMid)
+	}
+	if cpMid.BaselineInitialized || cpMid.ETag != nil {
+		t.Fatalf("intermediate checkpoint must keep baseline_initialized=false and etag=nil, got: %+v", cpMid)
+	}
+	if cpMid.InitialScanCutoffMS == nil || *cpMid.InitialScanCutoffMS <= 0 {
+		t.Fatalf("intermediate checkpoint must persist locked initial_scan_cutoff_ms, got: %+v", cpMid)
+	}
+	if cpMid.InitialScanEmitted == nil || *cpMid.InitialScanEmitted != 50 {
+		t.Fatalf("intermediate checkpoint must persist initial_scan_emitted=50, got: %+v", cpMid)
+	}
+
+	// Wait until real wall clock passes edgeTS + 1h so a naive Date.now()-1h cutoff would drop item #51!
+	waitUntil := edgeTS.Add(1*time.Hour + 1200*time.Millisecond)
+	if sleepDur := time.Until(waitUntil); sleepDur > 0 {
+		time.Sleep(sleepDur)
+	}
+	if !time.Now().UTC().Add(-1 * time.Hour).After(edgeTS) {
+		t.Fatalf("expected wall clock to advance past 1h lookback edge")
+	}
+
+	// Clear fault injection and retry Round 2.
+	obs.mu.Lock()
+	obs.beforeReq = nil
+	obs.mu.Unlock()
+
+	res2, err := callOfficialSyncDirect(t, h.store, sb, instID)
+	if err != nil {
+		t.Fatalf("Round 2 recovery failed: %v", err)
+	}
+	if int(extractNumber(res2["committed"])) != 1 {
+		t.Fatalf("Round 2 recovery must commit the remaining 51st item (committed=1), got: %+v", res2)
+	}
+
+	ents, err := h.store.EntityList(ctx, domain.EntityListInput{SourceKey: domain.Ptr(instID), Limit: domain.Ptr(100)})
+	if err != nil || len(ents.Entities) != 51 {
+		t.Fatalf("expected exact 51 entities after lookback-drift recovery, got %d (err=%v)", len(ents.Entities), err)
+	}
+
+	cpFinal, revFinal, found := readRSSCheckpoint(t, h.store, instID)
+	if !found || revFinal != 2 || !cpFinal.BaselineInitialized || cpFinal.ETag == nil || *cpFinal.ETag != feedETag {
+		t.Fatalf("unexpected final checkpoint after recovery: cp=%+v rev=%d", cpFinal, revFinal)
+	}
+	if cpFinal.InitialScanCutoffMS != nil || cpFinal.InitialScanEmitted != nil {
+		t.Fatalf("final checkpoint must clear initial_scan_cutoff_ms & initial_scan_emitted, got: %+v", cpFinal)
+	}
+	if len(cpFinal.SuppressedKeys) != 0 {
+		t.Fatalf("expected 0 suppressed_keys when all 51 items committed, got %d", len(cpFinal.SuppressedKeys))
+	}
+}
+
+// R2: Reject duplicate attributes (raw & namespace-expanded) and bare '<' inside attribute values
+// both inside the first 500 items and inside the >500 skipped tail; testConnection fails and sync fails
+// with zero checkpoint mutation.
+func TestOfficialRSSSourceR2MalformedXMLDuplicateAttrAndBareLT(t *testing.T) {
+	ctx := context.Background()
+	nowStr := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+
+	var valid500 strings.Builder
+	for i := 1; i <= 502; i++ {
+		fmt.Fprintf(&valid500, `<item><guid>v-%03d</guid><title>V %d</title><description>D</description><dc:date>%s</dc:date></item>`, i, i, nowStr)
+	}
+
+	healthyXML := makeRSS2FeedXML("R2 Healthy", fmt.Sprintf(
+		`<item a="x&lt;y"><guid>r2-ok</guid><title>Escaped LT Allowed</title><description>OK</description><dc:date>%s</dc:date></item>`,
+		nowStr,
+	))
+
+	var (
+		mu   sync.Mutex
+		body = healthyXML
+		etag = `"r2-healthy-etag"`
+	)
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		b := body
+		e := etag
+		mu.Unlock()
+		return makeMockRSSResp(req, 200, []byte(b), map[string]string{
+			"Content-Type": "application/rss+xml; charset=utf-8",
+			"ETag":         e,
+		}), nil
+	})
+
+	h, inst := installRealOfficialRSSSource(t, transport, map[string]any{
+		"feed_url":               "https://r2.example.com/feed.xml",
+		"initial_lookback_hours": 168,
+	}, "rss-r2-attrs")
+
+	// Seed healthy baseline (also confirms properly escaped &lt; in attribute value is accepted).
+	if s1, err := h.mgr.SyncNow(ctx, inst.InstanceID); err != nil || s1.Committed != 1 {
+		t.Fatalf("initial healthy sync failed: s=%+v err=%v", s1, err)
+	}
+	cpBefore, revBefore, found := readRSSCheckpoint(t, h.store, inst.InstanceID)
+	if !found || revBefore != 1 || cpBefore.ETag == nil || *cpBefore.ETag != `"r2-healthy-etag"` {
+		t.Fatalf("unexpected healthy baseline checkpoint: cp=%+v rev=%d", cpBefore, revBefore)
+	}
+
+	malformedCases := []struct {
+		name string
+		xml  string
+	}{
+		{
+			name: "dup_raw_attr_within_500",
+			xml:  makeRSS2FeedXML("Bad", `<item a="1" a="2"><guid>b1</guid><title>Bad</title></item>`),
+		},
+		{
+			name: "dup_ns_expanded_attr_within_500",
+			xml:  makeRSS2FeedXML("Bad", `<item xmlns:p="urn:dup" xmlns:q="urn:dup" p:id="1" q:id="2"><guid>b2</guid><title>Bad</title></item>`),
+		},
+		{
+			name: "bare_lt_in_attr_within_500",
+			xml:  makeRSS2FeedXML("Bad", `<item a="x<y"><guid>b3</guid><title>Bad</title></item>`),
+		},
+		{
+			name: "dup_raw_attr_after_500_skipped",
+			xml:  makeRSS2FeedXML("Bad500", valid500.String()+`<item a="1" a="2"><guid>b4</guid><title>Tail Bad</title></item>`),
+		},
+		{
+			name: "dup_ns_expanded_attr_after_500_skipped",
+			xml:  makeRSS2FeedXML("Bad500", valid500.String()+`<item xmlns:p="urn:dup" xmlns:q="urn:dup" p:id="1" q:id="2"><guid>b5</guid><title>Tail Bad</title></item>`),
+		},
+		{
+			name: "bare_lt_in_attr_after_500_skipped",
+			xml:  makeRSS2FeedXML("Bad500", valid500.String()+`<item a="x<y"><guid>b6</guid><title>Tail Bad</title></item>`),
+		},
+	}
+
+	for idx, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			body = tc.xml
+			etag = fmt.Sprintf(`"r2-bad-%d"`, idx)
+			mu.Unlock()
+
+			if _, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID); err == nil {
+				t.Fatalf("%s: testConnection must fail on malformed XML", tc.name)
+			}
+			if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err == nil {
+				t.Fatalf("%s: sync must fail on malformed XML", tc.name)
+			}
+			cpAfter, revAfter, _ := readRSSCheckpoint(t, h.store, inst.InstanceID)
+			if revAfter != revBefore || cpAfter.ETag == nil || *cpAfter.ETag != `"r2-healthy-etag"` {
+				t.Fatalf("%s: malformed XML must NOT mutate checkpoint: rev %d->%d cp=%+v", tc.name, revBefore, revAfter, cpAfter)
+			}
+		})
+	}
+}
+
+// R3: XML namespace awareness — <media:content> must not shadow Atom <content>, prefixed <atom:feed>/<atom:content>
+// must work seamlessly, non-Atom <feed xmlns="urn:inventory"> and undeclared prefixes must be rejected.
+func TestOfficialRSSSourceR3XMLNamespacesMediaContentAtomAliasAndNonAtomRejection(t *testing.T) {
+	ctx := context.Background()
+	nowStr := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+
+	t.Run("media_content_does_not_shadow_atom_content", func(t *testing.T) {
+		atomXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+  <title>Media + Atom Feed</title>
+  <id>urn:uuid:r3-media</id>
+  <updated>%s</updated>
+  <entry>
+    <id>urn:uuid:r3-entry-1</id>
+    <title>Episode 1</title>
+    <link rel="alternate" href="/episodes/1" />
+    <updated>%s</updated>
+    <media:content url="https://cdn.example.com/thumb.jpg" type="image/jpeg" />
+    <content type="html">&lt;p&gt;Full Atom article body preserved intact.&lt;/p&gt;</content>
+  </entry>
+</feed>`, nowStr, nowStr)
+
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(atomXML), map[string]string{
+				"Content-Type": "application/atom+xml; charset=utf-8",
+			}), nil
+		})
+		h, inst := installRealOfficialRSSSource(t, transport, map[string]any{
+			"feed_url":               "https://r3media.example.com/atom.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-r3-media")
+
+		s, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s.Committed != 1 {
+			t.Fatalf("sync failed: s=%+v err=%v", s, err)
+		}
+		ents, _ := h.store.EntityList(ctx, domain.EntityListInput{SourceKey: &inst.InstanceID})
+		detail, _ := h.store.EntityGet(ctx, domain.EntityGetInput{EntityID: ents.Entities[0].ID})
+		if detail.HeadMessage.Content != "Full Atom article body preserved intact." {
+			t.Fatalf("expected real Atom <content> body, got %q", detail.HeadMessage.Content)
+		}
+	})
+
+	t.Run("prefixed_atom_alias_feed_and_content", func(t *testing.T) {
+		prefixedAtomXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+  <atom:title>Prefixed Atom Feed</atom:title>
+  <atom:id>urn:uuid:r3-prefixed</atom:id>
+  <atom:updated>%s</atom:updated>
+  <atom:entry>
+    <atom:id>urn:uuid:r3-prefixed-1</atom:id>
+    <atom:title>Prefixed Entry Title</atom:title>
+    <atom:link rel="alternate" href="/prefixed/1" />
+    <atom:updated>%s</atom:updated>
+    <atom:author><atom:name>Dana</atom:name></atom:author>
+    <atom:category term="namespaces" />
+    <media:content url="https://cdn.example.com/ignored.png" />
+    <atom:content type="text">Prefixed Atom content body</atom:content>
+  </atom:entry>
+</atom:feed>`, nowStr, nowStr)
+
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(prefixedAtomXML), map[string]string{
+				"Content-Type": "application/atom+xml; charset=utf-8",
+			}), nil
+		})
+		h, inst := installRealOfficialRSSSource(t, transport, map[string]any{
+			"feed_url":               "https://r3alias.example.com/atom.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-r3-alias")
+
+		tcRes, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("testConnection(prefixed atom): %v", err)
+		}
+		tcMap, _ := tcRes.(map[string]any)
+		if tcMap["format"] != "atom1" || tcMap["feed_title"] != "Prefixed Atom Feed" {
+			t.Fatalf("unexpected testConnection result: %#v", tcRes)
+		}
+
+		s, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s.Committed != 1 {
+			t.Fatalf("sync(prefixed atom): s=%+v err=%v", s, err)
+		}
+		ents, _ := h.store.EntityList(ctx, domain.EntityListInput{SourceKey: &inst.InstanceID})
+		detail, _ := h.store.EntityGet(ctx, domain.EntityGetInput{EntityID: ents.Entities[0].ID})
+		if detail.HeadMessage.Title != "Prefixed Entry Title" || detail.HeadMessage.Content != "Prefixed Atom content body" {
+			t.Fatalf("unexpected prefixed atom entry: title=%q content=%q", detail.HeadMessage.Title, detail.HeadMessage.Content)
+		}
+		if detail.HeadMessage.OriginalURL == nil || *detail.HeadMessage.OriginalURL != "https://r3alias.example.com/prefixed/1" {
+			t.Fatalf("unexpected prefixed atom url: %v", detail.HeadMessage.OriginalURL)
+		}
+	})
+
+	t.Run("non_atom_feed_namespace_and_undeclared_prefix_rejected", func(t *testing.T) {
+		badDocs := []struct {
+			name string
+			xml  string
+		}{
+			{
+				name: "urn_inventory_feed",
+				xml:  `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="urn:inventory"><product id="1"/></feed>`,
+			},
+			{
+				name: "empty_ns_feed",
+				xml:  `<?xml version="1.0" encoding="UTF-8"?><feed><title>No NS</title></feed>`,
+			},
+			{
+				name: "undeclared_element_prefix",
+				xml:  `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>T</title><item><ghost:tag>1</ghost:tag></item></channel></rss>`,
+			},
+		}
+		for idx, bd := range badDocs {
+			t.Run(bd.name, func(t *testing.T) {
+				transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return makeMockRSSResp(req, 200, []byte(bd.xml), map[string]string{
+						"Content-Type": "application/xml; charset=utf-8",
+					}), nil
+				})
+				h, inst := installRealOfficialRSSSource(t, transport, map[string]any{
+					"feed_url": fmt.Sprintf("https://r3bad%d.example.com/feed.xml", idx),
+				}, fmt.Sprintf("rss-r3-bad-%d", idx))
+
+				if _, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID); err == nil {
+					t.Fatalf("%s: testConnection must reject invalid namespace/prefix", bd.name)
+				}
+				if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err == nil {
+					t.Fatalf("%s: sync must reject invalid namespace/prefix", bd.name)
+				}
+			})
+		}
+	})
+}
+
+// R4: Linear O(N) HTML sanitization under 16,000 <style>A</style> blocks and deeply nested <a> links.
+func TestOfficialRSSSourceR4LinearHTMLSanitizationStyleFloodAndNestedLinks(t *testing.T) {
+	ctx := context.Background()
+	nowStr := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+
+	styleFlood := "<p>Before</p>" + strings.Repeat("<style>A</style>", 16000) + "<p>After</p>"
+	nestedLinks := "<p>" +
+		strings.Repeat(`<a href="https://r4.example.com/outer">`, 500) +
+		"DeepLink" +
+		strings.Repeat("</a>", 500) +
+		"</p>"
+
+	rssXML := makeRSS2FeedXML("R4 Linear Sanitize", fmt.Sprintf(`
+		<item><guid>r4-style</guid><title>Style Flood</title><description><![CDATA[%s]]></description><dc:date>%s</dc:date></item>
+		<item><guid>r4-nested-a</guid><title>Nested Links</title><description><![CDATA[%s]]></description><dc:date>%s</dc:date></item>`,
+		styleFlood, nowStr, nestedLinks, nowStr,
+	))
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return makeMockRSSResp(req, 200, []byte(rssXML), map[string]string{
+			"Content-Type": "application/rss+xml; charset=utf-8",
+		}), nil
+	})
+
+	h, inst := installRealOfficialRSSSource(t, transport, map[string]any{
+		"feed_url":               "https://r4.example.com/feed.xml",
+		"initial_lookback_hours": 168,
+	}, "rss-r4-linear")
+
+	s, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil || s.Committed != 2 {
+		t.Fatalf("R4 linear HTML sanitization sync failed: s=%+v err=%v", s, err)
+	}
+
+	ents, err := h.store.EntityList(ctx, domain.EntityListInput{SourceKey: &inst.InstanceID})
+	if err != nil || len(ents.Entities) != 2 {
+		t.Fatalf("EntityList(R4): len=%d err=%v", len(ents.Entities), err)
+	}
+	byTitle := make(map[string]string, 2)
+	for _, e := range ents.Entities {
+		d, err := h.store.EntityGet(ctx, domain.EntityGetInput{EntityID: e.ID})
+		if err != nil {
+			t.Fatalf("EntityGet: %v", err)
+		}
+		byTitle[d.HeadMessage.Title] = d.HeadMessage.Content
+	}
+	if byTitle["Style Flood"] != "Before\n\nAfter" {
+		t.Fatalf("Style Flood content = %q, want %q", byTitle["Style Flood"], "Before\n\nAfter")
+	}
+	if byTitle["Nested Links"] != "[DeepLink](https://r4.example.com/outer)" {
+		t.Fatalf("Nested Links content = %q, want %q", byTitle["Nested Links"], "[DeepLink](https://r4.example.com/outer)")
+	}
+}
+
+// R5: Fallback entity key must hash the FULL normalized title BEFORE 512B truncation so two items
+// without GUID/link/date sharing a 512-byte prefix ending in X vs Y produce 2 independent entities.
+func TestOfficialRSSSourceR5FallbackEntityKeyUsesFullTitleBeforeTruncation(t *testing.T) {
+	ctx := context.Background()
+	prefix512 := strings.Repeat("P", 512)
+	titleX := prefix512 + "X"
+	titleY := prefix512 + "Y"
+
+	rssXML := makeRSS2FeedXML("R5 Long Prefix Titles", fmt.Sprintf(`
+		<item><title>%s</title><description>Item X body</description></item>
+		<item><title>%s</title><description>Item Y body</description></item>`,
+		titleX, titleY,
+	))
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return makeMockRSSResp(req, 200, []byte(rssXML), map[string]string{
+			"Content-Type": "application/rss+xml; charset=utf-8",
+		}), nil
+	})
+
+	h, inst := installRealOfficialRSSSource(t, transport, map[string]any{
+		"feed_url":               "https://r5.example.com/feed.xml",
+		"initial_lookback_hours": 168,
+	}, "rss-r5-fallback-key")
+
+	s, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("R5 sync failed: %v", err)
+	}
+	if s.Committed != 2 {
+		t.Fatalf("R5 expected committed=2 independent entities, got %+v", s)
+	}
+	ents, err := h.store.EntityList(ctx, domain.EntityListInput{SourceKey: &inst.InstanceID})
+	if err != nil || len(ents.Entities) != 2 {
+		t.Fatalf("R5 expected 2 distinct entities in store, got %d (err=%v)", len(ents.Entities), err)
+	}
+	if ents.Entities[0].EntityKey == ents.Entities[1].EntityKey {
+		t.Fatalf("R5 entities collided on entity_key %q", ents.Entities[0].EntityKey)
+	}
+	for _, e := range ents.Entities {
+		if len(e.HeadTitle) > 512 {
+			t.Fatalf("display title exceeded 512B cap: len=%d", len(e.HeadTitle))
+		}
+	}
+}
+
+// R6: Raw Markdown image syntax ![img](https://example.com/a.png) in HTML, Atom XHTML, <a> link text,
+// and cross-element '!' + <a> must be safely escaped in text/markdown output.
+func TestOfficialRSSSourceR6EscapeRawMarkdownImageSyntax(t *testing.T) {
+	ctx := context.Background()
+	nowStr := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+
+	t.Run("rss_html_link_text_and_cross_element_bang", func(t *testing.T) {
+		rssXML := makeRSS2FeedXML("R6 HTML Markdown Escape", fmt.Sprintf(`
+			<item>
+				<guid>r6-html-1</guid>
+				<title>HTML Raw Image</title>
+				<description><![CDATA[<p>Text ![img](https://example.com/a.png) end</p>]]></description>
+				<dc:date>%s</dc:date>
+			</item>
+			<item>
+				<guid>r6-link-1</guid>
+				<title>Link Text Raw Image</title>
+				<description><![CDATA[<p><a href="https://r6.example.com/post">![img](https://example.com/a.png)</a></p>]]></description>
+				<dc:date>%s</dc:date>
+			</item>
+			<item>
+				<guid>r6-cross-1</guid>
+				<title>Cross Element Bang</title>
+				<description><![CDATA[<p><span>!</span><a href="https://example.com/a.png">img</a></p>]]></description>
+				<dc:date>%s</dc:date>
+			</item>`, nowStr, nowStr, nowStr))
+
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(rssXML), map[string]string{
+				"Content-Type": "application/rss+xml; charset=utf-8",
+			}), nil
+		})
+		h, inst := installRealOfficialRSSSource(t, transport, map[string]any{
+			"feed_url":               "https://r6.example.com/rss.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-r6-html")
+
+		s, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s.Committed != 3 {
+			t.Fatalf("R6 HTML sync failed: s=%+v err=%v", s, err)
+		}
+		ents, _ := h.store.EntityList(ctx, domain.EntityListInput{SourceKey: &inst.InstanceID})
+		byTitle := make(map[string]domain.Message, 3)
+		for _, e := range ents.Entities {
+			d, _ := h.store.EntityGet(ctx, domain.EntityGetInput{EntityID: e.ID})
+			byTitle[d.HeadMessage.Title] = d.HeadMessage
+		}
+
+		for title, msg := range byTitle {
+			if msg.ContentType != domain.ContentTypeMarkdown {
+				t.Fatalf("%s: expected text/markdown, got %q", title, msg.ContentType)
+			}
+			// Check there is ZERO unescaped "![" anywhere in persisted Markdown content.
+			for idx := 0; idx < len(msg.Content)-1; idx++ {
+				if msg.Content[idx] == '!' && msg.Content[idx+1] == '[' {
+					bs := 0
+					for j := idx - 1; j >= 0 && msg.Content[j] == '\\'; j-- {
+						bs++
+					}
+					if bs%2 == 0 {
+						t.Fatalf("%s: found unescaped Markdown image syntax '![' in content: %q", title, msg.Content)
+					}
+				}
+			}
+		}
+		if !strings.Contains(byTitle["HTML Raw Image"].Content, `\!\[img\](https://example.com/a.png)`) {
+			t.Fatalf("unexpected HTML Raw Image escaped content: %q", byTitle["HTML Raw Image"].Content)
+		}
+		if byTitle["Link Text Raw Image"].Content != `[\!\[img\](https://example.com/a.png)](https://r6.example.com/post)` {
+			t.Fatalf("unexpected Link Text Raw Image content: %q", byTitle["Link Text Raw Image"].Content)
+		}
+		if byTitle["Cross Element Bang"].Content != `\![img](https://example.com/a.png)` {
+			t.Fatalf("unexpected Cross Element Bang content: %q", byTitle["Cross Element Bang"].Content)
+		}
+	})
+
+	t.Run("atom_xhtml_raw_image_and_link_text_escaped", func(t *testing.T) {
+		atomXML := makeAtom1FeedXML("R6 Atom XHTML Escape", fmt.Sprintf(`
+			<entry>
+				<id>urn:uuid:r6-xhtml-1</id>
+				<title>Atom XHTML Raw Image</title>
+				<updated>%s</updated>
+				<content type="xhtml">
+					<div xmlns="http://www.w3.org/1999/xhtml">
+						<p>Inline ![img](https://example.com/a.png)</p>
+						<p><a href="https://r6.example.com/item">![img](https://example.com/a.png)</a></p>
+						<p><span>!</span><a href="https://example.com/a.png">img</a></p>
+					</div>
+				</content>
+			</entry>`, nowStr))
+
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(atomXML), map[string]string{
+				"Content-Type": "application/atom+xml; charset=utf-8",
+			}), nil
+		})
+		h, inst := installRealOfficialRSSSource(t, transport, map[string]any{
+			"feed_url":               "https://r6atom.example.com/atom.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-r6-atom")
+
+		s, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || s.Committed != 1 {
+			t.Fatalf("R6 Atom XHTML sync failed: s=%+v err=%v", s, err)
+		}
+		ents, _ := h.store.EntityList(ctx, domain.EntityListInput{SourceKey: &inst.InstanceID})
+		d, _ := h.store.EntityGet(ctx, domain.EntityGetInput{EntityID: ents.Entities[0].ID})
+		c := d.HeadMessage.Content
+		if d.HeadMessage.ContentType != domain.ContentTypeMarkdown {
+			t.Fatalf("expected text/markdown, got %q", d.HeadMessage.ContentType)
+		}
+		for idx := 0; idx < len(c)-1; idx++ {
+			if c[idx] == '!' && c[idx+1] == '[' {
+				bs := 0
+				for j := idx - 1; j >= 0 && c[j] == '\\'; j-- {
+					bs++
+				}
+				if bs%2 == 0 {
+					t.Fatalf("Atom XHTML leaked unescaped '![' in content: %q", c)
+				}
+			}
+		}
+		if !strings.Contains(c, `Inline \!\[img\](https://example.com/a.png)`) ||
+			!strings.Contains(c, `[\!\[img\](https://example.com/a.png)](https://r6.example.com/item)`) ||
+			!strings.Contains(c, `\![img](https://example.com/a.png)`) {
+			t.Fatalf("Atom XHTML escaped content mismatch: %q", c)
+		}
+	})
 }

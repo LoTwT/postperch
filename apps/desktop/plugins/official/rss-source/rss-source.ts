@@ -140,6 +140,8 @@ interface RssCheckpoint {
   last_modified: string | null;
   baseline_initialized: boolean;
   suppressed_keys: string[];
+  initial_scan_cutoff_ms?: number | null;
+  initial_scan_emitted?: number;
 }
 
 interface ParsedUrl {
@@ -155,7 +157,9 @@ interface XmlNode {
   rawName: string;
   localName: string;
   prefix: string;
+  nsUri: string;
   attrs: Record<string, string>;
+  xmlBase: string;
   children: Array<XmlNode | string>;
 }
 
@@ -227,6 +231,12 @@ const OBSERVED_STATE_PUBLISHED = "published";
 const FEED_ACCEPT_HEADER =
   "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8";
 const FEED_USER_AGENT = "PostPerch-RSS-Source/1.0.0";
+
+const NS_XML = "http://www.w3.org/XML/1998/namespace";
+const NS_XMLNS = "http://www.w3.org/2000/xmlns/";
+const NS_ATOM = "http://www.w3.org/2005/Atom";
+const NS_RSS_CONTENT = "http://purl.org/rss/1.0/modules/content/";
+const NS_DC = "http://purl.org/dc/elements/1.1/";
 
 const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const DIGITS_ONLY_RE = /^\d+$/;
@@ -1077,15 +1087,32 @@ function decodeEntitiesLinear(input: string, allowHtmlNamed: boolean): string {
   return parts.join("");
 }
 
-function splitTagName(rawName: string): { prefix: string; localName: string } {
-  const colon = rawName.indexOf(":");
-  if (colon <= 0) {
-    return { prefix: "", localName: rawName.toLowerCase() };
+function splitQNameStrict(rawName: string, kindLabel: string): { prefix: string; localExact: string; localLower: string } {
+  const firstColon = rawName.indexOf(":");
+  if (firstColon === -1) {
+    return { prefix: "", localExact: rawName, localLower: rawName.toLowerCase() };
   }
+  const lastColon = rawName.lastIndexOf(":");
+  if (firstColon === 0 || firstColon === rawName.length - 1 || firstColon !== lastColon) {
+    throw new Error("XML 解析失败：" + kindLabel + " \"" + rawName + "\" 的命名空间前缀格式非法");
+  }
+  const prefix = rawName.slice(0, firstColon);
+  const localExact = rawName.slice(firstColon + 1);
   return {
-    prefix: rawName.slice(0, colon).toLowerCase(),
-    localName: rawName.slice(colon + 1).toLowerCase(),
+    prefix,
+    localExact,
+    localLower: localExact.toLowerCase(),
   };
+}
+
+function cloneNsScope(parent: Record<string, string>): Record<string, string> {
+  const next = newNullProtoMap<string>();
+  const keys = Object.keys(parent);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    next[k] = parent[k];
+  }
+  return next;
 }
 
 function parseXmlDocument(xml: string): ParsedXmlDoc {
@@ -1093,6 +1120,11 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
   let pos = 0;
   let root: XmlNode | null = null;
   const stack: XmlNode[] = [];
+  const rootNs = newNullProtoMap<string>();
+  rootNs[""] = "";
+  rootNs["xml"] = NS_XML;
+  rootNs["xmlns"] = NS_XMLNS;
+  const nsStack: Array<Record<string, string>> = [rootNs];
   let nodeCount = 0;
   let tagsScanned = 0;
 
@@ -1102,11 +1134,25 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
   let truncatedItemsCount = 0;
   let skipDepth = 0;
 
-  const isTopLevelFeedItem = (parentLocal: string, childLocal: string): boolean => {
-    if (rootKind === "rss" && parentLocal === "channel" && childLocal === "item" && stack.length === 2) {
+  const isTopLevelFeedItem = (parent: XmlNode, childNsUri: string, childLocal: string): boolean => {
+    if (
+      rootKind === "rss" &&
+      parent.nsUri === "" &&
+      parent.localName === "channel" &&
+      childNsUri === "" &&
+      childLocal === "item" &&
+      stack.length === 2
+    ) {
       return true;
     }
-    if (rootKind === "feed" && parentLocal === "feed" && childLocal === "entry" && stack.length === 1) {
+    if (
+      rootKind === "feed" &&
+      parent.nsUri === NS_ATOM &&
+      parent.localName === "feed" &&
+      childNsUri === NS_ATOM &&
+      childLocal === "entry" &&
+      stack.length === 1
+    ) {
       return true;
     }
     return false;
@@ -1220,6 +1266,7 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
         );
       }
       stack.pop();
+      nsStack.pop();
       if (skipDepth > 0) {
         skipDepth -= 1;
       }
@@ -1241,9 +1288,11 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
     }
     const rawName = xml.slice(nameStart, pos);
 
-    const attrs = newNullProtoMap<string>();
+    const seenRawAttrs = newNullProtoMap<boolean>();
+    const rawAttrsList: Array<{ rawName: string; value: string }> = [];
     let attrCount = 0;
     let selfClosing = false;
+    let hasNsDecl = false;
 
     while (pos < len) {
       const beforeWs = pos;
@@ -1278,32 +1327,45 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
           throw new Error("XML 解析失败：属性名超过长度上限");
         }
       }
-      const attrName = xml.slice(attrNameStart, pos).toLowerCase();
+      const rawAttrName = xml.slice(attrNameStart, pos);
       while (pos < len && isXmlSpace(xml.charCodeAt(pos))) pos += 1;
       if (pos >= len || xml.charCodeAt(pos) !== 0x3d) {
-        throw new Error("XML 解析失败：属性 " + attrName + " 缺少 '='");
+        throw new Error("XML 解析失败：属性 " + rawAttrName + " 缺少 '='");
       }
       pos += 1;
       while (pos < len && isXmlSpace(xml.charCodeAt(pos))) pos += 1;
       if (pos >= len) {
-        throw new Error("XML 解析失败：属性 " + attrName + " 缺少属性值");
+        throw new Error("XML 解析失败：属性 " + rawAttrName + " 缺少属性值");
       }
       const quote = xml.charCodeAt(pos);
       if (quote !== 0x22 && quote !== 0x27) {
-        throw new Error("XML 解析失败：属性 " + attrName + " 值必须使用引号包裹");
+        throw new Error("XML 解析失败：属性 " + rawAttrName + " 值必须使用引号包裹");
       }
       pos += 1;
       const valEnd = xml.indexOf(String.fromCharCode(quote), pos);
       if (valEnd === -1) {
-        throw new Error("XML 解析失败：属性 " + attrName + " 引号未闭合");
+        throw new Error("XML 解析失败：属性 " + rawAttrName + " 引号未闭合");
       }
       attrCount += 1;
       if (attrCount > MAX_ATTRS_PER_TAG) {
         throw new Error("XML 解析失败：单个标签属性数超过上限（" + MAX_ATTRS_PER_TAG + "）");
       }
-      if (skipDepth === 0) {
-        attrs[attrName] = decodeEntitiesLinear(xml.slice(pos, valEnd), false);
+      // Strict XML 1.0 well-formedness checks (applied to ALL elements including >500 skipped items):
+      // 1) Duplicate raw attribute name forbidden.
+      if (hasOwn(seenRawAttrs, rawAttrName)) {
+        throw new Error("XML 解析失败：标签 <" + rawName + "> 包含重复属性 " + rawAttrName);
       }
+      seenRawAttrs[rawAttrName] = true;
+      // 2) Bare '<' inside attribute value forbidden (XML 1.0 §3.1 AttValue).
+      const rawAttrVal = xml.slice(pos, valEnd);
+      if (rawAttrVal.indexOf("<") !== -1) {
+        throw new Error("XML 解析失败：属性 " + rawAttrName + " 的值中包含非法的裸 '<'");
+      }
+      const decodedVal = decodeEntitiesLinear(rawAttrVal, false);
+      if (rawAttrName === "xmlns" || rawAttrName.startsWith("xmlns:")) {
+        hasNsDecl = true;
+      }
+      rawAttrsList.push({ rawName: rawAttrName, value: decodedVal });
       pos = valEnd + 1;
     }
 
@@ -1311,22 +1373,99 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
       throw new Error("XML 解析失败：嵌套深度超过安全上限（" + MAX_XML_DEPTH + "）");
     }
 
-    const parts = splitTagName(rawName);
+    // Resolve XML namespace scope for this element (applied to ALL elements including >500 skipped items).
+    const parentNs = nsStack[nsStack.length - 1];
+    const curNs = hasNsDecl ? cloneNsScope(parentNs) : parentNs;
+    if (hasNsDecl) {
+      for (let a = 0; a < rawAttrsList.length; a++) {
+        const ra = rawAttrsList[a];
+        if (ra.rawName === "xmlns") {
+          curNs[""] = ra.value.trim();
+        } else if (ra.rawName.startsWith("xmlns:")) {
+          const declPrefix = ra.rawName.slice(6);
+          if (!declPrefix || declPrefix.indexOf(":") !== -1) {
+            throw new Error("XML 解析失败：非法的命名空间声明属性 " + ra.rawName);
+          }
+          if (declPrefix === "xmlns") {
+            throw new Error("XML 解析失败：禁止重新声明保留命名空间前缀 xmlns");
+          }
+          if (declPrefix === "xml" && ra.value !== NS_XML) {
+            throw new Error("XML 解析失败：保留前缀 xml 必须绑定到 " + NS_XML);
+          }
+          if (ra.value === "") {
+            throw new Error("XML 解析失败：XML Namespaces 1.0 禁止将前缀 " + declPrefix + " 绑定为空 URI");
+          }
+          curNs[declPrefix] = ra.value;
+        }
+      }
+    }
+
+    // Resolve element QName against active namespace scope.
+    const parts = splitQNameStrict(rawName, "元素");
+    let elNsUri = "";
+    if (parts.prefix !== "") {
+      if (!hasOwn(curNs, parts.prefix)) {
+        throw new Error(
+          "XML 解析失败：元素 <" + rawName + "> 使用了未声明的命名空间前缀 \"" + parts.prefix + "\""
+        );
+      }
+      elNsUri = curNs[parts.prefix];
+    } else {
+      elNsUri = curNs[""] || "";
+    }
+
+    // Validate expanded attribute names (nsURI, localName) uniqueness & undeclared attribute prefixes.
+    const attrs = newNullProtoMap<string>();
+    const seenExpandedAttrs = newNullProtoMap<boolean>();
+    let xmlBase = "";
+    for (let a = 0; a < rawAttrsList.length; a++) {
+      const ra = rawAttrsList[a];
+      if (ra.rawName === "xmlns" || ra.rawName.startsWith("xmlns:")) {
+        continue;
+      }
+      const ap = splitQNameStrict(ra.rawName, "属性");
+      let attrNsUri = "";
+      if (ap.prefix !== "") {
+        if (!hasOwn(curNs, ap.prefix)) {
+          throw new Error(
+            "XML 解析失败：属性 " + ra.rawName + " 使用了未声明的命名空间前缀 \"" + ap.prefix + "\""
+          );
+        }
+        attrNsUri = curNs[ap.prefix];
+      }
+      const expKey = attrNsUri + "\0" + ap.localExact;
+      if (hasOwn(seenExpandedAttrs, expKey)) {
+        throw new Error(
+          "XML 解析失败：标签 <" + rawName + "> 存在命名空间展开后重复的属性 " + ra.rawName
+        );
+      }
+      seenExpandedAttrs[expKey] = true;
+      if (skipDepth === 0) {
+        if (attrNsUri === NS_XML && ap.localExact === "base") {
+          xmlBase = ra.value;
+        } else if (attrNsUri === "") {
+          attrs[ap.localLower] = ra.value;
+        } else {
+          attrs[ap.prefix.toLowerCase() + ":" + ap.localLower] = ra.value;
+        }
+      }
+    }
+
     const parent = stack.length > 0 ? stack[stack.length - 1] : null;
 
     if (parent === null) {
       if (root !== null) {
         throw new Error("XML 解析失败：文档包含多个根元素");
       }
-      if (parts.localName === "rss") {
+      if (parts.localLower === "rss" && elNsUri === "") {
         rootKind = "rss";
-      } else if (parts.localName === "feed") {
+      } else if (parts.localLower === "feed" && elNsUri === NS_ATOM) {
         rootKind = "feed";
       }
     }
 
     let enteringTruncatedItem = false;
-    if (skipDepth === 0 && parent !== null && isTopLevelFeedItem(parent.localName, parts.localName)) {
+    if (skipDepth === 0 && parent !== null && isTopLevelFeedItem(parent, elNsUri, parts.localLower)) {
       if (parsedItemCount >= MAX_FEED_ITEMS) {
         truncatedItemsCount += 1;
         enteringTruncatedItem = true;
@@ -1339,12 +1478,15 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
       if (!selfClosing) {
         const placeholder: XmlNode = {
           rawName,
-          localName: parts.localName,
-          prefix: parts.prefix,
+          localName: parts.localLower,
+          prefix: parts.prefix.toLowerCase(),
+          nsUri: elNsUri,
           attrs: newNullProtoMap<string>(),
+          xmlBase: "",
           children: [],
         };
         stack.push(placeholder);
+        nsStack.push(curNs);
         skipDepth += 1;
       }
       continue;
@@ -1357,9 +1499,11 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
 
     const node: XmlNode = {
       rawName,
-      localName: parts.localName,
-      prefix: parts.prefix,
+      localName: parts.localLower,
+      prefix: parts.prefix.toLowerCase(),
+      nsUri: elNsUri,
       attrs,
+      xmlBase,
       children: [],
     };
     if (parent === null) {
@@ -1369,6 +1513,7 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
     }
     if (!selfClosing) {
       stack.push(node);
+      nsStack.push(curNs);
     }
   }
 
@@ -1381,24 +1526,24 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
   return { root, truncatedItemsCount };
 }
 
-// --- XML Tree Helpers ---
+// --- XML Tree Helpers (Namespace-Aware) ---
 
-function findFirstChild(node: XmlNode, localName: string, prefix?: string): XmlNode | null {
+function findFirstChildNS(node: XmlNode, nsUri: string, localName: string): XmlNode | null {
   for (let i = 0; i < node.children.length; i++) {
     const c = node.children[i];
     if (typeof c === "string") continue;
-    if (c.localName !== localName) continue;
-    if (prefix !== undefined && c.prefix !== prefix) continue;
-    return c;
+    if (c.nsUri === nsUri && c.localName === localName) {
+      return c;
+    }
   }
   return null;
 }
 
-function findAllChildren(node: XmlNode, localName: string): XmlNode[] {
+function findAllChildrenNS(node: XmlNode, nsUri: string, localName: string): XmlNode[] {
   const out: XmlNode[] = [];
   for (let i = 0; i < node.children.length; i++) {
     const c = node.children[i];
-    if (typeof c !== "string" && c.localName === localName) {
+    if (typeof c !== "string" && c.nsUri === nsUri && c.localName === localName) {
       out.push(c);
     }
   }
@@ -1553,43 +1698,123 @@ function findHtmlTagEnd(html: string, start: number): number {
   return -1;
 }
 
+// Linear O(N) in-place ASCII case-insensitive closing tag scan (zero full-string toLowerCase allocation).
 function findDropBlockEnd(html: string, fromIdx: number, tagName: string): number {
-  const needle = "</" + tagName;
-  const lower = html.toLowerCase();
+  const len = html.length;
+  const tagLen = tagName.length;
   let search = fromIdx;
-  while (search < lower.length) {
-    const idx = lower.indexOf(needle, search);
-    if (idx === -1) return html.length;
-    const afterName = idx + needle.length;
-    if (afterName >= lower.length) return html.length;
-    const nextCh = lower.charCodeAt(afterName);
-    if (nextCh === 0x3e || isXmlSpace(nextCh) || nextCh === 0x2f) {
-      const gt = lower.indexOf(">", afterName);
-      return gt === -1 ? html.length : gt + 1;
+  while (search < len) {
+    const idx = html.indexOf("</", search);
+    if (idx === -1) return len;
+    const nameStart = idx + 2;
+    const afterName = nameStart + tagLen;
+    if (afterName >= len) return len;
+    let matched = true;
+    for (let k = 0; k < tagLen; k++) {
+      let c = html.charCodeAt(nameStart + k);
+      if (c >= 0x41 && c <= 0x5a) c += 32;
+      if (c !== tagName.charCodeAt(k)) {
+        matched = false;
+        break;
+      }
     }
-    search = afterName;
+    if (matched) {
+      const nextCh = html.charCodeAt(afterName);
+      if (nextCh === 0x3e || isXmlSpace(nextCh) || nextCh === 0x2f) {
+        const gt = html.indexOf(">", afterName);
+        return gt === -1 ? len : gt + 1;
+      }
+    }
+    search = nameStart;
   }
-  return html.length;
+  return len;
 }
 
-function htmlToSafeMarkdown(html: string, baseUrl: string): string {
+// Linear O(N) Markdown escaping for untrusted raw feed text emitted as text/markdown.
+// Neutralizes any raw Markdown image/link brackets (![...](...), [...], and backslash escapes)
+// while leaving normal prose (including ordinary '!' followed by space/punctuation) untouched.
+function escapeRawMarkdownText(text: string): string {
+  const len = text.length;
+  let parts: string[] | null = null;
+  let segStart = 0;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x5b || c === 0x5d) {
+      // '[' or ']' -> '\[' or '\]'
+      if (!parts) parts = [];
+      if (i > segStart) parts.push(text.slice(segStart, i));
+      parts.push(c === 0x5b ? "\\[" : "\\]");
+      segStart = i + 1;
+    } else if (c === 0x21) {
+      // '!' followed by '[' -> '\!' (cross-element '!' + '<a>' is guarded by guardTrailingBangBeforeLink)
+      if (i + 1 < len && text.charCodeAt(i + 1) === 0x5b) {
+        if (!parts) parts = [];
+        if (i > segStart) parts.push(text.slice(segStart, i));
+        parts.push("\\!");
+        segStart = i + 1;
+      }
+    } else if (c === 0x5c) {
+      // '\' before '\', '!', '[', ']' -> '\\' so attacker backslashes cannot unescape our escapes
+      if (i + 1 < len) {
+        const nc = text.charCodeAt(i + 1);
+        if (nc === 0x5c || nc === 0x21 || nc === 0x5b || nc === 0x5d) {
+          if (!parts) parts = [];
+          if (i > segStart) parts.push(text.slice(segStart, i));
+          parts.push("\\\\");
+          segStart = i + 1;
+        }
+      }
+    }
+  }
+  if (!parts) return text;
+  if (segStart < len) parts.push(text.slice(segStart, len));
+  return parts.join("");
+}
+
+function guardTrailingBangBeforeLink(parts: string[]): void {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    if (p.length === 0) continue;
+    if (p.charCodeAt(p.length - 1) === 0x21) {
+      let bs = 0;
+      for (let j = p.length - 2; j >= 0 && p.charCodeAt(j) === 0x5c; j--) {
+        bs += 1;
+      }
+      if (bs % 2 === 0) {
+        parts[i] = p.slice(0, p.length - 1) + "\\!";
+      }
+    }
+    break;
+  }
+}
+
+function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boolean): string {
   if (!html) return "";
   const len = html.length;
   let pos = 0;
   const parts: string[] = [];
   let inPre = 0;
-  const linkStack: Array<{ href: string; startIdx: number }> = [];
+  let linkDepth = 0;
+  let activeLinkHref = "";
+  let activeLinkStartIdx = 0;
+
+  const pushRawText = (decoded: string): void => {
+    if (inPre > 0) {
+      parts.push(stripControlCharsPreserveNewlines(decoded));
+    } else {
+      const collapsed = collapseInlineSpaces(decoded);
+      parts.push(escapeMarkdown ? escapeRawMarkdownText(collapsed) : collapsed);
+    }
+  };
 
   while (pos < len) {
     const lt = html.indexOf("<", pos);
     if (lt === -1) {
-      const text = decodeEntitiesLinear(html.slice(pos), true);
-      parts.push(inPre > 0 ? stripControlCharsPreserveNewlines(text) : collapseInlineSpaces(text));
+      pushRawText(decodeEntitiesLinear(html.slice(pos), true));
       break;
     }
     if (lt > pos) {
-      const text = decodeEntitiesLinear(html.slice(pos, lt), true);
-      parts.push(inPre > 0 ? stripControlCharsPreserveNewlines(text) : collapseInlineSpaces(text));
+      pushRawText(decodeEntitiesLinear(html.slice(pos, lt), true));
     }
 
     if (!looksLikeHtmlTagStart(html, lt)) {
@@ -1646,31 +1871,39 @@ function htmlToSafeMarkdown(html: string, baseUrl: string): string {
       continue;
     }
     if (tag === "img") {
-      // Never emit external Markdown images ![](url) per Desktop no-auto-fetch policy; keep alt text only.
+      // Never emit external Markdown images ![](url) per Desktop no-auto-fetch policy; keep escaped alt text only.
       const attrs = parseHtmlTagAttributes(attrSlice);
       const alt = cleanSingleLine(attrs["alt"] || "");
       if (alt) {
-        parts.push(" [" + alt + "] ");
+        const safeAlt = escapeMarkdown ? escapeRawMarkdownText(alt) : alt;
+        parts.push(escapeMarkdown ? " \\[" + safeAlt + "\\] " : " [" + safeAlt + "] ");
       }
       continue;
     }
     if (tag === "a") {
       if (!isClosing && !selfClosing) {
-        const attrs = parseHtmlTagAttributes(attrSlice);
-        const safeHref = attrs["href"] ? resolveRelativeHttpUrl(attrs["href"], baseUrl) : "";
-        linkStack.push({ href: safeHref, startIdx: parts.length });
-      } else if (isClosing && linkStack.length > 0) {
-        const topLink = linkStack.pop() as { href: string; startIdx: number };
-        if (topLink.href) {
-          const linkText = cleanSingleLine(parts.slice(topLink.startIdx).join(""));
-          parts.length = topLink.startIdx;
-          if (linkText && linkText !== topLink.href) {
-            parts.push("[" + linkText + "](" + topLink.href + ")");
+        if (linkDepth === 0) {
+          const attrs = parseHtmlTagAttributes(attrSlice);
+          activeLinkHref = attrs["href"] ? resolveRelativeHttpUrl(attrs["href"], baseUrl) : "";
+          activeLinkStartIdx = parts.length;
+        }
+        linkDepth += 1;
+      } else if (isClosing && linkDepth > 0) {
+        linkDepth -= 1;
+        if (linkDepth === 0 && activeLinkHref) {
+          const linkText = cleanSingleLine(parts.slice(activeLinkStartIdx).join(""));
+          parts.length = activeLinkStartIdx;
+          if (escapeMarkdown) {
+            guardTrailingBangBeforeLink(parts);
+          }
+          if (linkText && linkText !== activeLinkHref) {
+            parts.push(escapeMarkdown ? "[" + linkText + "](" + activeLinkHref + ")" : linkText);
           } else if (!linkText) {
-            parts.push(topLink.href);
+            parts.push(activeLinkHref);
           } else {
             parts.push(linkText);
           }
+          activeLinkHref = "";
         }
       }
       continue;
@@ -1741,12 +1974,23 @@ function htmlToSafeMarkdown(html: string, baseUrl: string): string {
   return normalizeMarkdownWhitespace(parts.join(""));
 }
 
-function xhtmlNodeToSafeMarkdown(node: XmlNode, baseUrl: string, inPre: boolean): string {
-  let out = "";
+function xhtmlNodeToSafeMarkdown(
+  node: XmlNode,
+  baseUrl: string,
+  inPre: boolean,
+  inLink: boolean,
+  escapeMarkdown: boolean
+): string {
+  const parts: string[] = [];
   for (let i = 0; i < node.children.length; i++) {
     const child = node.children[i];
     if (typeof child === "string") {
-      out += inPre ? stripControlCharsPreserveNewlines(child) : collapseInlineSpaces(child);
+      if (inPre) {
+        parts.push(stripControlCharsPreserveNewlines(child));
+      } else {
+        const collapsed = collapseInlineSpaces(child);
+        parts.push(escapeMarkdown ? escapeRawMarkdownText(collapsed) : collapsed);
+      }
       continue;
     }
     const tag = child.localName;
@@ -1754,55 +1998,66 @@ function xhtmlNodeToSafeMarkdown(node: XmlNode, baseUrl: string, inPre: boolean)
       continue;
     }
     if (tag === "br") {
-      out += "\n";
+      parts.push("\n");
       continue;
     }
     if (tag === "hr") {
-      out += "\n\n---\n\n";
+      parts.push("\n\n---\n\n");
       continue;
     }
     if (tag === "img") {
       const alt = cleanSingleLine(child.attrs["alt"] || "");
-      if (alt) out += " [" + alt + "] ";
+      if (alt) {
+        const safeAlt = escapeMarkdown ? escapeRawMarkdownText(alt) : alt;
+        parts.push(escapeMarkdown ? " \\[" + safeAlt + "\\] " : " [" + safeAlt + "] ");
+      }
       continue;
     }
     if (tag === "a") {
+      if (inLink) {
+        parts.push(xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, true, escapeMarkdown));
+        continue;
+      }
       const safeHref = child.attrs["href"] ? resolveRelativeHttpUrl(child.attrs["href"], baseUrl) : "";
-      const linkText = cleanSingleLine(xhtmlNodeToSafeMarkdown(child, baseUrl, inPre));
+      const linkText = cleanSingleLine(xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, true, escapeMarkdown));
+      if (escapeMarkdown) {
+        guardTrailingBangBeforeLink(parts);
+      }
       if (safeHref && linkText && linkText !== safeHref) {
-        out += "[" + linkText + "](" + safeHref + ")";
+        parts.push(escapeMarkdown ? "[" + linkText + "](" + safeHref + ")" : linkText);
       } else if (linkText) {
-        out += linkText;
+        parts.push(linkText);
       } else if (safeHref) {
-        out += safeHref;
+        parts.push(safeHref);
       }
       continue;
     }
     if (tag === "pre") {
-      out += "\n\n```\n" + xhtmlNodeToSafeMarkdown(child, baseUrl, true) + "\n```\n\n";
+      parts.push("\n\n```\n" + xhtmlNodeToSafeMarkdown(child, baseUrl, true, inLink, escapeMarkdown) + "\n```\n\n");
       continue;
     }
     if (tag === "code") {
-      const inner = xhtmlNodeToSafeMarkdown(child, baseUrl, inPre);
-      out += inPre ? inner : "`" + inner + "`";
+      const inner = xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown);
+      parts.push(inPre ? inner : "`" + inner + "`");
       continue;
     }
     if (tag === "li") {
-      out += "\n- " + xhtmlNodeToSafeMarkdown(child, baseUrl, inPre).trim() + "\n";
+      parts.push("\n- " + xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown).trim() + "\n");
       continue;
     }
     if (tag === "blockquote") {
-      out += "\n\n> " + xhtmlNodeToSafeMarkdown(child, baseUrl, inPre).trim() + "\n\n";
+      parts.push("\n\n> " + xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown).trim() + "\n\n");
       continue;
     }
     if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
       const level = Number(tag.charAt(1));
-      out +=
+      parts.push(
         "\n\n" +
-        "#".repeat(Math.min(6, Math.max(1, level))) +
-        " " +
-        cleanSingleLine(xhtmlNodeToSafeMarkdown(child, baseUrl, false)) +
-        "\n\n";
+          "#".repeat(Math.min(6, Math.max(1, level))) +
+          " " +
+          cleanSingleLine(xhtmlNodeToSafeMarkdown(child, baseUrl, false, inLink, escapeMarkdown)) +
+          "\n\n"
+      );
       continue;
     }
     if (
@@ -1818,16 +2073,16 @@ function xhtmlNodeToSafeMarkdown(node: XmlNode, baseUrl: string, inPre: boolean)
       tag === "dt" ||
       tag === "dd"
     ) {
-      out += "\n\n" + xhtmlNodeToSafeMarkdown(child, baseUrl, inPre) + "\n\n";
+      parts.push("\n\n" + xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown) + "\n\n");
       continue;
     }
     if (tag === "td" || tag === "th") {
-      out += xhtmlNodeToSafeMarkdown(child, baseUrl, inPre) + " ";
+      parts.push(xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown) + " ");
       continue;
     }
-    out += xhtmlNodeToSafeMarkdown(child, baseUrl, inPre);
+    parts.push(xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown));
   }
-  return out;
+  return parts.join("");
 }
 
 // --- Deterministic RFC 3339 / ISO 8601 & RFC 2822 / RFC 822 Date Parser ---
@@ -1991,14 +2246,16 @@ function extractAtomTextNode(
   if (!node) return { text: "", isMarkdown: false };
   const rawType = (node.attrs["type"] || "text").trim().toLowerCase();
   if (rawType === "xhtml" || rawType === "application/xhtml+xml") {
-    const md = normalizeMarkdownWhitespace(xhtmlNodeToSafeMarkdown(node, baseUrl, false));
+    const md = normalizeMarkdownWhitespace(
+      xhtmlNodeToSafeMarkdown(node, baseUrl, false, false, allowMarkdown)
+    );
     return {
       text: allowMarkdown ? md : cleanSingleLine(md),
       isMarkdown: allowMarkdown,
     };
   }
   if (rawType === "html" || rawType === "text/html") {
-    const md = htmlToSafeMarkdown(collectRawText(node), baseUrl);
+    const md = htmlToSafeMarkdown(collectRawText(node), baseUrl, allowMarkdown);
     return {
       text: allowMarkdown ? md : cleanSingleLine(md),
       isMarkdown: allowMarkdown,
@@ -2014,7 +2271,7 @@ function extractAtomTextNode(
 function buildCanonicalItemKey(
   guid: string,
   normalizedLink: string,
-  title: string,
+  fullNormalizedTitle: string,
   publishedAt: string | null
 ): string {
   if (guid) {
@@ -2023,7 +2280,7 @@ function buildCanonicalItemKey(
   if (normalizedLink) {
     return "link:" + normalizedLink;
   }
-  return "fallback:" + title + "\n" + (publishedAt || "");
+  return "fallback:" + fullNormalizedTitle + "\n" + (publishedAt || "");
 }
 
 function finalizeParsedItem(
@@ -2039,8 +2296,11 @@ function finalizeParsedItem(
   rawAuthor: string,
   rawCategories: string[]
 ): ParsedFeedItem {
+  // Compute fallback key from FULL (pre-truncation) normalized title so long shared-prefix titles
+  // never collide, while display title is truncated safely to MAX_TITLE_BYTES.
+  const fullNormalizedTitle = cleanSingleLine(rawTitle);
   const safeTitle = truncateUTF8Bytes(
-    cleanSingleLine(rawTitle) || resolvedLink || guid || "（无标题）",
+    fullNormalizedTitle || resolvedLink || guid || "（无标题）",
     MAX_TITLE_BYTES,
     "…"
   );
@@ -2070,7 +2330,12 @@ function finalizeParsedItem(
   const occurredAt = updatedAt || publishedAt;
   const effectiveMs = publishedMs !== null ? publishedMs : updatedMs;
 
-  const canonicalItemKey = buildCanonicalItemKey(guid, normalizedLink, safeTitle, publishedAt || updatedAt);
+  const canonicalItemKey = buildCanonicalItemKey(
+    guid,
+    normalizedLink,
+    fullNormalizedTitle || "（无标题）",
+    publishedAt || updatedAt
+  );
   const itemHash = host.crypto.sha256(canonicalItemKey).slice(0, 24);
   const entityKey = "rss:" + feedHash + ":" + itemHash;
 
@@ -2111,58 +2376,58 @@ function parseRss2Feed(
   finalRespUrl: string,
   cfg: PluginConfig
 ): ParsedFeed {
-  const channel = findFirstChild(root, "channel");
+  const channel = findFirstChildNS(root, "", "channel");
   if (!channel) {
     throw new Error("RSS 2.0 解析失败：缺少 <channel> 元素");
   }
-  const titleNode = findFirstChild(channel, "title");
+  const titleNode = findFirstChildNS(channel, "", "title");
   const feedTitle = cleanSingleLine(titleNode ? collectRawText(titleNode) : "") || cfg.feed_url;
 
-  const itemNodes = findAllChildren(channel, "item");
+  const itemNodes = findAllChildrenNS(channel, "", "item");
   const seenKeys = newNullProtoMap<boolean>();
   const items: ParsedFeedItem[] = [];
   let duplicateGuidCount = 0;
 
   for (let i = 0; i < itemNodes.length; i++) {
     const itemNode = itemNodes[i];
-    const guidNode = findFirstChild(itemNode, "guid");
+    const guidNode = findFirstChildNS(itemNode, "", "guid");
     const guid = cleanSingleLine(guidNode ? collectRawText(guidNode) : "");
     const guidIsPermaLink = guidNode ? (guidNode.attrs["ispermalink"] || "true").toLowerCase() !== "false" : false;
 
-    const linkNode = findFirstChild(itemNode, "link");
+    const linkNode = findFirstChildNS(itemNode, "", "link");
     let rawLink = cleanSingleLine(linkNode ? collectRawText(linkNode) : "");
     if (!rawLink && guid && guidIsPermaLink) {
       rawLink = guid;
     }
     const resolvedLink = rawLink ? resolveRelativeHttpUrl(rawLink, finalRespUrl) : "";
 
-    const itemTitleNode = findFirstChild(itemNode, "title");
+    const itemTitleNode = findFirstChildNS(itemNode, "", "title");
     const rawTitleText = itemTitleNode ? collectRawText(itemTitleNode) : "";
     const cleanTitle =
-      rawTitleText.indexOf("<") !== -1 ? cleanSingleLine(htmlToSafeMarkdown(rawTitleText, finalRespUrl)) : rawTitleText;
+      rawTitleText.indexOf("<") !== -1 ? cleanSingleLine(htmlToSafeMarkdown(rawTitleText, finalRespUrl, false)) : rawTitleText;
 
-    const encodedNode = findFirstChild(itemNode, "encoded", "content") || findFirstChild(itemNode, "encoded");
-    const descNode = findFirstChild(itemNode, "description");
+    const encodedNode = findFirstChildNS(itemNode, NS_RSS_CONTENT, "encoded");
+    const descNode = findFirstChildNS(itemNode, "", "description");
     const encodedRaw = encodedNode ? collectRawText(encodedNode).trim() : "";
     const descRaw = descNode ? collectRawText(descNode).trim() : "";
     const chosenBody = encodedRaw || descRaw;
-    const content = chosenBody ? htmlToSafeMarkdown(chosenBody, finalRespUrl) : "";
-    const contentType: "text/plain" | "text/markdown" =
-      chosenBody && chosenBody.indexOf("<") !== -1 ? "text/markdown" : "text/plain";
+    const isMarkdownBody = Boolean(chosenBody && chosenBody.indexOf("<") !== -1);
+    const contentType: "text/plain" | "text/markdown" = isMarkdownBody ? "text/markdown" : "text/plain";
+    const content = chosenBody ? htmlToSafeMarkdown(chosenBody, finalRespUrl, isMarkdownBody) : "";
 
-    const pubDateNode = findFirstChild(itemNode, "pubdate");
-    const dcDateNode = findFirstChild(itemNode, "date", "dc") || findFirstChild(itemNode, "date");
-    const atomUpdatedNode = findFirstChild(itemNode, "updated", "atom");
+    const pubDateNode = findFirstChildNS(itemNode, "", "pubdate");
+    const dcDateNode = findFirstChildNS(itemNode, NS_DC, "date");
+    const atomUpdatedNode = findFirstChildNS(itemNode, NS_ATOM, "updated");
     const published =
       (pubDateNode ? parseFeedDate(collectRawText(pubDateNode)) : null) ||
       (dcDateNode ? parseFeedDate(collectRawText(dcDateNode)) : null);
     const updated = atomUpdatedNode ? parseFeedDate(collectRawText(atomUpdatedNode)) : published;
 
-    const authorNode = findFirstChild(itemNode, "author");
-    const creatorNode = findFirstChild(itemNode, "creator", "dc") || findFirstChild(itemNode, "creator");
+    const authorNode = findFirstChildNS(itemNode, "", "author");
+    const creatorNode = findFirstChildNS(itemNode, NS_DC, "creator");
     const rawAuthor = (creatorNode ? collectRawText(creatorNode) : "") || (authorNode ? collectRawText(authorNode) : "");
 
-    const catNodes = findAllChildren(itemNode, "category");
+    const catNodes = findAllChildrenNS(itemNode, "", "category");
     const cats: string[] = [];
     for (let c = 0; c < catNodes.length; c++) {
       cats.push(collectRawText(catNodes[c]));
@@ -2201,7 +2466,7 @@ function parseRss2Feed(
 }
 
 function selectAtomAlternateHref(entryNode: XmlNode): string {
-  const linkNodes = findAllChildren(entryNode, "link");
+  const linkNodes = findAllChildrenNS(entryNode, NS_ATOM, "link");
   let fallbackHref = "";
   let firstAlternateHref = "";
   for (let i = 0; i < linkNodes.length; i++) {
@@ -2225,9 +2490,9 @@ function selectAtomAlternateHref(entryNode: XmlNode): string {
 }
 
 function extractAtomAuthorName(container: XmlNode): string {
-  const authorNode = findFirstChild(container, "author");
+  const authorNode = findFirstChildNS(container, NS_ATOM, "author");
   if (!authorNode) return "";
-  const nameNode = findFirstChild(authorNode, "name");
+  const nameNode = findFirstChildNS(authorNode, NS_ATOM, "name");
   if (nameNode) {
     return cleanSingleLine(collectRawText(nameNode));
   }
@@ -2240,47 +2505,47 @@ function parseAtom1Feed(
   finalRespUrl: string,
   cfg: PluginConfig
 ): ParsedFeed {
-  const feedBaseAttr = (root.attrs["xml:base"] || "").trim();
+  const feedBaseAttr = root.xmlBase.trim();
   const feedBaseUrl = feedBaseAttr ? resolveRelativeHttpUrl(feedBaseAttr, finalRespUrl) || finalRespUrl : finalRespUrl;
 
-  const feedTitleRes = extractAtomTextNode(findFirstChild(root, "title"), feedBaseUrl, false);
+  const feedTitleRes = extractAtomTextNode(findFirstChildNS(root, NS_ATOM, "title"), feedBaseUrl, false);
   const feedTitle = feedTitleRes.text || cfg.feed_url;
   const feedAuthor = extractAtomAuthorName(root);
 
-  const entryNodes = findAllChildren(root, "entry");
+  const entryNodes = findAllChildrenNS(root, NS_ATOM, "entry");
   const seenKeys = newNullProtoMap<boolean>();
   const items: ParsedFeedItem[] = [];
   let duplicateGuidCount = 0;
 
   for (let i = 0; i < entryNodes.length; i++) {
     const entry = entryNodes[i];
-    const entryBaseAttr = (entry.attrs["xml:base"] || "").trim();
+    const entryBaseAttr = entry.xmlBase.trim();
     const entryBaseUrl = entryBaseAttr
       ? resolveRelativeHttpUrl(entryBaseAttr, feedBaseUrl) || feedBaseUrl
       : feedBaseUrl;
 
-    const idNode = findFirstChild(entry, "id");
+    const idNode = findFirstChildNS(entry, NS_ATOM, "id");
     const entryId = cleanSingleLine(idNode ? collectRawText(idNode) : "");
 
     const rawHref = selectAtomAlternateHref(entry);
     const resolvedLink = rawHref ? resolveRelativeHttpUrl(rawHref, entryBaseUrl) : "";
 
-    const titleRes = extractAtomTextNode(findFirstChild(entry, "title"), entryBaseUrl, false);
+    const titleRes = extractAtomTextNode(findFirstChildNS(entry, NS_ATOM, "title"), entryBaseUrl, false);
 
-    const contentNode = findFirstChild(entry, "content");
-    const summaryNode = findFirstChild(entry, "summary");
+    const contentNode = findFirstChildNS(entry, NS_ATOM, "content");
+    const summaryNode = findFirstChildNS(entry, NS_ATOM, "summary");
     const contentRes = extractAtomTextNode(contentNode, entryBaseUrl, true);
     const summaryRes = extractAtomTextNode(summaryNode, entryBaseUrl, true);
     const chosenBody = contentRes.text ? contentRes : summaryRes;
 
-    const publishedNode = findFirstChild(entry, "published");
-    const updatedNode = findFirstChild(entry, "updated");
+    const publishedNode = findFirstChildNS(entry, NS_ATOM, "published");
+    const updatedNode = findFirstChildNS(entry, NS_ATOM, "updated");
     const published = publishedNode ? parseFeedDate(collectRawText(publishedNode)) : null;
     const updated = updatedNode ? parseFeedDate(collectRawText(updatedNode)) : null;
 
     const author = extractAtomAuthorName(entry) || feedAuthor;
 
-    const catNodes = findAllChildren(entry, "category");
+    const catNodes = findAllChildrenNS(entry, NS_ATOM, "category");
     const cats: string[] = [];
     for (let c = 0; c < catNodes.length; c++) {
       const term = (catNodes[c].attrs["term"] || "").trim();
@@ -2329,16 +2594,29 @@ function parseAtom1Feed(
 
 function parseFeedXml(xmlText: string, finalRespUrl: string, cfg: PluginConfig): ParsedFeed {
   const doc = parseXmlDocument(xmlText);
-  if (doc.root.localName === "rss") {
+  if (doc.root.localName === "rss" && doc.root.nsUri === "") {
     return parseRss2Feed(doc.root, doc.truncatedItemsCount, finalRespUrl, cfg);
   }
-  if (doc.root.localName === "feed") {
+  if (doc.root.localName === "feed" && doc.root.nsUri === NS_ATOM) {
     return parseAtom1Feed(doc.root, doc.truncatedItemsCount, finalRespUrl, cfg);
+  }
+  if (doc.root.localName === "feed") {
+    throw new Error(
+      "不支持的 Feed 格式：根元素 <" +
+        doc.root.rawName +
+        "> 的命名空间 \"" +
+        doc.root.nsUri +
+        "\" 不是 Atom 1.0（期望 " +
+        NS_ATOM +
+        "）"
+    );
   }
   throw new Error(
     "不支持的 Feed 格式：根元素 <" +
       doc.root.rawName +
-      "> 不是 RSS 2.0 (<rss>) 或 Atom 1.0 (<feed>)"
+      "> 不是 RSS 2.0 (<rss>) 或 Atom 1.0 (<feed xmlns=\"" +
+      NS_ATOM +
+      "\">)"
   );
 }
 
@@ -2463,15 +2741,29 @@ function parseCheckpoint(raw: unknown, currentFeedHash: string): {
       ? suppressed.slice(suppressed.length - MAX_SUPPRESSED_KEYS)
       : suppressed;
 
+  const cpOut: RssCheckpoint = {
+    schema_version: 1,
+    feed_hash: currentFeedHash,
+    etag,
+    last_modified: lastModified,
+    baseline_initialized: baselineInit,
+    suppressed_keys: boundedSuppressed,
+  };
+  if (!baselineInit) {
+    const rawCutoff = obj["initial_scan_cutoff_ms"];
+    if (typeof rawCutoff === "number" && Number.isFinite(rawCutoff) && rawCutoff >= 0) {
+      cpOut.initial_scan_cutoff_ms = Math.floor(rawCutoff);
+    } else if (rawCutoff === null) {
+      cpOut.initial_scan_cutoff_ms = null;
+    }
+    const rawEmitted = obj["initial_scan_emitted"];
+    if (typeof rawEmitted === "number" && Number.isFinite(rawEmitted) && rawEmitted >= 0) {
+      cpOut.initial_scan_emitted = Math.floor(rawEmitted);
+    }
+  }
+
   return {
-    cp: {
-      schema_version: 1,
-      feed_hash: currentFeedHash,
-      etag,
-      last_modified: lastModified,
-      baseline_initialized: baselineInit,
-      suppressed_keys: boundedSuppressed,
-    },
+    cp: cpOut,
     feedChanged: false,
   };
 }
@@ -2529,6 +2821,8 @@ function checkpointsEqual(a: RssCheckpoint, b: RssCheckpoint): boolean {
     a.etag !== b.etag ||
     a.last_modified !== b.last_modified ||
     a.baseline_initialized !== b.baseline_initialized ||
+    a.initial_scan_cutoff_ms !== b.initial_scan_cutoff_ms ||
+    a.initial_scan_emitted !== b.initial_scan_emitted ||
     a.suppressed_keys.length !== b.suppressed_keys.length
   ) {
     return false;
@@ -2793,6 +3087,9 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   const touchedOrAddedSuppressed: string[] = [];
   let suppressedCountThisRun = 0;
 
+  let lockedInitialCutoffMs: number | null = null;
+  let priorInitialEmitted = 0;
+
   if (!prevCP.baseline_initialized) {
     // Initial scan: sort newest-first (items with valid timestamp ordered descending, tie-breaking by
     // feed order; undated items follow dated items in feed order) so max_initial_items and
@@ -2813,25 +3110,53 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       return a.feedIndex - b.feedIndex;
     });
 
-    const lookbackCutoffMs =
-      cfg.initial_lookback_hours > 0 ? Date.now() - cfg.initial_lookback_hours * 3600000 : null;
+    // Reuse locked initial scan cutoff & emitted count across interrupted multi-batch retries
+    // so clock drift past the lookback boundary never drops remaining items into suppressed_keys.
+    if (cfg.initial_lookback_hours > 0) {
+      if (
+        typeof prevCP.initial_scan_cutoff_ms === "number" &&
+        Number.isFinite(prevCP.initial_scan_cutoff_ms)
+      ) {
+        lockedInitialCutoffMs = prevCP.initial_scan_cutoff_ms;
+      } else {
+        lockedInitialCutoffMs = Date.now() - cfg.initial_lookback_hours * 3600000;
+      }
+    } else {
+      lockedInitialCutoffMs = null;
+    }
+    priorInitialEmitted =
+      typeof prevCP.initial_scan_emitted === "number" &&
+      Number.isFinite(prevCP.initial_scan_emitted) &&
+      prevCP.initial_scan_emitted > 0
+        ? Math.floor(prevCP.initial_scan_emitted)
+        : 0;
+    const remainingNewBudget = Math.max(0, cfg.max_initial_items - priorInitialEmitted);
 
     let selectedCount = 0;
+    let newSelectedThisRun = 0;
     const selectedOrder: ParsedFeedItem[] = [];
 
     for (let i = 0; i < sorted.length; i++) {
       const item = sorted[i];
       const existing = hasOwn(existingMap, item.entityKey) ? existingMap[item.entityKey] : null;
       const withinLookback =
-        lookbackCutoffMs === null ||
+        lockedInitialCutoffMs === null ||
         item.effectiveMs === null ||
-        item.effectiveMs >= lookbackCutoffMs;
+        item.effectiveMs >= lockedInitialCutoffMs;
 
-      if (withinLookback && selectedCount < cfg.max_initial_items) {
-        selectedCount += 1;
+      if (existing) {
+        // Already tracked in DB (from prior partial batch or RestoreSourceKey): never suppress.
+        if (withinLookback && selectedCount < cfg.max_initial_items) {
+          selectedCount += 1;
+        }
         selectedOrder.push(item);
-      } else if (existing) {
-        // Already tracked in DB (e.g. from RestoreSourceKey or prior partial run): never suppress.
+      } else if (
+        withinLookback &&
+        selectedCount < cfg.max_initial_items &&
+        newSelectedThisRun < remainingNewBudget
+      ) {
+        selectedCount += 1;
+        newSelectedThisRun += 1;
         selectedOrder.push(item);
       } else {
         touchedOrAddedSuppressed.push(item.entityKey);
@@ -2939,18 +3264,8 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     touchedOrAddedSuppressed
   );
 
-  // Intermediate checkpoint for non-final batches: NEVER publishes new ETag, new Last-Modified,
-  // or baseline_initialized: true (preserves previous validator/baseline state for safe replay).
-  const intermediateCP: RssCheckpoint = {
-    schema_version: 1,
-    feed_hash: cfg.feed_hash,
-    etag: prevCP.etag,
-    last_modified: prevCP.last_modified,
-    baseline_initialized: prevCP.baseline_initialized,
-    suppressed_keys: prevCP.suppressed_keys.slice(),
-  };
-
-  // Final checkpoint atomically published ONLY on the final batch commit.
+  // Final checkpoint atomically published ONLY on the final batch commit
+  // (clears intermediate initial_scan_cutoff_ms / initial_scan_emitted fields).
   const finalCP: RssCheckpoint = {
     schema_version: 1,
     feed_hash: cfg.feed_hash,
@@ -2964,6 +3279,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   let totalCommitted = 0;
   let totalDeduplicated = 0;
   let totalObservedUpdated = 0;
+  let cumulativeInitialEmitted = priorInitialEmitted;
 
   if (batches.length === 0) {
     if (feedChanged || !checkpointsEqual(prevCP, finalCP)) {
@@ -2975,7 +3291,39 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   } else {
     for (let b = 0; b < batches.length; b++) {
       const isFinal = b === batches.length - 1;
-      const cpToWrite = isFinal ? finalCP : intermediateCP;
+      let batchCreatedCount = 0;
+      if (!isFinal && !prevCP.baseline_initialized) {
+        const curBatch = batches[b];
+        for (let k = 0; k < curBatch.length; k++) {
+          const em = curBatch[k].emit;
+          if (em && em.change === "created") {
+            batchCreatedCount += 1;
+          }
+        }
+      }
+      // Intermediate checkpoint for non-final batches: NEVER publishes new ETag, new Last-Modified,
+      // or baseline_initialized: true. During an incomplete initial baseline, persists the locked
+      // initial_scan_cutoff_ms and cumulative initial_scan_emitted for drift-proof retry recovery.
+      let cpToWrite: RssCheckpoint;
+      if (isFinal) {
+        cpToWrite = finalCP;
+      } else {
+        const nextMidEmitted = cumulativeInitialEmitted + batchCreatedCount;
+        const midCP: RssCheckpoint = {
+          schema_version: 1,
+          feed_hash: cfg.feed_hash,
+          etag: prevCP.etag,
+          last_modified: prevCP.last_modified,
+          baseline_initialized: prevCP.baseline_initialized,
+          suppressed_keys: prevCP.suppressed_keys.slice(),
+        };
+        if (!prevCP.baseline_initialized) {
+          midCP.initial_scan_cutoff_ms = lockedInitialCutoffMs;
+          midCP.initial_scan_emitted = nextMidEmitted;
+        }
+        cpToWrite = midCP;
+      }
+
       const res = host.commitBatch(batches[b], cpToWrite, {
         expected_revision: currentRev,
       }) as CommitBatchResult;
@@ -2983,6 +3331,9 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       totalCommitted += res.committed;
       totalDeduplicated += res.deduplicated || 0;
       totalObservedUpdated += res.observed_updated || 0;
+      if (!isFinal && !prevCP.baseline_initialized) {
+        cumulativeInitialEmitted += batchCreatedCount;
+      }
     }
   }
 
