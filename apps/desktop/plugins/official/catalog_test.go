@@ -29,65 +29,120 @@ const sampleCatalogSourceV1 = `/* @postperch-manifest
 export async function sync() { return { committed: 0 }; }
 `
 
-func TestDefaultProductionOfficialCatalogContainsGitHubSource(t *testing.T) {
+func TestDefaultProductionOfficialCatalogContainsOfficialPlugins(t *testing.T) {
 	cat := OfficialCatalog()
 	if cat == nil {
 		t.Fatalf("OfficialCatalog() returned nil")
 	}
-	if cat.Len() != 1 {
-		t.Fatalf("production catalog must contain 1 official entry (github-source), got %d", cat.Len())
+	wantIDs := []string{"postperch.github-source", "postperch.webhook-target"}
+	if cat.Len() != len(wantIDs) {
+		t.Fatalf("production catalog must contain %d official entries (%v), got %d", len(wantIDs), wantIDs, cat.Len())
 	}
 	list := cat.List()
-	if len(list) != 1 {
-		t.Fatalf("expected 1 catalog item in List(), got %d", len(list))
+	gotIDs := make([]string, 0, len(list))
+	for _, it := range list {
+		gotIDs = append(gotIDs, it.ID)
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("production catalog IDs = %v, want %v", gotIDs, wantIDs)
 	}
 	if _, ok := cat.Get("postperch.canary-source"); ok {
 		t.Fatalf("production catalog must never contain Canary plugin")
 	}
-
-	item, ok := cat.Get("postperch.github-source")
-	if !ok {
-		t.Fatalf("expected postperch.github-source in OfficialCatalog()")
-	}
-	if item.Name != "GitHub 公开仓库来源" || item.Version != "1.2.0" || item.Role != plugins.RoleSource || item.EntryFilename != "github-source.ts" {
-		t.Fatalf("unexpected github-source metadata: %+v", item)
-	}
-	if err := ValidateSHA256Hex(item.ArtifactSHA256); err != nil {
-		t.Fatalf("invalid artifact sha256: %v", err)
-	}
-	if item.ManifestHash == "" {
-		t.Fatalf("expected non-empty ManifestHash")
-	}
-	if item.Manifest.Limits.RunTimeoutMS != 30000 || item.Manifest.Limits.MaxResponseBytes != 5242880 {
-		t.Fatalf("unexpected limits: %+v", item.Manifest.Limits)
-	}
-	if !slices.Equal(item.Manifest.Permissions.Network.Hosts, []string{"api.github.com"}) {
-		t.Fatalf("unexpected allowed hosts: %v", item.Manifest.Permissions.Network.Hosts)
-	}
-	if !slices.Equal(item.Manifest.Permissions.Secrets, []string{"github_pat"}) {
-		t.Fatalf("unexpected secrets: %v", item.Manifest.Permissions.Secrets)
-	}
-	if len(item.Manifest.Permissions.AuthBindings) != 1 {
-		t.Fatalf("expected 1 unified auth_binding, got %d", len(item.Manifest.Permissions.AuthBindings))
-	}
-	b := item.Manifest.Permissions.AuthBindings[0]
-	if b.SecretRef != "github_pat" || b.RepoConfigKey != "repos" || !b.Optional || !b.RequirePublicOnly ||
-		!b.DisallowQueryExact || b.Scheme != "https" || b.Host != "api.github.com" || b.Port != "443" ||
-		!slices.Equal(b.Methods, []string{"GET"}) || !slices.Equal(b.RepoStreams, []string{"issues", "pulls", "releases"}) ||
-		b.HeaderName != "Authorization" || b.HeaderTemplate != "Bearer {{secret}}" {
-		t.Fatalf("unexpected github-source auth_binding: %+v", b)
+	if _, ok := cat.Get("postperch.canary-target"); ok {
+		t.Fatalf("production catalog must never contain Canary target plugin")
 	}
 
-	// Verify real moejs.CompileTS succeeds with zero module imports (pure type-stripping TS).
 	if moejs.JITEnabled() {
 		t.Fatalf("moejs JIT must be disabled")
 	}
-	mod, err := moejs.CompileTS(item.EntryFilename, string(item.SourceBytes))
+
+	// 1. Validate postperch.github-source v1.2.0
+	ghItem, ok := cat.Get("postperch.github-source")
+	if !ok {
+		t.Fatalf("expected postperch.github-source in OfficialCatalog()")
+	}
+	if ghItem.Name != "GitHub 公开仓库来源" || ghItem.Version != "1.2.0" || ghItem.Role != plugins.RoleSource || ghItem.EntryFilename != "github-source.ts" {
+		t.Fatalf("unexpected github-source metadata: %+v", ghItem)
+	}
+	if err := ValidateSHA256Hex(ghItem.ArtifactSHA256); err != nil {
+		t.Fatalf("invalid github-source artifact sha256: %v", err)
+	}
+	if ghItem.ManifestHash == "" {
+		t.Fatalf("expected non-empty github-source ManifestHash")
+	}
+	if ghItem.Manifest.Limits.RunTimeoutMS != 30000 || ghItem.Manifest.Limits.MaxResponseBytes != 5242880 {
+		t.Fatalf("unexpected github-source limits: %+v", ghItem.Manifest.Limits)
+	}
+	if !slices.Equal(ghItem.Manifest.Permissions.Network.Hosts, []string{"api.github.com"}) {
+		t.Fatalf("unexpected github-source allowed hosts: %v", ghItem.Manifest.Permissions.Network.Hosts)
+	}
+	if !slices.Equal(ghItem.Manifest.Permissions.Secrets, []string{"github_pat"}) {
+		t.Fatalf("unexpected github-source secrets: %v", ghItem.Manifest.Permissions.Secrets)
+	}
+	if len(ghItem.Manifest.Permissions.AuthBindings) != 1 {
+		t.Fatalf("expected 1 unified github-source auth_binding, got %d", len(ghItem.Manifest.Permissions.AuthBindings))
+	}
+	ghB := ghItem.Manifest.Permissions.AuthBindings[0]
+	if ghB.SecretRef != "github_pat" || ghB.RepoConfigKey != "repos" || !ghB.Optional || !ghB.RequirePublicOnly ||
+		!ghB.DisallowQueryExact || ghB.Scheme != "https" || ghB.Host != "api.github.com" || ghB.Port != "443" ||
+		!slices.Equal(ghB.Methods, []string{"GET"}) || !slices.Equal(ghB.RepoStreams, []string{"issues", "pulls", "releases"}) ||
+		ghB.HeaderName != "Authorization" || ghB.HeaderTemplate != "Bearer {{secret}}" {
+		t.Fatalf("unexpected github-source auth_binding: %+v", ghB)
+	}
+	ghMod, err := moejs.CompileTS(ghItem.EntryFilename, string(ghItem.SourceBytes))
 	if err != nil {
 		t.Fatalf("moejs.CompileTS(github-source.ts) failed: %v", err)
 	}
-	if reqs := mod.Requests(); len(reqs) != 0 {
+	if reqs := ghMod.Requests(); len(reqs) != 0 {
 		t.Fatalf("github-source.ts must have 0 module imports, got %v", reqs)
+	}
+
+	// 2. Validate postperch.webhook-target v1.0.0
+	whItem, ok := cat.Get("postperch.webhook-target")
+	if !ok {
+		t.Fatalf("expected postperch.webhook-target in OfficialCatalog()")
+	}
+	if whItem.Version != "1.0.0" || whItem.Role != plugins.RoleTarget || whItem.EntryFilename != "webhook-target.ts" {
+		t.Fatalf("unexpected webhook-target metadata: %+v", whItem)
+	}
+	if err := ValidateSHA256Hex(whItem.ArtifactSHA256); err != nil {
+		t.Fatalf("invalid webhook-target artifact sha256: %v", err)
+	}
+	if whItem.ManifestHash == "" {
+		t.Fatalf("expected non-empty webhook-target ManifestHash")
+	}
+	if !slices.Equal(whItem.Manifest.Exports, []string{"deliver", "testConnection"}) {
+		t.Fatalf("unexpected webhook-target exports: %v", whItem.Manifest.Exports)
+	}
+	netPerm := whItem.Manifest.Permissions.Network
+	if !slices.Equal(netPerm.DeriveHostsFromConfig, []string{"webhook_url"}) || netPerm.AllowPublicRedirects || netPerm.AllowLoopbackConfig || len(netPerm.Hosts) != 0 {
+		t.Fatalf("unexpected webhook-target network permissions: %+v", netPerm)
+	}
+	if !slices.Equal(whItem.Manifest.Permissions.Secrets, []string{"auth_secret", "hmac_secret"}) {
+		t.Fatalf("unexpected webhook-target secrets: %v", whItem.Manifest.Permissions.Secrets)
+	}
+	if !slices.Equal(whItem.Manifest.Permissions.CryptoHMACSecrets, []string{"hmac_secret"}) {
+		t.Fatalf("unexpected webhook-target crypto_hmac_secrets: %v", whItem.Manifest.Permissions.CryptoHMACSecrets)
+	}
+	if len(whItem.Manifest.Permissions.AuthBindings) != 1 {
+		t.Fatalf("expected 1 webhook-target auth_binding, got %d", len(whItem.Manifest.Permissions.AuthBindings))
+	}
+	whB := whItem.Manifest.Permissions.AuthBindings[0]
+	if whB.SecretRef != "auth_secret" || !whB.Optional || whB.FromConfigKey != "webhook_url" ||
+		!slices.Equal(whB.Methods, []string{"HEAD", "POST"}) ||
+		whB.HeaderName != "Authorization" || whB.HeaderTemplate != "Bearer {{secret}}" {
+		t.Fatalf("unexpected webhook-target auth_binding: %+v", whB)
+	}
+	if strings.Contains(string(whItem.Manifest.ConfigSchema), `"idempotency"`) {
+		t.Fatalf("webhook-target config_schema must NOT declare duplicate idempotency field")
+	}
+	whMod, err := moejs.CompileTS(whItem.EntryFilename, string(whItem.SourceBytes))
+	if err != nil {
+		t.Fatalf("moejs.CompileTS(webhook-target.ts) failed: %v", err)
+	}
+	if reqs := whMod.Requests(); len(reqs) != 0 {
+		t.Fatalf("webhook-target.ts must have 0 module imports, got %v", reqs)
 	}
 }
 

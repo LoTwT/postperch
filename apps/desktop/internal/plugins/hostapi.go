@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/MoeForge/moejs"
 	"github.com/MoeForge/moejs/engine"
 	"golang.org/x/text/encoding"
@@ -228,6 +229,47 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		sum := sha256.Sum256(data)
 		return moejs.String(hex.EncodeToString(sum[:])), nil
 	}))
+	setFrozenProp(realm, cryptoObj, "hasHmacSecret", rt.Function("hasHmacSecret", 1, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		if len(args) != 1 {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.crypto.hasHmacSecret requires exactly 1 non-empty string argument"))
+		}
+		refVal := args[0]
+		if !refVal.IsString() {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.crypto.hasHmacSecret: secret_ref must be a string"))
+		}
+		secretRef := strings.TrimSpace(refVal.AsString().String())
+		if secretRef == "" {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.crypto.hasHmacSecret: secret_ref must be a non-empty string"))
+		}
+		if !slices.Contains(s.manifest.Permissions.CryptoHMACSecrets, secretRef) {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %q is not authorized in crypto_hmac_secrets", ErrSecretNotAuthorized, secretRef))
+		}
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		if s.secrets == nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: secret provider unavailable", ErrSecretNotAuthorized))
+		}
+		secretVal, err := s.secrets.GetSecret(rs.ctx, s.instanceID, secretRef)
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
+		if err != nil {
+			if errors.Is(err, ErrSecretNotFound) || errors.Is(err, secrets.ErrSecretNotFound) {
+				return engine.Bool(false), nil
+			}
+			// Fail closed on Keychain lock or backend storage errors without exposing backend details or secret material.
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: hmac secret backend unavailable for %q", ErrRedactionUnavailable, secretRef))
+		}
+		if secretVal == "" {
+			return engine.Bool(false), nil
+		}
+		s.redactor.AddSecret(secretVal)
+		return engine.Bool(true), nil
+	}))
 	setFrozenProp(realm, cryptoObj, "hmacSha256", rt.Function("hmacSha256", 2, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
 		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
@@ -252,7 +294,13 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		}
 		secretVal, err := s.secrets.GetSecret(rs.ctx, s.instanceID, secretRef)
 		if err != nil {
-			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %v", ErrSecretNotAuthorized, err))
+			if errors.Is(err, ErrSecretNotFound) || errors.Is(err, secrets.ErrSecretNotFound) {
+				return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %w: secret %q not configured", ErrSecretNotAuthorized, ErrSecretNotFound, secretRef))
+			}
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: hmac secret backend unavailable for %q", ErrRedactionUnavailable, secretRef))
+		}
+		if secretVal == "" {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: secret %q is empty", ErrSecretNotAuthorized, secretRef))
 		}
 		s.redactor.AddSecret(secretVal)
 		mac := hmac.New(sha256.New, []byte(secretVal))

@@ -897,19 +897,27 @@ func (g *NetworkGuard) CheckRedirect(req *http.Request, via []*http.Request) err
 	if err := checkRunValidator(req.Context()); err != nil {
 		return g.recordAndWrapError(req, err)
 	}
+	mayHaveSent := len(via) > 0
+	wrapRedirectErr := func(err error) error {
+		return g.recordAndWrapError(req, &NetworkError{
+			Phase:       PhaseRedirectBlocked,
+			MayHaveSent: mayHaveSent,
+			Err:         err,
+		})
+	}
 	if !g.allowPublicRedirects {
-		return g.recordAndWrapError(req, fmt.Errorf("%w: redirects are disabled for this plugin", ErrRedirectBlocked))
+		return wrapRedirectErr(fmt.Errorf("%w: redirects are disabled for this plugin", ErrRedirectBlocked))
 	}
 	if len(via) > g.maxRedirects {
-		return g.recordAndWrapError(req, fmt.Errorf("%w: exceeded max redirects (%d)", ErrRedirectBlocked, g.maxRedirects))
+		return wrapRedirectErr(fmt.Errorf("%w: exceeded max redirects (%d)", ErrRedirectBlocked, g.maxRedirects))
 	}
 	for _, prev := range via {
 		if g.requestHasCredentials(prev) {
-			return g.recordAndWrapError(req, fmt.Errorf("%w: redirects forbidden on credentialed request", ErrRedirectBlocked))
+			return wrapRedirectErr(fmt.Errorf("%w: redirects forbidden on credentialed request", ErrRedirectBlocked))
 		}
 	}
 	if g.requestHasCredentials(req) {
-		return g.recordAndWrapError(req, fmt.Errorf("%w: redirects forbidden on credentialed request", ErrRedirectBlocked))
+		return wrapRedirectErr(fmt.Errorf("%w: redirects forbidden on credentialed request", ErrRedirectBlocked))
 	}
 	if err := g.AllowRequest(req); err != nil {
 		return err
@@ -1017,17 +1025,29 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 			if resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d blocked on public-only metadata request", ErrRedirectBlocked, resp.StatusCode))
+			return nil, g.recordAndWrapError(req, &NetworkError{
+				Phase:       PhaseRedirectBlocked,
+				MayHaveSent: true,
+				Err:         fmt.Errorf("%w: HTTP %d blocked on public-only metadata request", ErrRedirectBlocked, resp.StatusCode),
+			})
 		case hasCredentials:
 			if resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d blocked on credentialed request", ErrRedirectBlocked, resp.StatusCode))
+			return nil, g.recordAndWrapError(req, &NetworkError{
+				Phase:       PhaseRedirectBlocked,
+				MayHaveSent: true,
+				Err:         fmt.Errorf("%w: HTTP %d blocked on credentialed request", ErrRedirectBlocked, resp.StatusCode),
+			})
 		case !g.allowPublicRedirects:
 			if resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d blocked (allow_public_redirects is false)", ErrRedirectBlocked, resp.StatusCode))
+			return nil, g.recordAndWrapError(req, &NetworkError{
+				Phase:       PhaseRedirectBlocked,
+				MayHaveSent: true,
+				Err:         fmt.Errorf("%w: HTTP %d blocked (allow_public_redirects is false)", ErrRedirectBlocked, resp.StatusCode),
+			})
 		default:
 			// Public source with allow_public_redirects == true and no credentials:
 			// Only standard redirect statuses with Location may proceed to http.Client.CheckRedirect.
@@ -1035,7 +1055,11 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 				if resp.Body != nil {
 					_ = resp.Body.Close()
 				}
-				return nil, g.recordAndWrapError(req, fmt.Errorf("%w: HTTP %d is not an allowed redirect", ErrRedirectBlocked, resp.StatusCode))
+				return nil, g.recordAndWrapError(req, &NetworkError{
+					Phase:       PhaseRedirectBlocked,
+					MayHaveSent: true,
+					Err:         fmt.Errorf("%w: HTTP %d is not an allowed redirect", ErrRedirectBlocked, resp.StatusCode),
+				})
 			}
 		}
 	}

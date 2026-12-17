@@ -555,13 +555,19 @@ func (r *TargetRunner) handleDeliverError(
 	if isNetErr {
 		switch phase {
 		case plugins.PhaseSSRFBlocked, plugins.PhaseDomainDenied, plugins.PhaseRedirectBlocked, plugins.PhaseTLSError:
-			// Pre-send policy/TLS rejection (provably never sent application payload).
-			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusFailed, nil, errJSON)
-			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, msg, redactor, nowISO)
+			// Only provably pre-send policy/TLS rejections (!mayHaveSent) settle as failed.
+			// If the request may already have reached upstream (e.g. redirect_blocked after POST
+			// received a 3xx response), settle conservatively as unknown.
+			outcome := domain.DeliveryStatusFailed
+			if mayHaveSent {
+				outcome = domain.DeliveryStatusUnknown
+			}
+			reported, reportErr := r.submitReport(del, claimID, outcome, nil, errJSON)
+			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, outcome, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 
 		case plugins.PhaseDNS, plugins.PhaseConnectRefused:
-			// Pre-send transient error: retry when delivery_id has remaining attempts; else failed.
+			// Pre-send transient error: retry when delivery_id has remaining attempts; else failed (or unknown if mayHaveSent).
 			if del.TargetIdempotency == domain.TargetIdempotencyDeliveryID && del.AttemptCount < del.MaxAttempts {
 				settled, abandonErr := r.submitAbandon(del, claimID, errJSON)
 				r.recordAbandonOutcome(inst.InstanceID, runGen, expect, del.ID, settled, abandonErr, duration, msg, redactor, nowISO)
@@ -570,8 +576,12 @@ func (r *TargetRunner) handleDeliverError(
 				}
 				return 0
 			}
-			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusFailed, nil, errJSON)
-			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, msg, redactor, nowISO)
+			outcome := domain.DeliveryStatusFailed
+			if mayHaveSent {
+				outcome = domain.DeliveryStatusUnknown
+			}
+			reported, reportErr := r.submitReport(del, claimID, outcome, nil, errJSON)
+			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, outcome, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 
 		case plugins.PhaseResponseTooLarge, plugins.PhaseUnsupportedEncoding:
@@ -598,7 +608,6 @@ func (r *TargetRunner) handleDeliverError(
 	}
 
 	// Non-network runtime error after send_attempted=true -> conservatively report unknown.
-	_ = mayHaveSent
 	reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
 	r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
 	return 0

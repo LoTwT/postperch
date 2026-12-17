@@ -444,12 +444,30 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 										)
 										for _, secRef := range m.Permissions.Secrets {
 											ref := secRef
+											optional := isSecretSlotOptional(&m, ref)
 											sig := pc.reviewSecretInputs[ref]
+											placeholder := "输入初始凭据（不会回显或写入配置表）"
+											if optional {
+												placeholder = "输入初始凭据（可选，可留空，不会回显或写入配置表）"
+											}
 											mygoui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-												mygoui.Text(ref).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(paperSky.TextSecondary))
+												mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+													mygoui.Text(ref).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(paperSky.TextSecondary))
+													if optional {
+														mygoui.Text("可选").Style(
+															s.FontSize(11),
+															s.FontWeight(s.Medium),
+															s.TextColor(paperSky.TextAccent),
+															s.Background(paperSky.AccentSoft),
+															s.Padding(1, 6),
+															s.Radius(paperSky.RadiusControl),
+															s.NoShrink(true),
+														)
+													}
+												})
 												ti := mygoui.TextInput(sig).
 													Password(true).
-													Placeholder("输入初始凭据（不会回显或写入配置表）")
+													Placeholder(placeholder)
 												ti.Label("review-secret-"+ref).Style(textFieldStyle(), s.Width(s.Fill))
 											})
 										}

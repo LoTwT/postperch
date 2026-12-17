@@ -1008,6 +1008,28 @@ func decodePluginConfigMap(raw json.RawMessage) map[string]any {
 	return m
 }
 
+// isSecretSlotOptional reports whether secretRef can be safely left empty according to the
+// plugin manifest: either every auth_binding referencing it marks optional=true, or it is
+// declared solely for HMAC signing (crypto_hmac_secrets, checked via host.crypto.hasHmacSecret).
+func isSecretSlotOptional(m *plugins.Manifest, secretRef string) bool {
+	if m == nil || strings.TrimSpace(secretRef) == "" {
+		return false
+	}
+	matchedBinding := false
+	for _, b := range m.Permissions.AuthBindings {
+		if b.SecretRef == secretRef {
+			matchedBinding = true
+			if !b.Optional {
+				return false
+			}
+		}
+	}
+	if matchedBinding {
+		return true
+	}
+	return slices.Contains(m.Permissions.CryptoHMACSecrets, secretRef)
+}
+
 func shortDigest(hexStr string) string {
 	s := strings.TrimSpace(hexStr)
 	if len(s) <= 16 {
