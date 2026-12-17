@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/scheduler"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	mygoui "github.com/egoist/mygo/ui"
 )
@@ -1991,4 +1993,209 @@ func TestR6QuotedCookieAndHeaderRedactionInSummaryAndPayload(t *testing.T) {
 		}
 	}
 	assertReactiveHygiene(t, tt)
+}
+
+func TestDeliveriesUIConditionalVisibilityAndScreenshots(t *testing.T) {
+	ctx := context.Background()
+	outDir := os.Getenv("POSTPERCH_PR_A2_SCREENSHOT_DIR")
+	if outDir == "" {
+		outDir = t.TempDir()
+	}
+
+	clk := newStepClock()
+	svc := newTestAppServiceAtDir(t, t.TempDir(), clk)
+
+	m1, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "github-source",
+		ExternalID:  "issue-101",
+		Kind:        "issue",
+		Title:       "PostPerch Desktop 阶段 A 架构加固进展与清单",
+		Content:     "本条消息用于验证收件箱详情正文阅读体验与外发区域的按条件显示策略：\n\n1. 当尚未安装任何外发目标插件，且本地没有历史交付记录或未决外发意图时，左侧导航隐藏交付入口，详情底部同步收起外发工具条，将完整垂直高度还给正文阅读区。\n2. 一旦安装任意 Target 插件（即便暂未启用），或存在任意历史交付记录 / 未决意图，左侧交付入口与详情外发操作区会实时显现。\n3. 卸载最后一个 Target 插件且无历史交付 / 未决意图时，若正停留在交付页会自动平滑回切至收件箱。",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage m1: %v", err)
+	}
+	if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "rss-engineering",
+		ExternalID:  "post-202",
+		Kind:        "article",
+		Title:       "SQLite WAL 并发读路径与事件流去抖实践",
+		Content:     "纯读查询不争抢写锁，能够在后台批量入库时保持毫秒级交互响应。",
+		ContentType: domain.ContentTypePlain,
+	}); err != nil {
+		t.Fatalf("CreateMessage m2: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	tt.SetScale(2)
+	tt.SetTitleBar(mygoui.TitleBar{Height: 38, Left: 76, Bottom: 32})
+	if err := tt.Click("msg-row-" + m1.Message.ID); err != nil {
+		t.Fatalf("select m1: %v", err)
+	}
+	tt.Frame()
+
+	// 1. No Target plugin, no delivery history, no pending dispatches -> Deliveries UI MUST be hidden.
+	if _, ok := tt.Find("nav-交付记录"); ok {
+		t.Fatalf("expected nav-交付记录 to be hidden when no target/history/pending exists")
+	}
+	if _, ok := tt.Find("detail-dispatch-section"); ok {
+		t.Fatalf("expected detail-dispatch-section to be hidden when no target/history/pending exists")
+	}
+	if tt.HasText("暂无活跃目标") {
+		t.Fatalf("expected '暂无活跃目标' strip to be hidden when no target/history/pending exists")
+	}
+	bodyRectNoTarget, ok := tt.Find("message-body-container")
+	if !ok {
+		t.Fatalf("message-body-container not found")
+	}
+	saveTesterPNG(t, tt, outDir, "inbox-no-target-1280x800.png")
+
+	// 2. Install 1 Target plugin (initially disabled!) -> Deliveries UI MUST appear immediately.
+	targetArtifact := filepath.Clean(filepath.Join("..", "..", "testdata", "canary", "canary-target.ts"))
+	preview, err := svc.PreviewPlugin(targetArtifact, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin(canary-target.ts): %v", err)
+	}
+	targetInst, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+		InstanceID:             "target-cond-1",
+		DisplayName:            "运维告警 Webhook",
+		ArtifactPath:           preview.ArtifactPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"webhook_url": "http://127.0.0.1:49100/hook"},
+		Enabled:                domain.Ptr(false),
+		TargetID:               "ops-webhook",
+		TargetIdempotency:      domain.TargetIdempotencyDeliveryID,
+		TargetMaxAttempts:      3,
+		DestinationMetaJSON:    json.RawMessage(`{"display_name":"运维告警 Webhook"}`),
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin(disabled target): %v", err)
+	}
+	tt.Frame()
+	tt.Frame()
+
+	if _, ok := tt.Find("nav-交付记录"); !ok {
+		t.Fatalf("expected nav-交付记录 to appear immediately after installing disabled Target plugin")
+	}
+	if _, ok := tt.Find("detail-dispatch-section"); !ok {
+		t.Fatalf("expected detail-dispatch-section to appear immediately after installing Target plugin")
+	}
+
+	// Enable the Target plugin and capture Screenshot 2 (1280x800).
+	if _, err := svc.SetPluginEnabled(ctx, targetInst.InstanceID, true); err != nil {
+		t.Fatalf("SetPluginEnabled(true): %v", err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("发起外发") {
+		t.Fatalf("expected '发起外发' button to be visible after installing Target plugin")
+	}
+	bodyRectWithTarget, ok := tt.Find("message-body-container")
+	if !ok {
+		t.Fatalf("message-body-container not found with target installed")
+	}
+	if bodyRectNoTarget.H <= bodyRectWithTarget.H {
+		t.Fatalf("expected hiding dispatch strip to free body height: withoutTarget=%.1f withTarget=%.1f", bodyRectNoTarget.H, bodyRectWithTarget.H)
+	}
+	saveTesterPNG(t, tt, outDir, "inbox-with-target-1280x800.png")
+
+	// 3. Navigate to SectionDeliveries, then uninstall the last Target -> MUST smoothly fall back to SectionInbox!
+	if err := tt.Click("nav-交付记录"); err != nil {
+		t.Fatalf("click nav-交付记录: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("暂无交付记录") {
+		t.Fatalf("expected to be on Deliveries section before uninstall")
+	}
+
+	if err := svc.UninstallPlugin(ctx, targetInst.InstanceID); err != nil {
+		t.Fatalf("UninstallPlugin(last target): %v", err)
+	}
+	tt.Frame()
+	tt.Frame()
+
+	if _, ok := tt.Find("nav-交付记录"); ok {
+		t.Fatalf("expected nav-交付记录 to hide after uninstalling last target with no history/pending")
+	}
+	if _, ok := tt.Find("list-pane"); !ok {
+		t.Fatalf("expected smooth fallback to SectionInbox after uninstalling last target while viewing SectionDeliveries")
+	}
+	if _, ok := tt.Find("detail-dispatch-section"); ok {
+		t.Fatalf("expected detail-dispatch-section to hide again after uninstalling last target")
+	}
+	assertReactiveHygiene(t, tt)
+
+	// 4. Historical delivery alone (even with target soft-deleted and status=delivered) keeps Deliveries UI visible.
+	t.Run("delivery_history_alone_shows_deliveries_ui", func(t *testing.T) {
+		svcHist := newTestAppServiceAtDir(t, t.TempDir(), newStepClock())
+		cfg := seedTargetConfig(t, svcHist, "hist-target", "历史目标", domain.TargetIdempotencyDeliveryID, 3)
+		msg, err := svcHist.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID: "src-hist", ExternalID: "h-1", Kind: "note", Title: "历史交付消息", Content: "Body", ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("CreateMessage: %v", err)
+		}
+		seedDeliveryWithOutcome(t, svcHist, msg.Message.ID, cfg.TargetID, "req-hist-1", domain.DeliveryStatusDelivered, json.RawMessage(`{"ok":true}`), nil)
+		if _, err := svcHist.Store().TargetConfigDelete(ctx, cfg.TargetID); err != nil {
+			t.Fatalf("TargetConfigDelete: %v", err)
+		}
+
+		vt := mygoui.NewTester(NewMainView(svcHist), 1280, 800)
+		if err := vt.Click("msg-row-" + msg.Message.ID); err != nil {
+			t.Fatalf("select msg: %v", err)
+		}
+		vt.Frame()
+		if _, ok := vt.Find("nav-交付记录"); !ok {
+			t.Fatalf("expected nav-交付记录 visible when delivery history exists even after target deletion")
+		}
+		if _, ok := vt.Find("detail-dispatch-section"); !ok {
+			t.Fatalf("expected detail-dispatch-section visible when delivery history exists")
+		}
+		assertReactiveHygiene(t, vt)
+	})
+
+	// 5. Pending dispatch alone shows Deliveries UI; clearing it hides Deliveries UI and falls back to Inbox.
+	t.Run("pending_dispatch_alone_toggles_deliveries_ui", func(t *testing.T) {
+		svcPend := newTestAppServiceAtDir(t, t.TempDir(), newStepClock())
+		cfg := seedTargetConfig(t, svcPend, "pend-target", "已删目标", domain.TargetIdempotencyUnknown, 1)
+		msg, err := svcPend.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID: "src-pend", ExternalID: "p-1", Kind: "note", Title: "未决意图消息", Content: "Body", ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("CreateMessage: %v", err)
+		}
+		if _, err := svcPend.CreatePendingDispatch(ctx, domain.PendingDispatchCreateInput{
+			RequestID:        "req-pend-only",
+			MessageID:        msg.Message.ID,
+			TargetID:         cfg.TargetID,
+			TargetInstanceID: cfg.InstanceID,
+		}); err != nil {
+			t.Fatalf("CreatePendingDispatch: %v", err)
+		}
+		if _, err := svcPend.Store().TargetConfigDelete(ctx, cfg.TargetID); err != nil {
+			t.Fatalf("TargetConfigDelete: %v", err)
+		}
+
+		vt := mygoui.NewTester(NewMainView(svcPend), 1280, 800)
+		if _, ok := vt.Find("nav-交付记录"); !ok {
+			t.Fatalf("expected nav-交付记录 visible when unresolved pending dispatch exists")
+		}
+		if err := vt.Click("nav-交付记录"); err != nil {
+			t.Fatalf("click nav-交付记录: %v", err)
+		}
+		vt.Frame()
+		if err := vt.Click("清理未决意图-req-pend-only"); err != nil {
+			t.Fatalf("dismiss pending dispatch: %v", err)
+		}
+		vt.Frame()
+		if _, ok := vt.Find("nav-交付记录"); ok {
+			t.Fatalf("expected nav-交付记录 to hide after clearing last pending dispatch")
+		}
+		if _, ok := vt.Find("list-pane"); !ok {
+			t.Fatalf("expected fallback to SectionInbox after clearing last pending dispatch while on SectionDeliveries")
+		}
+		assertReactiveHygiene(t, vt)
+	})
 }

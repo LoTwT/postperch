@@ -2235,3 +2235,102 @@ func TestR4SmoothHeightBudgetAcrossSixWindowSizesLastLabelClickable(t *testing.T
 		})
 	}
 }
+
+func TestInboxEventBusRefreshCoalescesBurstAndPreservesFinalState(t *testing.T) {
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	ctx := context.Background()
+
+	initial, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-burst",
+		ExternalID:  "burst-0",
+		Kind:        "article",
+		Title:       "Initial Message 0",
+		Content:     "Body 0",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage initial: %v", err)
+	}
+
+	var (
+		burstActive       atomic.Bool
+		burstRefreshCount atomic.Int32
+		missingDeadline   atomic.Int32
+		midRefreshFired   atomic.Bool
+	)
+
+	opts := MainViewOptions{
+		PageLimit: 50,
+		listMessages: func(callCtx context.Context, in domain.MessageListInput) (domain.MessageListOutput, error) {
+			if burstActive.Load() {
+				burstRefreshCount.Add(1)
+				if _, ok := callCtx.Deadline(); !ok {
+					missingDeadline.Add(1)
+				}
+				// Inject a new commit DURING the first coalesced refresh to prove the dirty
+				// re-check schedules one follow-up pass and never drops the last-arriving state.
+				if midRefreshFired.CompareAndSwap(false, true) {
+					_, _ = svc.CreateMessage(context.Background(), domain.MessageCreateInput{
+						SourceID:    "src-burst",
+						ExternalID:  "burst-mid-refresh",
+						Kind:        "article",
+						Title:       "Mid-Refresh Final Message",
+						Content:     "Committed while refresh was in flight",
+						ContentType: domain.ContentTypePlain,
+					})
+				}
+			}
+			return svc.ListMessages(callCtx, in)
+		},
+	}
+
+	tt := mygoui.NewTester(NewMainViewWithOptions(svc, opts), 1280, 800)
+	if err := tt.Click("msg-row-" + initial.Message.ID); err != nil {
+		t.Fatalf("select initial message: %v", err)
+	}
+	tt.Frame()
+
+	// Push 18 back-to-back message.received commits + 1 read-status mutation before pumping UI frames.
+	burstActive.Store(true)
+	const burstTotal = 18
+	for i := 1; i <= burstTotal; i++ {
+		if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID:    "src-burst",
+			ExternalID:  fmt.Sprintf("burst-%d", i),
+			Kind:        "article",
+			Title:       fmt.Sprintf("Burst Message %02d", i),
+			Content:     fmt.Sprintf("Burst body %d", i),
+			ContentType: domain.ContentTypePlain,
+		}); err != nil {
+			t.Fatalf("CreateMessage burst %d: %v", i, err)
+		}
+	}
+	if _, err := svc.SetMessageRead(ctx, domain.MessageSetReadInput{
+		MessageID: initial.Message.ID,
+		Read:      true,
+	}); err != nil {
+		t.Fatalf("SetMessageRead: %v", err)
+	}
+
+	// Pump frames so the coalesced refresh + mid-refresh dirty follow-up both complete.
+	tt.Frame()
+	tt.Frame()
+	tt.Frame()
+
+	if missing := missingDeadline.Load(); missing != 0 {
+		t.Fatalf("expected all EventBus refreshes to use bounded timeout context; %d calls lacked deadline", missing)
+	}
+	// 20 total inbox events (18 burst + 1 read toggle + 1 mid-refresh) MUST coalesce to <= 3 full refreshes.
+	gotRefreshes := burstRefreshCount.Load()
+	if gotRefreshes < 2 || gotRefreshes > 3 {
+		t.Fatalf("expected coalesced refresh count in [2, 3] for 20 burst events (initial + mid-refresh dirty follow-up), got %d", gotRefreshes)
+	}
+
+	// Verify 100% final UI consistency: first burst item, last burst item, mid-refresh item, AND detail read state.
+	for _, want := range []string{"Burst Message 01", "Burst Message 18", "Mid-Refresh Final Message", "标为未读"} {
+		if !tt.HasText(want) {
+			t.Fatalf("final UI state missing %q after coalesced burst refresh", want)
+		}
+	}
+	assertReactiveHygiene(t, tt)
+}

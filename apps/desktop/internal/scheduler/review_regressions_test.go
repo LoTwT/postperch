@@ -84,11 +84,14 @@ func TestR1AtomicConfigAndTargetRevisionRollbackPreventsDestBMisdelivery(t *test
 
 	// Attempt config update to Dest B with invalid TargetMaxAttempts=-1 -> MUST roll back BOTH tables!
 	badAttempts := -1
+	destBCfg := map[string]any{"webhook_url": destB.URL + "/hook"}
+	destBFP := mustDerivedFingerprint(t, h.mgr, inst.InstanceID, destBCfg)
 	if _, err := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
-		InstanceID:          inst.InstanceID,
-		Config:              map[string]any{"webhook_url": destB.URL + "/hook"},
-		ApproveDerivedHosts: true,
-		TargetMaxAttempts:   &badAttempts,
+		InstanceID:                 inst.InstanceID,
+		Config:                     destBCfg,
+		ApproveDerivedHosts:        true,
+		ExpectedDerivedFingerprint: destBFP,
+		TargetMaxAttempts:          &badAttempts,
 	}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument for TargetMaxAttempts=-1, got %v", err)
 	}
@@ -130,10 +133,11 @@ func TestR1AtomicConfigAndTargetRevisionRollbackPreventsDestBMisdelivery(t *test
 		for i := 0; i < 12; i++ {
 			invalid := -1
 			_, uErr := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
-				InstanceID:          inst.InstanceID,
-				Config:              map[string]any{"webhook_url": destB.URL + "/hook"},
-				ApproveDerivedHosts: true,
-				TargetMaxAttempts:   &invalid,
+				InstanceID:                 inst.InstanceID,
+				Config:                     destBCfg,
+				ApproveDerivedHosts:        true,
+				ExpectedDerivedFingerprint: destBFP,
+				TargetMaxAttempts:          &invalid,
 			})
 			if !domain.IsErrorCode(uErr, domain.ErrCodeInvalidArgument) {
 				errCh <- fmt.Errorf("iter %d expected invalid_argument, got %v", i, uErr)
@@ -277,10 +281,12 @@ func TestR3ApproveDerivedHostsNeverSilentlyApprovesStaticManifestExpansion(t *te
 	}
 
 	// UpdatePluginConfig with ApproveDerivedHosts=true MUST reject the static manifest expansion!
+	nextFeedCfg := map[string]any{"feed_url": "http://127.0.0.1:41002/b"}
 	_, err := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
-		InstanceID:          inst.InstanceID,
-		Config:              map[string]any{"feed_url": "http://127.0.0.1:41002/b"},
-		ApproveDerivedHosts: true,
+		InstanceID:                 inst.InstanceID,
+		Config:                     nextFeedCfg,
+		ApproveDerivedHosts:        true,
+		ExpectedDerivedFingerprint: mustDerivedFingerprint(t, h.mgr, inst.InstanceID, nextFeedCfg),
 	})
 	if !errors.Is(err, plugins.ErrPermissionExpanded) || !errors.Is(err, plugins.ErrApprovalRequired) {
 		t.Fatalf("R3 violation: UpdatePluginConfig(ApproveDerivedHosts=true) must reject static manifest expansion, got %v", err)
@@ -741,10 +747,16 @@ func TestR8TestPluginConnectionCancelsOnDisableUninstallAndReconfigure(t *testin
 		{
 			name: "reconfigure",
 			mutate: func(ctx context.Context, mgr *Manager, instID, altURL string) error {
+				nextCfg := map[string]any{"endpoint": altURL}
+				fp, fpErr := derivedFingerprintForInstance(ctx, mgr, instID, nextCfg)
+				if fpErr != nil {
+					return fpErr
+				}
 				_, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
-					InstanceID:          instID,
-					Config:              map[string]any{"endpoint": altURL},
-					ApproveDerivedHosts: true,
+					InstanceID:                 instID,
+					Config:                     nextCfg,
+					ApproveDerivedHosts:        true,
+					ExpectedDerivedFingerprint: fp,
 				})
 				return err
 			},
@@ -1380,10 +1392,16 @@ func TestR8MutationBarrierBlocksProbeEscapeWhileSQLiteWriteLockHeld(t *testing.T
 		{
 			name: "reconfigure",
 			mutate: func(ctx context.Context, mgr *Manager, instID, altURL string) error {
+				nextCfg := map[string]any{"endpoint": altURL}
+				fp, fpErr := derivedFingerprintForInstance(ctx, mgr, instID, nextCfg)
+				if fpErr != nil {
+					return fpErr
+				}
 				_, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
-					InstanceID:          instID,
-					Config:              map[string]any{"endpoint": altURL},
-					ApproveDerivedHosts: true,
+					InstanceID:                 instID,
+					Config:                     nextCfg,
+					ApproveDerivedHosts:        true,
+					ExpectedDerivedFingerprint: fp,
 				})
 				return err
 			},
@@ -2292,10 +2310,12 @@ export async function sync() {
 			}
 
 			// Reconfigure to /v2 while scheduled tick is blocked in secret read.
+			v2Cfg := map[string]any{"feed_url": srv.URL + "/v2"}
 			if _, err := mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
-				InstanceID:          inst.InstanceID,
-				Config:              map[string]any{"feed_url": srv.URL + "/v2"},
-				ApproveDerivedHosts: true,
+				InstanceID:                 inst.InstanceID,
+				Config:                     v2Cfg,
+				ApproveDerivedHosts:        true,
+				ExpectedDerivedFingerprint: mustDerivedFingerprint(t, mgr, inst.InstanceID, v2Cfg),
 			}); err != nil {
 				close(releaseSecretRead)
 				t.Fatalf("UpdatePluginConfig: %v", err)
@@ -3127,6 +3147,134 @@ export async function deliver(delivery, message) {
 			t.Fatalf("expected delivery after ReauthorizePlugin, status=%q hits=%d", done.Status, hits.Load())
 		}
 	})
+}
+
+// TestN1UpdatePluginConfigEnforcesDerivedFingerprintBinding verifies N1:
+// ApproveDerivedHosts=true requires ExpectedDerivedFingerprint to be non-empty and exactly
+// match the canonical SHA-256 fingerprint computed inside the backend for (manifest, config).
+// Empty, stale, or tampered fingerprints are strictly rejected with zero DB writes and leave
+// the stored config and approval snapshot untouched.
+func TestN1UpdatePluginConfigEnforcesDerivedFingerprintBinding(t *testing.T) {
+	token := randomSecret(t)
+	hmacSec := randomSecret(t)
+
+	destA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"dest":"A"}`))
+	}))
+	defer destA.Close()
+	destB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"dest":"B"}`))
+	}))
+	defer destB.Close()
+	destC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"dest":"C"}`))
+	}))
+	defer destC.Close()
+
+	h := newTestHarness(t, nil)
+	ctx := context.Background()
+
+	inst := mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
+		InstanceID:        "tgt-n1",
+		ArtifactPath:      canaryPath(t, "canary-target.ts"),
+		Config:            map[string]any{"webhook_url": destA.URL + "/hook"},
+		Secrets:           map[string]string{"webhook_token": token, "hmac_secret": hmacSec},
+		TargetID:          "target-n1",
+		TargetIdempotency: domain.TargetIdempotencyDeliveryID,
+		TargetMaxAttempts: 2,
+	})
+	origCfgJSON := string(inst.ConfigJSON)
+	origApprovalJSON := string(inst.ApprovalRecordJSON)
+	origTC, err := h.store.TargetConfigGet(ctx, "target-n1")
+	if err != nil {
+		t.Fatalf("TargetConfigGet: %v", err)
+	}
+
+	cfgB := map[string]any{"webhook_url": destB.URL + "/hook"}
+	cfgC := map[string]any{"webhook_url": destC.URL + "/hook"}
+	fpA := mustDerivedFingerprint(t, h.mgr, inst.InstanceID, map[string]any{"webhook_url": destA.URL + "/hook"})
+	fpB := mustDerivedFingerprint(t, h.mgr, inst.InstanceID, cfgB)
+	fpC := mustDerivedFingerprint(t, h.mgr, inst.InstanceID, cfgC)
+	if fpA == fpB || fpB == fpC {
+		t.Fatalf("expected distinct derived fingerprints: A=%s B=%s C=%s", fpA, fpB, fpC)
+	}
+
+	assertUntouched := func(step string) {
+		t.Helper()
+		reloaded, err := h.mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("%s: GetPlugin: %v", step, err)
+		}
+		if string(reloaded.ConfigJSON) != origCfgJSON {
+			t.Fatalf("%s: config_json mutated: got %s, want %s", step, string(reloaded.ConfigJSON), origCfgJSON)
+		}
+		if string(reloaded.ApprovalRecordJSON) != origApprovalJSON {
+			t.Fatalf("%s: approval_record_json mutated", step)
+		}
+		tc, err := h.store.TargetConfigGet(ctx, "target-n1")
+		if err != nil {
+			t.Fatalf("%s: TargetConfigGet: %v", step, err)
+		}
+		if tc.ConfigRevision != origTC.ConfigRevision {
+			t.Fatalf("%s: target config_revision mutated: got %d, want %d", step, tc.ConfigRevision, origTC.ConfigRevision)
+		}
+	}
+
+	// 1. Empty ExpectedDerivedFingerprint with ApproveDerivedHosts=true MUST be rejected.
+	if _, err := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID:          inst.InstanceID,
+		Config:              cfgB,
+		ApproveDerivedHosts: true,
+	}); !errors.Is(err, plugins.ErrApprovalRequired) || !errors.Is(err, plugins.ErrDerivedFingerprintMismatch) {
+		t.Fatalf("expected ErrApprovalRequired+ErrDerivedFingerprintMismatch for empty fingerprint, got %v", err)
+	}
+	assertUntouched("empty_fingerprint")
+
+	// 2. Stale fingerprint (from destA) when submitting destB MUST be rejected.
+	if _, err := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID:                 inst.InstanceID,
+		Config:                     cfgB,
+		ApproveDerivedHosts:        true,
+		ExpectedDerivedFingerprint: fpA,
+	}); !errors.Is(err, plugins.ErrApprovalRequired) || !errors.Is(err, plugins.ErrDerivedFingerprintMismatch) {
+		t.Fatalf("expected ErrApprovalRequired+ErrDerivedFingerprintMismatch for stale fingerprint, got %v", err)
+	}
+	assertUntouched("stale_fingerprint")
+
+	// 3. Mismatched/tampered fingerprint (destC fingerprint for destB config) MUST be rejected.
+	if _, err := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID:                 inst.InstanceID,
+		Config:                     cfgB,
+		ApproveDerivedHosts:        true,
+		ExpectedDerivedFingerprint: fpC,
+	}); !errors.Is(err, plugins.ErrApprovalRequired) || !errors.Is(err, plugins.ErrDerivedFingerprintMismatch) {
+		t.Fatalf("expected ErrApprovalRequired+ErrDerivedFingerprintMismatch for mismatched fingerprint, got %v", err)
+	}
+	assertUntouched("tampered_fingerprint")
+
+	// 4. Exact matching canonical fingerprint for destB MUST succeed and update both config & approval.
+	updated, err := h.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+		InstanceID:                 inst.InstanceID,
+		Config:                     cfgB,
+		ApproveDerivedHosts:        true,
+		ExpectedDerivedFingerprint: fpB,
+	})
+	if err != nil {
+		t.Fatalf("UpdatePluginConfig with exact ExpectedDerivedFingerprint: %v", err)
+	}
+	if !strings.Contains(string(updated.ConfigJSON), destB.URL) {
+		t.Fatalf("expected updated config to contain %s, got %s", destB.URL, string(updated.ConfigJSON))
+	}
+	tcAfter, err := h.store.TargetConfigGet(ctx, "target-n1")
+	if err != nil {
+		t.Fatalf("TargetConfigGet after success: %v", err)
+	}
+	if tcAfter.ConfigRevision != origTC.ConfigRevision+1 {
+		t.Fatalf("expected target config_revision=%d, got %d", origTC.ConfigRevision+1, tcAfter.ConfigRevision)
+	}
 }
 
 // Keep secrets import used cleanly across all test fixtures.

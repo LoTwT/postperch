@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -16,7 +17,10 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 )
 
-const defaultInboxPageLimit = 50
+const (
+	defaultInboxPageLimit  = 50
+	eventBusRefreshTimeout = 5 * time.Second
+)
 
 // ShellSection identifies the active top-level workspace section in the left rail.
 // PR-4a owns SectionInbox; SectionDeliveries (PR-4b) and Settings sections (PR-4c)
@@ -353,6 +357,8 @@ type inboxController struct {
 
 	closed                atomic.Bool
 	pendingReload         atomic.Bool
+	inboxReloadQueued     atomic.Bool
+	inboxReloadDirty      atomic.Bool
 	pendingDeliveryReload atomic.Bool
 	deliveryReloadQueued  atomic.Bool
 	ready                 atomic.Bool
@@ -368,13 +374,14 @@ type inboxController struct {
 	diagnostics     *diagnosticsController
 
 	// Navigation & global status
-	activeSection     *mygoui.Signal[ShellSection]
-	mcpStatus         *mygoui.Signal[mcpserver.Status]
-	pluginCount       *mygoui.Signal[int]
-	sourcePluginCount *mygoui.Signal[int]
-	reapprovalCount   *mygoui.Signal[int]
-	sourceOptions     *mygoui.Signal[[]sourceOption]
-	knownLabels       *mygoui.Signal[[]string]
+	activeSection       *mygoui.Signal[ShellSection]
+	mcpStatus           *mygoui.Signal[mcpserver.Status]
+	pluginCount         *mygoui.Signal[int]
+	sourcePluginCount   *mygoui.Signal[int]
+	reapprovalCount     *mygoui.Signal[int]
+	sourceOptions       *mygoui.Signal[[]sourceOption]
+	cachedPluginSources []sourceOption
+	knownLabels         *mygoui.Signal[[]string]
 
 	// Inbox filters
 	activeGroup       *mygoui.Signal[InboxGroup]
@@ -464,7 +471,7 @@ func (c *inboxController) init() {
 				return
 			}
 		}
-		c.uiCtx.Post(c.refreshFromEventBus)
+		c.scheduleInboxEventBusRefresh()
 	})
 	unsubDeliveryEvents := c.svc.EventBus().SubscribeEvents(func(events []domain.DomainEvent) {
 		if c.closed.Load() {
@@ -519,7 +526,8 @@ func (c *inboxController) init() {
 	}
 
 	initialList := c.queryListPages(GroupUntriaged, false, "", "", 1)
-	initialSources, initialPluginCount, initialSourceCount, initialReapprovalCount := c.loadSourcesAndPluginCount(initialList.messages)
+	initialSources, initialPluginSources, initialPluginCount, initialSourceCount, initialReapprovalCount := c.loadSourcesAndPluginCountCtx(context.Background(), initialList.messages)
+	c.cachedPluginSources = initialPluginSources
 	initialLabels := collectKnownLabels(initialList.messages, nil)
 
 	if c.opts.afterInitialLoad != nil {
@@ -608,7 +616,7 @@ func (c *inboxController) init() {
 	c.ready.Store(true)
 	c.notifyInitialInboxReady(initialList)
 	if c.pendingReload.Swap(false) {
-		c.uiCtx.Post(c.refreshFromEventBus)
+		c.scheduleInboxEventBusRefresh()
 	}
 	if c.pendingDeliveryReload.Swap(false) {
 		if c.deliveryReloadQueued.CompareAndSwap(false, true) {
@@ -626,7 +634,29 @@ func (c *inboxController) shellContext() *ShellContext {
 	}
 }
 
+func (c *inboxController) showDeliveriesUI() bool {
+	if c.opts.DeliveriesView != nil {
+		return true
+	}
+	return c.deliveries != nil && c.deliveries.showDeliveriesUI != nil && c.deliveries.showDeliveriesUI.Get()
+}
+
+func (c *inboxController) showDeliveriesUIPeek() bool {
+	if c.opts.DeliveriesView != nil {
+		return true
+	}
+	return c.deliveries != nil && c.deliveries.showDeliveriesUI != nil && c.deliveries.showDeliveriesUI.Peek()
+}
+
 func (c *inboxController) NavigateToSection(sec ShellSection) {
+	if sec == SectionDeliveries && c.opts.DeliveriesView == nil {
+		if c.deliveries != nil {
+			c.deliveries.refreshTargetCatalog()
+		}
+		if !c.showDeliveriesUIPeek() {
+			sec = SectionInbox
+		}
+	}
 	prev := c.activeSection.Peek()
 	if c.mcpSettings != nil && sec != SectionMCP {
 		c.mcpSettings.HideToken()
@@ -686,6 +716,10 @@ func (c *inboxController) buildListInput(group InboxGroup, unreadOnly bool, sour
 }
 
 func (c *inboxController) queryListPages(group InboxGroup, unreadOnly bool, sourceID, label string, pages int) inboxListState {
+	return c.queryListPagesCtx(context.Background(), group, unreadOnly, sourceID, label, pages)
+}
+
+func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGroup, unreadOnly bool, sourceID, label string, pages int) inboxListState {
 	if pages < 1 {
 		pages = 1
 	}
@@ -700,7 +734,7 @@ func (c *inboxController) queryListPages(group InboxGroup, unreadOnly bool, sour
 		listFn = c.opts.listMessages
 	}
 	for page := 0; page < pages; page++ {
-		out, err := listFn(context.Background(), c.buildListInput(group, unreadOnly, sourceID, label, cursor))
+		out, err := listFn(ctx, c.buildListInput(group, unreadOnly, sourceID, label, cursor))
 		if err != nil {
 			return inboxListState{
 				errMsg: "读取收件箱失败：" + err.Error(),
@@ -724,12 +758,12 @@ func (c *inboxController) queryListPages(group InboxGroup, unreadOnly bool, sour
 	}
 }
 
-func (c *inboxController) loadSourcesAndPluginCount(msgs []domain.Message) ([]sourceOption, int, int, int) {
-	seen := make(map[string]sourceOption)
+func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, msgs []domain.Message) ([]sourceOption, []sourceOption, int, int, int) {
+	var pluginSources []sourceOption
 	var pluginCount int
 	var sourcePluginCount int
 	var reapprovalCount int
-	if allPlugins, err := c.svc.ListPlugins(context.Background(), nil); err == nil {
+	if allPlugins, err := c.svc.ListPlugins(ctx, nil); err == nil {
 		pluginCount = len(allPlugins)
 		for _, inst := range allPlugins {
 			if inst.Status == domain.PluginStatusReapprovalRequired {
@@ -743,13 +777,21 @@ func (c *inboxController) loadSourcesAndPluginCount(msgs []domain.Message) ([]so
 				if strings.TrimSpace(name) == "" {
 					name = inst.InstanceID
 				}
-				seen[inst.InstanceID] = sourceOption{
+				pluginSources = append(pluginSources, sourceOption{
 					ID:          inst.InstanceID,
 					DisplayName: name,
 					FromPlugin:  true,
-				}
+				})
 			}
 		}
+	}
+	return c.buildSourceOptions(pluginSources, msgs), pluginSources, pluginCount, sourcePluginCount, reapprovalCount
+}
+
+func (c *inboxController) buildSourceOptions(pluginSources []sourceOption, msgs []domain.Message) []sourceOption {
+	seen := make(map[string]sourceOption, len(pluginSources)+len(msgs)+1)
+	for _, opt := range pluginSources {
+		seen[opt.ID] = opt
 	}
 	for _, m := range msgs {
 		if m.SourceID == "" {
@@ -783,7 +825,7 @@ func (c *inboxController) loadSourcesAndPluginCount(msgs []domain.Message) ([]so
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out, pluginCount, sourcePluginCount, reapprovalCount
+	return out
 }
 
 func (c *inboxController) notifyInitialInboxReady(state inboxListState) {
@@ -818,7 +860,10 @@ func (c *inboxController) reloadListResetPagination() {
 }
 
 func (c *inboxController) syncDerivedCatalogs(msgs []domain.Message) {
-	sources, pCount, srcCount, reappCount := c.loadSourcesAndPluginCount(msgs)
+	ctx, cancel := context.WithTimeout(context.Background(), eventBusRefreshTimeout)
+	defer cancel()
+	sources, pluginSources, pCount, srcCount, reappCount := c.loadSourcesAndPluginCountCtx(ctx, msgs)
+	c.cachedPluginSources = pluginSources
 	c.pluginCount.Set(pCount)
 	c.sourcePluginCount.Set(srcCount)
 	c.reapprovalCount.Set(reappCount)
@@ -832,13 +877,60 @@ func (c *inboxController) syncDerivedCatalogs(msgs []domain.Message) {
 	c.knownLabels.Set(collectKnownLabels(msgs, detailMsg))
 }
 
+// syncMessageDerivedCatalogs updates message-derived source options and known labels using
+// the cached plugin source catalog without redundantly querying ListPlugins on inbox bursts.
+func (c *inboxController) syncMessageDerivedCatalogs(msgs []domain.Message) {
+	c.sourceOptions.Set(c.buildSourceOptions(c.cachedPluginSources, msgs))
+
+	var detailMsg *domain.Message
+	if det := c.detail.Peek(); det.loaded {
+		m := det.message
+		detailMsg = &m
+	}
+	c.knownLabels.Set(collectKnownLabels(msgs, detailMsg))
+}
+
+// scheduleInboxEventBusRefresh coalesces bursty postperch://inbox notifications onto the UI
+// thread using an atomic dirty + queued CAS handoff so bursts collapse into minimal refreshes
+// while strictly guaranteeing the last-arriving committed state is never missed.
+func (c *inboxController) scheduleInboxEventBusRefresh() {
+	if c.closed.Load() {
+		return
+	}
+	c.inboxReloadDirty.Store(true)
+	if c.inboxReloadQueued.CompareAndSwap(false, true) {
+		c.uiCtx.Post(c.drainInboxEventBusRefresh)
+	}
+}
+
+func (c *inboxController) drainInboxEventBusRefresh() {
+	if c.closed.Load() || !c.ready.Load() {
+		c.inboxReloadQueued.Store(false)
+		c.inboxReloadDirty.Store(false)
+		return
+	}
+	c.inboxReloadDirty.Store(false)
+	c.refreshFromEventBus()
+
+	c.inboxReloadQueued.Store(false)
+	if !c.closed.Load() && c.inboxReloadDirty.Load() {
+		if c.inboxReloadQueued.CompareAndSwap(false, true) {
+			c.uiCtx.Post(c.drainInboxEventBusRefresh)
+		}
+	}
+}
+
 // refreshFromEventBus refreshes the list and active message metadata without disturbing
 // unsaved drafts, text selection, or scroll position.
 func (c *inboxController) refreshFromEventBus() {
 	if c.closed.Load() || !c.ready.Load() {
 		return
 	}
-	next := c.queryListPages(
+	ctx, cancel := context.WithTimeout(context.Background(), eventBusRefreshTimeout)
+	defer cancel()
+
+	next := c.queryListPagesCtx(
+		ctx,
 		c.activeGroup.Peek(),
 		c.unreadOnly.Peek(),
 		c.sourceFilter.Peek(),
@@ -846,14 +938,14 @@ func (c *inboxController) refreshFromEventBus() {
 		c.loadedPages,
 	)
 	c.listState.Set(next)
-	c.syncDerivedCatalogs(next.messages)
+	c.syncMessageDerivedCatalogs(next.messages)
 	c.notifyInitialInboxReady(next)
 
 	selID := c.selectedID.Peek()
 	if selID == "" {
 		return
 	}
-	out, err := c.svc.GetMessage(context.Background(), selID)
+	out, err := c.svc.GetMessage(ctx, selID)
 	if err != nil {
 		// Preserve existing detail and draft if background refresh encounters an error.
 		return
@@ -1092,7 +1184,7 @@ func (c *inboxController) SelectMessage(messageID string) {
 		delete(c.drafts, messageID)
 		c.syncEditorFromMessage(msg)
 	}
-	c.syncDerivedCatalogs(c.listState.Peek().messages)
+	c.syncMessageDerivedCatalogs(c.listState.Peek().messages)
 }
 
 // SelectAdjacentMessage moves selection down (+1) or up (-1) in the current list.
@@ -1772,7 +1864,9 @@ func (c *inboxController) refreshSelectedMessageDeliveries() {
 	if !prev.loaded || prev.message.ID != selID {
 		return
 	}
-	out, err := c.svc.GetMessage(context.Background(), selID)
+	ctx, cancel := context.WithTimeout(context.Background(), eventBusRefreshTimeout)
+	defer cancel()
+	out, err := c.svc.GetMessage(ctx, selID)
 	if err != nil {
 		return
 	}

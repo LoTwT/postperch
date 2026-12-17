@@ -255,7 +255,7 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 							Label("跳转交付记录").
 							Style(subtleTinyButtonStyle()).
 							OnClick(func() {
-								ctrl.activeSection.Set(SectionDeliveries)
+								ctrl.NavigateToSection(SectionDeliveries)
 							})
 					})
 

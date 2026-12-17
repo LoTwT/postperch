@@ -349,18 +349,22 @@ export function sync(ctx) {
 	if !errors.Is(err, plugins.ErrDerivedHostNotAuthorized) || !errors.Is(err, plugins.ErrApprovalRequired) {
 		t.Fatalf("adding unapproved repo must fail with ErrDerivedHostNotAuthorized, got %v", err)
 	}
+	addRepoCfg := map[string]any{"repos": []string{"LoTwT/PostPerch", "octo/newrepo"}}
 	if _, err := h.mgr.UpdatePluginConfig(context.Background(), UpdatePluginConfigInput{
-		InstanceID:          inst.InstanceID,
-		Config:              map[string]any{"repos": []string{"LoTwT/PostPerch", "octo/newrepo"}},
-		ApproveDerivedHosts: true,
+		InstanceID:                 inst.InstanceID,
+		Config:                     addRepoCfg,
+		ApproveDerivedHosts:        true,
+		ExpectedDerivedFingerprint: mustDerivedFingerprint(t, h.mgr, inst.InstanceID, addRepoCfg),
 	}); err != nil {
 		t.Fatalf("UpdatePluginConfig(ApproveDerivedHosts=true): %v", err)
 	}
 	// Remove octo/newrepo and verify re-adding it without approval fails again.
+	removeRepoCfg := map[string]any{"repos": []string{"LoTwT/PostPerch"}}
 	if _, err := h.mgr.UpdatePluginConfig(context.Background(), UpdatePluginConfigInput{
-		InstanceID:          inst.InstanceID,
-		Config:              map[string]any{"repos": []string{"LoTwT/PostPerch"}},
-		ApproveDerivedHosts: true,
+		InstanceID:                 inst.InstanceID,
+		Config:                     removeRepoCfg,
+		ApproveDerivedHosts:        true,
+		ExpectedDerivedFingerprint: mustDerivedFingerprint(t, h.mgr, inst.InstanceID, removeRepoCfg),
 	}); err != nil {
 		t.Fatalf("UpdatePluginConfig(remove repo): %v", err)
 	}

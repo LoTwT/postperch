@@ -695,8 +695,11 @@ func TestNextDeadlineTimerConcurrentWithLazyReadsNoDuplicateSettlement(t *testin
 					errCh <- fmt.Errorf("MessageGet: %w", err)
 					return
 				}
-				if len(got.Deliveries) != 1 || got.Deliveries[0].Status != domain.DeliveryStatusUnknown {
-					errCh <- fmt.Errorf("MessageGet deliveries=%+v, want 1 unknown", got.Deliveries)
+				// MessageGet is a pure WAL read (never settles leases), so racing against
+				// OnResume/DeliveryGet/DeliveryList may observe either pre-settle claimed
+				// or post-settle unknown without error or blocking.
+				if len(got.Deliveries) != 1 || (got.Deliveries[0].Status != domain.DeliveryStatusClaimed && got.Deliveries[0].Status != domain.DeliveryStatusUnknown) {
+					errCh <- fmt.Errorf("MessageGet deliveries=%+v, want 1 claimed or unknown", got.Deliveries)
 					return
 				}
 				errCh <- nil
@@ -726,6 +729,15 @@ func TestNextDeadlineTimerConcurrentWithLazyReadsNoDuplicateSettlement(t *testin
 		case <-deadline:
 			t.Fatalf("timed out waiting for concurrent settlement contenders")
 		}
+	}
+
+	// After all contenders finish, pure-read MessageGet must observe the settled unknown delivery.
+	finalMsg, err := st.MessageGet(ctx, msgOut.Message.ID)
+	if err != nil {
+		t.Fatalf("final MessageGet: %v", err)
+	}
+	if len(finalMsg.Deliveries) != 1 || finalMsg.Deliveries[0].Status != domain.DeliveryStatusUnknown {
+		t.Fatalf("final MessageGet deliveries=%+v, want 1 unknown", finalMsg.Deliveries)
 	}
 
 	// Verify strictly ONE delivery.unknown event in the database and in EventBus broadcasts.

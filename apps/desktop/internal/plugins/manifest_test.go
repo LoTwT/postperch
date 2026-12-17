@@ -318,3 +318,170 @@ export async function deliver() { return { outcome: "delivered", receipt: { ok: 
 		t.Fatalf("R2: expected ErrManifestInvalid for raw trailing whitespace in URL, got %v", err)
 	}
 }
+
+func TestPreviewDerivedTargetsCanonicalFingerprintN1(t *testing.T) {
+	baseManifest := func() *Manifest {
+		return &Manifest{
+			SchemaVersion: SupportedManifestVersion,
+			ID:            "postperch.n1-test",
+			Name:          "N1 Test",
+			Version:       "1.0.0",
+			Role:          RoleTarget,
+			EntryLang:     EntryLangTS,
+			Permissions: ManifestPermissions{
+				Network: NetworkPermissions{
+					Hosts:                 []string{"api.github.com"},
+					DeriveHostsFromConfig: []string{"webhook_url"},
+					AllowLoopbackConfig:   true,
+				},
+				Secrets: []string{"webhook_token"},
+				AuthBindings: []AuthBinding{
+					{
+						SecretRef:          "webhook_token",
+						FromConfigKey:      "webhook_url",
+						Methods:            []string{"post", "GET"},
+						AllowedQueryParams: []string{"b", "a"},
+						HeaderName:         "Authorization",
+						HeaderTemplate:     "Bearer {{secret}}",
+					},
+				},
+			},
+		}
+	}
+
+	// Unnormalized vs already-normalized manifest must produce the exact same SHA-256 fingerprint
+	// and PreviewDerivedTargets must never mutate the caller's Manifest slices.
+	unnorm := baseManifest()
+	unnorm.Permissions.Network.Hosts = []string{"API.GITHUB.COM "}
+	unnorm.Permissions.AuthBindings[0].SecretRef = " webhook_token "
+	normCopy := baseManifest()
+	normCopy.normalize()
+
+	cfgA := map[string]any{"webhook_url": []string{"http://127.0.0.1:45001/hook", "https://Example.COM/a"}}
+	cfgAReordered := map[string]any{"webhook_url": []string{"https://example.com/a", "http://127.0.0.1:45001/hook"}}
+
+	prevUnnorm, err := PreviewDerivedTargets(unnorm, cfgA)
+	if err != nil {
+		t.Fatalf("PreviewDerivedTargets(unnorm): %v", err)
+	}
+	if unnorm.Permissions.Network.Hosts[0] != "API.GITHUB.COM " {
+		t.Fatalf("PreviewDerivedTargets mutated caller manifest Hosts: %v", unnorm.Permissions.Network.Hosts)
+	}
+	prevNorm, err := PreviewDerivedTargets(normCopy, cfgAReordered)
+	if err != nil {
+		t.Fatalf("PreviewDerivedTargets(norm): %v", err)
+	}
+	if len(prevUnnorm.Fingerprint) != 64 {
+		t.Fatalf("expected 64-char SHA-256 hex fingerprint, got %q", prevUnnorm.Fingerprint)
+	}
+	if prevUnnorm.Fingerprint != prevNorm.Fingerprint {
+		t.Fatalf("expected identical canonical fingerprint across unnormalized/reordered inputs: %s vs %s", prevUnnorm.Fingerprint, prevNorm.Fingerprint)
+	}
+
+	// Changing ANY boundary (path, loopback port, method, query param, Optional, DisallowQueryExact)
+	// MUST produce a distinct fingerprint.
+	variants := []struct {
+		name   string
+		mutate func(m *Manifest, cfg map[string]any)
+	}{
+		{
+			name: "different_path",
+			mutate: func(_ *Manifest, cfg map[string]any) {
+				cfg["webhook_url"] = []string{"http://127.0.0.1:45001/hook2", "https://example.com/a"}
+			},
+		},
+		{
+			name: "different_loopback_port",
+			mutate: func(_ *Manifest, cfg map[string]any) {
+				cfg["webhook_url"] = []string{"http://127.0.0.1:45002/hook", "https://example.com/a"}
+			},
+		},
+		{
+			name: "different_method",
+			mutate: func(m *Manifest, _ map[string]any) {
+				m.Permissions.AuthBindings[0].Methods = []string{"POST"}
+			},
+		},
+		{
+			name: "different_query_params",
+			mutate: func(m *Manifest, _ map[string]any) {
+				m.Permissions.AuthBindings[0].AllowedQueryParams = []string{"a", "b", "c"}
+			},
+		},
+		{
+			name: "optional_toggled",
+			mutate: func(m *Manifest, _ map[string]any) {
+				m.Permissions.AuthBindings[0].Optional = true
+			},
+		},
+		{
+			name: "disallow_query_toggled",
+			mutate: func(m *Manifest, _ map[string]any) {
+				m.Permissions.AuthBindings[0].DisallowQueryExact = true
+			},
+		},
+	}
+	seen := map[string]string{prevNorm.Fingerprint: "base"}
+	for _, v := range variants {
+		m := baseManifest()
+		cfg := map[string]any{"webhook_url": []string{"http://127.0.0.1:45001/hook", "https://example.com/a"}}
+		v.mutate(m, cfg)
+		got, err := PreviewDerivedTargets(m, cfg)
+		if err != nil {
+			t.Fatalf("variant %s: %v", v.name, err)
+		}
+		if prevName, dup := seen[got.Fingerprint]; dup {
+			t.Fatalf("fingerprint collision between %s and %s: %s", prevName, v.name, got.Fingerprint)
+		}
+		seen[got.Fingerprint] = v.name
+	}
+
+	// Verify RepoConfigKey / RequirePublicOnly / RepoStreams boundaries as well.
+	repoManifest := func(optional bool, streams []string) *Manifest {
+		return &Manifest{
+			SchemaVersion: SupportedManifestVersion,
+			ID:            "postperch.n1-repo",
+			Name:          "N1 Repo",
+			Version:       "1.0.0",
+			Role:          RoleSource,
+			EntryLang:     EntryLangTS,
+			Permissions: ManifestPermissions{
+				Network: NetworkPermissions{Hosts: []string{"api.github.com"}},
+				Secrets: []string{"github_pat"},
+				AuthBindings: []AuthBinding{
+					{
+						SecretRef:          "github_pat",
+						RepoConfigKey:      "repos",
+						RepoStreams:        streams,
+						Optional:           optional,
+						RequirePublicOnly:  true,
+						Scheme:             "https",
+						Host:               "api.github.com",
+						Port:               "443",
+						Methods:            []string{"GET"},
+						DisallowQueryExact: true,
+						AllowedQueryParams: []string{"per_page"},
+						HeaderName:         "Authorization",
+						HeaderTemplate:     "Bearer {{secret}}",
+					},
+				},
+			},
+		}
+	}
+	repoCfg := map[string]any{"repos": []string{"LoTwT/PostPerch"}}
+	fpRepoBase, err := ComputeDerivedTargetsFingerprint(repoManifest(true, []string{"issues", "pulls"}), repoCfg)
+	if err != nil {
+		t.Fatalf("repo base fp: %v", err)
+	}
+	fpRepoRequired, err := ComputeDerivedTargetsFingerprint(repoManifest(false, []string{"issues", "pulls"}), repoCfg)
+	if err != nil {
+		t.Fatalf("repo required fp: %v", err)
+	}
+	fpRepoStreams, err := ComputeDerivedTargetsFingerprint(repoManifest(true, []string{"issues", "pulls", "releases"}), repoCfg)
+	if err != nil {
+		t.Fatalf("repo streams fp: %v", err)
+	}
+	if fpRepoBase == fpRepoRequired || fpRepoBase == fpRepoStreams || fpRepoRequired == fpRepoStreams {
+		t.Fatalf("expected distinct repo fingerprints: base=%s required=%s streams=%s", fpRepoBase, fpRepoRequired, fpRepoStreams)
+	}
+}

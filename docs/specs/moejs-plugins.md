@@ -97,7 +97,8 @@
   - `repo_config_key` 仅允许搭配 `scheme: "https"`、`host: "api.github.com"`（端口 `443`，且须声明在 `permissions.network.hosts`）、`methods: ["GET"]`、`disallow_query_on_exact: true`、`require_public_only: true`、非空白名单 `allowed_query_params` 及白名单 `repo_streams`（`issues` / `pulls` / `releases`）；
   - `ResolveAuthBindings` 对每个 `<owner>/<repo>` 严格校验并统一小写规范化，为每仓派生 **1 条统一 `AuthBinding`**，同时覆盖元数据精确路径（`/repos/<owner_lower>/<repo_lower>`）与白名单流前缀（`/repos/<owner_lower>/<repo_lower>/<stream>`）；
   - `optional: true` 时，仅当凭据后端返回 `ErrSecretNotFound` 允许跳过注入并匿名访问公开端点；任何非 `ErrSecretNotFound` 的凭据后端故障或 `optional: false` 缺凭据一律 fail-closed 拒绝出站；
-  - 全部路径规则均拒绝路径穿越/编码分隔符（`..`、`%2e`、`%2f`、`%5c`、`\`、双斜杠），且所有派生与核验规则在首次安装及重授权弹窗中实时明示。
+  - 全部路径规则均拒绝路径穿越/编码分隔符（`..`、`%2e`、`%2f`、`%5c`、`\`、双斜杠），且所有派生与核验规则在首次安装及重授权弹窗中实时明示；
+  - **配置变更派生授权「所见即所批」指纹强绑定（`N1`）**：`internal/plugins` 提供单一规范化派生预览与指纹入口（`PreviewDerivedTargets` / `ComputeDerivedTargetsFingerprint`），对 Manifest 执行与后端审批完全一致的 `normalize()`、`DeriveNetworkTargetsFromConfig` 与 `ResolveAuthBindings`，将全部派生域名、回环地址及规范化五元组凭据绑定（路径/方法/查询参数/`optional`/`require_public_only` 等）序列化并计算确定性 SHA-256 指纹；UI 派生确认框与 `scheduler.UpdatePluginConfigInput.ExpectedDerivedFingerprint` 复用同一指纹，后端在 `ApproveDerivedHosts == true` 时强制校验 `ExpectedDerivedFingerprint` 非空且与事务内算出的规范指纹精确相等，不匹配或为空一律返回 `ErrApprovalRequired` + `ErrDerivedFingerprintMismatch` 且零 DB 写入。
 
 ### 2.2 JS/TS 生命周期 Hooks
 

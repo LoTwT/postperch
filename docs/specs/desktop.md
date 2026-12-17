@@ -180,7 +180,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
    - `_pragma=synchronous(FULL)`
    - `_pragma=foreign_keys(ON)`
    - `_pragma=busy_timeout(5000)`
-2. **单写者与 `BEGIN IMMEDIATE`**：所有写操作以及会触发惰性过期结算的读取（`message_get`、`delivery_get`、`delivery_list`）统一经进程内单写者互斥锁（`writeMu`）获取连接并显式 `BEGIN IMMEDIATE`。严禁在持锁或写事务内等待 JS 执行、网络 I/O 或 UI 交互。
+2. **单写者与 `BEGIN IMMEDIATE`（与 `MessageGet` 纯读分离）**：所有写操作以及会触发惰性过期结算的交付读取（`delivery_get`、`delivery_list`）统一经进程内单写者互斥锁（`writeMu`）获取连接并显式 `BEGIN IMMEDIATE`。单进程桌面端下，交付租约过期结算由 `service.NextDeadlineTimer` 与启动恢复专职负责，`message_get`（`SQLiteStore.MessageGet`）采用纯只读 WAL 快照事务（不持有 `writeMu`、不开启 `BEGIN IMMEDIATE`、零写副作用），避免用户点开消息详情时与后台 Source 批量入库事务争写锁。严禁在持锁或写事务内等待 JS 执行、网络 I/O 或 UI 交互。
 3. **独立清理上下文回滚（`R1-a`）**：事务中任意错误或调用方 `ctx` 取消时，执行 `ROLLBACK` **严禁复用可能已取消的调用方 `ctx`**，必须使用独立有界清理上下文（如 `context.WithTimeout(context.Background(), 2*time.Second)`）；若 `ROLLBACK` 自身失败，必须通过 `conn.Raw(func(any) error { return driver.ErrBadConn })` 标记并强制丢弃坏连接，防止将处于脏事务状态的连接归还连接池。
 4. **固定毫秒 UTC 时间戳**：所有持久化时间字段统一使用 `t.UTC().Truncate(time.Millisecond).Format("2006-01-02T15:04:05.000Z")`，保证文本字典序与时间序严格等价，彻底消除 RFC 3339 变长小数位导致的分页乱序。
 5. **Outbox 同事务落盘与释放锁后异常隔离广播（`F9`）**：
@@ -309,7 +309,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
   │   ├── 已忽略        (triage_status = dismissed)
   │   └── Agent 忽略    (triage_status = dismissed AND triaged_by = agent)
   ├── 快捷来源筛选（按活跃 Source 插件实例过滤，可与「仅未读」及标签叠加）
-  ├── 交付记录（单一核心状态筛选：unknown[默认] / failed / pending / claimed / delivered / 全部）
+  ├── 交付记录（按条件显示：仅当已安装任意 Target 插件、存在历史交付记录或存在未决外发意图时展示；单一核心状态筛选：unknown[默认] / failed / pending / claimed / delivered / 全部）
   └── 设置与管理
       ├── 插件管理      (导入本地单文件、静态 Manifest 权限审查、配置、凭据只写不回显、启停/暂停/立即同步、状态诊断)
       ├── MCP 接入      (外部 Agent 开关、回环地址、高熵 Token 生成/轮换、只读+分拣边界说明、一键复制配置)
@@ -340,9 +340,11 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 6. **无损标签编辑（`F3`）**：
    - 核心允许合法标签包含 `,`、`，`、换行符或首尾空格。UI **严禁使用会自动 `TrimSpace` 或按逗号切分的控件（如 MyGo 内置 `TokenField`）**；
    - 单改摘要时不得损坏已有标签集合；标签展示须保证换行与首尾空格的视觉辨识度（防止将 `\n` 简单替换为 `↵` 与字面 `↵` 混淆），并提供精确原值查看与单条编辑能力，验收须覆盖超长单标签与 `900px` 窄窗编辑态。
-7. **外发幂等恢复与 `unknown` 二次确认**：
+7. **交付入口按条件显示、外发幂等恢复与 `unknown` 二次确认**：
+   - 响应式条件 `showDeliveriesUI := hasAnyInstalledTarget || hasAnyDeliveryHistory || hasPendingDispatches`：当无已安装 Target 插件（含未启用）、无历史交付记录且无未决外发意图时，左侧导航隐藏「交付记录」入口并收起收件箱详情底部的「外发」工具条以释放正文阅读高度；若正停留在「交付记录」页时卸载最后一个 Target 且不再满足显示条件，自动平滑回切至收件箱；
    - 每次在详情页发起外发均生成独立 `request_id` 并持久化到 `pending_dispatches`（支持同一 `(message_id, target_id)` 并存多笔独立未决意图）；重启恢复后按 `request_id` 核对交付记录，**绝不自动静默重放未决写请求**；
    - 终态 `unknown` 再次外发必须弹出二次勾选确认弹窗（明确提示下游可能已收到，本次将创建全新 `delivery_id`）；`failed` 可直接以新 `request_id` 新建发送。
+   - 收件箱事件总线刷新（`postperch://inbox`）采用原子合并去抖（`inboxReloadQueued` + `inboxReloadDirty` 跑完复检）与有界超时上下文，将突发批量入库事件合并为最少次数查询且保证最后到达状态不丢失，并在纯消息事件刷新时复用缓存的插件来源目录避免重复 `ListPlugins`。
 8. **中文双击行为、快捷键守卫与实机 IME/剪贴板点验（`F2`）**：
    - 已知特性记录：M1 实测 MyGo `v1.0.0-beta.2` 在纯中文文本上双击选中单个汉字（`rune_len = 1`），无系统分词，确认可接受且不阻塞底座交付；
    - 全局快捷键（列表上下移动、快捷分拣、`Esc` 等）必须以 **`FocusTakesText()` 守卫**，在文本输入框或中文 IME 组合输入态下严禁拦截按键；

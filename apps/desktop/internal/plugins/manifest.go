@@ -812,6 +812,134 @@ func isValidGitHubRepoName(repo string) bool {
 	return true
 }
 
+// NormalizeAuthBinding returns a canonicalized copy of b with normalized casing,
+// default ports, sorted unique lists, and lossless URL paths (R2).
+func NormalizeAuthBinding(b AuthBinding) AuthBinding {
+	return normalizeAuthBinding(b)
+}
+
+// CanonicalAuthBindingKey encodes every normalized field of a 5-tuple AuthBinding
+// into a deterministic JSON string without ambiguity.
+func CanonicalAuthBindingKey(b AuthBinding) string {
+	n := normalizeAuthBinding(b)
+	raw, err := json.Marshal(n)
+	if err != nil {
+		return fmt.Sprintf("%+v", n)
+	}
+	return string(raw)
+}
+
+// DerivedTargetsPreview captures the canonical, deterministic set of config-derived
+// network hosts, exact loopback ip:port targets, and resolved 5-tuple auth bindings
+// for a normalized manifest + config pair, bound to a canonical SHA-256 Fingerprint (N1).
+type DerivedTargetsPreview struct {
+	Hosts        []string      `json:"hosts"`
+	Loopbacks    []string      `json:"loopbacks"`
+	AuthBindings []AuthBinding `json:"auth_bindings"`
+	Fingerprint  string        `json:"fingerprint"`
+}
+
+type derivedTargetsFingerprintPayload struct {
+	Hosts        []string      `json:"hosts"`
+	Loopbacks    []string      `json:"loopbacks"`
+	AuthBindings []AuthBinding `json:"auth_bindings"`
+}
+
+// PreviewDerivedTargets normalizes a copy of m identically to backend approval logic,
+// resolves all config-derived hosts, exact loopback addresses, and 5-tuple auth bindings,
+// and computes a deterministic SHA-256 hex fingerprint covering the complete derived set (N1).
+func PreviewDerivedTargets(m *Manifest, config map[string]any) (DerivedTargetsPreview, error) {
+	if m == nil {
+		return DerivedTargetsPreview{}, fmt.Errorf("%w: nil manifest", ErrManifestInvalid)
+	}
+	cp := *m
+	cp.Exports = slices.Clone(m.Exports)
+	cp.Permissions = cloneManifestPermissions(m.Permissions)
+	cp.normalize()
+	if err := cp.Validate(); err != nil {
+		return DerivedTargetsPreview{}, err
+	}
+
+	hosts, loopbacks, err := DeriveNetworkTargetsFromConfig(&cp, config)
+	if err != nil {
+		return DerivedTargetsPreview{}, err
+	}
+	_, derivedAuthBindings, err := ResolveAuthBindings(&cp, config)
+	if err != nil {
+		return DerivedTargetsPreview{}, err
+	}
+
+	canonicalAuth := canonicalizeAuthBindings(derivedAuthBindings)
+	payloadHosts := hosts
+	if payloadHosts == nil {
+		payloadHosts = []string{}
+	}
+	payloadLoopbacks := loopbacks
+	if payloadLoopbacks == nil {
+		payloadLoopbacks = []string{}
+	}
+	payloadAuth := canonicalAuth
+	if payloadAuth == nil {
+		payloadAuth = []AuthBinding{}
+	}
+
+	raw, err := json.Marshal(derivedTargetsFingerprintPayload{
+		Hosts:        payloadHosts,
+		Loopbacks:    payloadLoopbacks,
+		AuthBindings: payloadAuth,
+	})
+	if err != nil {
+		return DerivedTargetsPreview{}, fmt.Errorf("marshal derived targets fingerprint payload: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+
+	return DerivedTargetsPreview{
+		Hosts:        hosts,
+		Loopbacks:    loopbacks,
+		AuthBindings: canonicalAuth,
+		Fingerprint:  hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+// ComputeDerivedTargetsFingerprint returns the canonical SHA-256 fingerprint for all
+// config-derived targets of (m, config).
+func ComputeDerivedTargetsFingerprint(m *Manifest, config map[string]any) (string, error) {
+	preview, err := PreviewDerivedTargets(m, config)
+	if err != nil {
+		return "", err
+	}
+	return preview.Fingerprint, nil
+}
+
+func canonicalizeAuthBindings(bindings []AuthBinding) []AuthBinding {
+	if len(bindings) == 0 {
+		return nil
+	}
+	type keyedBinding struct {
+		key     string
+		binding AuthBinding
+	}
+	seen := make(map[string]struct{}, len(bindings))
+	items := make([]keyedBinding, 0, len(bindings))
+	for _, b := range bindings {
+		nb := normalizeAuthBinding(b)
+		key := CanonicalAuthBindingKey(nb)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		items = append(items, keyedBinding{key: key, binding: nb})
+	}
+	slices.SortFunc(items, func(a, b keyedBinding) int {
+		return strings.Compare(a.key, b.key)
+	})
+	out := make([]AuthBinding, len(items))
+	for i, item := range items {
+		out[i] = item.binding
+	}
+	return out
+}
+
 // NewApprovalRecord builds a user approval snapshot bound to the exact artifact SHA-256,
 // normalized manifest permissions, and current config-derived hosts/loopback addresses.
 func NewApprovalRecord(m *Manifest, artifactBytes []byte, config map[string]any, now time.Time) (*ApprovalRecord, error) {
@@ -819,21 +947,19 @@ func NewApprovalRecord(m *Manifest, artifactBytes []byte, config map[string]any,
 		return nil, err
 	}
 	cp := *m
+	cp.Exports = slices.Clone(m.Exports)
+	cp.Permissions = cloneManifestPermissions(m.Permissions)
 	cp.normalize()
 
 	manifestHash, err := ComputeManifestHash(&cp)
 	if err != nil {
 		return nil, err
 	}
-	derivedHosts, derivedLoopbacks, err := DeriveNetworkTargetsFromConfig(&cp, config)
+	preview, err := PreviewDerivedTargets(&cp, config)
 	if err != nil {
 		return nil, err
 	}
-	_, derivedAuthBindings, err := ResolveAuthBindings(&cp, config)
-	if err != nil {
-		return nil, err
-	}
-	allHosts := mergeUniqueSorted(cp.Permissions.Network.Hosts, derivedHosts)
+	allHosts := mergeUniqueSorted(cp.Permissions.Network.Hosts, preview.Hosts)
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -844,8 +970,8 @@ func NewApprovalRecord(m *Manifest, artifactBytes []byte, config map[string]any,
 		ManifestHash:               manifestHash,
 		ApprovedPermissions:        cloneManifestPermissions(cp.Permissions),
 		ApprovedHosts:              allHosts,
-		ApprovedLoopbackAddrs:      derivedLoopbacks,
-		ApprovedDerivedAuthBinding: derivedAuthBindings,
+		ApprovedLoopbackAddrs:      preview.Loopbacks,
+		ApprovedDerivedAuthBinding: preview.AuthBindings,
 		ApprovedAt:                 now.UTC(),
 	}, nil
 }
@@ -901,15 +1027,11 @@ func UpdateApprovalDerivedTargets(
 		return nil, fmt.Errorf("%w: %w: %s", ErrApprovalRequired, ErrPermissionExpanded, reason)
 	}
 
-	derivedHosts, derivedLoopbacks, err := DeriveNetworkTargetsFromConfig(&cp, config)
+	preview, err := PreviewDerivedTargets(&cp, config)
 	if err != nil {
 		return nil, err
 	}
-	_, derivedAuthBindings, err := ResolveAuthBindings(&cp, config)
-	if err != nil {
-		return nil, err
-	}
-	allHosts := mergeUniqueSorted(approvedPerms.Network.Hosts, derivedHosts)
+	allHosts := mergeUniqueSorted(approvedPerms.Network.Hosts, preview.Hosts)
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -920,8 +1042,8 @@ func UpdateApprovalDerivedTargets(
 		ManifestHash:               current.ManifestHash,
 		ApprovedPermissions:        cloneManifestPermissions(current.ApprovedPermissions),
 		ApprovedHosts:              allHosts,
-		ApprovedLoopbackAddrs:      derivedLoopbacks,
-		ApprovedDerivedAuthBinding: derivedAuthBindings,
+		ApprovedLoopbackAddrs:      preview.Loopbacks,
+		ApprovedDerivedAuthBinding: preview.AuthBindings,
 		ApprovedAt:                 now.UTC(),
 	}, nil
 }

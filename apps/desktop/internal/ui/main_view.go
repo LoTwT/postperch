@@ -410,7 +410,12 @@ func renderSidebar(ctrl *inboxController) {
 						// Group 3: Deliveries & Settings
 						mygoui.Column().Style(s.Width(s.Fill), s.Gap(4), s.When(compactNav, s.Gap(2))).Children(func() {
 							mygoui.Text("工作区与设置").Style(navSectionHeadingStyle())
-							renderDeliveriesNavItem(ctrl)
+							mygoui.Show(
+								func() bool { return ctrl.showDeliveriesUI() },
+								func() {
+									renderDeliveriesNavItem(ctrl)
+								},
+							)
 							renderPluginsNavItem(ctrl)
 							renderSectionNavItem(ctrl, "MCP 接入", SectionMCP)
 							renderSectionNavItem(ctrl, "通用设置", SectionGeneral)
