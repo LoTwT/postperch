@@ -132,7 +132,35 @@ func isCompactDetailLayout(winW, winH float32) bool {
 	return winW < 1080 || winH < 760
 }
 
-func computeObservationTimelineReserve(winW, winH float32, hasTimeline, expanded bool) float32 {
+func countDetailHeaderBanners(ctrl *inboxController, det detailState) int {
+	n := 0
+	if det.IsViewingHistorical() {
+		n++
+	}
+	if ctrl.staleObservationNotice.Get() != "" {
+		n++
+	}
+	if ctrl.serverUpdateNotice.Get() != "" {
+		n++
+	}
+	if ctrl.actionError.Get() != "" || ctrl.actionFeedback.Get() != "" {
+		n++
+	}
+	return n
+}
+
+func isStackedCompactDetail(ctrl *inboxController, winW, winH float32, det detailState) bool {
+	if !isCompactDetailLayout(winW, winH) {
+		return false
+	}
+	banners := countDetailHeaderBanners(ctrl, det)
+	if banners >= 2 {
+		return true
+	}
+	return banners >= 1 && ctrl.showDeliveriesUI()
+}
+
+func computeObservationTimelineReserve(winW, winH float32, hasTimeline, expanded, stackedCompact bool) float32 {
 	if !hasTimeline {
 		return 0
 	}
@@ -144,6 +172,9 @@ func computeObservationTimelineReserve(winW, winH float32, hasTimeline, expanded
 		return 32
 	}
 	if compact {
+		if stackedCompact {
+			return 68
+		}
 		return 94
 	}
 	return 136
@@ -153,15 +184,16 @@ func computeObservationTimelineReserve(winW, winH float32, hasTimeline, expanded
 // triage editor panel across all valid window dimensions (>= 900x600) so:
 //   - The reading body retains >= 120px readable viewport without overlap or inversion.
 //   - The observation timeline stays visible & scrollable without clipping.
-//   - The triage editor panel bottom edge never exceeds winH, keeping scrolled controls clickable.
+//   - The triage editor panel bottom edge never exceeds winH, keeping "保存分拣" and scrolled controls clickable.
 func computeTriagePanelMaxHeight(
 	winW, winH float32,
-	hasURL, hasBanner, hasHistoricalBar bool,
+	hasURL bool,
+	bannerCount int,
 	timelineReserve, dispatchReserve float32,
 ) float32 {
 	const (
-		minBodyReserve float32 = 128
-		minTriageCap   float32 = 84
+		minBodyReserve float32 = 124
+		minTriageCap   float32 = 88
 		maxTriageCap   float32 = 316
 		dividers       float32 = 4
 	)
@@ -172,18 +204,29 @@ func computeTriagePanelMaxHeight(
 		winW = defaultWindowWidth
 	}
 
+	compact := isCompactDetailLayout(winW, winH)
 	topBudget := float32(204)
-	if isCompactDetailLayout(winW, winH) {
-		topBudget = 212
+	if compact {
+		topBudget = 168
 	}
 	if hasURL {
-		topBudget += 28
+		topBudget += 26
 	}
-	if hasHistoricalBar {
-		topBudget += 30
-	}
-	if hasBanner {
-		topBudget += 42
+	if bannerCount > 0 {
+		if compact {
+			if bannerCount == 1 {
+				topBudget += 28
+			} else {
+				// Compact stacked banners live inside a 50px-capped ScrollView.
+				topBudget += 54
+			}
+		} else {
+			extra := float32(bannerCount) * 34
+			if extra > 120 {
+				extra = 120
+			}
+			topBudget += extra
+		}
 	}
 
 	avail := winH - topBudget - timelineReserve - minBodyReserve - dispatchReserve - dividers
@@ -450,45 +493,6 @@ func renderSelectedEntityDetail(ctrl *inboxController) {
 				},
 			)
 
-			// Historical snapshot indicator bar with one-click return to latest observation
-			mygoui.Show(func() bool { return ctrl.detail.Get().IsViewingHistorical() }, func() {
-				mygoui.Row().
-					Label("historical-snapshot-banner").
-					Style(
-						s.Width(s.Fill),
-						s.Align(s.Center),
-						s.Gap(8),
-						s.Padding(5, 10),
-						s.Radius(paperSky.RadiusSurface),
-						s.Background(paperSky.AccentSoft),
-						s.When(isCompactHeight, s.Padding(3, 8)),
-					).
-					Children(func() {
-						mygoui.Text(func() string {
-							det := ctrl.detail.Get()
-							return fmt.Sprintf(
-								"正在查看历史观测快照 #%d（%s · 最新为 #%d）",
-								det.viewingMessage.ObservationSeq,
-								formatObservationChangeLabel(det.viewingMessage.Change),
-								det.entity.ObservationSeq,
-							)
-						}).Style(
-							s.Grow(1),
-							s.Width(0),
-							s.FontSize(12),
-							s.FontWeight(s.Medium),
-							s.FontFeatures("tnum"),
-							s.TextColor(paperSky.TextAccent),
-							s.MaxLines(1),
-							s.Ellipsis("…"),
-						)
-						mygoui.Button("返回最新观测").
-							Label("返回最新观测").
-							Style(primaryCompactButtonStyle()).
-							OnClick(ctrl.ReturnToLatestObservation)
-					})
-			})
-
 			// Quick Triage Action Bar (F4)
 			mygoui.Row().
 				Style(
@@ -573,81 +577,148 @@ func renderSelectedEntityDetail(ctrl *inboxController) {
 						})
 				})
 
-			// Non-destructive BaseObservationSeq soft notice (new observation arrived during editing)
-			mygoui.Show(func() bool { return ctrl.staleObservationNotice.Get() != "" }, func() {
-				mygoui.Row().
-					Label("stale-observation-banner").
+			// Contextual banners container: bounded scrollable strip on compact viewports when
+			// multiple notices stack so detail-header never pushes the bottom triage panel off-screen (R5).
+			hasAnyBanner := func() bool {
+				return countDetailHeaderBanners(ctrl, ctrl.detail.Get()) > 0
+			}
+			isCompactStackedBanners := func() bool {
+				return isCompactHeight() && countDetailHeaderBanners(ctrl, ctrl.detail.Get()) >= 2
+			}
+			mygoui.Show(hasAnyBanner, func() {
+				mygoui.ScrollView().
+					Label("detail-header-banners").
 					Style(
 						s.Width(s.Fill),
-						s.Align(s.Center),
-						s.Gap(8),
-						s.Padding(6, 10),
-						s.Radius(paperSky.RadiusSurface),
-						s.Background(paperSky.WarningBg),
-						s.When(isCompactHeight, s.Padding(4, 8)),
+						s.When(isCompactStackedBanners, s.MaxHeight(50)),
 					).
 					Children(func() {
-						mygoui.Text(func() string { return ctrl.staleObservationNotice.Get() }).Style(
-							s.Grow(1),
-							s.Width(0),
-							s.FontSize(12),
-							s.FontFeatures("tnum"),
-							s.TextColor(paperSky.WarningFg),
-							s.When(isCompactHeight, s.MaxLines(2), s.Ellipsis("…")),
-						)
-						mygoui.Button("切换至最新快照").
-							Label("切换至最新快照").
-							Style(primaryCompactButtonStyle()).
-							OnClick(ctrl.AdoptLatestObservationForDraft)
-					})
-			})
+						mygoui.Column().
+							Style(
+								s.Width(s.Fill),
+								s.Gap(4),
+								s.When(isCompactHeight, s.Gap(3)),
+							).
+							Children(func() {
+								// Historical snapshot indicator bar with one-click return to latest observation
+								mygoui.Show(func() bool { return ctrl.detail.Get().IsViewingHistorical() }, func() {
+									mygoui.Row().
+										Label("historical-snapshot-banner").
+										Style(
+											s.Width(s.Fill),
+											s.Align(s.Center),
+											s.Gap(8),
+											s.Padding(5, 10),
+											s.Radius(paperSky.RadiusSurface),
+											s.Background(paperSky.AccentSoft),
+											s.When(isCompactHeight, s.Padding(2, 8), s.Gap(6)),
+										).
+										Children(func() {
+											mygoui.Text(func() string {
+												det := ctrl.detail.Get()
+												return fmt.Sprintf(
+													"正在查看历史观测快照 #%d（%s · 最新为 #%d）",
+													det.viewingMessage.ObservationSeq,
+													formatObservationChangeLabel(det.viewingMessage.Change),
+													det.entity.ObservationSeq,
+												)
+											}).Style(
+												s.Grow(1),
+												s.Width(0),
+												s.FontSize(12),
+												s.FontWeight(s.Medium),
+												s.FontFeatures("tnum"),
+												s.TextColor(paperSky.TextAccent),
+												s.MaxLines(1),
+												s.Ellipsis("…"),
+											)
+											mygoui.Button("返回最新观测").
+												Label("返回最新观测").
+												Style(primaryCompactButtonStyle(), s.When(isCompactHeight, s.Padding(2, 8))).
+												OnClick(ctrl.ReturnToLatestObservation)
+										})
+								})
 
-			// Non-destructive background server triage revision update banner (compact on 900x600 per R4)
-			mygoui.Show(func() bool { return ctrl.serverUpdateNotice.Get() != "" }, func() {
-				mygoui.Row().
-					Label("server-update-banner").
-					Style(
-						s.Width(s.Fill),
-						s.Align(s.Center),
-						s.Gap(8),
-						s.Padding(6, 10),
-						s.Radius(paperSky.RadiusSurface),
-						s.Background(paperSky.WarningBg),
-						s.When(isCompactHeight, s.Padding(4, 8)),
-					).
-					Children(func() {
-						mygoui.Text(func() string { return ctrl.serverUpdateNotice.Get() }).Style(
-							s.Grow(1),
-							s.Width(0),
-							s.FontSize(12),
-							s.TextColor(paperSky.WarningFg),
-							s.When(isCompactHeight, s.MaxLines(2), s.Ellipsis("…")),
-						)
-						mygoui.Button("加载最新").
-							Style(subtleTinyButtonStyle()).
-							OnClick(ctrl.DiscardDraftAndReloadLatest)
-					})
-			})
+								// Non-destructive BaseObservationSeq soft notice (new observation arrived during editing)
+								mygoui.Show(func() bool { return ctrl.staleObservationNotice.Get() != "" }, func() {
+									mygoui.Row().
+										Label("stale-observation-banner").
+										Style(
+											s.Width(s.Fill),
+											s.Align(s.Center),
+											s.Gap(8),
+											s.Padding(6, 10),
+											s.Radius(paperSky.RadiusSurface),
+											s.Background(paperSky.WarningBg),
+											s.When(isCompactHeight, s.Padding(2, 8), s.Gap(6)),
+										).
+										Children(func() {
+											mygoui.Text(func() string { return ctrl.staleObservationNotice.Get() }).Style(
+												s.Grow(1),
+												s.Width(0),
+												s.FontSize(12),
+												s.FontFeatures("tnum"),
+												s.TextColor(paperSky.WarningFg),
+												s.When(isCompactHeight, s.MaxLines(1), s.Ellipsis("…")),
+											)
+											mygoui.Button("切换至最新快照").
+												Label("切换至最新快照").
+												Style(primaryCompactButtonStyle(), s.When(isCompactHeight, s.Padding(2, 8))).
+												OnClick(ctrl.AdoptLatestObservationForDraft)
+										})
+								})
 
-			// Action error or feedback line
-			mygoui.Show(func() bool { return ctrl.actionError.Get() != "" }, func() {
-				mygoui.Text(func() string { return ctrl.actionError.Get() }).Style(
-					s.Width(s.Fill),
-					s.FontSize(12),
-					s.TextColor(paperSky.DangerFg),
-					s.Background(paperSky.DangerBg),
-					s.Padding(6, 10),
-					s.Radius(paperSky.RadiusSurface),
-				)
-			})
-			mygoui.Show(func() bool { return ctrl.actionFeedback.Get() != "" && ctrl.actionError.Get() == "" }, func() {
-				mygoui.Text(func() string { return ctrl.actionFeedback.Get() }).Style(
-					s.FontSize(12),
-					s.TextColor(paperSky.SuccessFg),
-					s.Background(paperSky.SuccessBg),
-					s.Padding(4, 10),
-					s.Radius(paperSky.RadiusSurface),
-				)
+								// Non-destructive background server triage revision update banner
+								mygoui.Show(func() bool { return ctrl.serverUpdateNotice.Get() != "" }, func() {
+									mygoui.Row().
+										Label("server-update-banner").
+										Style(
+											s.Width(s.Fill),
+											s.Align(s.Center),
+											s.Gap(8),
+											s.Padding(6, 10),
+											s.Radius(paperSky.RadiusSurface),
+											s.Background(paperSky.WarningBg),
+											s.When(isCompactHeight, s.Padding(2, 8), s.Gap(6)),
+										).
+										Children(func() {
+											mygoui.Text(func() string { return ctrl.serverUpdateNotice.Get() }).Style(
+												s.Grow(1),
+												s.Width(0),
+												s.FontSize(12),
+												s.TextColor(paperSky.WarningFg),
+												s.When(isCompactHeight, s.MaxLines(1), s.Ellipsis("…")),
+											)
+											mygoui.Button("加载最新").
+												Style(subtleTinyButtonStyle()).
+												OnClick(ctrl.DiscardDraftAndReloadLatest)
+										})
+								})
+
+								// Action error or feedback line
+								mygoui.Show(func() bool { return ctrl.actionError.Get() != "" }, func() {
+									mygoui.Text(func() string { return ctrl.actionError.Get() }).Style(
+										s.Width(s.Fill),
+										s.FontSize(12),
+										s.TextColor(paperSky.DangerFg),
+										s.Background(paperSky.DangerBg),
+										s.Padding(6, 10),
+										s.When(isCompactHeight, s.Padding(2, 8), s.MaxLines(1), s.Ellipsis("…")),
+										s.Radius(paperSky.RadiusSurface),
+									)
+								})
+								mygoui.Show(func() bool { return ctrl.actionFeedback.Get() != "" && ctrl.actionError.Get() == "" }, func() {
+									mygoui.Text(func() string { return ctrl.actionFeedback.Get() }).Style(
+										s.FontSize(12),
+										s.TextColor(paperSky.SuccessFg),
+										s.Background(paperSky.SuccessBg),
+										s.Padding(4, 10),
+										s.When(isCompactHeight, s.Padding(2, 8), s.MaxLines(1), s.Ellipsis("…")),
+										s.Radius(paperSky.RadiusSurface),
+									)
+								})
+							})
+					})
 			})
 		})
 
@@ -724,7 +795,11 @@ func renderObservationTimeline(ctrl *inboxController) {
 		return isCompactDetailLayout(sz.Width, sz.Height)
 	}
 	listMaxH := func() s.Length {
-		if isCompact() {
+		sz := ctrl.uiCtx.Size().Get()
+		if isCompactDetailLayout(sz.Width, sz.Height) {
+			if isStackedCompactDetail(ctrl, sz.Width, sz.Height, ctrl.detail.Get()) {
+				return s.Px(38)
+			}
 			return s.Px(62)
 		}
 		return s.Px(104)
@@ -887,6 +962,10 @@ func renderObservationTimelineRow(ctrl *inboxController, obs domain.EntityObserv
 
 func renderQuickTriageButton(ctrl *inboxController, label string, target domain.TriageStatus) {
 	isCurrent := func() bool { return ctrl.detail.Get().entity.TriageStatus == target }
+	isCompact := func() bool {
+		sz := ctrl.uiCtx.Size().Get()
+		return isCompactDetailLayout(sz.Width, sz.Height)
+	}
 	mygoui.Button(label).
 		Label("快捷分拣-"+label).
 		Style(
@@ -894,6 +973,7 @@ func renderQuickTriageButton(ctrl *inboxController, label string, target domain.
 			s.FontSize(12),
 			s.FontWeight(s.Medium),
 			s.Padding(4, 10),
+			s.When(isCompact, s.Padding(2, 7)),
 			s.Radius(paperSky.RadiusControl),
 			s.Background(paperSky.SurfaceElevated),
 			s.TextColor(paperSky.TextSecondary),
@@ -919,13 +999,14 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 	triageMaxHeight := func() s.Length {
 		sz := ctrl.uiCtx.Size().Get()
 		det := ctrl.detail.Get()
-		hasBanner := ctrl.serverUpdateNotice.Get() != "" || ctrl.staleObservationNotice.Get() != "" || ctrl.actionError.Get() != ""
+		bannerCount := countDetailHeaderBanners(ctrl, det)
 		hasURL := false
 		if u := det.viewingMessage.OriginalURL; u != nil && *u != "" {
 			hasURL = true
 		}
 		hasTimeline := det.loaded && (len(det.observations) > 1 || det.entity.ObservationSeq > 1)
-		timelineReserve := computeObservationTimelineReserve(sz.Width, sz.Height, hasTimeline, ctrl.timelineExpanded.Get())
+		stackedCompact := isStackedCompactDetail(ctrl, sz.Width, sz.Height, det)
+		timelineReserve := computeObservationTimelineReserve(sz.Width, sz.Height, hasTimeline, ctrl.timelineExpanded.Get(), stackedCompact)
 
 		var dispatchReserve float32
 		if dc := ctrl.deliveries; dc != nil && ctrl.showDeliveriesUI() {
@@ -938,7 +1019,7 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 		}
 		return s.Px(computeTriagePanelMaxHeight(
 			sz.Width, sz.Height,
-			hasURL, hasBanner, det.IsViewingHistorical(),
+			hasURL, bannerCount,
 			timelineReserve, dispatchReserve,
 		))
 	}
@@ -971,13 +1052,13 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 							s.MaxHeight(triageMaxHeight),
 							s.Shrink(1),
 							s.Padding(12, 20, 12, 20),
-							s.When(isCompact, s.Padding(8, 16, 8, 16)),
+							s.When(isCompact, s.Padding(6, 16, 8, 16)),
 						).
 						Children(func() {
-							mygoui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+							mygoui.Column().Style(s.Width(s.Fill), s.Gap(8), s.When(isCompact, s.Gap(6))).Children(func() {
 								// Status selector + Save / Reset controls
 								mygoui.Row().
-									Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8)).
+									Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(8), s.When(isCompact, s.Gap(4))).
 									Children(func() {
 										mygoui.Text("分拣与标签").Style(
 											s.FontSize(13),
@@ -990,6 +1071,7 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 												s.TextColor(paperSky.WarningFg),
 												s.Background(paperSky.WarningBg),
 												s.Padding(2, 8),
+												s.When(isCompact, s.Padding(1, 6)),
 												s.Radius(paperSky.RadiusControl),
 											)
 										})
@@ -997,12 +1079,12 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 
 										mygoui.Show(func() bool { return ctrl.editorDirty.Get() }, func() {
 											mygoui.Button("放弃草稿").
-												Style(secondaryCompactButtonStyle()).
+												Style(secondaryCompactButtonStyle(), s.When(isCompact, s.Padding(2, 8))).
 												OnClick(ctrl.DiscardDraftAndReloadLatest)
 										})
 										mygoui.Button("保存分拣").
 											Label("保存分拣").
-											Style(primaryCompactButtonStyle()).
+											Style(primaryCompactButtonStyle(), s.When(isCompact, s.Padding(2, 8))).
 											OnClick(ctrl.SubmitDraft)
 									})
 

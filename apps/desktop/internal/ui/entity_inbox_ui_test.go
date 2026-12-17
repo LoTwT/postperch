@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1270,5 +1271,873 @@ func TestPRB3RenderScreenshots(t *testing.T) {
 		saveTesterPNG(t, tt, outDir, "plugin-restore-source-dialog-1280x800.png")
 		assertNoForbiddenInternalCopy(t, tt)
 		assertReactiveHygiene(t, tt)
+	}
+}
+
+// --- Round 1 Astra Review Regression Tests (R1–R6) ---
+
+func observeTestEntity(
+	t *testing.T,
+	svc *application.AppService,
+	sourceKey, entityKey, state, hash, extID string,
+	change domain.ObservationChange,
+	title, content string,
+	originalURL *string,
+) domain.EntityObserveOutput {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := svc.GetSource(ctx, sourceKey); err != nil {
+		sourceArtifact := filepath.Clean(filepath.Join("..", "..", "testdata", "canary", "canary-source.ts"))
+		prev, pErr := svc.PreviewPlugin(sourceArtifact, "")
+		if pErr != nil {
+			t.Fatalf("PreviewPlugin(canary-source): %v", pErr)
+		}
+		if _, iErr := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+			InstanceID:             sourceKey,
+			DisplayName:            "来源 " + sourceKey,
+			ArtifactPath:           prev.ArtifactPath,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+			Config:                 map[string]any{"feed_url": "http://127.0.0.1:49390/feed.json"},
+			Enabled:                domain.Ptr(false),
+		}); iErr != nil {
+			t.Fatalf("InstallPlugin source %s: %v", sourceKey, iErr)
+		}
+	}
+	out, err := svc.ObserveEntity(ctx, domain.EntityObserveInput{
+		SourceKey:     sourceKey,
+		EntityKey:     entityKey,
+		ObservedState: state,
+		ObservedHash:  hash,
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  extID,
+			Change:      change,
+			Kind:        "issue",
+			Title:       title,
+			Content:     content,
+			ContentType: domain.ContentTypePlain,
+			OriginalURL: originalURL,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ObserveEntity(%s/%s): %v", sourceKey, entityKey, err)
+	}
+	return out
+}
+
+func installTestTargetPlugin(t *testing.T, svc *application.AppService, targetID, displayName string) {
+	t.Helper()
+	targetArtifact := filepath.Clean(filepath.Join("..", "..", "testdata", "canary", "canary-target.ts"))
+	tgtPrev, err := svc.PreviewPlugin(targetArtifact, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin(canary-target): %v", err)
+	}
+	if _, err := svc.InstallPlugin(context.Background(), scheduler.InstallPluginInput{
+		InstanceID:             "inst-" + targetID,
+		DisplayName:            displayName,
+		ArtifactPath:           tgtPrev.ArtifactPath,
+		ExpectedArtifactSHA256: tgtPrev.ArtifactSHA256,
+		ExpectedManifestHash:   tgtPrev.ManifestHash,
+		Config:                 map[string]any{"webhook_url": "http://127.0.0.1:49399/hook"},
+		Enabled:                domain.Ptr(false),
+		TargetID:               targetID,
+		TargetIdempotency:      domain.TargetIdempotencyDeliveryID,
+		TargetMaxAttempts:      3,
+	}); err != nil {
+		t.Fatalf("InstallPlugin target %s: %v", targetID, err)
+	}
+}
+
+func TestPRB3R1BackgroundListReloadConcurrentSetSourceFilterNoDataRace(t *testing.T) {
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	for _, sk := range []string{"src-race-a", "src-race-b", "src-race-c"} {
+		observeTestEntity(t, svc, sk, sk+"#1", "open", "h1", sk+":1", domain.ObservationChangeCreated, "Race Entity "+sk, "Body "+sk, nil)
+	}
+
+	var gateActive atomic.Bool
+	entered := make(chan struct{}, 16)
+	release := make(chan struct{})
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		listEntities: func(c context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
+			if gateActive.Load() {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+				case <-c.Done():
+				}
+			}
+			return svc.ListEntities(c, in)
+		},
+	}, 1280, 800)
+
+	ctrl := view.controller()
+	gateActive.Store(true)
+
+	// Start an async list reload (which runs loadSourcesAndPluginCountCtx in a background goroutine),
+	// then release it while rapidly mutating sourceFilter on the UI thread to exercise -race.
+	ctrl.SetSourceFilter("src-race-a")
+	<-entered
+	close(release)
+	for i := 0; i < 20; i++ {
+		switch i % 4 {
+		case 0:
+			ctrl.SetSourceFilter("src-race-b")
+		case 1:
+			ctrl.SetSourceFilter("src-race-c")
+		case 2:
+			ctrl.SetSourceFilter("")
+		case 3:
+			ctrl.SetSourceFilter("src-race-a")
+		}
+		tt.Frame()
+	}
+	gateActive.Store(false)
+	waitForInboxIdle(t, tt, view)
+
+	if ctrl.sourceFilter.Peek() != "src-race-a" {
+		t.Fatalf("expected final sourceFilter src-race-a, got %q", ctrl.sourceFilter.Peek())
+	}
+	entities := ctrl.listState.Peek().entities
+	if len(entities) != 1 || entities[0].SourceKey != "src-race-a" {
+		t.Fatalf("expected only src-race-a entity after concurrent filter switches, got %+v", entities)
+	}
+}
+
+func TestPRB3R2SwitchEntityDuringBackgroundRefreshNoCrossEntityMismatchOrDispatch(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	installTestTargetPlugin(t, svc, "tg-r2", "R2 目标")
+
+	obsA1 := observeTestEntity(t, svc, "src-r2", "ent-A", "open", "a1", "a:1", domain.ObservationChangeCreated, "Entity A #1", "ENTITY_A_OBS_1_BODY", nil)
+	observeTestEntity(t, svc, "src-r2", "ent-A", "closed", "a2", "a:2", domain.ObservationChangeTerminal, "Entity A #2", "ENTITY_A_OBS_2_BODY", nil)
+	obsB1 := observeTestEntity(t, svc, "src-r2", "ent-B", "open", "b1", "b:1", domain.ObservationChangeCreated, "Entity B #1", "ENTITY_B_OBS_1_BODY", nil)
+
+	var gateB atomic.Bool
+	enteredB := make(chan struct{}, 4)
+	releaseB := make(chan struct{})
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		getEntity: func(c context.Context, in domain.EntityGetInput) (domain.EntityGetOutput, error) {
+			if gateB.Load() && in.EntityID == obsB1.Entity.ID {
+				select {
+				case enteredB <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseB:
+				case <-c.Done():
+					return domain.EntityGetOutput{}, c.Err()
+				}
+			}
+			return svc.GetEntity(c, in)
+		},
+	}, 1280, 800)
+
+	ctrl := view.controller()
+	// Select Entity A and switch to historical snapshot #1.
+	if err := tt.Click("entity-row-" + obsA1.Entity.ID); err != nil {
+		t.Fatalf("click entity A: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	if err := tt.Click("obs-row-" + obsA1.Message.ID); err != nil {
+		t.Fatalf("click entity A obs #1: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	if ctrl.selectedMessageID.Peek() != obsA1.Message.ID {
+		t.Fatalf("expected viewing A#1, got %q", ctrl.selectedMessageID.Peek())
+	}
+
+	// Gate Entity B's detail load, switch to Entity B, and simultaneously trigger a background refresh.
+	gateB.Store(true)
+	ctrl.SelectEntity(obsB1.Entity.ID)
+	<-enteredB
+
+	// While B is loading, old A's detail must be cleared so manual dispatch cannot fire on A.
+	if ctrl.detail.Peek().loaded {
+		t.Fatalf("expected detail cleared while switching to entity B")
+	}
+	ctrl.deliveries.DispatchSelectedMessage()
+	delsDuringLoad, err := svc.ListDeliveries(ctx, domain.DeliveryListInput{Limit: domain.Ptr(20)})
+	if err != nil {
+		t.Fatalf("ListDeliveries during load: %v", err)
+	}
+	if len(delsDuringLoad.Deliveries) != 0 {
+		t.Fatalf("expected zero deliveries while switching entity, got %+v", delsDuringLoad.Deliveries)
+	}
+
+	// Trigger background EventBus refresh while B's user navigation is still in flight.
+	ctrl.scheduleInboxEventBusRefresh()
+	tt.Frame()
+
+	// Release B's load and wait for everything to settle.
+	close(releaseB)
+	gateB.Store(false)
+	waitForInboxIdle(t, tt, view)
+
+	det := ctrl.detail.Peek()
+	if !det.loaded || det.entity.ID != obsB1.Entity.ID {
+		t.Fatalf("expected detail entity B (%s), got loaded=%v entity=%s", obsB1.Entity.ID, det.loaded, det.entity.ID)
+	}
+	if det.viewingMessage.EntityID != obsB1.Entity.ID || det.viewingMessage.ID != obsB1.Message.ID {
+		t.Fatalf("cross-entity viewingMessage mismatch: ent=%s viewMsg=%s (viewMsg.EntityID=%s)",
+			det.entity.ID, det.viewingMessage.ID, det.viewingMessage.EntityID)
+	}
+	if !tt.HasText("ENTITY_B_OBS_1_BODY") || tt.HasText("ENTITY_A_OBS_1_BODY") {
+		t.Fatalf("expected entity B body without entity A leak")
+	}
+
+	// Manual dispatch now must strictly target entity B's message ID.
+	ctrl.deliveries.DispatchSelectedMessage()
+	waitForInboxIdle(t, tt, view)
+	delsAfter, err := svc.ListDeliveries(ctx, domain.DeliveryListInput{Limit: domain.Ptr(20)})
+	if err != nil {
+		t.Fatalf("ListDeliveries after switch: %v", err)
+	}
+	if len(delsAfter.Deliveries) != 1 || delsAfter.Deliveries[0].MessageID != obsB1.Message.ID {
+		t.Fatalf("expected single delivery targeting entity B message %s, got %+v", obsB1.Message.ID, delsAfter.Deliveries)
+	}
+}
+
+func TestPRB3R2BackgroundRefreshInterleavedWithNavigateToMessageStaysOnHistorical(t *testing.T) {
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	var entityID, msg1ID, msg12ID string
+	for seq := 1; seq <= 12; seq++ {
+		ch := domain.ObservationChangeUpdate
+		if seq == 1 {
+			ch = domain.ObservationChangeCreated
+		}
+		out := observeTestEntity(t, svc, "src-r2-nav", "ent-nav-1", "open", fmt.Sprintf("nav-%d", seq), fmt.Sprintf("nav:%d", seq),
+			ch, fmt.Sprintf("Nav Obs #%d", seq), fmt.Sprintf("NAV_OBS_%d_BODY", seq), nil)
+		entityID = out.Entity.ID
+		if seq == 1 {
+			msg1ID = out.Message.ID
+		}
+		if seq == 12 {
+			msg12ID = out.Message.ID
+		}
+	}
+
+	var gateBgList atomic.Bool
+	bgEntered := make(chan struct{}, 4)
+	bgRelease := make(chan struct{})
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		listEntities: func(c context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
+			if gateBgList.CompareAndSwap(true, false) {
+				bgEntered <- struct{}{}
+				<-bgRelease
+			}
+			return svc.ListEntities(c, in)
+		},
+	}, 1280, 800)
+
+	ctrl := view.controller()
+	if err := tt.Click("entity-row-" + entityID); err != nil {
+		t.Fatalf("click entity: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	if ctrl.selectedMessageID.Peek() != msg12ID {
+		t.Fatalf("expected initial head #12, got %q", ctrl.selectedMessageID.Peek())
+	}
+
+	// Start a background single-flight refresh (gated), then invoke NavigateToMessage(#1) while it's in flight.
+	gateBgList.Store(true)
+	ctrl.scheduleInboxEventBusRefresh()
+	tt.Frame()
+	<-bgEntered
+
+	ctrl.NavigateToMessage(msg1ID)
+	close(bgRelease)
+	waitForInboxIdle(t, tt, view)
+
+	// Trigger one more background refresh after navigation completes; it must STILL stay on #1.
+	ctrl.scheduleInboxEventBusRefresh()
+	waitForInboxIdle(t, tt, view)
+
+	det := ctrl.detail.Peek()
+	if !det.loaded || det.entity.ID != entityID || det.viewingMessage.ID != msg1ID || ctrl.selectedMessageID.Peek() != msg1ID {
+		t.Fatalf("expected stable historical #1 (%s), got viewing=%s selectedMsg=%s",
+			msg1ID, det.viewingMessage.ID, ctrl.selectedMessageID.Peek())
+	}
+	if !tt.HasText("NAV_OBS_1_BODY") || tt.HasText("NAV_OBS_12_BODY") {
+		t.Fatalf("expected NAV_OBS_1_BODY after NavigateToMessage interleaved with background refresh")
+	}
+}
+
+func TestPRB3R2FastClickObservation12To10BackTo12DiscardsLate10(t *testing.T) {
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	var entityID, msg10ID, msg12ID string
+	for seq := 1; seq <= 12; seq++ {
+		ch := domain.ObservationChangeUpdate
+		if seq == 1 {
+			ch = domain.ObservationChangeCreated
+		}
+		out := observeTestEntity(t, svc, "src-r2-fast", "ent-fast-1", "open", fmt.Sprintf("fast-%d", seq), fmt.Sprintf("fast:%d", seq),
+			ch, fmt.Sprintf("Fast Obs #%d", seq), fmt.Sprintf("FAST_OBS_%d_BODY", seq), nil)
+		entityID = out.Entity.ID
+		if seq == 10 {
+			msg10ID = out.Message.ID
+		}
+		if seq == 12 {
+			msg12ID = out.Message.ID
+		}
+	}
+
+	var gate10 atomic.Bool
+	entered10 := make(chan struct{}, 4)
+	release10 := make(chan struct{})
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		getMessage: func(c context.Context, id string) (domain.MessageGetOutput, error) {
+			if gate10.Load() && id == msg10ID {
+				select {
+				case entered10 <- struct{}{}:
+				default:
+				}
+				// Intentionally wait even if c is canceled so we simulate a late response arriving after #12 click.
+				<-release10
+			}
+			return svc.GetMessage(c, id)
+		},
+	}, 1280, 800)
+
+	ctrl := view.controller()
+	if err := tt.Click("entity-row-" + entityID); err != nil {
+		t.Fatalf("click entity: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	if !tt.HasText("FAST_OBS_12_BODY") {
+		t.Fatalf("expected #12 initially")
+	}
+
+	// Gate #10, click #10, wait until #10 is in flight, then click back to #12 BEFORE #10 returns.
+	gate10.Store(true)
+	ctrl.SelectObservation(msg10ID)
+	<-entered10
+
+	ctrl.SelectObservation(msg12ID)
+	tt.Frame()
+
+	// Release late #10 response and wait for all async ops to drain.
+	close(release10)
+	gate10.Store(false)
+	waitForInboxIdle(t, tt, view)
+
+	det := ctrl.detail.Peek()
+	if det.viewingMessage.ID != msg12ID || ctrl.selectedMessageID.Peek() != msg12ID {
+		t.Fatalf("late #10 overwrote #12: viewing=%s selectedMsg=%s (want %s)",
+			det.viewingMessage.ID, ctrl.selectedMessageID.Peek(), msg12ID)
+	}
+	if !tt.HasText("FAST_OBS_12_BODY") || tt.HasText("FAST_OBS_10_BODY") {
+		t.Fatalf("expected body to remain FAST_OBS_12_BODY after late #10 response")
+	}
+}
+
+func TestPRB3R3SwitchFilterThenImmediateLoadMoreNoOldGroupMixing(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	for i := 1; i <= 2; i++ {
+		observeTestEntity(t, svc, "src-r3", fmt.Sprintf("untriaged-%d", i), "open", fmt.Sprintf("u-%d", i), fmt.Sprintf("u:%d", i),
+			domain.ObservationChangeCreated, fmt.Sprintf("Untriaged Item %d", i), "untriaged body", nil)
+	}
+	for i := 1; i <= 2; i++ {
+		out := observeTestEntity(t, svc, "src-r3", fmt.Sprintf("triaged-%d", i), "open", fmt.Sprintf("t-%d", i), fmt.Sprintf("t:%d", i),
+			domain.ObservationChangeCreated, fmt.Sprintf("Triaged Item %d", i), "triaged body", nil)
+		if _, err := svc.TriageEntity(ctx, domain.EntityTriageInput{
+			EntityID:         out.Entity.ID,
+			TriageStatus:     domain.TriageStatusTriaged,
+			Actor:            domain.TriageActorHuman,
+			ExpectedRevision: 0,
+			ExplicitStatus:   true,
+		}); err != nil {
+			t.Fatalf("TriageEntity %d: %v", i, err)
+		}
+	}
+
+	var gateTriaged atomic.Bool
+	enteredTriaged := make(chan struct{}, 4)
+	releaseTriaged := make(chan struct{})
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		PageLimit: 1,
+		listEntities: func(c context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
+			if gateTriaged.Load() && in.TriageStatus != nil && *in.TriageStatus == domain.TriageStatusTriaged && in.Cursor == nil {
+				select {
+				case enteredTriaged <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseTriaged:
+				case <-c.Done():
+					return domain.EntityListOutput{}, c.Err()
+				}
+			}
+			return svc.ListEntities(c, in)
+		},
+	}, 1280, 800)
+
+	ctrl := view.controller()
+	// Initially on untriaged with PageLimit=1 -> nextCursor != nil.
+	if ctrl.listState.Peek().nextCursor == nil {
+		t.Fatalf("expected untriaged page 1 to have nextCursor != nil")
+	}
+
+	// Gate triaged page 1, switch to GroupTriaged, and IMMEDIATELY call LoadMore() while reset is in flight.
+	gateTriaged.Store(true)
+	ctrl.SelectGroup(GroupTriaged)
+	<-enteredTriaged
+
+	if ctrl.listState.Peek().nextCursor != nil {
+		t.Fatalf("expected nextCursor cleared synchronously on filter switch")
+	}
+	ctrl.LoadMore()
+	tt.Frame()
+
+	// Release triaged page 1 and wait for idle.
+	close(releaseTriaged)
+	gateTriaged.Store(false)
+	waitForInboxIdle(t, tt, view)
+
+	items := ctrl.listState.Peek().entities
+	if len(items) != 1 {
+		t.Fatalf("expected 1 triaged item after page 1 reset, got %d (%+v)", len(items), items)
+	}
+	for _, it := range items {
+		if it.TriageStatus != domain.TriageStatusTriaged {
+			t.Fatalf("old group leaked into triaged list: %+v", it)
+		}
+	}
+
+	// Now call LoadMore() cleanly after page 1 landed -> should load page 2 of triaged only.
+	ctrl.LoadMore()
+	waitForInboxIdle(t, tt, view)
+	items = ctrl.listState.Peek().entities
+	if len(items) != 2 {
+		t.Fatalf("expected 2 triaged items after valid LoadMore, got %d", len(items))
+	}
+	for _, it := range items {
+		if it.TriageStatus != domain.TriageStatusTriaged {
+			t.Fatalf("non-triaged item mixed after LoadMore: %+v", it)
+		}
+	}
+}
+
+func TestPRB3R4ConflictModalObservationUpdateNoInfiniteLoop(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	var entityID string
+	for seq := 1; seq <= 13; seq++ {
+		ch := domain.ObservationChangeUpdate
+		if seq == 1 {
+			ch = domain.ObservationChangeCreated
+		}
+		out := observeTestEntity(t, svc, "src-r4-conflict", "ent-r4-1", "open", fmt.Sprintf("conf-%d", seq), fmt.Sprintf("conf:%d", seq),
+			ch, fmt.Sprintf("Conflict Entity #%d", seq), fmt.Sprintf("CONFLICT_OBS_%d", seq), nil)
+		entityID = out.Entity.ID
+	}
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{}, 1280, 800)
+	ctrl := view.controller()
+	if err := tt.Click("entity-row-" + entityID); err != nil {
+		t.Fatalf("click entity: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+
+	// User creates local draft based on rev=0, seq=13.
+	ctrl.editorSummary.Set("人工冲突覆盖草稿")
+	ctrl.OnSummaryInputChanged()
+	tt.Frame()
+
+	// Agent concurrently updates triage to rev=1 (still at seq=13).
+	if _, err := svc.TriageEntity(ctx, domain.EntityTriageInput{
+		EntityID:         entityID,
+		TriageStatus:     domain.TriageStatusTriaged,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: 0,
+		Summary:          domain.Set("Agent 并发摘要"),
+		ExplicitStatus:   true,
+	}); err != nil {
+		t.Fatalf("agent triage: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+
+	// User submits -> conflict dialog opens showing rev=1, seq=13.
+	if err := tt.Click("保存分拣"); err != nil {
+		t.Fatalf("click 保存分拣: %v", err)
+	}
+	tt.Frame()
+	if !ctrl.conflictOpen.Peek() {
+		t.Fatalf("expected conflict dialog open")
+	}
+	if cs := ctrl.conflictState.Peek(); cs == nil || cs.ServerLatest.TriageRevision != 1 || cs.ServerLatest.ObservationSeq != 13 {
+		t.Fatalf("unexpected initial conflict state: %+v", cs)
+	}
+
+	// While conflict dialog is open, new observation #14 arrives (TriageRevision stays 1!).
+	observeTestEntity(t, svc, "src-r4-conflict", "ent-r4-1", "open", "conf-14", "conf:14",
+		domain.ObservationChangeUpdate, "Conflict Entity #14", "CONFLICT_OBS_14", nil)
+
+	// Immediately click overwrite (before background refresh completes): BasedOnSeq=13 hits stale_observation,
+	// conflict modal MUST advance its ServerLatest.ObservationSeq to 14 instead of looping forever.
+	if err := tt.Click("确认以我的草稿覆盖"); err != nil {
+		t.Fatalf("click overwrite #1: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+
+	if ctrl.conflictOpen.Peek() {
+		cs := ctrl.conflictState.Peek()
+		if cs == nil || cs.ServerLatest.ObservationSeq != 14 {
+			t.Fatalf("conflict modal did not advance ObservationSeq to 14 (infinite loop risk): %+v", cs)
+		}
+		if !tt.HasText("观测 #14") {
+			t.Fatalf("expected conflict dialog header to display 观测 #14")
+		}
+		// Second confirm after reviewing #14 must succeed and close modal!
+		if err := tt.Click("确认以我的草稿覆盖"); err != nil {
+			t.Fatalf("click overwrite #2: %v", err)
+		}
+		waitForInboxIdle(t, tt, view)
+	}
+
+	if ctrl.conflictOpen.Peek() {
+		t.Fatalf("expected conflict dialog closed after confirming overwrite against #14")
+	}
+	finalEnt, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: entityID})
+	if err != nil {
+		t.Fatalf("GetEntity final: %v", err)
+	}
+	if stringPtrValue(finalEnt.Entity.Summary) != "人工冲突覆盖草稿" || finalEnt.Entity.ObservationSeq != 14 {
+		t.Fatalf("unexpected final entity after conflict recovery: summary=%q seq=%d",
+			stringPtrValue(finalEnt.Entity.Summary), finalEnt.Entity.ObservationSeq)
+	}
+}
+
+func TestPRB3R4AdoptLatestObservationFailurePreservesBaseSeqAndStaleNotice(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	var entityID string
+	for seq := 1; seq <= 12; seq++ {
+		ch := domain.ObservationChangeUpdate
+		if seq == 1 {
+			ch = domain.ObservationChangeCreated
+		}
+		out := observeTestEntity(t, svc, "src-r4-adopt", "ent-r4-adopt", "open", fmt.Sprintf("adp-%d", seq), fmt.Sprintf("adp:%d", seq),
+			ch, fmt.Sprintf("Adopt Entity #%d", seq), fmt.Sprintf("ADOPT_OBS_%d_BODY", seq), nil)
+		entityID = out.Entity.ID
+	}
+
+	var failGetEntity atomic.Bool
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		inboxRetryBackoff:    20 * time.Millisecond,
+		inboxMaxRetryBackoff: 40 * time.Millisecond,
+		getEntity: func(c context.Context, in domain.EntityGetInput) (domain.EntityGetOutput, error) {
+			if failGetEntity.Load() {
+				return domain.EntityGetOutput{}, errors.New("simulated sqlite timeout")
+			}
+			return svc.GetEntity(c, in)
+		},
+	}, 1280, 800)
+
+	ctrl := view.controller()
+	if err := tt.Click("entity-row-" + entityID); err != nil {
+		t.Fatalf("click entity: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+
+	// Edit local draft based on #12.
+	ctrl.editorSummary.Set("基于12号的本地草稿")
+	ctrl.OnSummaryInputChanged()
+	tt.Frame()
+
+	// New observation #13 arrives.
+	observeTestEntity(t, svc, "src-r4-adopt", "ent-r4-adopt", "closed", "adp-13", "adp:13",
+		domain.ObservationChangeTerminal, "Adopt Entity #13", "ADOPT_OBS_13_BODY", nil)
+	waitForInboxIdle(t, tt, view)
+	if _, ok := tt.Find("stale-observation-banner"); !ok {
+		t.Fatalf("expected stale-observation-banner visible")
+	}
+
+	// Simulate failure when clicking "切换至最新快照".
+	failGetEntity.Store(true)
+	if err := tt.Click("切换至最新快照"); err != nil {
+		t.Fatalf("click 切换至最新快照: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+
+	// BaseObservationSeq MUST still be 12, stale banner MUST remain, body MUST still be #12, error MUST be shown!
+	if d := ctrl.drafts[entityID]; d == nil || d.BaseObservationSeq != 12 {
+		t.Fatalf("expected draft.BaseObservationSeq preserved at 12 after failed adopt, got %+v", d)
+	}
+	if _, ok := tt.Find("stale-observation-banner"); !ok {
+		t.Fatalf("expected stale-observation-banner preserved after failed adopt")
+	}
+	if !strings.Contains(ctrl.actionError.Peek(), "切换至最新快照失败") {
+		t.Fatalf("expected actionError to report adopt failure, got %q", ctrl.actionError.Peek())
+	}
+	if !tt.HasText("ADOPT_OBS_12_BODY") || tt.HasText("ADOPT_OBS_13_BODY") {
+		t.Fatalf("expected UI to remain on #12 after failed adopt")
+	}
+
+	// Saving now MUST still fail stale_observation (cannot bypass with premature #13 baseline).
+	if err := tt.Click("保存分拣"); err != nil {
+		t.Fatalf("click 保存分拣 after failed adopt: %v", err)
+	}
+	tt.Frame()
+	entCheck, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: entityID})
+	if err != nil {
+		t.Fatalf("GetEntity check: %v", err)
+	}
+	if stringPtrValue(entCheck.Entity.Summary) == "基于12号的本地草稿" {
+		t.Fatalf("save bypassed stale_observation guard after failed adopt!")
+	}
+
+	// Now recover GetEntity, click "切换至最新快照" -> succeeds, advances to #13, and save succeeds.
+	failGetEntity.Store(false)
+	if err := tt.Click("切换至最新快照"); err != nil {
+		t.Fatalf("click 切换至最新快照 recovery: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	if d := ctrl.drafts[entityID]; d == nil || d.BaseObservationSeq != 13 {
+		t.Fatalf("expected draft.BaseObservationSeq advanced to 13 after successful adopt, got %+v", d)
+	}
+	if !tt.HasText("ADOPT_OBS_13_BODY") {
+		t.Fatalf("expected #13 body loaded after successful adopt")
+	}
+	if err := tt.Click("保存分拣"); err != nil {
+		t.Fatalf("click 保存分拣 after successful adopt: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	entSaved, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: entityID})
+	if err != nil {
+		t.Fatalf("GetEntity saved: %v", err)
+	}
+	if stringPtrValue(entSaved.Entity.Summary) != "基于12号的本地草稿" {
+		t.Fatalf("expected draft saved after successful adopt, got %q", stringPtrValue(entSaved.Entity.Summary))
+	}
+}
+
+func TestPRB3R5WorstCase900x600StackedBannersDispatchAndTimelineKeepsSaveButtonInBounds(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	installTestTargetPlugin(t, svc, "tg-r5", "R5 活跃外发目标")
+
+	issueURL := "https://github.com/org/repo/issues/900"
+	var entityID, obs1MsgID string
+	for seq := 1; seq <= 3; seq++ {
+		ch := domain.ObservationChangeUpdate
+		if seq == 1 {
+			ch = domain.ObservationChangeCreated
+		}
+		out := observeTestEntity(t, svc, "src-r5-layout", "ent-r5-1", "open", fmt.Sprintf("r5-%d", seq), fmt.Sprintf("r5:%d", seq),
+			ch, fmt.Sprintf("900x600 极端堆叠验收事项 #%d", seq),
+			strings.Repeat(fmt.Sprintf("极端堆叠正文内容行 #%d。\n", seq), 12), &issueURL)
+		entityID = out.Entity.ID
+		if seq == 1 {
+			obs1MsgID = out.Message.ID
+		}
+	}
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{}, 900, 600)
+	tt.SetTitleBar(mygoui.TitleBar{Height: 38, Left: 76, Bottom: 32})
+	ctrl := view.controller()
+
+	if err := tt.Click("entity-row-" + entityID); err != nil {
+		t.Fatalf("click entity: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+
+	// Stack ALL worst-case elements simultaneously at 900x600:
+	// 1. Expanded timeline (default true)
+	// 2. Active Target dispatch strip (visible because target is installed)
+	// 3. Historical snapshot banner (switch to #1)
+	if err := tt.Click("obs-row-" + obs1MsgID); err != nil {
+		t.Fatalf("click historical #1: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+
+	// 4. Local unsaved draft ("未保存草稿" + "放弃草稿")
+	ctrl.editorSummary.Set("900x600 极端堆叠下的本地草稿")
+	ctrl.OnSummaryInputChanged()
+	tt.Frame()
+
+	// 5. Concurrent Agent triage update -> triggers server-update-banner
+	if _, err := svc.TriageEntity(ctx, domain.EntityTriageInput{
+		EntityID:         entityID,
+		TriageStatus:     domain.TriageStatusTriaged,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: 0,
+		Summary:          domain.Set("Agent 并发摘要更新"),
+		ExplicitStatus:   true,
+	}); err != nil {
+		t.Fatalf("agent triage: %v", err)
+	}
+	// 6. New observation #4 -> triggers stale-observation-banner
+	observeTestEntity(t, svc, "src-r5-layout", "ent-r5-1", "closed", "r5-4", "r5:4",
+		domain.ObservationChangeTerminal, "900x600 极端堆叠验收事项 #4", "OBS_4_BODY", &issueURL)
+	waitForInboxIdle(t, tt, view)
+
+	// Confirm all worst-case sections are present simultaneously.
+	headerRect, okH := tt.Find("detail-header")
+	timelineRect, okTL := tt.Find("observation-timeline")
+	bodyRect, okB := tt.Find("message-body-scroll")
+	dispatchRect, okD := tt.Find("detail-dispatch-section")
+	triageRect, okT := tt.Find("triage-editor-panel")
+	edScrollRect, okEd := tt.Find("triage-editor-scroll")
+	saveBtnRect, okSave := tt.Find("保存分拣")
+	if !okH || !okTL || !okB || !okD || !okT || !okEd || !okSave {
+		t.Fatalf("missing worst-case 900x600 elements: header=%v timeline=%v body=%v dispatch=%v triage=%v edScroll=%v saveBtn=%v",
+			okH, okTL, okB, okD, okT, okEd, okSave)
+	}
+	if _, ok := tt.Find("historical-snapshot-banner"); !ok {
+		t.Fatalf("expected historical-snapshot-banner present")
+	}
+	if _, ok := tt.Find("stale-observation-banner"); !ok {
+		t.Fatalf("expected stale-observation-banner present")
+	}
+	if _, ok := tt.Find("server-update-banner"); !ok {
+		t.Fatalf("expected server-update-banner present")
+	}
+
+	// Assert strict 900x600 vertical invariants: zero clipping, zero overlap, save button completely in bounds!
+	if bodyRect.H < 120 {
+		t.Fatalf("900x600 worst-case body height=%v < 120 (header=%+v timeline=%+v body=%+v triage=%+v)",
+			bodyRect.H, headerRect, timelineRect, bodyRect, triageRect)
+	}
+	if edScrollRect.H < 72 {
+		t.Fatalf("900x600 worst-case triage-editor-scroll height=%v < 72 (edScroll=%+v triage=%+v dispatch=%+v)",
+			edScrollRect.H, edScrollRect, triageRect, dispatchRect)
+	}
+	if timelineRect.Y < headerRect.Y+headerRect.H-0.5 {
+		t.Fatalf("900x600 worst-case timeline overlaps header: header=%+v timeline=%+v", headerRect, timelineRect)
+	}
+	if bodyRect.Y < timelineRect.Y+timelineRect.H-0.5 {
+		t.Fatalf("900x600 worst-case body overlaps timeline: timeline=%+v body=%+v", timelineRect, bodyRect)
+	}
+	if bodyRect.Y+bodyRect.H > triageRect.Y+0.5 {
+		t.Fatalf("900x600 worst-case body overlaps triage panel: body=%+v triage=%+v", bodyRect, triageRect)
+	}
+	if triageRect.Y+triageRect.H > 600.5 {
+		t.Fatalf("900x600 worst-case triage panel overflows bottom: triage=%+v", triageRect)
+	}
+	if edScrollRect.Y+edScrollRect.H > 600.5 {
+		t.Fatalf("900x600 worst-case triage-editor-scroll overflows bottom: edScroll=%+v", edScrollRect)
+	}
+	if saveBtnRect.Y < 0 || saveBtnRect.Y+saveBtnRect.H > 600.0 {
+		t.Fatalf("900x600 worst-case 保存分拣 button out of window bounds: saveBtn=%+v edScroll=%+v triage=%+v",
+			saveBtnRect, edScrollRect, triageRect)
+	}
+	if saveBtnRect.Y < edScrollRect.Y-0.5 || saveBtnRect.Y+saveBtnRect.H > edScrollRect.Y+edScrollRect.H+0.5 {
+		t.Fatalf("900x600 worst-case 保存分拣 button clipped outside triage-editor-scroll: saveBtn=%+v edScroll=%+v",
+			saveBtnRect, edScrollRect)
+	}
+	assertNoForbiddenInternalCopy(t, tt)
+	assertReactiveHygiene(t, tt)
+}
+
+func TestPRB3R6RestoreSwitchBackToNewAndCancelCleanup(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	sourceArtifact := filepath.Clean(filepath.Join("..", "..", "testdata", "canary", "canary-source.ts"))
+
+	preview, err := svc.PreviewPlugin(sourceArtifact, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin: %v", err)
+	}
+	defaultManifestName := preview.Manifest.Name
+	inst, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+		InstanceID:             "r6-hist-src",
+		DisplayName:            "历史归档仓库",
+		ArtifactPath:           preview.ArtifactPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:49370/feed.json"},
+		Enabled:                domain.Ptr(false),
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin: %v", err)
+	}
+	if err := svc.UninstallPlugin(ctx, inst.InstanceID); err != nil {
+		t.Fatalf("UninstallPlugin: %v", err)
+	}
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		PickPluginFile: func() (string, error) {
+			return sourceArtifact, nil
+		},
+	}, 1280, 800)
+	pc := view.controller().plugins
+
+	if err := tt.Click("nav-插件管理"); err != nil {
+		t.Fatalf("click nav-插件管理: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("选择本地插件文件"); err != nil {
+		t.Fatalf("click 选择本地插件文件: %v", err)
+	}
+	tt.Frame()
+
+	// Case 1: Default name -> switch to restore -> switch back to new restores manifest default name.
+	if pc.reviewDisplayName.Peek() != defaultManifestName {
+		t.Fatalf("expected initial reviewDisplayName %q, got %q", defaultManifestName, pc.reviewDisplayName.Peek())
+	}
+	pc.SelectReviewRestoreMode("restore")
+	tt.Frame()
+	if pc.reviewDisplayName.Peek() != "历史归档仓库" || pc.reviewRestoreSourceKey.Peek() != "r6-hist-src" {
+		t.Fatalf("expected restore display name '历史归档仓库' & key 'r6-hist-src', got name=%q key=%q",
+			pc.reviewDisplayName.Peek(), pc.reviewRestoreSourceKey.Peek())
+	}
+	pc.SelectReviewRestoreMode("new")
+	tt.Frame()
+	if pc.reviewDisplayName.Peek() != defaultManifestName {
+		t.Fatalf("switching back to new retained historical name: got %q, want %q", pc.reviewDisplayName.Peek(), defaultManifestName)
+	}
+	if pc.reviewRestoreMode.Peek() != "new" || pc.reviewRestoreSourceKey.Peek() != "" {
+		t.Fatalf("expected clean new mode, got mode=%q key=%q", pc.reviewRestoreMode.Peek(), pc.reviewRestoreSourceKey.Peek())
+	}
+
+	// Case 2: Custom name in new mode -> switch to restore -> switch back to new preserves custom name.
+	pc.reviewDisplayName.Set("我的自定义新来源")
+	tt.Frame()
+	pc.SelectReviewRestoreSource("r6-hist-src")
+	tt.Frame()
+	if pc.reviewDisplayName.Peek() != "历史归档仓库" {
+		t.Fatalf("expected restore display name '历史归档仓库', got %q", pc.reviewDisplayName.Peek())
+	}
+	pc.SelectReviewRestoreMode("new")
+	tt.Frame()
+	if pc.reviewDisplayName.Peek() != "我的自定义新来源" {
+		t.Fatalf("expected custom new-mode display name '我的自定义新来源' preserved, got %q", pc.reviewDisplayName.Peek())
+	}
+
+	// Case 3: Switch to restore, then cancel review dialog -> ALL internal restore & display state cleared.
+	pc.SelectReviewRestoreMode("restore")
+	tt.Frame()
+	pc.CancelReview()
+	tt.Frame()
+
+	if pc.reviewOpen.Peek() {
+		t.Fatalf("expected review dialog closed after CancelReview")
+	}
+	if pc.reviewRestoreMode.Peek() != "new" {
+		t.Fatalf("expected reviewRestoreMode reset to 'new' after cancel, got %q", pc.reviewRestoreMode.Peek())
+	}
+	if pc.reviewRestoreSourceKey.Peek() != "" {
+		t.Fatalf("expected reviewRestoreSourceKey cleared after cancel, got %q", pc.reviewRestoreSourceKey.Peek())
+	}
+	if pc.reviewState.Peek() != nil {
+		t.Fatalf("expected reviewState cleared after cancel")
+	}
+	if pc.reviewDisplayName.Peek() != "" || pc.reviewNewDisplayName != "" {
+		t.Fatalf("expected review display names cleared after cancel, got sig=%q new=%q",
+			pc.reviewDisplayName.Peek(), pc.reviewNewDisplayName)
 	}
 }

@@ -750,9 +750,15 @@ func (d *deliveriesController) DispatchSelectedMessage() {
 	}
 
 	// Dispatch the exact currently viewed observation snapshot (selectedMessageID),
-	// whether historical or latest head.
+	// verifying it belongs to the currently selected entity before creating any delivery.
+	if det.entity.ID == "" || det.entity.ID != d.inbox.selectedEntityID.Peek() {
+		return
+	}
 	targetMsgID := det.viewingMessage.ID
-	if targetMsgID == "" {
+	if targetMsgID == "" || det.viewingMessage.EntityID != det.entity.ID {
+		return
+	}
+	if selMsgID := d.inbox.selectedMessageID.Peek(); selMsgID != "" && selMsgID != targetMsgID {
 		return
 	}
 

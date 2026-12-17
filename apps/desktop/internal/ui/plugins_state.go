@@ -124,6 +124,7 @@ type pluginsController struct {
 	reviewOpen              *mygoui.Signal[bool]
 	reviewState             *mygoui.Signal[*pluginReviewState]
 	reviewDisplayName       *mygoui.Signal[string]
+	reviewNewDisplayName    string                 // preserves default or user-edited display name for "new" mode
 	reviewRestoreMode       *mygoui.Signal[string] // "new" (default) | "restore"
 	reviewRestoreSourceKey  *mygoui.Signal[string]
 	reviewTargetID          *mygoui.Signal[string]
@@ -807,6 +808,7 @@ func (p *pluginsController) OpenInstallPreview(artifactPath string) {
 		}
 	}
 
+	p.reviewNewDisplayName = preview.Manifest.Name
 	p.reviewDisplayName.Set(preview.Manifest.Name)
 	p.reviewRestoreMode.Set("new")
 	p.reviewRestoreSourceKey.Set("")
@@ -873,9 +875,19 @@ func (p *pluginsController) OnSourceAutoArchiveChanged() {
 }
 
 // SelectReviewRestoreMode switches the Source install dialog between "new" (新建独立来源)
-// and "restore" (恢复历史来源).
+// and "restore" (恢复历史来源), preserving the "new" mode's default or user-edited display name.
 func (p *pluginsController) SelectReviewRestoreMode(mode string) {
+	prevMode := p.reviewRestoreMode.Peek()
 	if mode != "restore" {
+		if prevMode == "restore" {
+			restoreName := p.reviewNewDisplayName
+			if restoreName == "" {
+				if rs := p.reviewState.Peek(); rs != nil && rs.Preview != nil {
+					restoreName = rs.Preview.Manifest.Name
+				}
+			}
+			p.reviewDisplayName.Set(restoreName)
+		}
 		p.reviewRestoreMode.Set("new")
 		p.reviewRestoreSourceKey.Set("")
 		p.reviewError.Set("")
@@ -887,12 +899,15 @@ func (p *pluginsController) SelectReviewRestoreMode(mode string) {
 		p.reviewRestoreSourceKey.Set("")
 		return
 	}
+	if prevMode != "restore" {
+		p.reviewNewDisplayName = p.reviewDisplayName.Peek()
+	}
 	p.reviewRestoreMode.Set("restore")
 	p.reviewError.Set("")
 	if p.reviewRestoreSourceKey.Peek() == "" {
 		first := rs.TombstonedSources[0]
 		p.reviewRestoreSourceKey.Set(first.SourceKey)
-		if curName := strings.TrimSpace(p.reviewDisplayName.Peek()); (curName == "" || curName == rs.Preview.Manifest.Name) && strings.TrimSpace(first.DisplayName) != "" {
+		if strings.TrimSpace(first.DisplayName) != "" {
 			p.reviewDisplayName.Set(first.DisplayName)
 		}
 	}
@@ -903,6 +918,9 @@ func (p *pluginsController) SelectReviewRestoreSource(sourceKey string) {
 	rs := p.reviewState.Peek()
 	if rs == nil {
 		return
+	}
+	if p.reviewRestoreMode.Peek() != "restore" {
+		p.reviewNewDisplayName = p.reviewDisplayName.Peek()
 	}
 	p.reviewRestoreMode.Set("restore")
 	p.reviewRestoreSourceKey.Set(sourceKey)
@@ -1017,6 +1035,10 @@ func (p *pluginsController) OpenReauthorizePreview(instanceID string, newArtifac
 		newPathForReauth = preview.ArtifactPath
 	}
 
+	p.reviewRestoreMode.Set("new")
+	p.reviewRestoreSourceKey.Set("")
+	p.reviewDisplayName.Set("")
+	p.reviewNewDisplayName = ""
 	p.reviewLoopbackConfirmed.Set(false)
 	p.reviewError.Set("")
 	p.reviewDerivedPreview.Set(reviewDerivedPreviewState{})
@@ -1040,12 +1062,23 @@ func (p *pluginsController) OpenReauthorizePreview(instanceID string, newArtifac
 	p.reviewOpen.Set(true)
 }
 
-func (p *pluginsController) CancelReview() {
+func (p *pluginsController) clearReviewTransientState() {
 	p.reviewOpen.Set(false)
+	p.reviewState.Set(nil)
+	p.reviewRestoreMode.Set("new")
+	p.reviewRestoreSourceKey.Set("")
+	p.reviewDisplayName.Set("")
+	p.reviewNewDisplayName = ""
+	p.reviewLoopbackConfirmed.Set(false)
 	p.reviewError.Set("")
+	p.reviewDerivedPreview.Set(reviewDerivedPreviewState{})
 	for _, sig := range p.reviewSecretInputs {
 		sig.Set("")
 	}
+}
+
+func (p *pluginsController) CancelReview() {
+	p.clearReviewTransientState()
 }
 
 func (p *pluginsController) ConfirmReview() {
@@ -1076,8 +1109,7 @@ func (p *pluginsController) ConfirmReview() {
 			}
 			return
 		}
-		p.reviewOpen.Set(false)
-		p.reviewError.Set("")
+		p.clearReviewTransientState()
 		p.switchSelectedInstance(updated.InstanceID, true)
 		if rs.IsUpgrade {
 			p.feedbackMsg.Set(fmt.Sprintf("已将「%s」原子升级至 v%s 并完成授权，原有配置、凭据与运行状态已保留。", updated.DisplayName, preview.Manifest.Version))
@@ -1168,12 +1200,8 @@ func (p *pluginsController) ConfirmReview() {
 		return
 	}
 
-	// Immediately wipe write-only secret inputs from memory/signals and switch cleanly (R4).
-	for _, sig := range p.reviewSecretInputs {
-		sig.Set("")
-	}
-	p.reviewOpen.Set(false)
-	p.reviewError.Set("")
+	// Immediately wipe write-only secret inputs and transient restore/review state (R4 / R6).
+	p.clearReviewTransientState()
 	p.showImportBar.Set(false)
 	p.importPathInput.Set("")
 	p.switchSelectedInstance(inst.InstanceID, true)

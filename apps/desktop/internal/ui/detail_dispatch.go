@@ -67,7 +67,11 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 		dels := ctrl.detail.Get().deliveries
 		pending := dc.PendingForMessage(selID)
 		exp := dc.dispatchExpanded.Get()
-		return s.Px(computeDispatchStripReserve(sz.Width, sz.Height, len(targets) > 0, len(dels) > 0, len(pending) > 0, exp) + 12)
+		reserve := computeDispatchStripReserve(sz.Width, sz.Height, len(targets) > 0, len(dels) > 0, len(pending) > 0, exp)
+		if isCompactDetailLayout(sz.Width, sz.Height) {
+			return s.Px(reserve)
+		}
+		return s.Px(reserve + 12)
 	}
 
 	selectedLongTargetName := func() string {

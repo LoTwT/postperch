@@ -450,6 +450,13 @@ func (d detailState) IsViewingHistorical() bool {
 		d.viewingMessage.ID != d.entity.HeadMessageID
 }
 
+type inboxFilterKey struct {
+	group      InboxGroup
+	unreadOnly bool
+	sourceKey  string
+	label      string
+}
+
 // inboxController manages all reactive state and AppService interactions for the desktop shell.
 // All signal mutations happen on the MyGo UI main thread (or are marshaled via uiCtx.Post).
 type inboxController struct {
@@ -475,10 +482,18 @@ type inboxController struct {
 	initialInboxReadyOnce atomic.Bool
 
 	// Monotonic generation counters (UI-thread owned) to discard out-of-order async responses.
-	listReqGen   uint64
-	detailReqGen uint64
-	listCancel   context.CancelFunc
-	detailCancel context.CancelFunc
+	// detailReqGen tracks user-initiated entity/observation navigation; bgDetailReqGen tracks
+	// passive background refreshes so background refreshes never cancel or supersede user navigation.
+	listReqGen          uint64
+	listResetGen        uint64
+	listResetInFlight   bool
+	activeFilterKey     inboxFilterKey
+	detailReqGen        uint64
+	activeUserDetailGen uint64
+	userDetailInFlight  bool
+	bgDetailReqGen      uint64
+	listCancel          context.CancelFunc
+	detailCancel        context.CancelFunc
 
 	inboxRetryMu       sync.Mutex
 	inboxRetryCancel   func()
@@ -625,6 +640,20 @@ func (c *inboxController) bumpDetailReqGen() uint64 {
 	return c.detailReqGen
 }
 
+func (c *inboxController) bumpBgDetailReqGen() uint64 {
+	c.bgDetailReqGen++
+	return c.bgDetailReqGen
+}
+
+func (c *inboxController) currentFilterKey() inboxFilterKey {
+	return inboxFilterKey{
+		group:      c.activeGroup.Peek(),
+		unreadOnly: c.unreadOnly.Peek(),
+		sourceKey:  c.sourceFilter.Peek(),
+		label:      c.labelFilter.Peek(),
+	}
+}
+
 func (c *inboxController) init() {
 	registerActiveInboxController(c)
 	if c.opts.viewHandle != nil {
@@ -723,8 +752,9 @@ func (c *inboxController) init() {
 	}
 
 	initialList := c.queryListPagesCtx(context.Background(), GroupUntriaged, false, "", "", 1)
-	initialCat := c.loadSourcesAndPluginCountCtx(context.Background(), initialList.entities)
+	initialCat := c.loadSourcesAndPluginCountCtx(context.Background(), initialList.entities, "")
 	c.cachedPluginSources = initialCat.pluginSources
+	c.activeFilterKey = inboxFilterKey{group: GroupUntriaged}
 	initialLabels := collectKnownLabels(initialList.entities, nil)
 
 	if c.opts.afterInitialLoad != nil {
@@ -985,7 +1015,7 @@ type sourceCatalogSnapshot struct {
 	reapprovalCount   int
 }
 
-func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, entities []domain.EntityListItem) sourceCatalogSnapshot {
+func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, entities []domain.EntityListItem, activeFilter string) sourceCatalogSnapshot {
 	catalog := make(map[string]sourceDisplayInfo)
 	var pluginSources []sourceOption
 	var pluginCount int
@@ -1039,10 +1069,6 @@ func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, enti
 		}
 	}
 
-	activeFilter := ""
-	if c.sourceFilter != nil {
-		activeFilter = c.sourceFilter.Peek()
-	}
 	options := buildSourceOptions(pluginSources, catalog, entities, activeFilter)
 	return sourceCatalogSnapshot{
 		options:           options,
@@ -1173,7 +1199,7 @@ func (c *inboxController) applySourceCatalogSnapshot(snap sourceCatalogSnapshot,
 func (c *inboxController) syncDerivedCatalogs(entities []domain.EntityListItem) {
 	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
 	defer cancel()
-	snap := c.loadSourcesAndPluginCountCtx(ctx, entities)
+	snap := c.loadSourcesAndPluginCountCtx(ctx, entities, c.sourceFilter.Peek())
 	c.applySourceCatalogSnapshot(snap, entities)
 }
 
@@ -1327,6 +1353,7 @@ func (c *inboxController) scheduleInboxEventBusRefresh() {
 type asyncDetailResult struct {
 	entityID       string
 	requestedMsgID string
+	fellBackToHead bool
 	entOut         domain.EntityGetOutput
 	msgOut         domain.MessageGetOutput
 	sourceInfo     *sourceDisplayInfo
@@ -1366,10 +1393,12 @@ func (c *inboxController) fetchDetailAsyncPayload(
 		targetMsgID = entOut.Entity.HeadMessageID
 	}
 
+	fellBackToHead := false
 	msgOut, err := c.getMessageFn(ctx, targetMsgID)
 	if err != nil {
 		// If a requested historical message disappeared, fall back cleanly to head; otherwise surface transient error.
 		if domain.IsErrorCode(err, domain.ErrCodeNotFound) && targetMsgID != entOut.Entity.HeadMessageID {
+			fellBackToHead = true
 			targetMsgID = entOut.Entity.HeadMessageID
 			msgOut, err = c.getMessageFn(ctx, targetMsgID)
 		}
@@ -1380,6 +1409,13 @@ func (c *inboxController) fetchDetailAsyncPayload(
 				notFound:       domain.IsErrorCode(err, domain.ErrCodeNotFound),
 				err:            err,
 			}
+		}
+	}
+	if msgOut.Message.EntityID != entOut.Entity.ID {
+		return asyncDetailResult{
+			entityID:       entityID,
+			requestedMsgID: targetMsgID,
+			err:            fmt.Errorf("message %s belongs to entity %s, expected %s", msgOut.Message.ID, msgOut.Message.EntityID, entOut.Entity.ID),
 		}
 	}
 
@@ -1402,6 +1438,7 @@ func (c *inboxController) fetchDetailAsyncPayload(
 	return asyncDetailResult{
 		entityID:       entityID,
 		requestedMsgID: targetMsgID,
+		fellBackToHead: fellBackToHead,
 		entOut:         entOut,
 		msgOut:         msgOut,
 		sourceInfo:     srcInfo,
@@ -1418,10 +1455,11 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 	}
 	c.inboxReloadQueued.Store(false)
 
-	group := c.activeGroup.Peek()
-	unreadOnly := c.unreadOnly.Peek()
-	sourceFilter := c.sourceFilter.Peek()
-	labelFilter := c.labelFilter.Peek()
+	fk := c.currentFilterKey()
+	group := fk.group
+	unreadOnly := fk.unreadOnly
+	sourceFilter := fk.sourceKey
+	labelFilter := fk.label
 	pages := c.loadedPages
 	selEntityID := c.selectedEntityID.Peek()
 	selMsgID := c.selectedMessageID.Peek()
@@ -1432,13 +1470,27 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 	if prevDetail.loaded && prevDetail.entity.ID == selEntityID && len(prevDetail.observations) > obsLimit {
 		obsLimit = len(prevDetail.observations)
 	}
-	// Follow latest head automatically ONLY when the user was already viewing head and has no dirty draft.
-	followLatest := !prevDetail.IsViewingHistorical() && (draft == nil || !draft.IsDirty())
+	// Follow latest head automatically ONLY when no explicit historical snapshot is targeted
+	// and the user was already viewing head for this entity with no dirty draft.
+	followLatest := selMsgID == "" ||
+		(prevDetail.loaded && prevDetail.entity.ID == selEntityID && !prevDetail.IsViewingHistorical() && (draft == nil || !draft.IsDirty()))
 
 	listGen := c.bumpListReqGen()
-	var detailGen uint64
-	if selEntityID != "" {
-		detailGen = c.bumpDetailReqGen()
+	if c.listResetInFlight {
+		if c.listCancel != nil {
+			c.listCancel()
+			c.listCancel = nil
+		}
+		c.listResetGen = listGen
+	}
+
+	// Never bump detailReqGen or hijack an in-flight user-initiated entity/observation navigation.
+	shouldFetchDetail := selEntityID != "" && !c.userDetailInFlight
+	var snapDetailGen uint64
+	var bgDetailGen uint64
+	if shouldFetchDetail {
+		snapDetailGen = c.detailReqGen
+		bgDetailGen = c.bumpBgDetailReqGen()
 	}
 
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
@@ -1482,7 +1534,7 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 		}
 
 		var detRes *asyncDetailResult
-		if selEntityID != "" {
+		if shouldFetchDetail {
 			if ctx.Err() != nil {
 				detRes = &asyncDetailResult{entityID: selEntityID, requestedMsgID: selMsgID, err: ctx.Err()}
 			} else {
@@ -1504,8 +1556,12 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 				return
 			}
 
+			if listGen == c.listResetGen {
+				c.listResetInFlight = false
+			}
+
 			listOK := true
-			if listGen == c.listReqGen {
+			if listGen == c.listReqGen && fk == c.currentFilterKey() {
 				if nextList.errMsg != "" {
 					// Preserve previously loaded good list instead of overwriting UI with a transient error.
 					if prev := c.listState.Peek(); prev.errMsg != "" {
@@ -1513,6 +1569,7 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 					}
 					listOK = false
 				} else {
+					c.activeFilterKey = fk
 					c.listState.Set(nextList)
 					c.syncEntityDerivedCatalogs(nextList.entities, refreshedCatalog)
 					c.notifyInitialInboxReady(nextList)
@@ -1520,8 +1577,12 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 			}
 
 			detailOK := true
-			if detRes != nil && detailGen == c.detailReqGen && c.selectedEntityID.Peek() == detRes.entityID {
-				detailOK = c.applyBackgroundDetailResult(*detRes)
+			if detRes != nil &&
+				bgDetailGen == c.bgDetailReqGen &&
+				snapDetailGen == c.detailReqGen &&
+				!c.userDetailInFlight &&
+				c.selectedEntityID.Peek() == detRes.entityID {
+				detailOK = c.applyBackgroundDetailResult(*detRes, selEntityID, selMsgID, followLatest)
 			}
 
 			if listOK && detailOK {
@@ -1548,7 +1609,12 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 	}()
 }
 
-func (c *inboxController) applyBackgroundDetailResult(res asyncDetailResult) bool {
+func (c *inboxController) applyBackgroundDetailResult(
+	res asyncDetailResult,
+	targetEntityID string,
+	targetMessageID string,
+	followLatest bool,
+) bool {
 	if res.err != nil {
 		if res.notFound {
 			return true
@@ -1559,6 +1625,23 @@ func (c *inboxController) applyBackgroundDetailResult(res asyncDetailResult) boo
 	freshEnt := res.entOut.Entity.Clone()
 	freshHead := res.entOut.HeadMessage.Clone()
 	freshViewing := res.msgOut.Message.Clone()
+
+	// Hard invariant checks: never apply a mismatched entity or cross-entity message snapshot.
+	if freshEnt.ID == "" || freshEnt.ID != targetEntityID || c.selectedEntityID.Peek() != freshEnt.ID {
+		return true
+	}
+	if freshViewing.EntityID != freshEnt.ID {
+		return true
+	}
+	if !followLatest && targetMessageID != "" {
+		if c.selectedMessageID.Peek() != targetMessageID {
+			return true
+		}
+		if !res.fellBackToHead && freshViewing.ID != targetMessageID {
+			return true
+		}
+	}
+
 	obs := cloneObservations(res.entOut.Observations)
 
 	dispName, tomb := c.resolveSourceDisplayPeek(freshEnt.SourceKey, "")
@@ -1576,7 +1659,7 @@ func (c *inboxController) applyBackgroundDetailResult(res asyncDetailResult) boo
 		prevDetail := c.detail.Peek()
 		mergedEnt := prevDetail.entity.Clone()
 		viewingMsg := prevDetail.viewingMessage.Clone()
-		if !prevDetail.loaded || prevDetail.entity.ID != freshEnt.ID {
+		if !prevDetail.loaded || prevDetail.entity.ID != freshEnt.ID || viewingMsg.EntityID != freshEnt.ID {
 			mergedEnt = freshEnt.Clone()
 			viewingMsg = freshViewing.Clone()
 		} else {
@@ -1619,15 +1702,28 @@ func (c *inboxController) applyBackgroundDetailResult(res asyncDetailResult) boo
 				formatTriageStatusLabel(freshEnt.TriageStatus),
 			))
 		}
-		// Keep conflict modal synchronized if open for this entity.
+		// Keep conflict modal synchronized if open for this entity (track both TriageRevision AND ObservationSeq).
 		if c.conflictOpen.Peek() {
-			if cs := c.conflictState.Peek(); cs != nil && cs.EntityID == freshEnt.ID && freshEnt.TriageRevision > cs.ServerLatest.TriageRevision {
+			if cs := c.conflictState.Peek(); cs != nil && cs.EntityID == freshEnt.ID &&
+				(freshEnt.TriageRevision > cs.ServerLatest.TriageRevision || freshEnt.ObservationSeq > cs.ServerLatest.ObservationSeq) {
 				updatedCS := *cs
 				updatedCS.ServerLatest = freshEnt.Clone()
-				updatedCS.ErrorHint = fmt.Sprintf(
-					"服务端已更新至版本 #%d，请重新核对后再确认覆盖。",
-					freshEnt.TriageRevision,
-				)
+				if freshHead.Title != "" {
+					updatedCS.EntityTitle = freshHead.Title
+				}
+				if freshEnt.ObservationSeq > cs.ServerLatest.ObservationSeq && freshEnt.TriageRevision == cs.ServerLatest.TriageRevision {
+					updatedCS.ErrorHint = fmt.Sprintf(
+						"服务端已收到新观测（观测 #%d · 版本 #%d），请重新核对后再确认覆盖。",
+						freshEnt.ObservationSeq,
+						freshEnt.TriageRevision,
+					)
+				} else {
+					updatedCS.ErrorHint = fmt.Sprintf(
+						"服务端已更新至版本 #%d（观测 #%d），请重新核对后再确认覆盖。",
+						freshEnt.TriageRevision,
+						freshEnt.ObservationSeq,
+					)
+				}
 				c.conflictState.Set(&updatedCS)
 			}
 		}
@@ -1686,7 +1782,8 @@ func (c *inboxController) applyBackgroundDetailResult(res asyncDetailResult) boo
 }
 
 // reloadListResetPagination asynchronously reloads page 1 for the active filters,
-// cancelling any superseded list request and discarding stale out-of-order responses via listReqGen.
+// clearing pagination state immediately on the UI thread, cancelling any superseded list request,
+// and discarding stale out-of-order responses via listReqGen + activeFilterKey.
 func (c *inboxController) reloadListResetPagination() {
 	if c.closed.Load() {
 		return
@@ -1696,11 +1793,17 @@ func (c *inboxController) reloadListResetPagination() {
 		c.listCancel = nil
 	}
 	c.loadedPages = 1
-	group := c.activeGroup.Peek()
-	unreadOnly := c.unreadOnly.Peek()
-	sourceFilter := c.sourceFilter.Peek()
-	labelFilter := c.labelFilter.Peek()
+	fk := c.currentFilterKey()
+	c.activeFilterKey = fk
 	gen := c.bumpListReqGen()
+	c.listResetInFlight = true
+	c.listResetGen = gen
+
+	// Immediately clear stale nextCursor on the UI thread so LoadMore cannot run against old filter pages.
+	if prev := c.listState.Peek(); prev.nextCursor != nil {
+		prev.nextCursor = nil
+		c.listState.Set(prev)
+	}
 
 	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
 	c.listCancel = cancel
@@ -1710,10 +1813,10 @@ func (c *inboxController) reloadListResetPagination() {
 	go func() {
 		defer c.bgWG.Done()
 		defer cancel()
-		next := c.queryListPagesCtx(ctx, group, unreadOnly, sourceFilter, labelFilter, 1)
+		next := c.queryListPagesCtx(ctx, fk.group, fk.unreadOnly, fk.sourceKey, fk.label, 1)
 		var catSnap *sourceCatalogSnapshot
 		if next.errMsg == "" && ctx.Err() == nil {
-			s := c.loadSourcesAndPluginCountCtx(ctx, next.entities)
+			s := c.loadSourcesAndPluginCountCtx(ctx, next.entities, fk.sourceKey)
 			catSnap = &s
 		}
 
@@ -1723,9 +1826,13 @@ func (c *inboxController) reloadListResetPagination() {
 		}
 		c.uiCtx.Post(func() {
 			defer c.finishAsyncOp()
-			if c.closed.Load() || gen != c.listReqGen {
+			if gen == c.listResetGen {
+				c.listResetInFlight = false
+			}
+			if c.closed.Load() || gen != c.listReqGen || fk != c.currentFilterKey() {
 				return
 			}
+			c.activeFilterKey = fk
 			c.listState.Set(next)
 			if catSnap != nil {
 				c.applySourceCatalogSnapshot(*catSnap, next.entities)
@@ -1738,18 +1845,18 @@ func (c *inboxController) reloadListResetPagination() {
 
 // LoadMore asynchronously appends the next keyset page without altering selection, drafts, or scroll position.
 func (c *inboxController) LoadMore() {
-	if c.closed.Load() {
+	if c.closed.Load() || c.listResetInFlight {
 		return
 	}
 	cur := c.listState.Peek()
 	if cur.nextCursor == nil || cur.errMsg != "" {
 		return
 	}
+	fk := c.currentFilterKey()
+	if fk != c.activeFilterKey {
+		return
+	}
 	cursorVal := *cur.nextCursor
-	group := c.activeGroup.Peek()
-	unreadOnly := c.unreadOnly.Peek()
-	sourceFilter := c.sourceFilter.Peek()
-	labelFilter := c.labelFilter.Peek()
 	gen := c.bumpListReqGen()
 
 	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
@@ -1763,14 +1870,14 @@ func (c *inboxController) LoadMore() {
 	go func() {
 		defer c.bgWG.Done()
 		defer cancel()
-		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(group, unreadOnly, sourceFilter, labelFilter, &cursorVal))
+		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(fk.group, fk.unreadOnly, fk.sourceKey, fk.label, &cursorVal))
 		if c.closed.Load() {
 			c.finishAsyncOp()
 			return
 		}
 		c.uiCtx.Post(func() {
 			defer c.finishAsyncOp()
-			if c.closed.Load() || gen != c.listReqGen {
+			if c.closed.Load() || c.listResetInFlight || gen != c.listReqGen || fk != c.currentFilterKey() || fk != c.activeFilterKey {
 				return
 			}
 			if err != nil {
@@ -1869,18 +1976,19 @@ func (c *inboxController) SelectEntity(entityID string) {
 }
 
 // SelectEntityObservation selects entityID and displays targetMessageID (or entity head when empty)
-// asynchronously with detailReqGen out-of-order protection.
+// asynchronously with detailReqGen out-of-order protection and strict cross-entity isolation.
 func (c *inboxController) SelectEntityObservation(entityID, targetMessageID string) {
 	if entityID == "" || c.closed.Load() {
 		return
 	}
-	if c.selectedEntityID.Peek() == entityID {
+	prevEntityID := c.selectedEntityID.Peek()
+	if !c.userDetailInFlight && prevEntityID == entityID {
 		det := c.detail.Peek()
 		wantMsg := targetMessageID
 		if wantMsg == "" && det.loaded {
 			wantMsg = det.entity.HeadMessageID
 		}
-		if det.loaded && det.errMsg == "" && wantMsg != "" && det.viewingMessage.ID == wantMsg {
+		if det.loaded && det.errMsg == "" && wantMsg != "" && det.viewingMessage.ID == wantMsg && c.selectedMessageID.Peek() == wantMsg {
 			return
 		}
 	}
@@ -1890,9 +1998,17 @@ func (c *inboxController) SelectEntityObservation(entityID, targetMessageID stri
 		c.detailCancel = nil
 	}
 	gen := c.bumpDetailReqGen()
+	c.userDetailInFlight = true
+	c.activeUserDetailGen = gen
+
 	c.selectedEntityID.Set(entityID)
-	if targetMessageID != "" {
-		c.selectedMessageID.Set(targetMessageID)
+	c.selectedMessageID.Set(targetMessageID)
+	if prevEntityID != entityID {
+		// Synchronously clear the previous entity's detail & body so background refreshes,
+		// triage submissions, and manual dispatches can never target the old entity during load.
+		c.detail.Set(detailState{loaded: false})
+		c.bodyContent.Set("")
+		c.serverLatest.Set(nil)
 	}
 
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
@@ -1911,16 +2027,22 @@ func (c *inboxController) SelectEntityObservation(entityID, targetMessageID stri
 		}
 		c.uiCtx.Post(func() {
 			defer c.finishAsyncOp()
-			if c.closed.Load() || gen != c.detailReqGen {
+			if gen == c.activeUserDetailGen {
+				c.userDetailInFlight = false
+			}
+			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
 				return
 			}
-			c.applySelectedEntityDetailResult(res)
+			c.applySelectedEntityDetailResult(res, entityID, targetMessageID)
 		})
 		c.notifyAsyncWake()
 	}()
 }
 
-func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult) {
+func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult, targetEntityID, targetMessageID string) {
+	if c.selectedEntityID.Peek() != targetEntityID {
+		return
+	}
 	if res.err != nil {
 		c.selectedEntityID.Set(res.entityID)
 		c.detail.Set(detailState{
@@ -1934,6 +2056,15 @@ func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult)
 	ent := res.entOut.Entity.Clone()
 	headMsg := res.entOut.HeadMessage.Clone()
 	viewMsg := res.msgOut.Message.Clone()
+
+	// Hard invariant checks: discard any mismatched entity or observation snapshot.
+	if ent.ID == "" || ent.ID != targetEntityID || viewMsg.EntityID != ent.ID {
+		return
+	}
+	if targetMessageID != "" && !res.fellBackToHead && viewMsg.ID != targetMessageID {
+		return
+	}
+
 	obs := cloneObservations(res.entOut.Observations)
 
 	dispName, tomb := c.resolveSourceDisplayPeek(ent.SourceKey, "")
@@ -2008,7 +2139,10 @@ func (c *inboxController) SelectObservation(messageID string) {
 		return
 	}
 	entityID := det.entity.ID
-	if det.viewingMessage.ID == messageID && c.selectedMessageID.Peek() == messageID {
+	if c.selectedEntityID.Peek() != entityID {
+		return
+	}
+	if !c.userDetailInFlight && det.viewingMessage.ID == messageID && c.selectedMessageID.Peek() == messageID {
 		return
 	}
 
@@ -2017,6 +2151,18 @@ func (c *inboxController) SelectObservation(messageID string) {
 		c.detailCancel = nil
 	}
 	gen := c.bumpDetailReqGen()
+	c.selectedMessageID.Set(messageID)
+
+	// If the requested snapshot is already rendered (e.g. fast click #12 -> #10 -> #12 while #10 is in flight),
+	// bumping detailReqGen & cancelling detailCancel guarantees the superseded request is discarded cleanly.
+	if det.viewingMessage.ID == messageID && det.viewingMessage.EntityID == entityID {
+		c.userDetailInFlight = false
+		c.activeUserDetailGen = gen
+		return
+	}
+
+	c.userDetailInFlight = true
+	c.activeUserDetailGen = gen
 	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
 	c.detailCancel = cancel
 
@@ -2032,18 +2178,27 @@ func (c *inboxController) SelectObservation(messageID string) {
 		}
 		c.uiCtx.Post(func() {
 			defer c.finishAsyncOp()
-			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
-				return
+			if gen == c.activeUserDetailGen {
+				c.userDetailInFlight = false
 			}
-			if err != nil {
-				c.actionError.Set("加载历史观测快照失败：" + sanitizeUntrustedText(err.Error()))
+			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID || c.selectedMessageID.Peek() != messageID {
 				return
 			}
 			curDet := c.detail.Peek()
 			if !curDet.loaded || curDet.entity.ID != entityID {
 				return
 			}
+			if err != nil {
+				if curDet.viewingMessage.ID != "" && curDet.viewingMessage.EntityID == entityID {
+					c.selectedMessageID.Set(curDet.viewingMessage.ID)
+				}
+				c.actionError.Set("加载历史观测快照失败：" + sanitizeUntrustedText(err.Error()))
+				return
+			}
 			viewMsg := msgOut.Message.Clone()
+			if viewMsg.EntityID != entityID || viewMsg.ID != messageID {
+				return
+			}
 			c.actionError.Set("")
 			if c.deliveries != nil {
 				c.deliveries.dispatchFeedback.Set("")
@@ -2069,27 +2224,98 @@ func (c *inboxController) ReturnToLatestObservation() {
 	c.SelectObservation(det.entity.HeadMessageID)
 }
 
-// AdoptLatestObservationForDraft switches to the entity's latest observation snapshot and
-// updates draft.BaseObservationSeq to the latest observation_seq while preserving all unsaved edits.
+// AdoptLatestObservationForDraft asynchronously loads the entity's latest observation snapshot and
+// advances draft.BaseObservationSeq ONLY after the latest observation successfully loads into the detail view.
 func (c *inboxController) AdoptLatestObservationForDraft() {
+	if c.closed.Load() {
+		return
+	}
 	det := c.detail.Peek()
 	if !det.loaded {
 		return
 	}
 	entityID := det.entity.ID
-	latestSeq := det.entity.ObservationSeq
-	if latest := c.serverLatest.Peek(); latest != nil && latest.ID == entityID && latest.ObservationSeq > latestSeq {
-		latestSeq = latest.ObservationSeq
+	if c.selectedEntityID.Peek() != entityID {
+		return
 	}
-	if d := c.drafts[entityID]; d != nil {
-		d.BaseObservationSeq = latestSeq
+	obsLimit := defaultDetailObservationsLimit
+	if len(det.observations) > obsLimit {
+		obsLimit = len(det.observations)
 	}
-	c.staleObservationNotice.Set("")
-	c.actionError.Set("")
-	c.actionFeedback.Set(fmt.Sprintf("已切换至最新观测快照 #%d，本地草稿已保留", latestSeq))
-	if det.entity.HeadMessageID != "" {
-		c.SelectObservation(det.entity.HeadMessageID)
+
+	if c.detailCancel != nil {
+		c.detailCancel()
+		c.detailCancel = nil
 	}
+	gen := c.bumpDetailReqGen()
+	c.userDetailInFlight = true
+	c.activeUserDetailGen = gen
+	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
+
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+	c.detailCancel = cancel
+
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer cancel()
+		res := c.fetchDetailAsyncPayload(ctx, entityID, "", obsLimit, true, knownCatalog)
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
+		}
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			if gen == c.activeUserDetailGen {
+				c.userDetailInFlight = false
+			}
+			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
+				return
+			}
+			if res.err != nil {
+				// Failure/timeout MUST preserve original BaseObservationSeq and staleObservationNotice.
+				c.actionFeedback.Set("")
+				c.actionError.Set("切换至最新快照失败：" + sanitizeUntrustedText(res.err.Error()))
+				return
+			}
+			freshEnt := res.entOut.Entity.Clone()
+			freshHead := res.entOut.HeadMessage.Clone()
+			freshViewing := res.msgOut.Message.Clone()
+			if freshEnt.ID != entityID || freshViewing.EntityID != entityID {
+				return
+			}
+
+			dispName, tomb := c.resolveSourceDisplayPeek(freshEnt.SourceKey, "")
+			if res.sourceInfo != nil {
+				dispName = res.sourceInfo.DisplayName
+				tomb = res.sourceInfo.IsUninstalledPlugin()
+			}
+
+			c.serverLatest.Set(&freshEnt)
+			c.selectedMessageID.Set(freshViewing.ID)
+			c.bodyContent.Set(freshViewing.Content)
+			c.detail.Set(detailState{
+				loaded:              true,
+				entity:              freshEnt,
+				headMessage:         freshHead,
+				viewingMessage:      freshViewing,
+				observations:        cloneObservations(res.entOut.Observations),
+				hasMoreObservations: res.entOut.HasMoreObservations,
+				nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+				deliveries:          res.msgOut.Deliveries,
+				sourceDisplayName:   dispName,
+				sourceTombstoned:    tomb,
+			})
+			if d := c.drafts[entityID]; d != nil {
+				d.BaseObservationSeq = freshEnt.ObservationSeq
+			}
+			c.staleObservationNotice.Set("")
+			c.actionError.Set("")
+			c.actionFeedback.Set(fmt.Sprintf("已切换至最新观测快照 #%d，本地草稿已保留", freshEnt.ObservationSeq))
+		})
+		c.notifyAsyncWake()
+	}()
 }
 
 // LoadEarlierObservations pages earlier observations (before_observation_seq) into the timeline.
@@ -2564,6 +2790,13 @@ func (c *inboxController) DiscardDraftAndReloadLatest() {
 	c.actionError.Set("")
 	c.actionFeedback.Set("已加载最新状态")
 
+	if c.detailCancel != nil {
+		c.detailCancel()
+		c.detailCancel = nil
+	}
+	c.bumpDetailReqGen()
+	c.userDetailInFlight = false
+
 	ctx := context.Background()
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
 	res := c.fetchDetailAsyncPayload(ctx, selID, "", defaultDetailObservationsLimit, true, knownCatalog)
@@ -2700,6 +2933,16 @@ func (c *inboxController) executeTriage(input domain.EntityTriageInput, quickSta
 }
 
 func (c *inboxController) handleStaleObservationError(input domain.EntityTriageInput, domErr *domain.Error) {
+	// If the conflict confirmation dialog is already open for this entity, advance its
+	// ServerLatest (including ObservationSeq) so the user can review and confirm without looping.
+	if c.conflictOpen.Peek() {
+		if cs := c.conflictState.Peek(); cs != nil && cs.EntityID == input.EntityID {
+			c.openOrUpdateConflictDialog(input, cs.QuickStatusOnly, domErr)
+			c.scheduleInboxEventBusRefresh()
+			return
+		}
+	}
+
 	var latestSeq int64
 	if domErr.CurrentEntity != nil {
 		cp := domErr.CurrentEntity.Clone()
@@ -2814,10 +3057,20 @@ func (c *inboxController) openOrUpdateConflictDialog(
 	hint := "你编辑期间该事项已被其他操作更新。请对比服务端最新状态与本地草稿后决定。"
 	if prev != nil && prev.EntityID == input.EntityID && c.conflictOpen.Peek() {
 		conflictCount = prev.ConflictCount + 1
-		hint = fmt.Sprintf(
-			"确认覆盖期间服务端再次发生更新（最新版本 #%d），已阻止无条件覆盖，请重新核对。",
-			serverSnap.TriageRevision,
-		)
+		if domErr.Code == domain.ErrCodeStaleObservation ||
+			(serverSnap.ObservationSeq > prev.ServerLatest.ObservationSeq && serverSnap.TriageRevision == prev.ServerLatest.TriageRevision) {
+			hint = fmt.Sprintf(
+				"确认覆盖期间服务端收到新观测（观测 #%d · 版本 #%d），已阻止无条件覆盖，请重新核对。",
+				serverSnap.ObservationSeq,
+				serverSnap.TriageRevision,
+			)
+		} else {
+			hint = fmt.Sprintf(
+				"确认覆盖期间服务端再次发生更新（最新版本 #%d · 观测 #%d），已阻止无条件覆盖，请重新核对。",
+				serverSnap.TriageRevision,
+				serverSnap.ObservationSeq,
+			)
+		}
 	}
 
 	cs := &TriageConflictState{
@@ -2851,6 +3104,13 @@ func (c *inboxController) ResolveConflictDiscard() {
 	c.staleObservationNotice.Set("")
 	c.actionError.Set("")
 	c.actionFeedback.Set("已放弃本地草稿并加载服务端最新状态")
+
+	if c.detailCancel != nil {
+		c.detailCancel()
+		c.detailCancel = nil
+	}
+	c.bumpDetailReqGen()
+	c.userDetailInFlight = false
 
 	ctx := context.Background()
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
