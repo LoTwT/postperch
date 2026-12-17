@@ -34,7 +34,7 @@ func TestDefaultProductionOfficialCatalogContainsOfficialPlugins(t *testing.T) {
 	if cat == nil {
 		t.Fatalf("OfficialCatalog() returned nil")
 	}
-	wantIDs := []string{"postperch.github-source", "postperch.webhook-target"}
+	wantIDs := []string{"postperch.github-source", "postperch.rss-source", "postperch.webhook-target"}
 	if cat.Len() != len(wantIDs) {
 		t.Fatalf("production catalog must contain %d official entries (%v), got %d", len(wantIDs), wantIDs, cat.Len())
 	}
@@ -146,6 +146,52 @@ func TestDefaultProductionOfficialCatalogContainsOfficialPlugins(t *testing.T) {
 	}
 	if reqs := whMod.Requests(); len(reqs) != 0 {
 		t.Fatalf("webhook-target.ts must have 0 module imports, got %v", reqs)
+	}
+
+	// 3. Validate postperch.rss-source v1.0.0
+	rssItem, ok := cat.Get("postperch.rss-source")
+	if !ok {
+		t.Fatalf("expected postperch.rss-source in OfficialCatalog()")
+	}
+	if rssItem.Version != "1.0.0" || rssItem.Role != plugins.RoleSource || rssItem.EntryFilename != "rss-source.ts" {
+		t.Fatalf("unexpected rss-source metadata: %+v", rssItem)
+	}
+	if err := ValidateSHA256Hex(rssItem.ArtifactSHA256); err != nil {
+		t.Fatalf("invalid rss-source artifact sha256: %v", err)
+	}
+	if rssItem.ManifestHash == "" {
+		t.Fatalf("expected non-empty rss-source ManifestHash")
+	}
+	if !slices.Equal(rssItem.Manifest.Exports, []string{"sync", "testConnection"}) {
+		t.Fatalf("unexpected rss-source exports: %v", rssItem.Manifest.Exports)
+	}
+	if rssItem.Manifest.Limits.RunTimeoutMS != 20000 || rssItem.Manifest.Limits.MaxResponseBytes != 4194304 {
+		t.Fatalf("unexpected rss-source limits: %+v", rssItem.Manifest.Limits)
+	}
+	rssNet := rssItem.Manifest.Permissions.Network
+	if !slices.Equal(rssNet.DeriveHostsFromConfig, []string{"feed_url"}) ||
+		!rssNet.AllowPublicRedirects ||
+		rssNet.AllowLoopbackConfig ||
+		len(rssNet.Hosts) != 0 {
+		t.Fatalf("unexpected rss-source network permissions: %+v", rssNet)
+	}
+	if len(rssItem.Manifest.Permissions.Secrets) != 0 ||
+		len(rssItem.Manifest.Permissions.OptionalSecrets) != 0 ||
+		len(rssItem.Manifest.Permissions.AuthBindings) != 0 ||
+		len(rssItem.Manifest.Permissions.CryptoHMACSecrets) != 0 {
+		t.Fatalf("rss-source must declare zero secrets/auth_bindings/hmac_secrets, got %+v", rssItem.Manifest.Permissions)
+	}
+	for _, field := range []string{`"feed_url"`, `"max_initial_items"`, `"initial_lookback_hours"`, `"notify_on_content_updates"`} {
+		if !strings.Contains(string(rssItem.Manifest.ConfigSchema), field) {
+			t.Fatalf("rss-source config_schema missing field %s", field)
+		}
+	}
+	rssMod, err := moejs.CompileTS(rssItem.EntryFilename, string(rssItem.SourceBytes))
+	if err != nil {
+		t.Fatalf("moejs.CompileTS(rss-source.ts) failed: %v", err)
+	}
+	if reqs := rssMod.Requests(); len(reqs) != 0 {
+		t.Fatalf("rss-source.ts must have 0 module imports, got %v", reqs)
 	}
 }
 

@@ -51,7 +51,7 @@ func TestAppServiceOfficialCatalogFacade(t *testing.T) {
 	dataDir := t.TempDir()
 	keychain := &memKeychain{}
 
-	// 1. Default production AppService exposes official github-source & webhook-target in catalog AND has zero preinstalled plugins.
+	// 1. Default production AppService exposes official github-source, rss-source & webhook-target in catalog AND has zero preinstalled plugins.
 	defaultSvc, err := NewAppService(ctx, Options{
 		Paths:          PathOptions{DataDir: t.TempDir()},
 		SecretsOptions: secrets.Options{Keychain: &memKeychain{}},
@@ -66,7 +66,7 @@ func TestAppServiceOfficialCatalogFacade(t *testing.T) {
 	for _, it := range defaultCatalog {
 		gotIDs = append(gotIDs, it.ID)
 	}
-	wantIDs := []string{"postperch.github-source", "postperch.webhook-target"}
+	wantIDs := []string{"postperch.github-source", "postperch.rss-source", "postperch.webhook-target"}
 	if !slices.Equal(gotIDs, wantIDs) {
 		t.Fatalf("default production catalog IDs = %v, want %v", gotIDs, wantIDs)
 	}
