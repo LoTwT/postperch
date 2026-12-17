@@ -988,6 +988,25 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 			return fmt.Errorf("update plugin instance approval %q: %w", instanceID, err)
 		}
 
+		// Atomically consolidate any B1-era legacy msg:% transition entities for github-source
+		// within the same upgrade/reauthorization transaction (zero events, zero watermark bumps).
+		if cur.PluginID == githubSourcePluginID && cur.Kind == domain.PluginKindSource {
+			var boundSourceKey string
+			srcErr := wtx.conn.QueryRowContext(
+				ctx,
+				`SELECT source_key FROM sources WHERE bound_instance_id = ? AND status = 'active'`,
+				instanceID,
+			).Scan(&boundSourceKey)
+			if srcErr != nil && !errors.Is(srcErr, sql.ErrNoRows) {
+				return fmt.Errorf("resolve active source for github consolidation %q: %w", instanceID, srcErr)
+			}
+			if srcErr == nil && boundSourceKey != "" {
+				if err := s.consolidateLegacyGitHubEntitiesTx(ctx, wtx.conn, boundSourceKey); err != nil {
+					return err
+				}
+			}
+		}
+
 		updated = cur.Clone()
 		updated.ArtifactPath = nextArtifactPath
 		updated.ApprovedSHA256 = approvedSHA256

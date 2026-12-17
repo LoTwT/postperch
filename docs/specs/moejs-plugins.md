@@ -1,6 +1,6 @@
 # PostPerch `moejs` 全插件化底座正式规格
 
-> **状态**：已定稿并持续随实现同步，与 [PostPerch Desktop 正式规格](desktop.md) 配套；M0–M5 底座与 M6-1 官方插件目录及 `postperch.github-source v1.1.0`（`PR #25–#29`）已交付合入 `main`。
+> **状态**：已定稿并持续随实现同步，与 [PostPerch Desktop 正式规格](desktop.md) 配套；M0–M5 底座、M6-1 官方插件目录及阶段 B `PR-B1`/`PR-B2`（实体宿主契约、`x-enum-aliases` 与 `postperch.github-source v1.2.0`）已陆续交付。
 > **引擎锁定**：`github.com/MoeForge/moejs@v0.2.0-alpha.3`（Go `1.27.3`、`CGO_ENABLED=0`、纯 Go 解释器、`moejs.JITEnabled() == false`）。
 > **立项基线**：M0-B 初始基线 `bc2075fdc9ee9c49cc6f5e0cd9504a7344ea28b8`（下表 §6 保留 M1/PR-0 历史追溯）。
 
@@ -87,11 +87,11 @@
 }
 ```
 
-- `role` 限定 `"source"` 或 `"target"`：Source 实例仅暴露 `host.commitBatch` 而无 Target 交付接口；Target 实例不暴露 `host.commitBatch`。
+- `role` 限定 `"source"` 或 `"target"`：Source 实例在非只读运行（`sync`）下暴露 `host.entities.lookup` 与 `host.commitBatch`，而在 `testConnection` 只读运行中两者均不可见且宿主回调双重校验拒绝；Target 实例绝不暴露 `host.entities` 或 `host.commitBatch`。
 - `config_schema` 驱动桌面端动态表单（首次安装弹窗与实例详情配置编辑复用同一渲染与校验管线，UI 零硬编码业务插件字段）：
   - 支持 `string`、`integer`、`number`、`boolean`、`array`（`items.type == "string"` 多行输入）与 JSON 回落字段，遵守 `required`、`default`、`minimum`/`maximum` 与 `minItems`/`maxItems` 约束；
-  - 支持非 `boolean` 类型字段（主要为 `type: "string"` 或省略 `type`，亦覆盖含非空非 `null` 选项的 `integer` / `number` 等类型）的 `enum: [...]` 渲染为 Paper · Sky 分段选择按钮组（`plugins_schema.go`）：对 `type: "string"` 严格仅接受 JSON 字符串字面量（保留显式 `""`、丢弃 `null`/数字/布尔/对象/数组），若有效字符串选项为空（如 `[]` 或 `[null, 123]`）则标记为无效枚举并拒绝提交，绝不退化为自由文本输入；对含非空 `enum` 的 `integer` / `number` 等非 `boolean` 字段，各选项按字符串形式展示与白名单校验落盘；支持可选扩展 `x-enum-labels`（`map[string]string`）展示中文选项标签，缺失或非法条目安全回落至原始枚举值；提交与草稿校验严格限定于 `enum` 白名单，缺失时按 `default` 回填（插件升级引入新字段时，旧配置中尚未存在的字段在 UI 草稿自动填充 Schema `default`）；
-  - 支持可选整数扩展 `x-order` 指定表单展示顺序（未指定者排在显式排序字段之后，按必填优先+字典序回落）；对 `x-order` 与 `x-enum-labels` 均实施**局部容错解析**（如非整数 `x-order` 或非对象/非字符串 `x-enum-labels` 仅忽略该扩展，绝不导致整张表单解析失败退化为 0 字段）。
+  - 支持非 `boolean` 类型字段（主要为 `type: "string"` 或省略 `type`，亦覆盖含非空非 `null` 选项的 `integer` / `number` 等类型）的 `enum: [...]` 渲染为 Paper · Sky 分段选择按钮组（`plugins_schema.go`）：对 `type: "string"` 严格仅接受 JSON 字符串字面量（保留显式 `""`、丢弃 `null`/数字/布尔/对象/数组），若有效字符串选项为空（如 `[]` 或 `[null, 123]`）则标记为无效枚举并拒绝提交，绝不退化为自由文本输入；对含非空 `enum` 的 `integer` / `number` 等非 `boolean` 字段，各选项按字符串形式展示与白名单校验落盘；支持可选扩展 `x-enum-labels`（`map[string]string`）展示中文选项标签，缺失或非法条目安全回落至原始枚举值；支持通用插件无关扩展 **`x-enum-aliases`**（`map[string]string`，格式 `{"<old>": "<canonical>"}`）用于枚举值演进兼容——仅当映射目标 `<canonical>` 存在于该字段 `enum` 中且别名不与已有规范枚举值冲突时生效，在表单草稿回填、默认值解析与保存校验时自动将旧别名归一化为规范枚举值（例如存量 `tracked_close_action="notify"` 实例打开设置表单即可平滑显示并保存为 `"update_entity"`）；提交与草稿校验严格限定于 `enum` 白名单（别名归一化后校验），缺失时按 `default` 回填（插件升级引入新字段时，旧配置中尚未存在的字段在 UI 草稿自动填充 Schema `default`）；
+  - 支持可选整数扩展 `x-order` 指定表单展示顺序（未指定者排在显式排序字段之后，按必填优先+字典序回落）；对 `x-order`、`x-enum-labels` 与 `x-enum-aliases` 均实施**局部容错解析**（如非整数 `x-order` 或非对象/非字符串/目标不在 `enum` 中的 `x-enum-labels`/`x-enum-aliases` 条目仅忽略该扩展或非法条目，绝不导致整张表单解析失败退化为 0 字段）。
 - `limits` 在宿主硬天花板内尊重 Manifest 声明（默认 `run_timeout_ms = 15000` / 硬天花板 `60000`；默认 `max_response_bytes = 4 MiB` / 硬天花板 `16 MiB`；默认 `memory_limit_bytes = 32 MiB` / 硬天花板 `64 MiB`；默认 `max_return_bytes = 2 MiB` / 硬天花板 `4 MiB`）；任何超出硬天花板的声明均被宿主夹紧，静态权限审查弹窗与已安装实例详情页均显式标注非默认运行预算。
 - `auth_bindings` 支持静态路径、配置 URL 派生（`from_config_key`）与多仓 GitHub 派生（`repo_config_key` + `repo_streams` + `optional` + `require_public_only`）：
   - `repo_config_key` 仅允许搭配 `scheme: "https"`、`host: "api.github.com"`（端口 `443`，且须声明在 `permissions.network.hosts`）、`methods: ["GET"]`、`disallow_query_on_exact: true`、`require_public_only: true`、非空白名单 `allowed_query_params` 及白名单 `repo_streams`（`issues` / `pulls` / `releases`）；
@@ -121,8 +121,26 @@
 | **密码学能力** | `host.crypto.sha256(input: string \| Uint8Array): string`<br>`host.crypto.hmacSha256(secretRef: string, payload: string \| Uint8Array): string` | `hmacSha256` 仅接受 Manifest 声明授权的 `secretRef` 句柄，由 Go 宿主在进程内代算 HEX 摘要，插件零明文接触 |
 | **非 UTF-8 解码** | `host.text.decode(bytes: Uint8Array \| string, encoding: string): string` | 由 Go `golang.org/x/text/encoding` 解码（支持 `utf-8`、`gbk`、`gb18030`、`shift_jis`、`iso-8859-1` 等），解码后经统一脱敏管道再返回 JS；入参带 `ToGoWith` 字节上限 |
 | **隔离轻量 KV** | `host.kv.get(key: string): string \| null`<br>`host.kv.set(key: string, value: string): void`<br>`host.kv.delete(key: string): void` | 按 `instance_id` 强隔离（用于 `ETag`/`Last-Modified` 等缓存）；写入点复验 `(runCtx, runGen)` 并强制先脱敏再落盘 |
-| **原子批次提交** | `host.commitBatch(messages, checkpoint, expectedRevision): { committed: number, revision: number }` | **仅 Source 角色可用**；单 SQLite `BEGIN IMMEDIATE` 事务内完成消息入库去重（强制绑定当前 `source_id`）+ Outbox 事件 + 检查点 `expectedRevision` CAS；写入点复验 `(runCtx, runGen)`，所有消息字段与检查点先脱敏再落盘 |
+| **只读实体查询** | `host.entities.lookup(keys: string[]): Record<string, { state: string, hash: string, seq: number }>` | **仅 Source 角色非只读运行可见**（Target 与 `testConnection` 不可见且回调双重校验拒绝）；仅接受 `entity_key` 字符串数组（严禁传入 `source_key`/`instance_id`）；按当前实例绑定的活跃 `source_key` 在 SQLite WAL 只读快照查询，经 `Redactor` 脱敏并以无原型对象返回；详情见 §2.3.1 |
+| **原子批次提交** | `host.commitBatch(entries, checkpoint?, expectedRevOrOpts?): { committed: number, deduplicated: number, observed_updated: number, revision: number }` | **仅 Source 角色非只读运行可用**；单 SQLite `BEGIN IMMEDIATE` 事务内原子应用 Legacy 普通消息或严格三态实体 `Entry`（含 `expect`、强制 `expected_revision` CAS 与保留 `__obs__:` 命名空间）+ Outbox 事件 + 检查点 CAS；写入点复验 `(runCtx, runGen)`，所有字段先脱敏再落盘；详情见 §2.3.1 |
 | **脱敏日志** | `host.log(level: "info" \| "warn" \| "error", message: string): void` | 先脱敏再截断，写入按实例隔离的**有界环形诊断缓冲**（防止长期运行内存累积，`F17`） |
+
+#### 2.3.1 实体查询与原子批次提交契约（阶段 B `PR-B2`）
+
+1. **同步只读 `host.entities.lookup(keys)`**：
+   - **可见性与隔离**：仅在 `manifest.Role == "source" && !rs.readOnly` 时于冻结的 `host.entities` 上注册（Target 插件及 `testConnection` 只读运行均不可见，且回调内部双重校验拒绝）。严禁接受第二个参数（如插件企图传入 `source_key` 或 `instance_id`）；宿主仅在 SQLite WAL 只读事务内通过 `SELECT source_key FROM sources WHERE bound_instance_id = ? AND status = 'active'` 解析当前实例绑定的活跃来源（未绑定或已停用即拒绝）。
+   - **输入限额与校验**：必须为非 `null` JS 数组；单次最多 `100` 个 key、单 key 长度 `<= 512` 字节、总跨界解码输入 `<= 64 KiB`；拒绝空字符串、纯空白与任何非字符串元素。
+   - **三点运行生命周期保护**：在参数解码前、SQLite WAL 只读查询前及返回 JS 对象前均调用 `checkRunActive(rs.ctx, rs.gen)`；若实例已卸载、升级、失活或超时，整次失败且绝不返回部分数据。
+   - **输出安全与最小信息面**：使用 `NewObjectWithProto(nil)` + `CreateDataPropertyOrThrow` 构造无原型对象，对 `__proto__` / `constructor` / `toString` 等敏感键名完全免疫原型污染；仅返回已存在实体的 `{ state, hash, seq }`（经 `Redactor` 脱敏，`seq` 为 `observation_seq` 整数），绝不暴露正文、标签、人工摘要、分拣状态或凭据。
+2. **`host.commitBatch` 严格三态 `Entry`、强制 CAS 与保留 `__obs__:` 命名空间**：
+   - **互斥三形态严格判别**（未知字段、混用 Legacy 与 Entry 字段、空 `{}`、仅 `expect`、`emit: null` 或 `expect: null` 一律返回 `invalid_argument`）：
+     1. **Legacy 普通 Message**：仅含原消息字段（无 `entity_key` / `observed` / `emit` / `expect`），维持原有 1:1 自动建实体逻辑；
+     2. **实体 `emit` Entry**：`entity_key` + `observed: { state, hash }` + `emit: Message & { change }`（可选 `expect`），进入 `EntityObserve` 状态机（产生 `entity.observed` 及联动 `entity.resurfaced` / `entity.triaged` 事件并推进 `postperch://inbox` 水位）；
+     3. **静默 `observed` Entry**：`entity_key` + `observed: { state, hash }`（可选 `expect`，无 `emit`）——**仅允许更新已存在实体，严禁创建 `head_message_id = NULL` 的幽灵实体**（目标实体不存在时报错并整批回滚）；成功时更新 `observed_state`/`observed_hash` 并计入返回值 `observed_updated`，零消息、零事件、零水位推进。
+   - **`expect` 校验与批内顺序语义**：`expect` 支持严格类型校验的 `exists?: boolean`、`state?: string`、`hash?: string`、`seq?: integer`（拒绝未知字段及小数/非整型 `seq`）；同批内同一 `(source_key, entity_key)` 按数组顺序逐条应用，每条 `expect` 对照**事务内前序条目应用后的状态**校验；任一条目失败或校验不匹配，整批（消息、实体、检查点、KV、事件与水位）完整原子回滚。
+   - **强制 `expected_revision` CAS**：凡批次包含任意实体 `Entry`（无论是 `emit` 还是静默 `observed`），调用方**必须提供有效的非负整数 `expected_revision`**（缺失、`null`、负数、小数或非数值均返 `invalid_argument`；版本不匹配返冲突并整批回滚），彻底杜绝提交成功但响应丢失后的重试产生重复 `seq+1`。
+   - **保留 `__obs__:` 命名空间**：实体 `emit` 省略 `external_id` 时，宿主在事务内原子生成 `__obs__:<entity_key>#<nextSeq>`（由 `UNIQUE(entity_id, observation_seq)` 与 `UNIQUE(source_id, external_id)` 双重兜底）；**禁止**任何 Legacy 普通消息或显式提供的 `emit.external_id` 使用 `__obs__:` 前缀（返 `invalid_argument`）。
+   - **容量预算上限**：单批上限 `emit <= 50` 且总条目 `<= 100`（含静默 `observed`），且全部条目序列化 JSON 字节数严格 `<= 1.5 MiB`（`1572864` 字节）。
 
 ---
 
@@ -147,7 +165,7 @@
 
 **全接口写入点复验（`R1` / `R1-b`）**：
 
-- `host.http.request`、`webapi.fetch`、`host.kv.set`、`host.kv.delete`、`host.commitBatch` 全部绑定当前任务的 `(runCtx, runGen)`；
+- `host.http.request`、`webapi.fetch`、`host.entities.lookup`、`host.kv.set`、`host.kv.delete`、`host.commitBatch` 全部绑定当前任务的 `(runCtx, runGen)`；
 - 在参数转换（如 JS `toString()` 副作用可能拖延或触发取消）完成后、实际落盘提交前的**写入临界点**，必须再次校验 `runCtx.Err() == nil` 且当前代次仍等于 `runGen`，否则立即返回 `ErrRunExpired`。
 
 **可证伪的超时与取消验收语义**（`PR-3a` / `PR-3b` 必测）：
@@ -277,7 +295,7 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 | 真实插件（`origin/main` 源码依据） | 关键业务与安全需求 | 对应底座契约硬要求 | 性能与分层结论 |
 |---|---|---|---|
 | **`rss-source`** (`plugins/rss-source/src/{sync,parser}.ts`) | • 用户动态输入任意 Feed URL<br>• RSS 2.0 / Atom 1.0、命名空间、CDATA、实体解码、HTML 去标签<br>• 非 UTF-8 源（GBK / GB18030 / Shift_JIS 等）<br>• 公开 Feed `301/302` 跳转<br>• `sha256(feedUrl)` 命名空间去重 `external_id`<br>• 条件 GET（`ETag` / `Last-Modified` → `304`）与多源部分失败诊断 | • `derive_hosts_from_config` 动态域名授权<br>• 无凭据公开源支持受控有限 `3xx`（逐跳复验域名 + IP SSRF）<br>• 宿主提供 `host.text.decode` 与 `host.crypto.sha256`<br>• 宿主提供隔离 `host.kv` 存条件 GET 缓存，并接受单轮多条部分失败诊断 | M1 实测预打包纯 JS `fast-xml-parser` 在 `moejs` 下解析 948 KB / 1766 条目完整探针仅 `100.4 ms`；默认采用纯 JS 预打包方案（无需宿主内置 XML 业务解析），基准测试须单列纯 XML 解析耗时并对条目数、末尾条目及摘要哈希显式断言（`F5`） |
-| **`github-source`** (`apps/desktop/plugins/official/github-source/github-source.ts` & [github-source.md](github-source.md)) | • 经官方插件目录分发（零特权、零预装），支持最多 `20` 个白名单公开仓库的 Issues（`github.issue`）+ Pull Requests（`github.pull_request`）+ Releases（`github.release`）三流只读同步<br>• 固定 `https://api.github.com` 仅 `GET`，严禁 `3xx` 重定向；每轮每仓执行全量 `GET /repos/<o>/<r>`（不发 `If-None-Match`）由宿主与插件双重核验 `private === false`<br>• 可选 Fine-grained PAT（未配置时匿名公开访问，配置后仅注入已核验公开仓五元组并全出口脱敏）<br>• 紧凑指纹 `{ h, ls, t, c, u, k }` + 确定性 `u<eventTsSec>:k<sameSecSeq>:<snapHash12>` 防吞变 `external_id`（常规淘汰零重复、极端淘汰组合宁可保守重复不丢消息）+ 不可变已提交快照与精确 JSON 序列化分段 `commitBatch`（`<= 50` 条且 `<= 1.5 MiB`）+ `22s` 软超时、仓内已完成流追踪（`sweep_done_streams`）与按启用流判定的逻辑全量扫描公平轮转<br>• 三态分页语义校验（无效 `rel="next"` 不推进水位）、`403`/`429` 限流正常返回 `retry_after_ms`、单仓故障隔离与只读 `testConnection()` | • 单文件 `.ts` 经 `moejs.CompileTS` 纯 type-stripping 运行（零 Node 内置依赖）<br>• 统一 `repo_config_key` + `repo_streams` + `optional: true` + `require_public_only: true` 五元组绑定与宿主运行期公开仓核验状态机（自动派生 `/repositories/<repo_id>/<stream>`，公转私/异常即刻撤销）<br>• 宿主天花板内尊重 `limits`（`run_timeout_ms: 30000`、`max_response_bytes: 5242880`）与 `DefaultSourceMaxDelay = 24h`<br>• `host.commitBatch` 仅用 `expected_revision` CAS（不写 `plugin_kv` 检查点，任何写入异常即刻中止）<br>• 测试专用底层 `BaseTransport` 注入缝支撑零修改真插件全链路本地 mock 与桌面 UI E2E 验收 | 已在 M6-1 正式交付并嵌入官方插件目录，全链路 mock 与桌面 UI E2E 验收通过 |
+| **`github-source`** (`apps/desktop/plugins/official/github-source/github-source.ts` & [github-source.md](github-source.md)) | • 经官方插件目录分发（`v1.2.0`，零特权、零预装），支持最多 `20` 个白名单公开仓库的 Issues（`github.issue`）+ Pull Requests（`github.pull_request`）+ Releases（`github.release`）三流只读同步<br>• 固定 `https://api.github.com` 仅 `GET`，严禁 `3xx` 重定向；每轮每仓执行全量 `GET /repos/<o>/<r>`（不发 `If-None-Match`）由宿主与插件双重核验 `private === false`<br>• 可选 Fine-grained PAT（未配置时匿名公开访问，配置后仅注入已核验公开仓五元组并全出口脱敏）<br>• 彻底移除旧版 300/3,000 本地 `items` 指纹缓存与 `e<epoch>:u<ts>:k<seq>` 外部 ID，改为 `host.entities.lookup(keys)` 读取宿主持久实体 `{ state, hash, seq }` + `host.commitBatch` 严格 `Entry`（含 `expect` 与强制 `expected_revision` CAS + 宿主生成 `__obs__:<entity_key>#<nextSeq>`）+ 静默 `observed` Entry（根治 `N2`/`N3`）；精确 JSON 序列化分段提交（`emit <= 50`、总 `Entry <= 100`、`<= 1.5 MiB`）+ `22s` 软超时与 `sweep_done_streams` 公平轮转<br>• 三态分页语义校验（无效 `rel="next"` 不推进水位）、`403`/`429` 限流正常返回 `retry_after_ms`、单仓故障隔离、只读 `testConnection()`（绝不调用 `host.entities.lookup`）与 `tracked_close_action` `"notify"` → `"update_entity"` 平滑兼容 | • 单文件 `.ts` 经 `moejs.CompileTS` 纯 type-stripping 运行（零 Node 内置依赖）<br>• 统一 `repo_config_key` + `repo_streams` + `optional: true` + `require_public_only: true` 五元组绑定与宿主运行期公开仓核验状态机（自动派生 `/repositories/<repo_id>/<stream>`，公转私/异常即刻撤销）<br>• 宿主天花板内尊重 `limits`（`run_timeout_ms: 30000`、`max_response_bytes: 5242880`）与 `DefaultSourceMaxDelay = 24h`<br>• `host.entities.lookup` + `host.commitBatch` 严格 `Entry` / `expect` / 强制 `expected_revision` CAS + `x-enum-aliases` 通用别名归一化<br>• 测试专用底层 `BaseTransport` 注入缝支撑零修改真插件全链路本地 mock、v3→v4 升级衔接与桌面 UI E2E 验收 | 已在 M6-1 交付并经阶段 B `PR-B2` 升级至 `v1.2.0` 实体宿主化架构，全链路验收通过 |
 | **`webhook-target` + `target-worker`** (`plugins/target-worker/src/worker.ts` & `plugins/webhook-target/src/webhook.ts`) | • 串行领单、`< lease_ttl * 0.5` 超时保护、优雅退出等待在途<br>• 强制禁止 `3xx`（防 `POST → GET`）<br>• 区分 `idempotency = delivery_id` vs `unknown`<br>• 按底层网络错误区分 `failed` vs `unknown` vs `abandon`<br>• 自定义 Header 凭据与 HMAC 签名<br>• 目标配置变更不污染在途交付 | • 宿主完全托管 Target Runner（`claim/send_attempted/deliver/report/abandon`/重启恢复）<br>• `R5-a`/`R5-b` 绑定 `(instance_id, config_revision, send_attempted)`<br>• 宿主返回结构化 `error_phase`<br>• 支持自定义 Header 模板与 `host.crypto.hmacSha256`<br>• 本地 Webhook 须经用户显式授权精确 `ip:port` | M1 实测完整 4 态 + 配置变更/删除 + 租约过期 + 重启恢复探针零改投目标 B（`destBHits == 0`） |
 
 ### 5.3 Canary 插件隔离策略

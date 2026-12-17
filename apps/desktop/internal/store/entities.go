@@ -747,6 +747,88 @@ func (s *SQLiteStore) entityTriageTx(
 	return updated, nil
 }
 
+// LookupEntitiesByBoundInstance resolves the active source bound to instanceID and returns
+// minimal read-only {state, hash, seq} snapshots for existing entities matching keys on a pure
+// read-only WAL snapshot path. Non-existent keys are omitted; content, labels, summary, and
+// triage state are never exposed.
+func (s *SQLiteStore) LookupEntitiesByBoundInstance(
+	ctx context.Context,
+	instanceID string,
+	keys []string,
+	beforeReadGuard func(ctx context.Context) error,
+) (map[string]domain.EntityLookupSnapshot, error) {
+	if strings.TrimSpace(instanceID) == "" {
+		return nil, domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+	if err := domain.ValidateEntityLookupKeys(keys); err != nil {
+		return nil, err
+	}
+
+	result := make(map[string]domain.EntityLookupSnapshot)
+	err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		if beforeReadGuard != nil {
+			if err := beforeReadGuard(ctx); err != nil {
+				return err
+			}
+		}
+
+		sourceKey, err := resolveActiveSourceKeyTx(ctx, conn, instanceID)
+		if err != nil {
+			return err
+		}
+		if len(keys) == 0 {
+			return nil
+		}
+
+		uniqueKeys := make([]string, 0, len(keys))
+		seen := make(map[string]struct{}, len(keys))
+		for _, k := range keys {
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			uniqueKeys = append(uniqueKeys, k)
+		}
+
+		placeholders := make([]string, len(uniqueKeys))
+		args := make([]any, 0, len(uniqueKeys)+1)
+		args = append(args, sourceKey)
+		for i, k := range uniqueKeys {
+			placeholders[i] = "?"
+			args = append(args, k)
+		}
+
+		query := "SELECT entity_key, observed_state, observed_hash, observation_seq" +
+			" FROM entities WHERE source_key = ? AND entity_key IN (" + strings.Join(placeholders, ", ") + ")"
+		rows, err := conn.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("lookup entities for source %q: %w", sourceKey, err)
+		}
+		defer func() {
+			_ = rows.Close()
+		}()
+
+		for rows.Next() {
+			var (
+				entityKey string
+				snap      domain.EntityLookupSnapshot
+			)
+			if err := rows.Scan(&entityKey, &snap.State, &snap.Hash, &snap.Seq); err != nil {
+				return fmt.Errorf("scan entity lookup row: %w", err)
+			}
+			result[entityKey] = snap
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate entity lookup rows: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 // EntityObserve applies either a silent observed_state/observed_hash update (Emit == nil, zero
 // side effects and zero events) or appends a new immutable observation snapshot implementing the
 // complete 7x4 triage linkage matrix (§2.1) inside a single BEGIN IMMEDIATE transaction.
@@ -760,7 +842,7 @@ func (s *SQLiteStore) EntityObserve(
 
 	var output domain.EntityObserveOutput
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		out, err := s.observeEntityTx(ctx, wtx, input)
+		out, err := s.observeEntityTx(ctx, wtx, input, nil, false, true)
 		if err != nil {
 			return err
 		}
@@ -777,6 +859,9 @@ func (s *SQLiteStore) observeEntityTx(
 	ctx context.Context,
 	wtx *writeTx,
 	input domain.EntityObserveInput,
+	expect *domain.EntityBatchExpect,
+	allowGeneratedExternalID bool,
+	recordObsGuard bool,
 ) (domain.EntityObserveOutput, error) {
 	src, err := scanSource(
 		wtx.conn.QueryRowContext(
@@ -805,6 +890,12 @@ func (s *SQLiteStore) observeEntityTx(
 		return domain.EntityObserveOutput{}, fmt.Errorf("lookup entity (%q, %q): %w", input.SourceKey, input.EntityKey, entityErr)
 	}
 
+	if expect != nil {
+		if err := verifyEntityBatchExpect(input.SourceKey, input.EntityKey, entityExists, existing, expect); err != nil {
+			return domain.EntityObserveOutput{}, err
+		}
+	}
+
 	nowISO := domain.FormatUTC(s.clock.Now())
 
 	// Silent observed snapshot: strictly updates observed_state/observed_hash/updated_at only.
@@ -826,6 +917,11 @@ func (s *SQLiteStore) observeEntityTx(
 		); err != nil {
 			return domain.EntityObserveOutput{}, fmt.Errorf("silent update entity (%q, %q): %w", input.SourceKey, input.EntityKey, err)
 		}
+		if recordObsGuard && src.PluginID == githubSourcePluginID && src.BoundInstanceID != nil {
+			if err := recordLegacyGitHubObsGuardIfLegacyTx(ctx, wtx.conn, input.SourceKey, *src.BoundInstanceID, []string{input.EntityKey}, nowISO); err != nil {
+				return domain.EntityObserveOutput{}, err
+			}
+		}
 		updated := existing.Clone()
 		updated.ObservedState = input.ObservedState
 		updated.ObservedHash = input.ObservedHash
@@ -835,9 +931,22 @@ func (s *SQLiteStore) observeEntityTx(
 		}, nil
 	}
 
-	emit := input.Emit
+	emit := *input.Emit
+	generatedExternalID := false
+	if emit.ExternalID == "" {
+		if !allowGeneratedExternalID {
+			return domain.EntityObserveOutput{}, domain.InvalidArgument("external_id must be a non-empty string")
+		}
+		nextSeq := int64(1)
+		if entityExists {
+			nextSeq = existing.ObservationSeq + 1
+		}
+		emit.ExternalID = fmt.Sprintf("%s%s#%d", domain.ReservedObservationExternalIDPrefix, input.EntityKey, nextSeq)
+		generatedExternalID = true
+	}
 
 	// Deduplicate on (source_id, external_id) before mutating entity state.
+	// Generated __obs__: IDs must never collide; any collision fails with conflict.
 	existingMsg, msgLookupErr := scanProjectedMessage(
 		wtx.conn.QueryRowContext(
 			ctx,
@@ -848,6 +957,11 @@ func (s *SQLiteStore) observeEntityTx(
 		),
 	)
 	if msgLookupErr == nil {
+		if generatedExternalID {
+			return domain.EntityObserveOutput{}, domain.Conflict(
+				fmt.Sprintf("generated observation external_id %q already exists for source %q", emit.ExternalID, input.SourceKey),
+			)
+		}
 		ent, err := scanEntity(
 			wtx.conn.QueryRowContext(
 				ctx,
@@ -1002,6 +1116,11 @@ func (s *SQLiteStore) observeEntityTx(
 		}
 		if _, err := wtx.appendEvent(ctx, ev); err != nil {
 			return domain.EntityObserveOutput{}, err
+		}
+		if recordObsGuard && src.PluginID == githubSourcePluginID && src.BoundInstanceID != nil {
+			if err := recordLegacyGitHubObsGuardIfLegacyTx(ctx, wtx.conn, input.SourceKey, *src.BoundInstanceID, []string{input.EntityKey}, nowISO); err != nil {
+				return domain.EntityObserveOutput{}, err
+			}
 		}
 
 		return domain.EntityObserveOutput{
@@ -1224,6 +1343,11 @@ func (s *SQLiteStore) observeEntityTx(
 			return domain.EntityObserveOutput{}, err
 		}
 	}
+	if recordObsGuard && src.PluginID == githubSourcePluginID && src.BoundInstanceID != nil {
+		if err := recordLegacyGitHubObsGuardIfLegacyTx(ctx, wtx.conn, input.SourceKey, *src.BoundInstanceID, []string{input.EntityKey}, nowISO); err != nil {
+			return domain.EntityObserveOutput{}, err
+		}
+	}
 
 	return domain.EntityObserveOutput{
 		Entity:       updated,
@@ -1233,6 +1357,56 @@ func (s *SQLiteStore) observeEntityTx(
 		Resurfaced:   resurfaced,
 		AutoArchived: autoArchived,
 	}, nil
+}
+
+func verifyEntityBatchExpect(
+	sourceKey, entityKey string,
+	exists bool,
+	current domain.Entity,
+	expect *domain.EntityBatchExpect,
+) error {
+	if expect == nil {
+		return nil
+	}
+	if expect.Exists != nil && *expect.Exists != exists {
+		return domain.Conflict(
+			fmt.Sprintf("entity (%q, %q) expect.exists mismatch: expected %v, actual %v", sourceKey, entityKey, *expect.Exists, exists),
+		)
+	}
+	if expect.State != nil {
+		if !exists || current.ObservedState != *expect.State {
+			actual := "<missing>"
+			if exists {
+				actual = current.ObservedState
+			}
+			return domain.Conflict(
+				fmt.Sprintf("entity (%q, %q) expect.state mismatch: expected %q, actual %q", sourceKey, entityKey, *expect.State, actual),
+			)
+		}
+	}
+	if expect.Hash != nil {
+		if !exists || current.ObservedHash != *expect.Hash {
+			actual := "<missing>"
+			if exists {
+				actual = current.ObservedHash
+			}
+			return domain.Conflict(
+				fmt.Sprintf("entity (%q, %q) expect.hash mismatch: expected %q, actual %q", sourceKey, entityKey, *expect.Hash, actual),
+			)
+		}
+	}
+	if expect.Seq != nil {
+		if !exists || current.ObservationSeq != *expect.Seq {
+			actual := int64(0)
+			if exists {
+				actual = current.ObservationSeq
+			}
+			return domain.Conflict(
+				fmt.Sprintf("entity (%q, %q) expect.seq mismatch: expected %d, actual %d", sourceKey, entityKey, *expect.Seq, actual),
+			)
+		}
+	}
+	return nil
 }
 
 func cloneOptionalString(p *string) *string {

@@ -38,6 +38,7 @@ type configFieldSpec struct {
 	Required    bool
 	Enum        []string
 	EnumLabels  map[string]string
+	EnumAliases map[string]string
 	InvalidEnum bool
 	Default     any
 	Minimum     *float64
@@ -50,6 +51,7 @@ type configFieldSpec struct {
 }
 
 func (sp configFieldSpec) EnumOptionLabel(val string) string {
+	val = sp.NormalizeEnumValue(val)
 	if len(sp.EnumLabels) > 0 {
 		if lbl := strings.TrimSpace(sp.EnumLabels[val]); lbl != "" {
 			return lbl
@@ -57,6 +59,20 @@ func (sp configFieldSpec) EnumOptionLabel(val string) string {
 	}
 	if val == "" {
 		return "（空值）"
+	}
+	return val
+}
+
+// NormalizeEnumValue maps a declared x-enum-aliases value to its canonical enum option
+// when the target exists in sp.Enum; canonical options and unknown values pass through unchanged.
+func (sp configFieldSpec) NormalizeEnumValue(val string) string {
+	if slices.Contains(sp.Enum, val) {
+		return val
+	}
+	if len(sp.EnumAliases) > 0 {
+		if canonical, ok := sp.EnumAliases[val]; ok && slices.Contains(sp.Enum, canonical) {
+			return canonical
+		}
 	}
 	return val
 }
@@ -74,6 +90,7 @@ type jsonSchemaPropDoc struct {
 	Format      string          `json:"format"`
 	Enum        json.RawMessage `json:"enum"`
 	EnumLabels  json.RawMessage `json:"x-enum-labels"`
+	EnumAliases json.RawMessage `json:"x-enum-aliases"`
 	Default     any             `json:"default"`
 	Minimum     *float64        `json:"minimum"`
 	Maximum     *float64        `json:"maximum"`
@@ -169,6 +186,7 @@ func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, aut
 			Required:    req,
 			Enum:        enumOpts,
 			EnumLabels:  parseSchemaEnumLabels(prop.EnumLabels),
+			EnumAliases: parseSchemaEnumAliases(prop.EnumAliases, enumOpts),
 			InvalidEnum: invalidEnum,
 			Default:     prop.Default,
 			Minimum:     cloneFloat64Ptr(prop.Minimum),
@@ -291,6 +309,46 @@ func parseSchemaEnumLabels(raw json.RawMessage) map[string]string {
 	return labels
 }
 
+func parseSchemaEnumAliases(raw json.RawMessage, validEnum []string) map[string]string {
+	if len(validEnum) == 0 {
+		return nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawMap); err != nil || len(rawMap) == 0 {
+		return nil
+	}
+	enumSet := make(map[string]struct{}, len(validEnum))
+	for _, opt := range validEnum {
+		enumSet[opt] = struct{}{}
+	}
+	aliases := make(map[string]string, len(rawMap))
+	for alias, v := range rawMap {
+		if _, isCanonical := enumSet[alias]; isCanonical {
+			continue
+		}
+		trimmedVal := strings.TrimSpace(string(v))
+		if len(trimmedVal) == 0 || trimmedVal[0] != '"' {
+			continue
+		}
+		var target string
+		if err := json.Unmarshal([]byte(trimmedVal), &target); err != nil {
+			continue
+		}
+		if _, ok := enumSet[target]; !ok {
+			continue
+		}
+		aliases[alias] = target
+	}
+	if len(aliases) == 0 {
+		return nil
+	}
+	return aliases
+}
+
 func resolveConfigFieldType(prop jsonSchemaPropDoc) configFieldType {
 	switch strings.ToLower(strings.TrimSpace(prop.Type)) {
 	case "string":
@@ -333,7 +391,7 @@ func configValuesToDraft(specs []configFieldSpec, cfg map[string]any) (map[strin
 			if sp.InvalidEnum || len(sp.Enum) == 0 {
 				strVals[sp.Key] = ""
 			} else if val != nil {
-				sVal := fmt.Sprint(val)
+				sVal := sp.NormalizeEnumValue(fmt.Sprint(val))
 				if sVal == "" && !slices.Contains(sp.Enum, "") {
 					if defVal, ok := schemaEnumDefaultValue(sp); ok {
 						sVal = defVal
@@ -433,6 +491,9 @@ func parseDraftToConfigMap(
 				return nil, fmt.Errorf("「%s」的枚举配置无效（缺少可用字符串选项）", sp.Label)
 			}
 			v, hasDraft := strVals[sp.Key]
+			if hasDraft {
+				v = sp.NormalizeEnumValue(v)
+			}
 			hasEmptyOption := slices.Contains(sp.Enum, "")
 			if !hasDraft || (v == "" && !hasEmptyOption) {
 				if defVal, ok := schemaEnumDefaultValue(sp); ok {
@@ -445,6 +506,7 @@ func parseDraftToConfigMap(
 					continue
 				}
 			}
+			v = sp.NormalizeEnumValue(v)
 			if !slices.Contains(sp.Enum, v) {
 				return nil, fmt.Errorf("「%s」的取值不在允许枚举范围内", sp.Label)
 			}
@@ -571,6 +633,7 @@ func schemaEnumDefaultValue(sp configFieldSpec) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	defStr = sp.NormalizeEnumValue(defStr)
 	if !slices.Contains(sp.Enum, defStr) {
 		return "", false
 	}

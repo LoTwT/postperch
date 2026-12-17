@@ -167,16 +167,23 @@ func (s PendingDispatchStatus) IsValid() bool {
 }
 
 const (
-	DefaultMessageListLimit          = 20
-	DefaultEntityListLimit           = 20
-	DefaultEntityObservationLimit    = 10
-	MaxEntityObservationLimit        = 50
-	DefaultMessageGetDeliveriesLimit = 50
-	DefaultDeliveryListLimit         = 20
-	DefaultEventListLimit            = 50
-	DefaultMaxAttempts               = 3
-	MinListLimit                     = 1
-	MaxListLimit                     = 100
+	DefaultMessageListLimit             = 20
+	DefaultEntityListLimit              = 20
+	DefaultEntityObservationLimit       = 10
+	MaxEntityObservationLimit           = 50
+	DefaultMessageGetDeliveriesLimit    = 50
+	DefaultDeliveryListLimit            = 20
+	DefaultEventListLimit               = 50
+	DefaultMaxAttempts                  = 3
+	MinListLimit                        = 1
+	MaxListLimit                        = 100
+	ReservedObservationExternalIDPrefix = "__obs__:"
+	MaxBatchSerializedBytes             = 1572864 // 1.5 MiB
+	MaxBatchEmitCount                   = 50
+	MaxBatchEntryCount                  = 100
+	MaxEntityKeyBytes                   = 512
+	MaxEntityLookupKeys                 = 100
+	MaxEntityLookupInputBytes           = 64 << 10 // 64 KiB
 )
 
 // Source represents a durable logical source identity that outlives plugin uninstall/reinstall.
@@ -364,6 +371,40 @@ type EntityObserveOutput struct {
 	Deduplicated bool     `json:"deduplicated"`
 	Resurfaced   bool     `json:"resurfaced"`
 	AutoArchived bool     `json:"auto_archived"`
+}
+
+// EntityLookupSnapshot is the minimal read-only projection returned to source plugins
+// by host.entities.lookup(keys). It intentionally excludes content, labels, summary, and triage state.
+type EntityLookupSnapshot struct {
+	State string `json:"state"`
+	Hash  string `json:"hash"`
+	Seq   int64  `json:"seq"`
+}
+
+// EntityBatchExpect specifies optional preconditions checked against the entity's in-transaction
+// state (including effects of earlier entries in the same commitBatch call) before applying an Entry.
+type EntityBatchExpect struct {
+	Exists *bool   `json:"exists,omitempty"`
+	State  *string `json:"state,omitempty"`
+	Hash   *string `json:"hash,omitempty"`
+	Seq    *int64  `json:"seq,omitempty"`
+}
+
+// EntityBatchEntry represents either an entity emit Entry (Emit != nil) or a silent observed
+// update Entry (Emit == nil) within a source commitBatch call.
+type EntityBatchEntry struct {
+	EntityKey     string             `json:"entity_key"`
+	ObservedState string             `json:"observed_state"`
+	ObservedHash  string             `json:"observed_hash"`
+	Emit          *EntityObserveEmit `json:"emit,omitempty"`
+	Expect        *EntityBatchExpect `json:"expect,omitempty"`
+}
+
+// SourceBatchItem preserves the exact submission order of a commitBatch element.
+// Exactly one of LegacyMessage or EntityEntry must be non-nil.
+type SourceBatchItem struct {
+	LegacyMessage *MessageCreateInput
+	EntityEntry   *EntityBatchEntry
 }
 
 // Message represents a persisted immutable observation snapshot with live entity state projection.

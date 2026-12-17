@@ -45,6 +45,7 @@ type SourceRunSummary struct {
 	InstanceID        string        `json:"instance_id"`
 	Committed         int           `json:"committed"`
 	Deduplicated      int           `json:"deduplicated"`
+	ObservedUpdated   int           `json:"observed_updated,omitempty"`
 	Revision          int64         `json:"revision"`
 	NextDelay         time.Duration `json:"next_delay"`
 	ConsecutiveErrors int           `json:"consecutive_errors"`
@@ -826,6 +827,7 @@ func parseSyncResult(instanceID string, raw any, defaultPoll, minDelay, maxDelay
 	}
 	summary.Committed = int(extractNumber(m["committed"]))
 	summary.Deduplicated = int(extractNumber(m["deduplicated"]))
+	summary.ObservedUpdated = int(extractNumber(m["observed_updated"]))
 	summary.Revision = int64(extractNumber(m["revision"]))
 
 	nextDelayMs := extractNumber(m["next_delay_ms"])

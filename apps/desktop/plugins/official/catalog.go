@@ -148,7 +148,7 @@ var defaultProductionCatalog = mustBuildDefaultProductionCatalog()
 func mustBuildDefaultProductionCatalog() *Catalog {
 	cat, err := NewCatalogFromSources(
 		SourceDef{
-			Summary:       "只读同步公开 GitHub 仓库的 Issues、Pull Requests 与 Releases 状态变更（v1.1.0 默认仅开放项、跳过草稿 PR/机器人并抑制元数据噪音，支持标签过滤与可选 PAT 提额，严格仅限公开仓库）。",
+			Summary:       "只读同步公开 GitHub 仓库的 Issues、Pull Requests 与 Releases 状态变更（v1.2.0 基于宿主持久化实体无界跟踪、默认仅开放项、跳过草稿 PR/机器人并抑制元数据噪音，支持标签过滤与可选 PAT 提额，严格仅限公开仓库）。",
 			EntryFilename: "github-source.ts",
 			SourceBytes:   embeddedGitHubSourceTS,
 		},

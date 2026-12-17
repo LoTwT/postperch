@@ -7,15 +7,15 @@
 
 ---
 
-## 第一部分：PostPerch Desktop 官方 `postperch.github-source` 插件（`M6-1` / `M6-2a`）
+## 第一部分：PostPerch Desktop 官方 `postperch.github-source` 插件（`M6-1` / `M6-2a` / 阶段 B `v1.2.0`）
 
 ### D1. 分发边界、零预装与运行时约束
 
-- **源码与嵌入**：单文件 TypeScript 源码位于 `apps/desktop/plugins/official/github-source/github-source.ts`，在 `apps/desktop/plugins/official/catalog.go` 中经 `//go:embed` 注册为只读官方目录条目（ID `postperch.github-source`、名称 `GitHub 公开仓库来源`、版本 **`1.1.0`**、角色 `source`）。
-- **零预装、零特权与升级兼容**：全新启动时已安装插件数恒为 `0`；用户通过「插件管理 → 官方插件目录 → 审查并导入」触发内容寻址落盘，与本地插件一致走 `PreviewArtifact` 零代码执行预审、静态权限弹窗（实时展示派生五元组与 `30s` / `5 MiB` 非默认运行预算）与双哈希绑定显式授权。已安装的 `v1.0.0` 实例通过官方目录标准升级差异审阅原子升级至 `v1.1.0`，保留原配置、凭据、暂停状态与历史 checkpoint，未配置的新字段在 UI 草稿与运行时自动采用 `v1.1.0` 预设默认值。
-- **`moejs@v0.2.0-alpha.3` 约束**：纯 type-stripping TypeScript（不使用 `enum`、带值 `namespace`、构造函数参数属性，0 模块导入）；零 Node 内置依赖，使用纯 JS UTF-8 字节计数与完整 Unicode 码点安全截断（正确处理 UTF-16 surrogate pairs，不劈裂 CJK/emoji），使用 `host.crypto.sha256` 计算哈希。
+- **源码与嵌入**：单文件 TypeScript 源码位于 `apps/desktop/plugins/official/github-source/github-source.ts`，在 `apps/desktop/plugins/official/catalog.go` 中经 `//go:embed` 注册为只读官方目录条目（ID `postperch.github-source`、名称 `GitHub 公开仓库来源`、版本 **`1.2.0`**、角色 `source`）。
+- **零预装、零特权与升级兼容**：全新启动时已安装插件数恒为 `0`；用户通过「插件管理 → 官方插件目录 → 审查并导入」触发内容寻址落盘，与本地插件一致走 `PreviewArtifact` 零代码执行预审、静态权限弹窗（实时展示派生五元组与 `30s` / `5 MiB` 非默认运行预算）与双哈希绑定显式授权。已安装的 `v1.0.0` / `v1.1.0` 实例经 Schema v3→v4 迁移回填宿主持久实体并通过官方目录标准升级差异审阅原子升级至 `v1.2.0`，保留原配置、凭据、暂停状态与游标 checkpoint（平滑忽略旧 checkpoint 中的 `items` 字段并升级为 `schema_version: 2`，未重存的 `"tracked_close_action": "notify"` 在运行时自动等价于 `"update_entity"`，并在 UI 表单中经 `x-enum-aliases` 自动归一化显示与保存）。
+- **`moejs@v0.2.0-alpha.3` 约束**：纯 type-stripping TypeScript（不使用 `enum`、带值 `namespace`、构造函数参数属性，0 模块导入）；零 Node 内置依赖，使用纯 JS UTF-8 字节计数与完整 Unicode 码点安全截断（正确处理 UTF-16 surrogate pairs，不劈裂 CJK/emoji），使用 `host.crypto.sha256` 计算哈希，并通过同步 `host.entities.lookup(keys)` 与 `host.commitBatch` 严格 `Entry`（含 `expect` 与强制 `expected_revision` CAS）与宿主实体模型交互。
 
-### D2. Manifest 权限、预算与 `config_schema`（`v1.1.0`）
+### D2. Manifest 权限、预算与 `config_schema`（`v1.2.0`）
 
 - **运行预算（`limits`）**：`run_timeout_ms: 30000`（30 秒，低于宿主 60 秒天花板）、`max_response_bytes: 5242880`（5 MiB，低于宿主 16 MiB 天花板）。
 - **网络与凭据权限**：
@@ -31,15 +31,15 @@
 | 3 | `issue_state` | `string` (`enum`) | 否 | `"open"` | 枚举 `["open", "all"]`（`x-enum-labels`：`仅开放 (open)` / `全部状态 (all)`）；仅控制未跟踪 Issue 入库范围，API 查询仍保持 `state=all` 以支持已跟踪关闭事件 |
 | 4 | `include_pull_requests` | `boolean` | 否 | `true` | 是否同步 Pull Requests（`github.pull_request`） |
 | 5 | `pr_state` | `string` (`enum`) | 否 | `"open"` | 枚举 `["open", "all"]`（`x-enum-labels`：`仅开放 (open)` / `全部状态 (all)`）；仅控制未跟踪 PR 入库范围，API 查询仍保持 `state=all` |
-| 6 | `include_draft_prs` | `boolean` | 否 | `false` | 关闭时跳过未跟踪草稿 PR 且**不写入 `items`**，待其转为 Ready for Review 时作为新开放 PR 发现 |
+| 6 | `include_draft_prs` | `boolean` | 否 | `false` | 关闭时跳过未跟踪草稿 PR 且**不创建宿主实体**，待其转为 Ready for Review 时作为新开放 PR 发现 |
 | 7 | `include_releases` | `boolean` | 否 | `true` | 是否同步 Releases（`github.release`，不含裸 Git Tags） |
 | 8 | `include_prereleases` | `boolean` | 否 | `false` | 是否包含标记为 `prerelease` 的 Release（`draft` 始终过滤） |
-| 9 | `tracked_close_action` | `string` (`enum`) | 否 | `"notify"` | 枚举 `["notify", "ignore"]`（`x-enum-labels`：`推送关闭/合并更新` / `静默忽略关闭`）；控制已跟踪开放条目关闭/合并时推送更新或静默刷新指纹（均保留重开检测能力） |
-| 10 | `notify_on_metadata_changes` | `boolean` | 否 | `false` | 关闭时抑制生命周期未变、仅标题/标签/Reviewer 变动的噪音，并静默刷新指纹 `h`/`t`（避免后续切回 `true` 时重放历史编辑） |
+| 9 | `tracked_close_action` | `string` (`enum`) | 否 | `"update_entity"` | 枚举 `["update_entity", "ignore"]`（`x-enum-labels`：`更新实体状态（推送时间线）` / `静默忽略关闭`；`x-enum-aliases: { "notify": "update_entity" }`）；运行时同步将旧值 `"notify"` 映射为 `"update_entity"`。控制已跟踪开放实体关闭/合并时推送实体状态更新（`change: "terminal"`）或提交静默 `observed` Entry 仅更新宿主实体状态（零消息/零事件，完整保留后续重开 `revive` 精确检测） |
+| 10 | `notify_on_metadata_changes` | `boolean` | 否 | `false` | 关闭时抑制三流（Issues / PRs / Releases）生命周期未变、仅标题/标签/Reviewer/Release Tag 变动的噪音，并通过静默 `observed` Entry 刷新宿主实体 `observed_hash`（避免后续切回 `true` 时重放历史编辑） |
 | 11 | `ignore_bots` | `boolean` | 否 | `true` | 跳过 `user.type === "Bot"` 或 `login` 以 `[bot]` 结尾（大小写不敏感）的账号，同时检查 Issues/PRs `user` 与 Releases `author` |
 | 12 | `include_labels` | `string[]` | 否 | `[]` | 可选；大小写不敏感命中任一标签才通过，留空不限（不影响 Releases） |
 | 13 | `exclude_labels` | `string[]` | 否 | `[]` | 可选；大小写不敏感命中任一标签则跳过，**优先级严格高于 `include_labels`**（不影响 Releases） |
-| 14 | `max_initial_items_per_stream` | `integer` | 否 | `20` | `1..200`；仅首次基准扫描（`watermark == null`）生效，按最新优先最多入库 `N` 条匹配项 |
+| 14 | `max_initial_items_per_stream` | `integer` | 否 | `20` | `1..200`；仅首次基准扫描（`watermark == null`）生效，**仅计入 `host.entities.lookup` 未命中的真正新实体**，按最新优先最多入库 `N` 条 |
 | 15 | `initial_lookback_hours` | `integer` | 否 | `24` | `1..168` 小时 |
 | 16 | `poll_interval_seconds` | `integer` | 否 | `300` | `60..86400` 秒 |
 | 17 | `max_content_bytes` | `integer` | 否 | `16384` | `1024..65536` UTF-8 字节（默认 16 KiB） |
@@ -50,33 +50,45 @@
    - 每轮对每个仓库执行 `GET https://api.github.com/repos/<owner_lower>/<repo_lower>`（**绝不发送 `If-None-Match` / `If-Modified-Since`**）；
    - Go 宿主 `NetworkGuard` 与插件双重校验 `200 OK`、`id > 0`、`full_name` 大小写不敏感匹配、`private === false`；验证通过后宿主原子注册 `/repositories/<repo_id>/{issues,pulls,releases}` 派生分页路径；
    - 若为私有、异常、公转私或 `3xx`，宿主立即撤销运行期核验态与派生绑定（0 流请求），插件记录诊断与仓级退避并跳过该仓；私转公后下轮自动恢复。若仓库 `repo_id` 变更则重置流基线。
-2. **首次基准扫描上限（`max_initial_items_per_stream`，默认 `20`）与方向切换**：
-   - 仅在 `st.watermark == null` 的首次基准扫描生效，后续增量同步不受该上限约束；
-   - **Issues 首次扫描（`watermark == null`）采用 `sort=updated&direction=desc`**（附带 `since = history_floor - 1s`），按最新优先收集满 `max_initial_items_per_stream` 条匹配项（被过滤项不占用配额）即停止翻页，将 `watermark` 推进到已扫描最新时间戳并收紧 `history_floor` 以防止后续增量回补被截断的更旧条目；进入增量阶段（`watermark != null`）后自动切回 `direction=asc` + `since = max(watermark - 60s, history_floor) - 1s` + 跨页同秒 `pass_ids`（上限 `2000`，溢出保护）双轮不动点校验；
-   - **PRs**（`direction=desc`）与 **Releases**（最新在前）同样在首次扫描收集满 `max_initial_items_per_stream` 条匹配项即停止翻页、推进 `watermark` 并收紧 `history_floor`；
-   - 若首次扫描全部条目均被过滤（0 条匹配），正常结束扫描并按已扫描最新时间戳或当前扫描锚点推进 `watermark`，避免下轮反复全量回扫。
-3. **过滤、降噪与未跟踪/已跟踪语义分离**：
-   - **API 查询保持 `state=all`**：即便 `issue_state="open"` 或 `pr_state="open"`，请求 `/issues` 与 `/pulls` 仍保持 `state=all`，确保已跟踪的开放条目被关闭或合并时可被及时捕获；
-   - **未跟踪条目（`!prev`）过滤**：依次执行 `ignore_bots`、`include_draft_prs`（草稿 PR 跳过且不写入 `items`，转为 Ready 后作为新开放 PR 入库）、`issue_state`/`pr_state`（非 `open` 条目跳过且不占用 `items` 300 条容量预算）以及 `exclude_labels`（优先）/`include_labels` 标签过滤（Releases 不受标签过滤影响）；
-   - **已跟踪条目（`prev` 已在 `items` 中）更新**：通过指纹中的独立生命周期短码 `ls`（Issue：`o`/`c`/`cn`/`cd`；PR：`o`/`d`/`c`/`m`；Release：`p`/`s`）分离生命周期变迁与纯元数据变化：
-     - **关闭/合并（`!prev.c && isClosed`）**：`tracked_close_action === "notify"`（且未被 `ignore_bots`/`exclude_labels` 拦截）时推送更新；`tracked_close_action === "ignore"` 时静默更新 `c=true`/`ls`/`h`/`t` 而不发消息，同时保留后续重开检测能力；
-     - **重开（`prev.c && !isClosed`）与 Draft 转正式**：按当前过滤条件（`include_draft_prs`、`ignore_bots`、标签过滤）判断是否推送；
-     - **纯元数据变化（`ls` 未变，仅标题/标签/Reviewer 变化）**：仅在 `notify_on_metadata_changes === true` 且满足当前过滤条件时推送；当为 `false` 时静默刷新指纹 `h`/`t`（不发消息），确保后续开启该选项时不会重放历史编辑；
-     - **向后兼容 `v1.0.0` 旧 checkpoint**：缺少 `ls` 的旧指纹先比对 `v1.0.0` 规范快照哈希，未变则静默原地升级补充 `ls`（0 误报），有变则结合 `prev.c` 安全推断生命周期变化；
-   - **三流状态机与严格三态分页校验**：每仓每流维护 `{ watermark, candidate_watermark, resume, history_floor, scan_anchor, baseline_epoch, items }`，每流每轮最多 `5` 页；`parseNextLink` 同步按本次请求实际 `direction`（首次 Issues 为 `desc`，增量 Issues 为 `asc`，PRs 为 `desc`）校验 `Link: rel="next"` 查询语义一致性，任一漂移立即判定 `invalid` 并中止当前流而不推进 `watermark`。
-   - **后续底座实体归并演进位（`M6-2b` 预留）**：当前 `v1.1.0` 保持每条生命周期/更新事件独立追加（零底座 Schema 变更），已在 `metadata` 中完整保留 `(provider, repo_id, stream, number/release_id, state, effective_status)` 等稳定实体标识，供后续步骤（`M6-2b` 底座实体归并 `update_entity` + 分拣状态联动）平滑衔接。
+2. **首次基准扫描上限（`max_initial_items_per_stream`，默认 `20`）、重装恢复零重复与方向切换**：
+   - 仅在 `st.watermark == null` 的首次基准扫描生效，后续增量同步不受该上限约束；**首扫配额仅限创建新实体（`!existing`），绝不截断回看窗口内已跟踪实体**：达到配额后继续跳过后续 `!existing` 新条目并完整核对窗口内所有已跟踪实体（`existing != null`）的状态变更或静默更新，仅在越过回看时间下限（`history_floor` / `stop_before`）、分页结束或 `22s` 软超时/页预算让出时停止，历史实体零重复入库且不消耗首扫配额；
+   - **卸载并恢复历史来源（无旧 checkpoint）的回看窗口边界**：重装并绑定恢复来源后首次同步无历史 checkpoint，插件按 `initial_lookback_hours` 窗口从新到旧扫描，对窗口内所有已存在宿主实体通过 `host.entities.lookup` 精确比对 `{ state, hash, seq }`——未变化者零重复入库、有真实状态变化者准确续接原实体（`seq + 1`），即便前序新实体已先占满 `max_initial_items_per_stream` 亦绝不漏检窗口内排在后面的已跟踪实体；而早于 `initial_lookback_hours` 且近期未产生 `updated_at` 变动的更旧条目不在首次回看窗口内，待其下次上游发生更新进入增量窗口时再经 `host.entities.lookup` 无缝挂接原实体；
+   - **Issues 首次扫描（`watermark == null`）采用 `sort=updated&direction=desc`**（附带 `since = history_floor - 1s`），在回看窗口内按最新优先最多入库 `max_initial_items_per_stream` 条新匹配项（被过滤项与已存在实体不占用配额），完整扫完回看窗口（含核对窗口内全部已跟踪实体）后将 `watermark` 推进到已扫描最新时间戳并按末条新入库时间收紧 `history_floor`（防止后续增量回补被配额跳过的更旧未跟踪条目）；进入增量阶段（`watermark != null`）后自动切回 `direction=asc` + `since = max(watermark - 60s, history_floor) - 1s` + 跨页同秒 `pass_ids`（上限 `2000`，溢出保护）双轮不动点校验；
+   - **PRs**（`direction=desc`）与 **Releases**（最新在前）同样仅用 `max_initial_items_per_stream` 限制新实体创建，继续完整核对回看窗口内全部已跟踪实体，窗口结束后推进 `watermark` 并收紧 `history_floor`；
+   - 若首次扫描全部条目均被过滤或均已存在且未变化（0 条新增），正常结束扫描并按已扫描最新时间戳或当前扫描锚点推进 `watermark`，避免下轮反复全量回扫。
+3. **实体状态（`observed_state`）与变更语义（`change`）映射**：
+   - **实体键（`entity_key`）**：`github:<repo_id>:issue:<number>`、`github:<repo_id>:pr:<number>`、`github:<repo_id>:release:<release_id>`（与 PR-B1 v3→v4 迁移回填格式 100% 对齐）。
+   - **`observed_state` 映射表**：
 
-### D4. 紧凑指纹、确定性防吞变 `external_id` 与零标签污染
+| 流类型 | `observed_state` 取值 | 说明 |
+|---|---|---|
+| **Issue** | `open` / `closed` / `closed:<reason>` | 如 `closed:completed`、`closed:not_planned`、`closed:duplicate`；与 v3→v4 迁移回填兼容（`"closed"` 与 `"closed:completed"` 视为等价关闭原因，不误发 `lifecycle_other`） |
+| **PR** | `draft` / `open` / `closed` / `merged` | 区分草稿、开放、未合并关闭、已合并四种生命周期态 |
+| **Release** | `prerelease` / `published` | `draft` Release 始终过滤 |
 
-- **紧凑指纹与容量淘汰**：
-  - 每条指纹结构为 `{ h, ls, t, c, u, k }`（不存正文与明文评审人列表），其中 `h` 为含生命周期与元数据（标题/规范化标签/评审人）快照的 12 位 SHA-256 哈希，`ls` 为生命周期状态短码（`o`/`d`/`c`/`cn`/`cd`/`m`/`p`/`s`），`t` 为最近观测时间戳（用于淘汰排序），`c` 为关闭/稳定状态标记，`u` 为上次入库时的上游规范事件时间戳秒数（Issue/PR 取 `updated_at`，缺省回落 `created_at`；Release 取 `published_at || created_at`，换算为 Unix 秒整数），`k` 为同一秒 `u` 内的变迁序号（初值 `0`）；
-  - 驻留期间若 `snapHash12 === prev.h` 则跳过入库并保留原 `(u, k)`（仅刷新 `t`），维持 100% 评论与纯正文编辑噪音抑制；若静默更新指纹（如 `tracked_close_action="ignore"` 或 `notify_on_metadata_changes=false`）亦保留原 `(u, k)` 并持久化更新后的 `h`/`ls`/`c`；若触发新消息入库且 `eventTsSec === prev.u` 则递增 `k = prev.k + 1`，否则新时间戳重置 `k = 0`；
-  - 单流上限 `300` 条、整实例总上限 `3000` 条，超限时优先淘汰 `c === true` 且 `t` 最旧的条目并记录 `warn` 诊断日志。
-- **确定性防吞变 `external_id` 与有界缓存边界**：`github:<repo_id>:<issue|pr|release>:<num_or_id>:e<epoch>:u<eventTsSec>:k<sameSecSeq>:<snapHash12>`。在单流 `300` 条、整实例 `3000` 条指纹驻留期内，严格保证评论零噪音与同秒多变迁不冲突；条目不在 `items` 中（首次发现或容量淘汰后再现）时统一以 `k = 0` 生成：
-  - **常规淘汰后不变重扫零重复**：301 条不变开放 PR 或整实例 3000 条淘汰后的常规不变条目跨轮重扫时，`u`、`k=0` 与 `snapHash12` 完全一致，由 SQLite 100% 去重（0 条重复消息）；
-  - **自然淘汰后真实重开不吞变**：PR/Issue 经历「打开(`T1`) → 关闭(`T2`) → 自然淘汰 → 重新打开(`T3 != T1`)」时，上游 `updated_at` 推进使 `u<T3>:k0:<H_open>` 与首次 `u<T1>:k0:<H_open>` 严格不同，正常入库不被静默吞并；
-  - **驻留期同秒 A→B→A 与失败回滚幂等**：驻留期同秒变迁由 `k`（`0→1→2`）严格区分；候选 checkpoint 失败回滚后重放生成的 `(u, k, h)` 完全确定，100% 幂等；
-  - **有界缓存极端淘汰组合的保守去重边界**：受限于有界指纹容量（`300`/流、`3000`/实例），若极罕见情况下某条目在被淘汰前经历了同秒 `k > 0` 变迁或评论推进 `updated_at`，且被淘汰后仍落在重叠窗口内被重扫，重新生成的 `k = 0` 或新 `u` 可能产生至多 `1` 条保守重复消息（策略取舍：宁可在极端淘汰组合下保守重复，绝不静默丢消息）。
+   - **`change` 与静默 `observed` Entry 映射表**：
+
+| 场景 | 提交形态 | `change` | 说明 |
+|---|---|---|---|
+| 首次观测（`lookup` 未命中且通过当前过滤） | 实体 `emit` Entry（`expect: { exists: false }`） | `created` | 创建新宿主实体（`seq = 1`） |
+| 已跟踪开放实体关闭 / PR 合并（`tracked_close_action = "update_entity"` 或兼容别名 `"notify"`） | 实体 `emit` Entry（`expect: { exists: true, seq, state, hash }`） | `terminal` | 触发宿主实体关闭观测与可选 `auto_archive_on_terminal` 联动 |
+| 已跟踪开放实体关闭 / PR 合并（`tracked_close_action = "ignore"`） | **静默 `observed` Entry**（无 `emit`，带 `expect`） | — | 零消息、零事件、零水位推进，但把宿主实体 `observed_state` 更新为 `closed*`/`merged`，**根治 N2** |
+| 已跟踪关闭实体重新打开 | 实体 `emit` Entry（带 `expect`） | `revive` | 触发宿主实体复活重现（`entity.resurfaced`），保留人工标签与摘要 |
+| 关闭原因变更 / `draft ↔ open` / `prerelease → published` | 实体 `emit` Entry（带 `expect`） | `lifecycle_other` | 精确表达非终态/非复活的生命周期切换 |
+| 生命周期未变、仅元数据（标题/标签/Reviewer/Release Tag）变化且 `notify_on_metadata_changes = true` | 实体 `emit` Entry（带 `expect`） | `update` | 推送元数据变更观测（覆盖 Issues / PRs / Releases 三流） |
+| 生命周期未变、仅元数据变化且 `notify_on_metadata_changes = false`（或关闭原因等价对齐） | **静默 `observed` Entry**（无 `emit`，带 `expect`） | — | 静默刷新宿主实体 `observed_hash` / `observed_state`（覆盖 Issues / PRs / Releases 三流），防止后续开启选项重放历史编辑 |
+
+   - **API 查询保持 `state=all`**：即便 `issue_state="open"` 或 `pr_state="open"`，请求 `/issues` 与 `/pulls` 仍保持 `state=all`，确保已跟踪的开放实体关闭或合并时可被及时捕获；未通过过滤的未跟踪条目绝不创建宿主实体。
+   - **三流状态机与严格三态分页校验**：每仓每流维护 `{ watermark, candidate_watermark, resume, history_floor, scan_anchor }`（**彻底删除 `items` 与 `baseline_epoch`**），每流每轮最多 `5` 页；`parseNextLink` 同步按本次请求实际 `direction` 校验 `Link: rel="next"` 查询语义一致性，任一漂移立即判定 `invalid` 并中止当前流而不推进 `watermark`。
+
+### D4. 宿主持久实体、`__obs__:` 保留命名空间与轻量 Checkpoint v2
+
+- **彻底删除本地 300/3,000 指纹缓存（根治 N3）**：
+  - `v1.2.0` 彻底移除旧版 `300`/流 与 `3,000`/实例 `items` 淘汰缓存、`enforceItemCaps` 与 `e<epoch>:u<ts>:k<seq>` 合成外部 ID；
+  - 所有已跟踪实体的权威状态 `{ state, hash, seq }` 统一持久化于宿主 SQLite `entities` 表，每页扫描前按 `<= 100` 个键分批调用同步只读 `host.entities.lookup(keys)` 批量读取，突破单流 300 / 整实例 3,000 上限，追踪数千乃至更多实体后关闭最早条目仍零漏信号；
+  - `checkpoint` 升级为 `schema_version: 2`，仅保留极轻量的扫描游标（`watermark`、`candidate_watermark`、`resume`、`history_floor`、`scan_anchor`、`pass_ids`）、多仓调度进度（`next_repo_index`、`sweep_pending`、`sweep_done_streams`、`sweep_remaining`、`sweep_failed_all`）与仓级退避状态；读取旧 `v1.0.0` / `v1.1.0` checkpoint 时平滑忽略遗留的 `items` 与 `baseline_epoch` 字段，不报错、不丢失游标。
+- **保留 `__obs__:` 命名空间与确定性去重**：
+  - 所有实体 `emit` Entry 省略 `external_id`，由宿主在 `commitBatch` 事务内原子生成 `__obs__:<entity_key>#<nextSeq>`，借助 `UNIQUE(entity_id, observation_seq)`、`UNIQUE(source_id, external_id)`、`expect` 断言与强制 `expected_revision` CAS 保证评论零噪音、同秒多变迁不冲突、响应丢失重试不产生重复 `seq+1`。
 - **消息正文、外部字段有界化与零标签污染**：
   - `content_type: "text/markdown"`（桌面端以「Markdown（纯文本安全视图）」渲染），由结构化头部（仓库、类型与编号/Tag、状态与触发原因、作者、GitHub 原仓标签、评审人、原文链接）+ `---` + 按 UTF-8 码点安全截断的正文组成（总字节 `<= max_content_bytes`）；
   - 所有不可信外部字段（`title`、`author`、`tag_name`、Release `name`、单条/总计 `github_labels` 与 `requested_reviewers`、`original_url`）均实施有界截断，并由最终单条硬上限兜底确保序列化后绝不超过 `1.5 MiB`；
@@ -85,19 +97,18 @@
 
 ### D5. 候选快照分段提交、逻辑扫描轮转、限流隔离与只读 `testConnection()`
 
-- **不可变已提交快照 + 精确 JSON 分段 `commitBatch` + CAS**：
-  - 严格隔离「已提交 checkpoint（`committedCheckpoint`）」与「本页候选 checkpoint」，仅在 `host.commitBatch` 返回成功后才推进 `committedCheckpoint`；绝不传 `checkpoint_kv_key` 或 `expected_checkpoint`，仅用 `{ expected_revision: currentRev }` CAS；
-  - 按精确序列化 JSON 数组字节口径（含 `JSON.stringify` 与 Go `json.Marshal` 对 `"`/`<`/`>`/`&` 的转义开销及数组括号/逗号）切分批次，保证每批严格 `<= 50` 条且 `len(json.Marshal(messages)) <= 1.5 MiB`（`1572864` 字节）；
-  - 跨子批切分单页时，中间子批仅写入该子批已提交消息对应的指纹并**保持 `resume.next_url` 停留在当前页**，仅在当前页最后一个子批成功提交时才原子推进下一页断点或 `watermark`；
-  - **任何 `commitBatch` 持久化异常**（含 CAS 冲突、运行过期或普通 SQLite 写入失败）均立即中止本轮并向上抛出，绝不被流级/仓级 `catch` 吞掉，杜绝未提交指纹或 `watermark` 泄漏。
+- **不可变已提交快照 + 精确 JSON 分段 `commitBatch` + 强制 CAS**：
+  - 严格隔离「已提交 checkpoint（`committedCheckpoint`）」与「本页候选 checkpoint」，仅在 `host.commitBatch` 返回成功后才推进 `committedCheckpoint`；绝不传 `checkpoint_kv_key` 或 `expected_checkpoint`，强制传入 `{ expected_revision: currentRev }` CAS；
+  - 按精确序列化 JSON 数组字节口径（含 `JSON.stringify` 与 Go `json.Marshal` 对 `"`/`<`/`>`/`&` 的转义开销及数组括号/逗号）切分批次，保证每批严格 `emit <= 50`、总 `Entry <= 100`（含静默 `observed` Entry）且 `len(json.Marshal(entries)) <= 1.5 MiB`（`1572864` 字节）；
+  - 跨子批切分单页时，中间子批**保持 `resume.next_url` 停留在当前页**并同步推进 `resume.initial_emitted`，仅在当前页最后一个子批成功提交时才原子推进下一页断点或 `watermark`；
+  - **任何 `commitBatch` 持久化异常**（含 CAS 冲突、`expect` 失败、运行过期或普通 SQLite 写入失败）均立即中止本轮并向上抛出，绝不被流级/仓级 `catch` 吞掉，杜绝未提交状态或 `watermark` 泄漏。
 - **软超时、仓内已完成流追踪与逻辑全量扫描公平轮转**：
-  - 在 checkpoint 维护 `next_repo_index`、`sweep_pending`（当前逻辑扫描剩余待完成仓队列）、`sweep_done_streams`（当前逻辑扫描中各未完成仓已完成且无挂起 `resume` 的流集合）、`sweep_remaining` 与 `sweep_failed_all` 追踪每轮逻辑扫描进度；单轮耗时触达 `22s` 或请求数触达预算（PAT 模式 `60` 次、匿名模式检测到 `X-RateLimit-Limit <= 100` 自动收紧至 `16` 次）时，将中途让出的未完成仓轮转至队列尾部并落盘 `sweep_pending` 与 `sweep_done_streams`，返回 `next_delay_ms: 10000`（10 秒）；
-  - 后续轮次恢复未完成仓时，仍强制执行无 ETag 的 `GET /repos/<o>/<r>` 公开性元数据预检，随后**跳过 `sweep_done_streams` 中该仓在本轮逻辑扫描已完成的流**，优先继续带 `resume` 的未完成流及尚未执行的后置流（如 `releases`），彻底避免后置流饥饿；该仓所有当前启用流完成后从 `sweep_pending` 移除并清理对应 `sweep_done_streams`，新一轮逻辑扫描开始时清零；
-  - **禁用流 vs 移除仓库的断点语义**：禁用存在挂起 `resume` 断点的流时，保留该流的历史 `resume` 断点于 checkpoint 中供重新启用后无缝续跑，禁用期间完全不计入 `hasPendingWork` 与仓内完成判定，确保当前所有启用流完成逻辑扫描后立即恢复配置的正常 `poll_interval_seconds`（如 `300s`），绝不永久停留在 `10s`；而从配置中**移除仓库**后，不保证保留已移除仓库的历史断点与状态（`loadCheckpoint()` 仅按当前配置仓库重建状态，并在下次成功提交 checkpoint 时自动清理已移除仓库的历史状态）。
+  - 在 checkpoint 维护 `next_repo_index`、`sweep_pending`、`sweep_done_streams`、`sweep_remaining` 与 `sweep_failed_all` 追踪每轮逻辑扫描进度；单轮耗时触达 `22s` 或请求数触达预算（PAT 模式 `60` 次、匿名模式检测到 `X-RateLimit-Limit <= 100` 自动收紧至 `16` 次）时，将中途让出的未完成仓轮转至队列尾部并落盘进度，返回 `next_delay_ms: 10000`（10 秒）；
+  - 后续轮次恢复未完成仓时，仍强制执行无 ETag 的 `GET /repos/<o>/<r>` 公开性元数据预检，随后跳过 `sweep_done_streams` 中已完成的流，彻底避免后置流饥饿；禁用流时保留其历史 `resume` 但不计入完成判定，移除仓库时自动清理历史状态。
 - **限流与多仓故障隔离**：
-  - 检测到 `429` 或 `403` 主/次级限流（`X-RateLimit-Remaining: 0` + `X-RateLimit-Reset`、`Retry-After` 或响应体 `secondary rate limit`，缺头保底 `60s`）时立即停止后续请求，保留已提交分段，记录 `warn` 日志并**正常返回 `{ committed, deduplicated, revision, retry_after_ms }`**（不 `throw`）；
-  - 单仓 `401` / `404` / 私有拒收 / `5xx` 均记录仓级诊断与短退避并继续尝试后续仓库（不因首仓 `401` 短路阻断其他健康仓，也不因前 N 仓耗尽预算而未尝试尾仓就误报全败）；仅当整轮逻辑扫描遍历完所有配置仓库且全部失败时，先安全落盘单仓退避/轮转进度再 `throw`。
-- **只读 `testConnection()`**：最多探测前 `5` 个配置仓库的 `GET /repos/<o>/<r>`，核验 `200` 与 `private === false`，返回脱敏摘要（已核验仓数、剩余限流配额、匿名/PAT 鉴权模式），零 KV 写入、零 `commitBatch`。
+  - 检测到 `429` 或 `403` 主/次级限流（`X-RateLimit-Remaining: 0` + `X-RateLimit-Reset`、`Retry-After` 或响应体 `secondary rate limit`，缺头保底 `60s`）时立即停止后续请求，保留已提交分段，记录 `warn` 日志并**正常返回 `{ committed, deduplicated, observed_updated, revision, retry_after_ms }`**（不 `throw`）；
+  - 单仓 `401` / `404` / 私有拒收 / `5xx` 均记录仓级诊断与短退避并继续尝试后续仓库；仅当整轮逻辑扫描遍历完所有配置仓库且全部失败时，先安全落盘单仓退避/轮转进度再 `throw`。
+- **只读 `testConnection()`**：最多探测前 `5` 个配置仓库的 `GET /repos/<o>/<r>`，核验 `200` 与 `private === false`，返回脱敏摘要（已核验仓数、剩余限流配额、匿名/PAT 鉴权模式），**绝不调用 `host.entities.lookup`**、零 KV 写入、零 `commitBatch`。
 
 ---
 

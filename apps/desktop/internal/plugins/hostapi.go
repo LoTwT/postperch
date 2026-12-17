@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/MoeForge/moejs"
 	"github.com/MoeForge/moejs/engine"
 	"golang.org/x/text/encoding"
@@ -104,15 +106,22 @@ type BatchCommitRequest struct {
 
 // BatchCommitResult reports the result of an atomic source batch commit.
 type BatchCommitResult struct {
-	Committed    int   `json:"committed"`
-	Deduplicated int   `json:"deduplicated,omitempty"`
-	Revision     int64 `json:"revision"`
+	Committed       int   `json:"committed"`
+	Deduplicated    int   `json:"deduplicated,omitempty"`
+	ObservedUpdated int   `json:"observed_updated,omitempty"`
+	Revision        int64 `json:"revision"`
 }
 
 // BatchCommitter persists source batches atomically.
 // PR-3b implements this interface backed by SQLite BEGIN IMMEDIATE transactions.
 type BatchCommitter interface {
 	CommitBatch(ctx context.Context, req BatchCommitRequest) (BatchCommitResult, error)
+}
+
+// EntityLookupStore provides synchronous read-only lookup of existing entities bound to the
+// current source plugin instance's active source_key.
+type EntityLookupStore interface {
+	LookupEntities(ctx context.Context, instanceID string, keys []string) (map[string]domain.EntityLookupSnapshot, error)
 }
 
 // runState tracks per-Call execution context, generation, and thrown host errors so Go callers
@@ -367,11 +376,18 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 	kvObj.Freeze(realm)
 	setFrozenProp(realm, hostObj, "kv", engine.ObjectValue(kvObj))
 
-	// host.commitBatch — ONLY exposed for Source role outside read-only hooks like testConnection (R05).
+	// host.commitBatch & host.entities — ONLY exposed for Source role outside read-only hooks like testConnection (R05).
 	if s.manifest.Role == RoleSource && !rs.readOnly {
 		setFrozenProp(realm, hostObj, "commitBatch", rt.Function("commitBatch", 3, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
 			return handleCommitBatch(rt, r, s, rs, args)
 		}))
+
+		entitiesObj := realm.NewObject()
+		setFrozenProp(realm, entitiesObj, "lookup", rt.Function("lookup", 1, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
+			return handleEntitiesLookup(rt, r, s, rs, args)
+		}))
+		entitiesObj.Freeze(realm)
+		setFrozenProp(realm, hostObj, "entities", engine.ObjectValue(entitiesObj))
 	}
 
 	// host.log
@@ -612,8 +628,123 @@ func handleHostHTTPRequest(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *r
 	return engine.ObjectValue(resObj), nil
 }
 
+func handleEntitiesLookup(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runState, args []engine.Value) (engine.Value, error) {
+	if s.manifest.Role != RoleSource || rs.readOnly {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: host.entities.lookup is only available to source plugins outside read-only hooks", ErrUnsupportedRoleCapability))
+	}
+	// Check 1: Before JS parameter decoding.
+	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+	if s.entityLookup == nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: entity lookup is not configured", ErrUnsupportedRoleCapability))
+	}
+	if len(args) != 1 {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.entities.lookup requires exactly 1 entity_key array argument"))
+	}
+
+	keysVal := engine.Arg(args, 0)
+	isArr, err := r.IsArray(keysVal)
+	if err != nil {
+		return engine.Undefined(), err
+	}
+	if !isArr {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.entities.lookup: keys must be an array of strings"))
+	}
+
+	rawVal, err := rt.ToGoWith(keysVal, moejs.DecodeOptions{MaxBytes: domain.MaxEntityLookupInputBytes})
+	if err != nil {
+		if errors.Is(err, moejs.ErrTooLarge) {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %w", ErrInputTooLarge, domain.InvalidArgument(fmt.Sprintf("host.entities.lookup: keys input exceeds %d bytes", domain.MaxEntityLookupInputBytes))))
+		}
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument(fmt.Sprintf("host.entities.lookup: decode keys: %v", err)))
+	}
+	rawSlice, ok := rawVal.([]any)
+	if !ok {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.entities.lookup: keys must be an array of strings"))
+	}
+	if len(rawSlice) > domain.MaxEntityLookupKeys {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument(fmt.Sprintf("host.entities.lookup: %d keys exceeds limit of %d", len(rawSlice), domain.MaxEntityLookupKeys)))
+	}
+
+	keys := make([]string, len(rawSlice))
+	totalBytes := 0
+	for i, item := range rawSlice {
+		k, ok := item.(string)
+		if !ok {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument(fmt.Sprintf("host.entities.lookup: keys[%d] must be a string", i)))
+		}
+		if strings.TrimSpace(k) == "" {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument(fmt.Sprintf("host.entities.lookup: keys[%d] must be a non-empty string", i)))
+		}
+		if len(k) > domain.MaxEntityKeyBytes {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument(fmt.Sprintf("host.entities.lookup: keys[%d] exceeds %d bytes", i, domain.MaxEntityKeyBytes)))
+		}
+		totalBytes += len(k)
+		if totalBytes > domain.MaxEntityLookupInputBytes {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %w", ErrInputTooLarge, domain.InvalidArgument(fmt.Sprintf("host.entities.lookup: total key bytes exceeds %d bytes", domain.MaxEntityLookupInputBytes))))
+		}
+		keys[i] = k
+	}
+
+	// Check 2: After JS conversion/getters, immediately before SQLite WAL read query.
+	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+
+	snaps, err := s.entityLookup.LookupEntities(rs.ctx, s.instanceID, keys)
+	if err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+
+	// Check 3: Before constructing/returning JS object so expired/uninstalled runs never return partial data.
+	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+	}
+
+	// Construct null-prototype object and define own data properties via CreateDataPropertyOrThrow
+	// so sensitive keys (__proto__, constructor, toString, etc.) can never cause prototype pollution.
+	outObj := r.NewObjectWithProto(nil)
+	if len(snaps) > 0 {
+		sortedKeys := make([]string, 0, len(snaps))
+		for k := range snaps {
+			sortedKeys = append(sortedKeys, k)
+		}
+		slices.Sort(sortedKeys)
+		for _, k := range sortedKeys {
+			snap := snaps[k]
+			itemObj := r.NewObject()
+			if err := itemObj.CreateDataPropertyOrThrow(r, engine.InternKey("state"), moejs.String(s.redactor.RedactString(snap.State))); err != nil {
+				return engine.Undefined(), err
+			}
+			if err := itemObj.CreateDataPropertyOrThrow(r, engine.InternKey("hash"), moejs.String(s.redactor.RedactString(snap.Hash))); err != nil {
+				return engine.Undefined(), err
+			}
+			if err := itemObj.CreateDataPropertyOrThrow(r, engine.InternKey("seq"), engine.Int64Value(snap.Seq)); err != nil {
+				return engine.Undefined(), err
+			}
+			if err := outObj.CreateDataPropertyOrThrow(r, engine.InternKey(k), engine.ObjectValue(itemObj)); err != nil {
+				return engine.Undefined(), err
+			}
+		}
+	}
+
+	return engine.ObjectValue(outObj), nil
+}
+
+func parseStrictNonNegativeIntJS(v engine.Value, fieldName string) (int64, error) {
+	if !v.IsNumber() {
+		return 0, domain.InvalidArgument(fmt.Sprintf("%s must be a non-negative integer", fieldName))
+	}
+	f := v.AsNumber()
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f || f > 9007199254740991 {
+		return 0, domain.InvalidArgument(fmt.Sprintf("%s must be a non-negative integer", fieldName))
+	}
+	return int64(f), nil
+}
+
 func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runState, args []engine.Value) (engine.Value, error) {
-	if rs.readOnly {
+	if s.manifest.Role != RoleSource || rs.readOnly {
 		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: host.commitBatch is disabled in read-only hook", ErrUnsupportedRoleCapability))
 	}
 	// Entry check before JS argument decoding.
@@ -628,6 +759,14 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 	checkpointVal := engine.Arg(args, 1)
 	expectedRevVal := engine.Arg(args, 2)
 
+	isArr, err := r.IsArray(messagesVal)
+	if err != nil {
+		return engine.Undefined(), err
+	}
+	if !isArr {
+		return engine.Undefined(), r.TypeError("host.commitBatch: messages must be an array")
+	}
+
 	decodeOpts := moejs.DecodeOptions{MaxBytes: s.maxDecodeBytes}
 	rawMessages, err := rt.ToGoWith(messagesVal, decodeOpts)
 	if err != nil {
@@ -637,15 +776,26 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 	if !ok {
 		return engine.Undefined(), r.TypeError("host.commitBatch: messages must be an array")
 	}
+	if len(msgSlice) > domain.MaxBatchEntryCount {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument(fmt.Sprintf("host.commitBatch: batch contains %d entries, exceeding limit of %d", len(msgSlice), domain.MaxBatchEntryCount)))
+	}
 
 	messages := make([]map[string]any, 0, len(msgSlice))
 	for i, item := range msgSlice {
 		m, ok := item.(map[string]any)
-		if !ok {
+		if !ok || m == nil {
 			return engine.Undefined(), r.TypeError("host.commitBatch: messages[%d] must be an object", i)
 		}
 		redactedMap, _ := s.redactor.RedactValue(m).(map[string]any)
 		messages = append(messages, redactedMap)
+	}
+
+	serializedBatch, err := json.Marshal(messages)
+	if err != nil {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument(fmt.Sprintf("host.commitBatch: encode messages: %v", err)))
+	}
+	if len(serializedBatch) > domain.MaxBatchSerializedBytes {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %w", ErrInputTooLarge, domain.InvalidArgument(fmt.Sprintf("host.commitBatch: serialized batch %d bytes exceeds limit %d", len(serializedBatch), domain.MaxBatchSerializedBytes))))
 	}
 
 	var (
@@ -677,11 +827,11 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 			if revProp, err := optsObj.GetProp(r, engine.InternKey("expected_revision")); err != nil {
 				return engine.Undefined(), err
 			} else if !revProp.IsUndefined() && !revProp.IsNull() {
-				f, err := r.ToNumber(revProp)
-				if err != nil {
-					return engine.Undefined(), err
+				rev, revErr := parseStrictNonNegativeIntJS(revProp, "expected_revision")
+				if revErr != nil {
+					return engine.Undefined(), throwHostError(r, rs, s.redactor, revErr)
 				}
-				expectedRevision = int64(f)
+				expectedRevision = rev
 				hasExpectedRev = true
 			}
 			if cpProp, err := optsObj.GetProp(r, engine.InternKey("expected_checkpoint")); err != nil {
@@ -707,11 +857,11 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 				checkpointKVKey = s.redactor.RedactString(strings.TrimSpace(kvKeyStr.String()))
 			}
 		} else {
-			f, err := r.ToNumber(expectedRevVal)
-			if err != nil {
-				return engine.Undefined(), err
+			rev, revErr := parseStrictNonNegativeIntJS(expectedRevVal, "expected_revision")
+			if revErr != nil {
+				return engine.Undefined(), throwHostError(r, rs, s.redactor, revErr)
 			}
-			expectedRevision = int64(f)
+			expectedRevision = rev
 			hasExpectedRev = true
 		}
 	}
@@ -739,6 +889,7 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 	outObj := r.NewObject()
 	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("committed"), engine.IntValue(res.Committed))
 	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("deduplicated"), engine.IntValue(res.Deduplicated))
+	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("observed_updated"), engine.IntValue(res.ObservedUpdated))
 	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("revision"), engine.Int64Value(res.Revision))
 	return engine.ObjectValue(outObj), nil
 }

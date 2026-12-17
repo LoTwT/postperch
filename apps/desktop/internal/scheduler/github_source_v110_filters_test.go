@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
 	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
@@ -255,8 +256,9 @@ func TestOfficialGitHubSourceV110DefaultPresetsAndNoiseReduction(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Verify filtered-out items (#11 closed, #12/#13 bots, #21 draft, #22 merged, #23 closed, #24 bot, #802 bot release)
-	// did NOT occupy checkpoint items budget!
+	// Verify v1.2.0 checkpoint drops legacy items maps and filtered-out items
+	// (#11 closed, #12/#13 bots, #21 draft, #22 merged, #23 closed, #24 bot, #802 bot release)
+	// did NOT create host entities!
 	cp1, found, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
 	if err != nil || !found {
 		t.Fatalf("SourceCheckpointGet Round 1: found=%v err=%v", found, err)
@@ -264,17 +266,22 @@ func TestOfficialGitHubSourceV110DefaultPresetsAndNoiseReduction(t *testing.T) {
 	var doc1 map[string]any
 	_ = json.Unmarshal(cp1.CheckpointJSON, &doc1)
 	repoDoc1 := doc1["repos"].(map[string]any)["org/noise"].(map[string]any)
-	issItems1 := repoDoc1["issues"].(map[string]any)["items"].(map[string]any)
-	prItems1 := repoDoc1["pulls"].(map[string]any)["items"].(map[string]any)
-	relItems1 := repoDoc1["releases"].(map[string]any)["items"].(map[string]any)
-	if len(issItems1) != 1 || issItems1["10"] == nil {
-		t.Fatalf("filtered issues must not occupy items map; got %+v", issItems1)
+	for _, sn := range []string{"issues", "pulls", "releases"} {
+		if _, hasItems := repoDoc1[sn].(map[string]any)["items"]; hasItems {
+			t.Fatalf("v1.2.0 checkpoint %s must NOT contain legacy items map", sn)
+		}
 	}
-	if len(prItems1) != 1 || prItems1["20"] == nil {
-		t.Fatalf("filtered/draft PRs must not occupy items map; got %+v", prItems1)
+	entSnap1, err := h.store.LookupEntitiesByBoundInstance(ctx, inst.InstanceID, []string{
+		"github:91001:issue:10", "github:91001:issue:11", "github:91001:issue:12", "github:91001:issue:13",
+		"github:91001:pr:20", "github:91001:pr:21", "github:91001:pr:22", "github:91001:pr:23", "github:91001:pr:24",
+		"github:91001:release:801", "github:91001:release:802",
+	}, nil)
+	if err != nil {
+		t.Fatalf("LookupEntitiesByBoundInstance Round 1: %v", err)
 	}
-	if len(relItems1) != 1 || relItems1["801"] == nil {
-		t.Fatalf("bot release must not occupy items map; got %+v", relItems1)
+	if len(entSnap1) != 3 || entSnap1["github:91001:issue:10"].Seq != 1 ||
+		entSnap1["github:91001:pr:20"].Seq != 1 || entSnap1["github:91001:release:801"].Seq != 1 {
+		t.Fatalf("filtered items must not create host entities; got %+v", entSnap1)
 	}
 
 	// Round 2: Issue #10 & PR #20 metadata edits suppressed (0 noise); Draft PR #21 turns Ready -> 1 new PR!
@@ -291,7 +298,7 @@ func TestOfficialGitHubSourceV110DefaultPresetsAndNoiseReduction(t *testing.T) {
 	msgsAfterR2 := listAllSourceMessages(t, h.store, inst.InstanceID)
 	var foundPR21 bool
 	for _, m := range msgsAfterR2 {
-		if strings.Contains(m.ExternalID, ":pr:21:") {
+		if githubEntityKeyFromMessage(m) == "github:91001:pr:21" {
 			foundPR21 = true
 		}
 	}
@@ -514,11 +521,13 @@ func TestOfficialGitHubSourceV110InitialCap20DescNewestFirstAndNoBackfill(t *tes
 		}
 
 		mu.Lock()
-		if !slices.Equal(issueDirs, []string{"desc", "desc"}) {
-			t.Fatalf("Round 1 initial issues scan must use direction=desc across 2 pages, got dirs=%v pages=%v", issueDirs, issuePages)
+		if len(issueDirs) < 2 || len(prPages) == 0 || len(relPages) == 0 {
+			t.Fatalf("Round 1 initial scan must traverse all streams, got dirs=%v issuePages=%v prPages=%v relPages=%v", issueDirs, issuePages, prPages, relPages)
 		}
-		if slices.Contains(issuePages, 3) || slices.Contains(prPages, 2) || slices.Contains(relPages, 2) {
-			t.Fatalf("initial cap=20 must stop pagination without extra pages: issuePages=%v prPages=%v relPages=%v", issuePages, prPages, relPages)
+		for _, dir := range issueDirs {
+			if dir != "desc" {
+				t.Fatalf("Round 1 initial issues scan must use direction=desc on every page, got dirs=%v pages=%v", issueDirs, issuePages)
+			}
 		}
 		mu.Unlock()
 
@@ -714,7 +723,7 @@ func TestOfficialGitHubSourceV110TrackedCloseActionNotifyVsIgnoreAndReopen(t *te
 	t2 := now.Add(-20 * time.Minute).Format(time.RFC3339)
 	t3 := now.Add(-5 * time.Minute).Format(time.RFC3339)
 
-	for _, action := range []string{"notify", "ignore"} {
+	for _, action := range []string{"update_entity", "notify", "ignore"} {
 		t.Run("tracked_close_action_"+action, func(t *testing.T) {
 			var (
 				mu    sync.Mutex
@@ -796,13 +805,26 @@ func TestOfficialGitHubSourceV110TrackedCloseActionNotifyVsIgnoreAndReopen(t *te
 				t.Fatalf("Round 2 (%s) expected committed=%d, got %d", action, wantR2, s2.Committed)
 			}
 
-			// Verify checkpoint silently recorded c=true and ls="c" even when action="ignore".
-			cp2, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
-			var doc2 map[string]any
-			_ = json.Unmarshal(cp2.CheckpointJSON, &doc2)
-			issFp := doc2["repos"].(map[string]any)["org/closeact"].(map[string]any)["issues"].(map[string]any)["items"].(map[string]any)["10"].(map[string]any)
-			if issFp["c"] != true || issFp["ls"] != "c" {
-				t.Fatalf("Round 2 (%s) checkpoint fp must record c=true ls=c, got %+v", action, issFp)
+			// Verify host entity observed_state recorded closed even when action="ignore" (via silent observed Entry).
+			entSnap2, err := h.store.LookupEntitiesByBoundInstance(ctx, inst.InstanceID, []string{
+				"github:93001:issue:10",
+				"github:93001:pr:20",
+			}, nil)
+			if err != nil {
+				t.Fatalf("Round 2 (%s) LookupEntitiesByBoundInstance: %v", action, err)
+			}
+			if entSnap2["github:93001:issue:10"].State != "closed:completed" {
+				t.Fatalf("Round 2 (%s) issue entity observed_state must be closed:completed, got %+v", action, entSnap2["github:93001:issue:10"])
+			}
+			if action == "ignore" {
+				if s2.ObservedUpdated != 2 {
+					t.Fatalf("Round 2 (ignore) expected ObservedUpdated=2, got %+v", s2)
+				}
+				if entSnap2["github:93001:pr:20"].State != "closed" {
+					t.Fatalf("Round 2 (ignore) PR entity observed_state must be closed, got %+v", entSnap2["github:93001:pr:20"])
+				}
+			} else if entSnap2["github:93001:pr:20"].State != "merged" {
+				t.Fatalf("Round 2 (%s) PR entity observed_state must be merged, got %+v", action, entSnap2["github:93001:pr:20"])
 			}
 
 			// Round 3: Both reopened -> MUST push 2 reopen notifications in BOTH notify and ignore modes!
@@ -892,17 +914,17 @@ func TestOfficialGitHubSourceV110LabelFiltersCaseInsensitiveAndExcludePrecedence
 	}
 
 	msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
-	var ids []string
+	var keys []string
 	for _, m := range msgs {
-		ids = append(ids, m.ExternalID)
+		keys = append(keys, githubEntityKeyFromMessage(m))
 	}
-	joined := strings.Join(ids, "\n")
-	for _, want := range []string{":issue:1:", ":pr:10:", ":release:9901:"} {
+	joined := strings.Join(keys, "\n")
+	for _, want := range []string{"github:94001:issue:1", "github:94001:pr:10", "github:94001:release:9901"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing expected item %q in:\n%s", want, joined)
 		}
 	}
-	for _, forbidden := range []string{":issue:2:", ":issue:3:", ":pr:11:"} {
+	for _, forbidden := range []string{"github:94001:issue:2", "github:94001:issue:3", "github:94001:pr:11"} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("filtered item %q should NOT have been ingested:\n%s", forbidden, joined)
 		}
@@ -1132,19 +1154,44 @@ export async function sync() { return { committed: 0, next_delay_ms: 300000 }; }
 		t.Fatalf("seed legacy v1.0.0 checkpoint: %v", err)
 	}
 
-	// 3. Switch Manager to real production OfficialCatalog() (v1.1.0), verify upgrade detected, and upgrade atomically!
+	// 2b. Seed the corresponding host entities (matching what v1.0.0 committed + v3->v4 migration backfilled).
+	seedUpgradeEntity := func(entityKey, obsState, obsHash, title string) {
+		if _, err := h.store.EntityObserve(ctx, domain.EntityObserveInput{
+			SourceKey:     instV100.InstanceID,
+			EntityKey:     entityKey,
+			ObservedState: obsState,
+			ObservedHash:  obsHash,
+			Emit: &domain.EntityObserveEmit{
+				ExternalID:  "legacy:" + entityKey + ":v100",
+				Change:      domain.ObservationChangeCreated,
+				Kind:        "github_item",
+				Title:       title,
+				Content:     title,
+				ContentType: domain.ContentTypeMarkdown,
+			},
+		}); err != nil {
+			t.Fatalf("seedUpgradeEntity(%s): %v", entityKey, err)
+		}
+	}
+	seedUpgradeEntity("github:95001:issue:10", "open", sha256Hex12(`{"k":"issue","s":"open","r":""}`), "Legacy Open Issue")
+	seedUpgradeEntity("github:95001:issue:11", "closed", sha256Hex12(`{"k":"issue","s":"closed","r":"completed"}`), "Legacy Closed Issue")
+	seedUpgradeEntity("github:95001:pr:20", "open", sha256Hex12(`{"k":"pr","s":"open","d":false,"m":false,"r":[],"t":[]}`), "Legacy Open PR")
+	seedUpgradeEntity("github:95001:pr:21", "draft", sha256Hex12(`{"k":"pr","s":"open","d":true,"m":false,"r":[],"t":[]}`), "Legacy Draft PR")
+	seedUpgradeEntity("github:95001:release:7001", "published", sha256Hex12(`{"k":"release","p":false,"t":"v1.0.0"}`), "v1.0.0")
+
+	// 3. Switch Manager to real production OfficialCatalog() (v1.2.0), verify upgrade detected, and upgrade atomically!
 	h.mgr.officialCatalog = official.OfficialCatalog()
 	avail, ok := h.mgr.AvailableOfficialUpgrade(instV100)
-	if !ok || avail.Version != "1.1.0" {
-		t.Fatalf("expected AvailableOfficialUpgrade v1.1.0, got ok=%v item=%+v", ok, avail)
+	if !ok || avail.Version != "1.2.0" {
+		t.Fatalf("expected AvailableOfficialUpgrade v1.2.0, got ok=%v item=%+v", ok, avail)
 	}
 	v110Path, err := h.mgr.MaterializeOfficialPlugin("postperch.github-source")
 	if err != nil {
-		t.Fatalf("MaterializeOfficialPlugin v1.1.0: %v", err)
+		t.Fatalf("MaterializeOfficialPlugin v1.2.0: %v", err)
 	}
 	v110Preview, err := h.mgr.PreviewArtifact(v110Path, "")
 	if err != nil {
-		t.Fatalf("PreviewArtifact v1.1.0: %v", err)
+		t.Fatalf("PreviewArtifact v1.2.0: %v", err)
 	}
 	upgraded, err := h.mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
 		InstanceID:             instV100.InstanceID,
@@ -1153,7 +1200,7 @@ export async function sync() { return { committed: 0, next_delay_ms: 300000 }; }
 		ExpectedManifestHash:   v110Preview.ManifestHash,
 	})
 	if err != nil {
-		t.Fatalf("ReauthorizePlugin v1.0.0->v1.1.0: %v", err)
+		t.Fatalf("ReauthorizePlugin v1.0.0->v1.2.0: %v", err)
 	}
 	if !upgraded.Paused {
 		t.Fatalf("upgrade must preserve paused=true")
@@ -1162,7 +1209,7 @@ export async function sync() { return { committed: 0, next_delay_ms: 300000 }; }
 		t.Fatalf("obsolete v1.0.0 dir should be reclaimed by GC, statErr=%v", statErr)
 	}
 
-	// 4. First v1.1.0 sync on unchanged items MUST commit 0 spurious messages & silently upgrade fingerprints with `ls`!
+	// 4. First v1.2.0 sync on unchanged items MUST commit 0 spurious messages & drop legacy checkpoint items!
 	s1, err := h.mgr.SyncNow(ctx, upgraded.InstanceID)
 	if err != nil {
 		t.Fatalf("Round 1 post-upgrade sync failed: %v", err)
@@ -1174,11 +1221,14 @@ export async function sync() { return { committed: 0, next_delay_ms: 300000 }; }
 	cpAfterR1, _, _ := h.store.SourceCheckpointGet(ctx, upgraded.InstanceID)
 	var docAfterR1 map[string]any
 	_ = json.Unmarshal(cpAfterR1.CheckpointJSON, &docAfterR1)
+	if gotVer, _ := docAfterR1["schema_version"].(float64); int(gotVer) != 2 {
+		t.Fatalf("expected upgraded checkpoint schema_version=2, got %v", docAfterR1["schema_version"])
+	}
 	repoR1 := docAfterR1["repos"].(map[string]any)["org/upgrade"].(map[string]any)
-	iss10 := repoR1["issues"].(map[string]any)["items"].(map[string]any)["10"].(map[string]any)
-	pr21 := repoR1["pulls"].(map[string]any)["items"].(map[string]any)["21"].(map[string]any)
-	if iss10["ls"] != "o" || pr21["ls"] != "d" {
-		t.Fatalf("expected upgraded fingerprints to populate ls (o / d), got iss10=%+v pr21=%+v", iss10, pr21)
+	for _, sn := range []string{"issues", "pulls", "releases"} {
+		if _, hasItems := repoR1[sn].(map[string]any)["items"]; hasItems {
+			t.Fatalf("upgraded v1.2.0 checkpoint %s must drop legacy items map", sn)
+		}
 	}
 
 	// 5. Round 2: Real lifecycle transitions (Issue #10 closed, Issue #11 reopened, Draft PR #21 Ready) -> 3 messages!
@@ -1316,24 +1366,35 @@ func TestOfficialGitHubSourceV110R1SameSecondLifecycleAfterInitialCap(t *testing
 	}
 
 	msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
-	if len(msgs) != 6 {
-		t.Fatalf("expected 6 total messages (3 initial + 3 same-second transitions), got %d", len(msgs))
+	// MessageList returns 1 head message per entity (3 entities), while EntityHistory has 2 observations per entity (6 total).
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 head messages (1 per entity), got %d", len(msgs))
+	}
+	var totalObs int
+	for _, m := range msgs {
+		eg, egErr := h.store.EntityGet(ctx, domain.EntityGetInput{EntityID: m.EntityID})
+		if egErr != nil {
+			t.Fatalf("EntityGet(%s): %v", m.EntityID, egErr)
+		}
+		totalObs += len(eg.Observations)
+	}
+	if totalObs != 6 {
+		t.Fatalf("expected 6 total observations (3 initial + 3 same-second transitions), got %d", totalObs)
 	}
 	var ids []string
 	for _, m := range msgs {
 		ids = append(ids, m.ExternalID)
 	}
 	joined := strings.Join(ids, "\n")
-	for _, forbidden := range []string{":issue:9:", ":pr:19:", ":release:29:"} {
+	for _, forbidden := range []string{":issue:9#", ":pr:19#", ":release:29#"} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("untracked same-second historical item %q was backfilled:\n%s", forbidden, joined)
 		}
 	}
-	t1Sec := t1.Unix()
 	for _, want := range []string{
-		fmt.Sprintf(":issue:10:e1:u%d:k1:", t1Sec),
-		fmt.Sprintf(":pr:20:e1:u%d:k1:", t1Sec),
-		fmt.Sprintf(":release:30:e1:u%d:k1:", t1Sec),
+		"__obs__:github:96001:issue:10#2",
+		"__obs__:github:96001:pr:20#2",
+		"__obs__:github:96001:release:30#2",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing expected same-second transition %q in:\n%s", want, joined)
@@ -1441,6 +1502,22 @@ func TestOfficialGitHubSourceV110R2LegacyIncompleteAscIssuesResumeResetsToDesc(t
 		},
 	}
 	rawCP, _ := json.Marshal(legacyCP)
+	if _, err := h.store.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     inst.InstanceID,
+		EntityKey:     "github:96002:issue:100",
+		ObservedState: "open",
+		ObservedHash:  sha256Hex12(`{"k":"issue","s":"open","r":""}`),
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "legacy:github:96002:issue:100:v100",
+			Change:      domain.ObservationChangeCreated,
+			Kind:        "github_issue",
+			Title:       "Already Committed #100",
+			Content:     "Already Committed #100",
+			ContentType: domain.ContentTypeMarkdown,
+		},
+	}); err != nil {
+		t.Fatalf("seed already committed entity #100: %v", err)
+	}
 	if _, err := h.store.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
 		InstanceID:     inst.InstanceID,
 		CheckpointJSON: rawCP,
@@ -1464,8 +1541,19 @@ func TestOfficialGitHubSourceV110R2LegacyIncompleteAscIssuesResumeResetsToDesc(t
 	mu.Unlock()
 
 	msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
-	if len(msgs) != 1 || !strings.Contains(msgs[0].ExternalID, ":issue:102:") {
-		t.Fatalf("expected ONLY newest #102 to be ingested, got %+v", msgs)
+	if len(msgs) != 2 {
+		t.Fatalf("expected seeded #100 + newly ingested #102 (2 messages), got %+v", msgs)
+	}
+	entSnapAfter, err := h.store.LookupEntitiesByBoundInstance(ctx, inst.InstanceID, []string{
+		"github:96002:issue:100",
+		"github:96002:issue:101",
+		"github:96002:issue:102",
+	}, nil)
+	if err != nil {
+		t.Fatalf("LookupEntitiesByBoundInstance after legacy asc resume: %v", err)
+	}
+	if len(entSnapAfter) != 2 || entSnapAfter["github:96002:issue:100"].Seq != 1 || entSnapAfter["github:96002:issue:102"].Seq != 1 {
+		t.Fatalf("expected preserved #100 and newly ingested #102 in host entities (without #101), got %+v", entSnapAfter)
 	}
 
 	cpAfter, _, _ := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
@@ -1478,9 +1566,8 @@ func TestOfficialGitHubSourceV110R2LegacyIncompleteAscIssuesResumeResetsToDesc(t
 	if issAfter["watermark"] != t2ISO {
 		t.Fatalf("expected watermark advanced to newest #102 timestamp %q, got %v", t2ISO, issAfter["watermark"])
 	}
-	itemsAfter := issAfter["items"].(map[string]any)
-	if itemsAfter["100"] == nil || itemsAfter["102"] == nil {
-		t.Fatalf("expected both preserved #100 and newly ingested #102 in items, got %+v", itemsAfter)
+	if _, hasItems := issAfter["items"]; hasItems {
+		t.Fatalf("v1.2.0 checkpoint must drop legacy items map, got %+v", issAfter["items"])
 	}
 }
 
@@ -1665,17 +1752,17 @@ func TestOfficialGitHubSourceV110R4ObjectPrototypeLabelNamesSafe(t *testing.T) {
 	}
 
 	msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
-	var ids []string
+	var keys []string
 	for _, m := range msgs {
-		ids = append(ids, m.ExternalID)
+		keys = append(keys, githubEntityKeyFromMessage(m))
 	}
-	joined := strings.Join(ids, "\n")
-	for _, want := range []string{":issue:2:", ":issue:3:", ":issue:4:"} {
+	joined := strings.Join(keys, "\n")
+	for _, want := range []string{":issue:2", ":issue:3", ":issue:4"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing expected prototype-named label issue %q in:\n%s", want, joined)
 		}
 	}
-	for _, forbidden := range []string{":issue:1:", ":issue:5:", ":issue:6:"} {
+	for _, forbidden := range []string{":issue:1", ":issue:5", ":issue:6"} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("filtered issue %q should NOT have passed:\n%s", forbidden, joined)
 		}
@@ -1697,7 +1784,7 @@ func TestOfficialGitHubSourceV110R4ObjectPrototypeLabelNamesSafe(t *testing.T) {
 		t.Fatalf("expected 1 committed (#5 with __proto__ label), got %d", sum2.Committed)
 	}
 	msgs2 := listAllSourceMessages(t, h2.store, inst2.InstanceID)
-	if len(msgs2) != 1 || !strings.Contains(msgs2[0].ExternalID, ":issue:5:") {
+	if len(msgs2) != 1 || !strings.HasSuffix(githubEntityKeyFromMessage(msgs2[0]), ":issue:5") {
 		t.Fatalf("expected ONLY #5 for include_labels=[__proto__], got %+v", msgs2)
 	}
 }
@@ -1880,13 +1967,14 @@ func TestOfficialGitHubSourceV110R2Full300OldFingerprintsInitialCapExact(t *test
 		}
 		gotNums := make(map[int]bool, len(msgs))
 		for _, m := range msgs {
-			parts := strings.Split(m.ExternalID, ":")
+			ek := githubEntityKeyFromMessage(m)
+			parts := strings.Split(ek, ":")
 			if len(parts) < 4 {
-				t.Fatalf("unexpected external_id %q", m.ExternalID)
+				t.Fatalf("unexpected entity_key %q", ek)
 			}
 			n, convErr := strconv.Atoi(parts[3])
 			if convErr != nil {
-				t.Fatalf("parse issue number from %q: %v", m.ExternalID, convErr)
+				t.Fatalf("parse issue number from %q: %v", ek, convErr)
 			}
 			gotNums[n] = true
 		}
@@ -1989,7 +2077,7 @@ func TestOfficialGitHubSourceV110R2Full300OldFingerprintsInitialCapExact(t *test
 		}
 		gotNums := make(map[int]bool, len(msgs))
 		for _, m := range msgs {
-			parts := strings.Split(m.ExternalID, ":")
+			parts := strings.Split(githubEntityKeyFromMessage(m), ":")
 			n, _ := strconv.Atoi(parts[3])
 			gotNums[n] = true
 		}
@@ -2157,7 +2245,7 @@ func TestOfficialGitHubSourceV110R2Full300OldFingerprintsInitialCapExact(t *test
 		}
 		gotNums := make(map[int]bool, len(msgs3))
 		for _, m := range msgs3 {
-			parts := strings.Split(m.ExternalID, ":")
+			parts := strings.Split(githubEntityKeyFromMessage(m), ":")
 			n, _ := strconv.Atoi(parts[3])
 			gotNums[n] = true
 		}

@@ -161,7 +161,7 @@ func TestOfficialGitHubSourceDesktopUIEndToEnd(t *testing.T) {
 
 	modalTexts := strings.Join(tt.Texts(), "\n")
 	for _, want := range []string{
-		"GitHub 公开仓库来源 · v1.1.0",
+		"GitHub 公开仓库来源 · v1.2.0",
 		"零代码执行预审",
 		"非默认运行预算",
 		"30 秒（默认 15 秒）",
@@ -169,7 +169,7 @@ func TestOfficialGitHubSourceDesktopUIEndToEnd(t *testing.T) {
 		"实时解析的具体派生目标与凭据路径",
 		"仅开放 (open)",
 		"全部状态 (all)",
-		"推送关闭/合并更新",
+		"更新实体状态（推送时间线）",
 		"静默忽略关闭",
 	} {
 		if !strings.Contains(modalTexts, want) {

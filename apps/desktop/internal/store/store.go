@@ -154,6 +154,10 @@ func Open(ctx context.Context, opts Options) (*SQLiteStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := store.consolidateAllLegacyGitHubSourcesOnOpen(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	return store, nil
 }

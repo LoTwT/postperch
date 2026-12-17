@@ -1087,32 +1087,39 @@ func extractGitHubStreamSnapshots(
 	}
 }
 
+func normalizeUnixSeconds(v int64) int64 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 1_000_000_000_000 {
+		return v / 1000
+	}
+	return v
+}
+
 func extractGitHubFingerprintTimestamps(fp legacyGitHubItemFingerprint, baselineEpoch int64) (int64, int64) {
-	observedTS := int64(fp.T)
+	observedTS := normalizeUnixSeconds(int64(fp.T))
 	if observedTS <= 0 && baselineEpoch > 0 {
-		observedTS = baselineEpoch
+		observedTS = normalizeUnixSeconds(baselineEpoch)
 	}
 	if fp.U > 0 {
-		return int64(fp.U), observedTS
+		return normalizeUnixSeconds(int64(fp.U)), observedTS
 	}
 	if fp.TS > 0 {
-		return int64(fp.TS), observedTS
+		return normalizeUnixSeconds(int64(fp.TS)), observedTS
 	}
 	if fp.E > 0 {
-		return int64(fp.E), observedTS
+		return normalizeUnixSeconds(int64(fp.E)), observedTS
 	}
 	if ts := strings.TrimSpace(fp.UpdatedAt); ts != "" {
 		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
-			return parsed.Unix(), observedTS
+			return normalizeUnixSeconds(parsed.Unix()), observedTS
 		}
 		if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
-			return parsed.Unix(), observedTS
+			return normalizeUnixSeconds(parsed.Unix()), observedTS
 		}
 	}
-	if observedTS > 0 {
-		return observedTS, observedTS
-	}
-	return 0, 0
+	return 0, observedTS
 }
 
 func githubCheckpointSnapshotBetter(a, b githubCheckpointSnapshot) bool {
