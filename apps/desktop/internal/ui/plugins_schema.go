@@ -330,8 +330,12 @@ func parseSchemaEnumAliases(raw json.RawMessage, validEnum []string) map[string]
 		if _, isCanonical := enumSet[alias]; isCanonical {
 			continue
 		}
+		trimmedVal := strings.TrimSpace(string(v))
+		if len(trimmedVal) == 0 || trimmedVal[0] != '"' {
+			continue
+		}
 		var target string
-		if err := json.Unmarshal(v, &target); err != nil {
+		if err := json.Unmarshal([]byte(trimmedVal), &target); err != nil {
 			continue
 		}
 		if _, ok := enumSet[target]; !ok {

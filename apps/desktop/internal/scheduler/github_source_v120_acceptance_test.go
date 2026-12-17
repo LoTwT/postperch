@@ -1005,3 +1005,1015 @@ func TestOfficialGitHubSourceV120UninstallAndRestoreSourceZeroDuplicates(t *test
 }
 
 func strPtr(s string) *string { return &s }
+
+// TestOfficialGitHubSourceV120R1B1TransitionalMsgEntitiesConsolidation verifies R1:
+//   - On a real v3->v4 migrated database, before upgrading to v1.2.0, simulate B1-era v1.1.0 Legacy
+//     CommitSourceBatch writes (which create msg:<id> transition entities):
+//   - Scenario A: Brand-new B1-era Issue #12 (2 observations + human triage/labels/summary)
+//   - Scenario B: Existing v3-migrated Issue #10 (with human_dismiss_protected=1) receives a B1-era
+//     legacy update message as msg:<id>
+//   - ReauthorizePlugin upgrading postperch.github-source to v1.2.0 atomically consolidates both
+//     Scenario A and Scenario B with ZERO new events, ZERO watermark bump, clean PRAGMA foreign_key_check,
+//     exact idempotency on repeat call, and ZERO duplicate entities/messages on subsequent unchanged sync.
+//   - Also verifies store.Open idempotently consolidates any remaining msg:% GitHub transition entities.
+func TestOfficialGitHubSourceV120R1B1TransitionalMsgEntitiesConsolidation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-40 * time.Minute)
+	t2 := now.Add(-20 * time.Minute)
+	t3 := now.Add(-10 * time.Minute)
+	t1ISO := t1.Format(time.RFC3339)
+	t2ISO := t2.Format(time.RFC3339)
+	t3ISO := t3.Format(time.RFC3339)
+
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "desktop-r1-b1-transition.sqlite")
+	catalogRoot := filepath.Join(tmpDir, "catalog")
+	v110Dir := filepath.Join(catalogRoot, "postperch.github-source", "v110-r1")
+	if err := os.MkdirAll(v110Dir, 0o700); err != nil {
+		t.Fatalf("mkdir v110Dir: %v", err)
+	}
+	v110Path := filepath.Join(v110Dir, "github-source.ts")
+	v110Src := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.github-source",
+  "name": "GitHub 公开仓库来源",
+  "version": "1.1.0",
+  "role": "source",
+  "entry": "github-source.ts",
+  "entry_lang": "ts",
+  "exports": ["sync", "testConnection"],
+  "permissions": {
+    "network": { "hosts": ["api.github.com"], "allow_public_redirects": false },
+    "secrets": ["github_pat"],
+    "auth_bindings": [{
+      "secret_ref": "github_pat", "repo_config_key": "repos", "repo_streams": ["issues", "pulls", "releases"],
+      "optional": true, "require_public_only": true, "scheme": "https", "host": "api.github.com", "methods": ["GET"],
+      "disallow_query_on_exact": true,
+      "allowed_query_params": ["state","sort","direction","per_page","since","page","after","before","cursor"],
+      "header_name": "Authorization", "header_template": "Bearer {{secret}}"
+    }]
+  },
+  "limits": { "run_timeout_ms": 30000, "max_response_bytes": 5242880 },
+  "config_schema": { "type": "object", "required": ["repos"], "properties": { "repos": { "type": "array", "items": { "type": "string" } } } }
+}
+*/
+export async function sync() { return { committed: 0, next_delay_ms: 300000 }; }
+export async function testConnection() { return { ok: true }; }
+`
+	if err := os.WriteFile(v110Path, []byte(v110Src), 0o600); err != nil {
+		t.Fatalf("write v110Src: %v", err)
+	}
+	v110Manifest, err := plugins.ParseEmbeddedManifest([]byte(v110Src))
+	if err != nil {
+		t.Fatalf("ParseEmbeddedManifest: %v", err)
+	}
+	v110Cfg := map[string]any{
+		"repos":                 []string{"org/r1mig"},
+		"include_issues":        true,
+		"include_pull_requests": false,
+		"include_releases":      false,
+		"tracked_close_action":  "notify",
+	}
+	v110Approval, err := plugins.NewApprovalRecord(v110Manifest, []byte(v110Src), v110Cfg, t1)
+	if err != nil {
+		t.Fatalf("NewApprovalRecord: %v", err)
+	}
+	v110ManifestJSON, _ := json.Marshal(v110Manifest)
+	v110ApprovalJSON, _ := json.Marshal(v110Approval)
+	v110CfgJSON, _ := json.Marshal(v110Cfg)
+
+	const (
+		instID = "inst-gh-r1"
+		repoID = 88101
+	)
+	h10Open := sha256Hex12(`{"k":"issue","s":"open","r":"","ti":"V3 Issue #10","lb":[]}`)
+	h10Closed := sha256Hex12(`{"k":"issue","s":"closed","r":"completed","ti":"V3 Issue #10","lb":[]}`)
+	h12Open := sha256Hex12(`{"k":"issue","s":"open","r":"","ti":"B1 Issue #12","lb":["bug"]}`)
+	h12Closed := sha256Hex12(`{"k":"issue","s":"closed","r":"not_planned","ti":"B1 Issue #12","lb":["bug"]}`)
+	h13Open := sha256Hex12(`{"k":"issue","s":"open","r":"","ti":"Open-Hook Issue #13","lb":[]}`)
+
+	// 1. Seed authentic v3 DB with Issue #10 (human-archived + protected).
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open raw v3: %v", err)
+	}
+	for _, stmt := range []string{
+		"PRAGMA foreign_keys = ON",
+		authenticV3SchemaSQL,
+		fmt.Sprintf("PRAGMA application_id = %d", store.DesktopApplicationID),
+		"PRAGMA user_version = 3",
+	} {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("init v3 schema: %v", err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO plugin_instances (
+			instance_id, plugin_id, kind, display_name, artifact_path,
+			approved_sha256, approved_manifest_json, approval_record_json,
+			config_json, enabled, paused, status, created_at, updated_at
+		) VALUES (?, 'postperch.github-source', 'source', 'GitHub B1 Transition', ?, ?, ?, ?, ?, 1, 1, 'idle', ?, ?)
+	`, instID, v110Path, v110Approval.ArtifactHash, string(v110ManifestJSON), string(v110ApprovalJSON), string(v110CfgJSON), t1ISO, t1ISO); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v3 instance: %v", err)
+	}
+	cpV110, _ := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"repos": map[string]any{
+			"org/r1mig": map[string]any{
+				"repo_id":   repoID,
+				"full_name": "org/r1mig",
+				"issues": map[string]any{
+					"watermark":     t1ISO,
+					"history_floor": now.Add(-24 * time.Hour).Format(time.RFC3339),
+					"scan_anchor":   t1ISO,
+					"items": map[string]any{
+						"10": map[string]any{"h": h10Open, "t": t1.UnixMilli(), "c": false, "ls": "o", "u": t1.Unix(), "k": 0},
+					},
+				},
+				"pulls":    map[string]any{"watermark": t1ISO, "items": map[string]any{}},
+				"releases": map[string]any{"watermark": t1ISO, "items": map[string]any{}},
+			},
+		},
+	})
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO source_checkpoints (instance_id, revision, checkpoint_json, updated_at)
+		VALUES (?, 1, ?, ?)
+	`, instID, string(cpV110), t1ISO); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v3 checkpoint: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO messages (
+			id, source_id, external_id, kind, title, content, content_type,
+			received_at, original_url, metadata_json,
+			read_status, triage_status, labels_json, summary, triaged_by, triaged_at, triage_revision
+		) VALUES (
+			'm-v3-10', ?, ?, 'github.issue', 'V3 Issue #10', 'body 10', 'text/markdown',
+			?, 'https://github.com/org/r1mig/issues/10', '{"repo_id":88101,"stream":"issues","number":10,"state":"open"}',
+			'read', 'archived', '["v3-human"]', 'v3 human note', 'human', ?, 2
+		)
+	`, instID, fmt.Sprintf("github:%d:issue:10:e1:u%d:k0:%s", repoID, t1.Unix(), h10Open), t1ISO, t1ISO); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v3 msg #10: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw v3 DB: %v", err)
+	}
+
+	// 2. Open with store.Open -> real v3->v4 migration runs (Issue #10 becomes canonical github:88101:issue:10).
+	st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("store.Open(v3->v4): %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// 3. Simulate B1-era Legacy CommitSourceBatch writes BEFORE upgrading to v1.2.0:
+	//    - Scenario A: brand-new Issue #12 (2 observations: open at t2, closed:not_planned at t3) -> creates msg:<id> entities
+	//    - Scenario B: existing Issue #10 receives a B1-era close update at t2 -> creates msg:<id> alongside github:88101:issue:10!
+	cpB1, _ := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"repos": map[string]any{
+			"org/r1mig": map[string]any{
+				"repo_id":   repoID,
+				"full_name": "org/r1mig",
+				"issues": map[string]any{
+					"watermark":     t3ISO,
+					"history_floor": now.Add(-24 * time.Hour).Format(time.RFC3339),
+					"scan_anchor":   t3ISO,
+					"items": map[string]any{
+						"10": map[string]any{"h": h10Closed, "t": t2.UnixMilli(), "c": true, "ls": "c", "u": t2.Unix(), "k": 0},
+						"12": map[string]any{"h": h12Closed, "t": t3.UnixMilli(), "c": true, "ls": "cn", "u": t3.Unix(), "k": 0},
+					},
+				},
+				"pulls":    map[string]any{"watermark": t3ISO, "items": map[string]any{}},
+				"releases": map[string]any{"watermark": t3ISO, "items": map[string]any{}},
+			},
+		},
+	})
+	expRev1 := int64(1)
+	if _, err := st.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
+		InstanceID: instID,
+		Messages: []domain.MessageCreateInput{
+			{
+				SourceID:    instID,
+				ExternalID:  fmt.Sprintf("github:%d:issue:12:e1:u%d:k0:%s", repoID, t2.Unix(), h12Open),
+				Kind:        "github.issue",
+				Title:       "B1 Issue #12",
+				Content:     "b1 open",
+				ContentType: domain.ContentTypeMarkdown,
+				OriginalURL: strPtr("https://github.com/org/r1mig/issues/12"),
+				Metadata:    json.RawMessage(`{"repo_id":88101,"stream":"issues","number":12,"state":"open"}`),
+			},
+			{
+				SourceID:    instID,
+				ExternalID:  fmt.Sprintf("github:%d:issue:12:e1:u%d:k0:%s", repoID, t3.Unix(), h12Closed),
+				Kind:        "github.issue",
+				Title:       "B1 Issue #12",
+				Content:     "b1 closed",
+				ContentType: domain.ContentTypeMarkdown,
+				OriginalURL: strPtr("https://github.com/org/r1mig/issues/12"),
+				Metadata:    json.RawMessage(`{"repo_id":88101,"stream":"issues","number":12,"state":"closed","state_reason":"not_planned"}`),
+			},
+			{
+				SourceID:    instID,
+				ExternalID:  fmt.Sprintf("github:%d:issue:10:e1:u%d:k0:%s", repoID, t2.Unix(), h10Closed),
+				Kind:        "github.issue",
+				Title:       "V3 Issue #10",
+				Content:     "b1 closed update for #10",
+				ContentType: domain.ContentTypeMarkdown,
+				OriginalURL: strPtr("https://github.com/org/r1mig/issues/10"),
+				Metadata:    json.RawMessage(`{"repo_id":88101,"stream":"issues","number":10,"state":"closed","state_reason":"completed"}`),
+			},
+		},
+		CheckpointJSON:   cpB1,
+		HasCheckpoint:    true,
+		ExpectedRevision: &expRev1,
+	}); err != nil {
+		t.Fatalf("Legacy CommitSourceBatch B1 writes: %v", err)
+	}
+
+	// Human triages one of the B1-era msg:<id> entities for Issue #12 to verify human triage preservation.
+	entsPreUpgrade, err := st.EntityList(ctx, domain.EntityListInput{SourceKey: strPtr(instID)})
+	if err != nil {
+		t.Fatalf("EntityList pre-upgrade: %v", err)
+	}
+	if len(entsPreUpgrade.Entities) != 4 {
+		t.Fatalf("expected 4 entities pre-upgrade (1 canonical #10 + 3 legacy msg: rows), got %d", len(entsPreUpgrade.Entities))
+	}
+	var triagedB1Entity bool
+	for _, e := range entsPreUpgrade.Entities {
+		if strings.HasPrefix(e.EntityKey, "msg:") && e.HeadTitle == "B1 Issue #12" && !triagedB1Entity {
+			if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+				EntityID:         e.ID,
+				TriageStatus:     domain.TriageStatusTriaged,
+				Actor:            domain.TriageActorHuman,
+				ExpectedRevision: e.TriageRevision,
+				Summary:          domain.Set("b1 human note"),
+				Labels:           domain.Set([]string{"b1-human"}),
+			}); err != nil {
+				t.Fatalf("EntityTriage B1 #12: %v", err)
+			}
+			triagedB1Entity = true
+		}
+	}
+	if !triagedB1Entity {
+		t.Fatalf("failed to find B1 msg: entity for Issue #12 to triage")
+	}
+
+	// Record event count and inbox watermark right before ReauthorizePlugin upgrade.
+	evLimit := 100
+	wmBeforeUpgrade, err := st.GetResourceWatermark(ctx, domain.ResourceURIInbox)
+	if err != nil {
+		t.Fatalf("GetResourceWatermark pre-upgrade: %v", err)
+	}
+	evBeforeUpgrade, err := st.EventList(ctx, domain.EventListInput{AfterSeq: 0, Limit: &evLimit})
+	if err != nil {
+		t.Fatalf("EventList pre-upgrade: %v", err)
+	}
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		switch req.URL.Path {
+		case "/repos/org/r1mig":
+			return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":"org/r1mig","private":false}`, repoID), hdrs), nil
+		case "/repos/org/r1mig/issues":
+			// Upstream matches the exact post-B1 states of #10 (closed:completed) and #12 (closed:not_planned)!
+			body, _ := json.Marshal([]map[string]any{
+				{
+					"number": 10, "state": "closed", "state_reason": "completed", "title": "V3 Issue #10",
+					"updated_at": t2ISO, "html_url": "https://github.com/org/r1mig/issues/10",
+					"labels": []map[string]any{}, "user": map[string]any{"login": "alice", "type": "User"},
+				},
+				{
+					"number": 12, "state": "closed", "state_reason": "not_planned", "title": "B1 Issue #12",
+					"updated_at": t3ISO, "html_url": "https://github.com/org/r1mig/issues/12",
+					"labels": []map[string]any{{"name": "bug"}}, "user": map[string]any{"login": "alice", "type": "User"},
+				},
+			})
+			return makeMockGHResp(req, 200, string(body), hdrs), nil
+		default:
+			return makeMockGHResp(req, 200, `[]`, hdrs), nil
+		}
+	})
+
+	mgr := NewManager(ManagerOptions{
+		Store:           st,
+		Secrets:         newMemSecretsStore(),
+		BaseTransport:   transport,
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: official.OfficialCatalog(),
+	})
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		mgr.Close(closeCtx)
+	})
+
+	// 4. Upgrade v1.1.0 -> v1.2.0 via ReauthorizePlugin -> MUST atomically consolidate all B1 msg: entities!
+	v120Path, err := mgr.MaterializeOfficialPlugin("postperch.github-source")
+	if err != nil {
+		t.Fatalf("MaterializeOfficialPlugin: %v", err)
+	}
+	v120Preview, err := mgr.PreviewArtifact(v120Path, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	if _, err := mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             instID,
+		NewArtifactPath:        v120Path,
+		ExpectedArtifactSHA256: v120Preview.ArtifactSHA256,
+		ExpectedManifestHash:   v120Preview.ManifestHash,
+	}); err != nil {
+		t.Fatalf("ReauthorizePlugin: %v", err)
+	}
+
+	// Verify ZERO events and ZERO watermark bump during upgrade consolidation!
+	wmAfterUpgrade, _ := st.GetResourceWatermark(ctx, domain.ResourceURIInbox)
+	evAfterUpgrade, _ := st.EventList(ctx, domain.EventListInput{AfterSeq: 0, Limit: &evLimit})
+	if wmAfterUpgrade != wmBeforeUpgrade || len(evAfterUpgrade.Events) != len(evBeforeUpgrade.Events) {
+		t.Fatalf("upgrade consolidation must NOT emit events or advance watermark: wm %d->%d ev %d->%d",
+			wmBeforeUpgrade, wmAfterUpgrade, len(evBeforeUpgrade.Events), len(evAfterUpgrade.Events))
+	}
+
+	// Verify ONLY 2 canonical entities exist (zero residual msg: rows) and human triage + protection preserved!
+	entsPostUpgrade, err := st.EntityList(ctx, domain.EntityListInput{SourceKey: strPtr(instID)})
+	if err != nil {
+		t.Fatalf("EntityList post-upgrade: %v", err)
+	}
+	if len(entsPostUpgrade.Entities) != 2 {
+		t.Fatalf("expected exactly 2 consolidated canonical entities (#10 and #12), got %d: %+v", len(entsPostUpgrade.Entities), entsPostUpgrade.Entities)
+	}
+	byKey := map[string]domain.EntityListItem{}
+	for _, e := range entsPostUpgrade.Entities {
+		if strings.HasPrefix(e.EntityKey, "msg:") {
+			t.Fatalf("found unconsolidated legacy msg: entity after upgrade: %+v", e)
+		}
+		byKey[e.EntityKey] = e
+	}
+	ent10, ok10 := byKey[fmt.Sprintf("github:%d:issue:10", repoID)]
+	ent12, ok12 := byKey[fmt.Sprintf("github:%d:issue:12", repoID)]
+	if !ok10 || !ok12 {
+		t.Fatalf("missing canonical entities after consolidation: keys=%+v", byKey)
+	}
+	if ent10.ObservationSeq != 2 || !ent10.HumanDismissProtected || ent10.TriageStatus != domain.TriageStatusArchived ||
+		ent10.Summary == nil || *ent10.Summary != "v3 human note" || len(ent10.Labels) != 1 || ent10.Labels[0] != "v3-human" {
+		t.Fatalf("Scenario B (#10) consolidation corrupted state/human protection: %+v", ent10)
+	}
+	if ent12.ObservationSeq != 2 || !ent12.HumanDismissProtected || ent12.TriageStatus != domain.TriageStatusTriaged ||
+		ent12.Summary == nil || *ent12.Summary != "b1 human note" || len(ent12.Labels) != 1 || ent12.Labels[0] != "b1-human" {
+		t.Fatalf("Scenario A (#12) consolidation corrupted state/human triage: %+v", ent12)
+	}
+	eg10, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: ent10.ID})
+	if err != nil || len(eg10.Observations) != 2 {
+		t.Fatalf("EntityGet(#10): obs=%d err=%v", len(eg10.Observations), err)
+	}
+	eg12, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: ent12.ID})
+	if err != nil || len(eg12.Observations) != 2 {
+		t.Fatalf("EntityGet(#12): obs=%d err=%v", len(eg12.Observations), err)
+	}
+
+	// Verify strict idempotency: repeating ConsolidateLegacyGitHubEntities is a zero-change no-op!
+	if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+		t.Fatalf("second ConsolidateLegacyGitHubEntities call failed: %v", err)
+	}
+
+	// Verify PRAGMA foreign_key_check reports 0 violations!
+	verifyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open fk check: %v", err)
+	}
+	fkRows, err := verifyDB.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		_ = verifyDB.Close()
+		t.Fatalf("PRAGMA foreign_key_check: %v", err)
+	}
+	if fkRows.Next() {
+		_ = fkRows.Close()
+		_ = verifyDB.Close()
+		t.Fatalf("PRAGMA foreign_key_check found foreign key violation after consolidation!")
+	}
+	_ = fkRows.Close()
+	_ = verifyDB.Close()
+
+	// 5. Run first v1.2.0 sync on unchanged upstream -> MUST produce ZERO duplicate messages & ZERO new entities!
+	s1, err := mgr.SyncNow(ctx, instID)
+	if err != nil {
+		t.Fatalf("v1.2.0 SyncNow after consolidation failed: %v", err)
+	}
+	if s1.Committed != 0 {
+		t.Fatalf("v1.2.0 SyncNow on unchanged consolidated entities expected Committed=0, got %+v", s1)
+	}
+	entsPostSync, err := st.EntityList(ctx, domain.EntityListInput{SourceKey: strPtr(instID)})
+	if err != nil || len(entsPostSync.Entities) != 2 {
+		t.Fatalf("expected still exactly 2 entities after unchanged sync, got %d err=%v", len(entsPostSync.Entities), err)
+	}
+
+	// 6. Also verify store.Open idempotently consolidates any remaining msg:% GitHub transition entity on open.
+	if _, err := st.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
+		InstanceID: instID,
+		Messages: []domain.MessageCreateInput{
+			{
+				SourceID:    instID,
+				ExternalID:  fmt.Sprintf("github:%d:issue:13:e1:u%d:k0:%s", repoID, t3.Unix(), h13Open),
+				Kind:        "github.issue",
+				Title:       "Open-Hook Issue #13",
+				Content:     "open hook body",
+				ContentType: domain.ContentTypeMarkdown,
+				Metadata:    json.RawMessage(`{"repo_id":88101,"stream":"issues","number":13,"state":"open"}`),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("seed legacy msg: for store.Open check: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close before reopen: %v", err)
+	}
+	stReopen, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("store.Open reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = stReopen.Close() })
+	snap13, err := stReopen.LookupEntitiesByBoundInstance(ctx, instID, []string{fmt.Sprintf("github:%d:issue:13", repoID)}, nil)
+	if err != nil || snap13[fmt.Sprintf("github:%d:issue:13", repoID)].Seq != 1 || snap13[fmt.Sprintf("github:%d:issue:13", repoID)].State != "open" {
+		t.Fatalf("store.Open failed to consolidate legacy msg: entity #13: snap=%+v err=%v", snap13, err)
+	}
+}
+
+// TestOfficialGitHubSourceV120R2RestoreCapDoesNotTruncateTrackedEntitiesCrossPage verifies R2:
+//   - RestoreSourceKey reinstall (no checkpoint) with max_initial_items_per_stream=2 across ALL 3 streams
+//     (Issues, PRs, Releases)
+//   - Page 1 has 3 brand-new items (filling cap=2 on Page 1 and skipping the 3rd new item) + Link -> Page 2
+//   - Page 2 (still inside lookback window) has a 4th new item (skipped!) PLUS previously tracked entities
+//     whose states changed (Issue #10 closed, PR #20 merged, Release 3001 promoted from prerelease -> published)
+//   - Verifies: strictly 2 new entities per stream created AND all 3 Page-2 tracked entities accurately emit
+//     seq=2 updates (terminal / lifecycle_other) with ZERO dropped signals, and subsequent incremental sync
+//     does NOT backfill the capped new items!
+func TestOfficialGitHubSourceV120R2RestoreCapDoesNotTruncateTrackedEntitiesCrossPage(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-40 * time.Minute).Format(time.RFC3339)
+	t2a := now.Add(-10 * time.Minute).Format(time.RFC3339)
+	t2b := now.Add(-11 * time.Minute).Format(time.RFC3339)
+	t2c := now.Add(-12 * time.Minute).Format(time.RFC3339)
+	t2d := now.Add(-13 * time.Minute).Format(time.RFC3339)
+	t2e := now.Add(-14 * time.Minute).Format(time.RFC3339)
+
+	const (
+		repoName = "org/r2restore"
+		repoID   = 89201
+	)
+	var (
+		mu    sync.Mutex
+		phase = "initial"
+	)
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		mu.Lock()
+		p := phase
+		mu.Unlock()
+		page := req.URL.Query().Get("page")
+
+		switch req.URL.Path {
+		case "/repos/" + repoName:
+			return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":"%s","private":false}`, repoID, repoName), hdrs), nil
+
+		case "/repos/" + repoName + "/issues", fmt.Sprintf("/repositories/%d/issues", repoID):
+			if p == "initial" {
+				b, _ := json.Marshal([]map[string]any{
+					{"number": 10, "state": "open", "title": "Tracked Issue #10", "updated_at": t1, "html_url": "https://github.com/org/r2restore/issues/10"},
+				})
+				return makeMockGHResp(req, 200, string(b), hdrs), nil
+			}
+			if p == "restore" {
+				if page == "" || page == "1" {
+					sinceVal := req.URL.Query().Get("since")
+					hdrs["Link"] = fmt.Sprintf(
+						`<https://api.github.com/repositories/%d/issues?state=all&sort=updated&direction=desc&per_page=100&since=%s&page=2>; rel="next"`,
+						repoID, sinceVal,
+					)
+					b, _ := json.Marshal([]map[string]any{
+						{"number": 104, "state": "open", "title": "New Issue #104", "updated_at": t2a, "html_url": "https://github.com/org/r2restore/issues/104"},
+						{"number": 103, "state": "open", "title": "New Issue #103", "updated_at": t2b, "html_url": "https://github.com/org/r2restore/issues/103"},
+						{"number": 102, "state": "open", "title": "Capped New Issue #102", "updated_at": t2c, "html_url": "https://github.com/org/r2restore/issues/102"},
+					})
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				}
+				// Page 2: another capped new item #101 + tracked Issue #10 now CLOSED!
+				b, _ := json.Marshal([]map[string]any{
+					{"number": 101, "state": "open", "title": "Capped New Issue #101", "updated_at": t2d, "html_url": "https://github.com/org/r2restore/issues/101"},
+					{"number": 10, "state": "closed", "state_reason": "completed", "title": "Tracked Issue #10", "updated_at": t2e, "html_url": "https://github.com/org/r2restore/issues/10"},
+				})
+				return makeMockGHResp(req, 200, string(b), hdrs), nil
+			}
+			// Incremental check: server returns capped #102/#101 too -> must NOT backfill!
+			b, _ := json.Marshal([]map[string]any{
+				{"number": 101, "state": "open", "title": "Capped New Issue #101", "updated_at": t2d, "html_url": "https://github.com/org/r2restore/issues/101"},
+				{"number": 102, "state": "open", "title": "Capped New Issue #102", "updated_at": t2c, "html_url": "https://github.com/org/r2restore/issues/102"},
+				{"number": 103, "state": "open", "title": "New Issue #103", "updated_at": t2b, "html_url": "https://github.com/org/r2restore/issues/103"},
+				{"number": 104, "state": "open", "title": "New Issue #104", "updated_at": t2a, "html_url": "https://github.com/org/r2restore/issues/104"},
+			})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+
+		case "/repos/" + repoName + "/pulls", fmt.Sprintf("/repositories/%d/pulls", repoID):
+			if p == "initial" {
+				b, _ := json.Marshal([]map[string]any{
+					{"number": 20, "state": "open", "draft": false, "title": "Tracked PR #20", "updated_at": t1, "html_url": "https://github.com/org/r2restore/pull/20"},
+				})
+				return makeMockGHResp(req, 200, string(b), hdrs), nil
+			}
+			if p == "restore" {
+				if page == "" || page == "1" {
+					hdrs["Link"] = fmt.Sprintf(
+						`<https://api.github.com/repositories/%d/pulls?state=all&sort=updated&direction=desc&per_page=100&page=2>; rel="next"`,
+						repoID,
+					)
+					b, _ := json.Marshal([]map[string]any{
+						{"number": 204, "state": "open", "draft": false, "title": "New PR #204", "updated_at": t2a, "html_url": "https://github.com/org/r2restore/pull/204"},
+						{"number": 203, "state": "open", "draft": false, "title": "New PR #203", "updated_at": t2b, "html_url": "https://github.com/org/r2restore/pull/203"},
+						{"number": 202, "state": "open", "draft": false, "title": "Capped PR #202", "updated_at": t2c, "html_url": "https://github.com/org/r2restore/pull/202"},
+					})
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				}
+				b, _ := json.Marshal([]map[string]any{
+					{"number": 201, "state": "open", "draft": false, "title": "Capped PR #201", "updated_at": t2d, "html_url": "https://github.com/org/r2restore/pull/201"},
+					{"number": 20, "state": "closed", "draft": false, "merged_at": t2e, "title": "Tracked PR #20", "updated_at": t2e, "html_url": "https://github.com/org/r2restore/pull/20"},
+				})
+				return makeMockGHResp(req, 200, string(b), hdrs), nil
+			}
+			return makeMockGHResp(req, 200, `[]`, hdrs), nil
+
+		case "/repos/" + repoName + "/releases", fmt.Sprintf("/repositories/%d/releases", repoID):
+			if p == "initial" {
+				b, _ := json.Marshal([]map[string]any{
+					{"id": 3001, "tag_name": "v1.0.0-rc.1", "name": "v1.0.0-rc.1", "draft": false, "prerelease": true, "published_at": t1, "created_at": t1, "html_url": "https://github.com/org/r2restore/releases/tag/v1.0.0-rc.1"},
+				})
+				return makeMockGHResp(req, 200, string(b), hdrs), nil
+			}
+			if p == "restore" {
+				if page == "" || page == "1" {
+					hdrs["Link"] = fmt.Sprintf(
+						`<https://api.github.com/repositories/%d/releases?per_page=100&page=2>; rel="next"`,
+						repoID,
+					)
+					b, _ := json.Marshal([]map[string]any{
+						{"id": 3005, "tag_name": "v1.4.0", "name": "v1.4.0", "draft": false, "prerelease": false, "published_at": t2a, "created_at": t2a, "html_url": "https://github.com/org/r2restore/releases/tag/v1.4.0"},
+						{"id": 3004, "tag_name": "v1.3.0", "name": "v1.3.0", "draft": false, "prerelease": false, "published_at": t2b, "created_at": t2b, "html_url": "https://github.com/org/r2restore/releases/tag/v1.3.0"},
+						{"id": 3003, "tag_name": "v1.2.0", "name": "v1.2.0", "draft": false, "prerelease": false, "published_at": t2c, "created_at": t2c, "html_url": "https://github.com/org/r2restore/releases/tag/v1.2.0"},
+					})
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				}
+				b, _ := json.Marshal([]map[string]any{
+					{"id": 3002, "tag_name": "v1.1.0", "name": "v1.1.0", "draft": false, "prerelease": false, "published_at": t2d, "created_at": t2d, "html_url": "https://github.com/org/r2restore/releases/tag/v1.1.0"},
+					{"id": 3001, "tag_name": "v1.0.0", "name": "v1.0.0", "draft": false, "prerelease": false, "published_at": t2e, "created_at": t2e, "html_url": "https://github.com/org/r2restore/releases/tag/v1.0.0"},
+				})
+				return makeMockGHResp(req, 200, string(b), hdrs), nil
+			}
+			return makeMockGHResp(req, 200, `[]`, hdrs), nil
+
+		default:
+			return makeMockGHResp(req, 404, `{}`, hdrs), nil
+		}
+	})
+
+	cfg := map[string]any{
+		"repos":                        []string{repoName},
+		"include_issues":               true,
+		"include_pull_requests":        true,
+		"include_releases":             true,
+		"include_prereleases":          true,
+		"max_initial_items_per_stream": 2,
+	}
+	h, inst1 := installRealOfficialGitHubSource(t, transport, cfg, nil)
+
+	// 1. Seed 1 tracked entity in each stream (#10, #20, release 3001).
+	s1, err := h.mgr.SyncNow(ctx, inst1.InstanceID)
+	if err != nil || s1.Committed != 3 {
+		t.Fatalf("initial seed failed: s=%+v err=%v", s1, err)
+	}
+
+	// 2. Uninstall & reinstall with RestoreSourceKey.
+	if err := h.mgr.UninstallPlugin(ctx, inst1.InstanceID); err != nil {
+		t.Fatalf("UninstallPlugin: %v", err)
+	}
+	artPath, err := h.mgr.MaterializeOfficialPlugin("postperch.github-source")
+	if err != nil {
+		t.Fatalf("MaterializeOfficialPlugin: %v", err)
+	}
+	preview, err := h.mgr.PreviewArtifact(artPath, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	inst2, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+		DisplayName:            "Restored R2 Multi-Stream",
+		ArtifactPath:           artPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 cfg,
+		Paused:                 true,
+		RestoreSourceKey:       inst1.InstanceID,
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin(RestoreSourceKey): %v", err)
+	}
+
+	// 3. Restored first sync -> MUST emit 2 new + 1 tracked transition per stream = 9 total!
+	mu.Lock()
+	phase = "restore"
+	mu.Unlock()
+	sRestore, err := h.mgr.SyncNow(ctx, inst2.InstanceID)
+	if err != nil {
+		t.Fatalf("restore SyncNow failed: %v", err)
+	}
+	if sRestore.Committed != 9 {
+		t.Fatalf("expected 9 committed (6 capped new + 3 Page-2 tracked transitions), got %+v", sRestore)
+	}
+
+	snap, err := h.store.LookupEntitiesByBoundInstance(ctx, inst2.InstanceID, []string{
+		fmt.Sprintf("github:%d:issue:10", repoID),
+		fmt.Sprintf("github:%d:issue:104", repoID),
+		fmt.Sprintf("github:%d:issue:103", repoID),
+		fmt.Sprintf("github:%d:issue:102", repoID),
+		fmt.Sprintf("github:%d:issue:101", repoID),
+		fmt.Sprintf("github:%d:pr:20", repoID),
+		fmt.Sprintf("github:%d:pr:204", repoID),
+		fmt.Sprintf("github:%d:pr:203", repoID),
+		fmt.Sprintf("github:%d:pr:202", repoID),
+		fmt.Sprintf("github:%d:pr:201", repoID),
+		fmt.Sprintf("github:%d:release:3001", repoID),
+		fmt.Sprintf("github:%d:release:3005", repoID),
+		fmt.Sprintf("github:%d:release:3004", repoID),
+		fmt.Sprintf("github:%d:release:3003", repoID),
+		fmt.Sprintf("github:%d:release:3002", repoID),
+	}, nil)
+	if err != nil {
+		t.Fatalf("LookupEntitiesByBoundInstance: %v", err)
+	}
+
+	// Verify Page-2 tracked transitions were ALL captured (seq=2)!
+	if snap[fmt.Sprintf("github:%d:issue:10", repoID)].State != "closed:completed" || snap[fmt.Sprintf("github:%d:issue:10", repoID)].Seq != 2 {
+		t.Fatalf("Page-2 tracked Issue #10 close was truncated! got %+v", snap[fmt.Sprintf("github:%d:issue:10", repoID)])
+	}
+	if snap[fmt.Sprintf("github:%d:pr:20", repoID)].State != "merged" || snap[fmt.Sprintf("github:%d:pr:20", repoID)].Seq != 2 {
+		t.Fatalf("Page-2 tracked PR #20 merge was truncated! got %+v", snap[fmt.Sprintf("github:%d:pr:20", repoID)])
+	}
+	if snap[fmt.Sprintf("github:%d:release:3001", repoID)].State != "published" || snap[fmt.Sprintf("github:%d:release:3001", repoID)].Seq != 2 {
+		t.Fatalf("Page-2 tracked Release 3001 promotion was truncated! got %+v", snap[fmt.Sprintf("github:%d:release:3001", repoID)])
+	}
+	// Verify capped new items (#102, #101, #202, #201, 3003, 3002) were NOT created!
+	for _, skippedKey := range []string{
+		fmt.Sprintf("github:%d:issue:102", repoID),
+		fmt.Sprintf("github:%d:issue:101", repoID),
+		fmt.Sprintf("github:%d:pr:202", repoID),
+		fmt.Sprintf("github:%d:pr:201", repoID),
+		fmt.Sprintf("github:%d:release:3003", repoID),
+		fmt.Sprintf("github:%d:release:3002", repoID),
+	} {
+		if _, leaked := snap[skippedKey]; leaked {
+			t.Fatalf("capped new item %q should NOT have been created!", skippedKey)
+		}
+	}
+
+	// 4. Subsequent incremental sync must NOT backfill capped issues #102/#101!
+	mu.Lock()
+	phase = "incremental"
+	mu.Unlock()
+	sInc, err := h.mgr.SyncNow(ctx, inst2.InstanceID)
+	if err != nil || sInc.Committed != 0 {
+		t.Fatalf("incremental sync after capped restore must not backfill, got s=%+v err=%v", sInc, err)
+	}
+}
+
+// TestOfficialGitHubSourceV120R3ReleaseMetadataChangesRespectsSwitch verifies R3:
+//   - Release lifecycle unchanged (published -> published) with tag_name metadata edit:
+//   - notify_on_metadata_changes=false -> silent observed Entry (Committed=0, ObservedUpdated=1, Seq unchanged)
+//   - notify_on_metadata_changes=true  -> emits change="update" (Committed=1, Seq=2)
+func TestOfficialGitHubSourceV120R3ReleaseMetadataChangesRespectsSwitch(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-20 * time.Minute).Format(time.RFC3339)
+	t2 := now.Add(-5 * time.Minute).Format(time.RFC3339)
+
+	for _, notifyMeta := range []bool{false, true} {
+		t.Run(fmt.Sprintf("notify_on_metadata_changes_%v", notifyMeta), func(t *testing.T) {
+			var (
+				mu    sync.Mutex
+				round = 1
+			)
+			transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+				mu.Lock()
+				r := round
+				mu.Unlock()
+				switch req.URL.Path {
+				case "/repos/org/r3rel":
+					return makeMockGHResp(req, 200, `{"id":89301,"full_name":"org/r3rel","private":false}`, hdrs), nil
+				case "/repos/org/r3rel/releases":
+					tag := "v1.0.0"
+					ts := t1
+					if r == 2 {
+						tag = "v1.0.0-renamed"
+						ts = t2
+					}
+					b, _ := json.Marshal([]map[string]any{{
+						"id": 4001, "tag_name": tag, "name": tag, "draft": false, "prerelease": false,
+						"published_at": ts, "created_at": ts,
+						"html_url": "https://github.com/org/r3rel/releases/tag/" + tag,
+					}})
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				default:
+					return makeMockGHResp(req, 200, `[]`, hdrs), nil
+				}
+			})
+
+			h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+				"repos":                      []string{"org/r3rel"},
+				"include_issues":             false,
+				"include_pull_requests":      false,
+				"include_releases":           true,
+				"notify_on_metadata_changes": notifyMeta,
+			}, nil)
+
+			s1, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+			if err != nil || s1.Committed != 1 {
+				t.Fatalf("Round 1 failed: s=%+v err=%v", s1, err)
+			}
+			snap1, _ := h.store.LookupEntitiesByBoundInstance(ctx, inst.InstanceID, []string{"github:89301:release:4001"}, nil)
+			hash1 := snap1["github:89301:release:4001"].Hash
+
+			mu.Lock()
+			round = 2
+			mu.Unlock()
+			s2, err := h.mgr.SyncNow(ctx, inst.InstanceID)
+			if err != nil {
+				t.Fatalf("Round 2 failed: %v", err)
+			}
+			snap2, _ := h.store.LookupEntitiesByBoundInstance(ctx, inst.InstanceID, []string{"github:89301:release:4001"}, nil)
+			ent2 := snap2["github:89301:release:4001"]
+
+			if !notifyMeta {
+				if s2.Committed != 0 || s2.ObservedUpdated != 1 || ent2.Seq != 1 || ent2.Hash == hash1 {
+					t.Fatalf("notify_on_metadata_changes=false expected silent observed update (Committed=0, ObservedUpdated=1, Seq=1, new hash): s2=%+v ent2=%+v oldHash=%q", s2, ent2, hash1)
+				}
+			} else {
+				if s2.Committed != 1 || ent2.Seq != 2 || ent2.Hash == hash1 {
+					t.Fatalf("notify_on_metadata_changes=true expected emitted update (Committed=1, Seq=2): s2=%+v ent2=%+v", s2, ent2)
+				}
+				msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
+				if len(msgs) != 1 || msgs[0].Change != domain.ObservationChangeUpdate {
+					t.Fatalf("expected head message change=update, got %+v", msgs)
+				}
+			}
+		})
+	}
+}
+
+// TestOfficialGitHubSourceV120R4UnchangedSyncPersistsCheckpointSchemaV2 verifies R4:
+//   - Authentic v3->v4 migrated DB with v1.1.0 full title+labels hash and ls="cn" (schema_version=1 + items)
+//   - After upgrading to v1.2.0, first sync with 100% unchanged upstream data produces ZERO messages
+//     and ZERO entity updates, YET STILL persists clean schema_version=2 checkpoint (clearing items) via CAS!
+func TestOfficialGitHubSourceV120R4UnchangedSyncPersistsCheckpointSchemaV2(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-30 * time.Minute)
+	t1ISO := t1.Format(time.RFC3339)
+
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "desktop-r4-cpv2.sqlite")
+	catalogRoot := filepath.Join(tmpDir, "catalog")
+	v110Dir := filepath.Join(catalogRoot, "postperch.github-source", "v110-r4")
+	if err := os.MkdirAll(v110Dir, 0o700); err != nil {
+		t.Fatalf("mkdir v110Dir: %v", err)
+	}
+	v110Path := filepath.Join(v110Dir, "github-source.ts")
+	v110Src := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.github-source",
+  "name": "GitHub 公开仓库来源",
+  "version": "1.1.0",
+  "role": "source",
+  "entry": "github-source.ts",
+  "entry_lang": "ts",
+  "exports": ["sync", "testConnection"],
+  "permissions": {
+    "network": { "hosts": ["api.github.com"], "allow_public_redirects": false },
+    "secrets": ["github_pat"],
+    "auth_bindings": [{
+      "secret_ref": "github_pat", "repo_config_key": "repos", "repo_streams": ["issues", "pulls", "releases"],
+      "optional": true, "require_public_only": true, "scheme": "https", "host": "api.github.com", "methods": ["GET"],
+      "disallow_query_on_exact": true,
+      "allowed_query_params": ["state","sort","direction","per_page","since","page","after","before","cursor"],
+      "header_name": "Authorization", "header_template": "Bearer {{secret}}"
+    }]
+  },
+  "limits": { "run_timeout_ms": 30000, "max_response_bytes": 5242880 },
+  "config_schema": { "type": "object", "required": ["repos"], "properties": { "repos": { "type": "array", "items": { "type": "string" } } } }
+}
+*/
+export async function sync() { return { committed: 0, next_delay_ms: 300000 }; }
+export async function testConnection() { return { ok: true }; }
+`
+	if err := os.WriteFile(v110Path, []byte(v110Src), 0o600); err != nil {
+		t.Fatalf("write v110Src: %v", err)
+	}
+	v110Manifest, err := plugins.ParseEmbeddedManifest([]byte(v110Src))
+	if err != nil {
+		t.Fatalf("ParseEmbeddedManifest: %v", err)
+	}
+	v110Cfg := map[string]any{
+		"repos":                 []string{"org/r4cp"},
+		"include_issues":        true,
+		"include_pull_requests": false,
+		"include_releases":      false,
+		"tracked_close_action":  "notify",
+	}
+	v110Approval, err := plugins.NewApprovalRecord(v110Manifest, []byte(v110Src), v110Cfg, t1)
+	if err != nil {
+		t.Fatalf("NewApprovalRecord: %v", err)
+	}
+	v110ManifestJSON, _ := json.Marshal(v110Manifest)
+	v110ApprovalJSON, _ := json.Marshal(v110Approval)
+	v110CfgJSON, _ := json.Marshal(v110Cfg)
+
+	const (
+		instID = "inst-gh-r4"
+		repoID = 89401
+	)
+	// Exact v1.1.0 full title + sorted labels fingerprint with ls="cn" (closed:not_planned).
+	fullV110Hash := sha256Hex12(`{"k":"issue","s":"closed","r":"not_planned","ti":"Unchanged v1.1.0 Issue","lb":["bug","wontfix"]}`)
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open raw v3: %v", err)
+	}
+	for _, stmt := range []string{
+		"PRAGMA foreign_keys = ON",
+		authenticV3SchemaSQL,
+		fmt.Sprintf("PRAGMA application_id = %d", store.DesktopApplicationID),
+		"PRAGMA user_version = 3",
+	} {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("init v3 schema: %v", err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO plugin_instances (
+			instance_id, plugin_id, kind, display_name, artifact_path,
+			approved_sha256, approved_manifest_json, approval_record_json,
+			config_json, enabled, paused, status, created_at, updated_at
+		) VALUES (?, 'postperch.github-source', 'source', 'GitHub R4 CP', ?, ?, ?, ?, ?, 1, 1, 'idle', ?, ?)
+	`, instID, v110Path, v110Approval.ArtifactHash, string(v110ManifestJSON), string(v110ApprovalJSON), string(v110CfgJSON), t1ISO, t1ISO); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v3 instance: %v", err)
+	}
+	legacyCPBytes, _ := json.Marshal(map[string]any{
+		"schema_version":     1,
+		"next_repo_index":    0,
+		"sweep_remaining":    0,
+		"sweep_pending":      []string{},
+		"sweep_done_streams": map[string]any{},
+		"sweep_failed_all":   false,
+		"repos": map[string]any{
+			"org/r4cp": map[string]any{
+				"repo_id":              repoID,
+				"full_name":            "org/r4cp",
+				"baseline_epoch":       1,
+				"backoff_until":        0,
+				"consecutive_failures": 0,
+				"issues": map[string]any{
+					"watermark":     t1ISO,
+					"resume":        nil,
+					"history_floor": now.Add(-24 * time.Hour).Format(time.RFC3339),
+					"scan_anchor":   t1ISO,
+					"items": map[string]any{
+						"10": map[string]any{"h": fullV110Hash, "t": t1.UnixMilli(), "c": true, "ls": "cn", "u": t1.Unix(), "k": 0},
+					},
+				},
+				"pulls":    map[string]any{"watermark": t1ISO, "resume": nil, "items": map[string]any{}},
+				"releases": map[string]any{"watermark": t1ISO, "resume": nil, "items": map[string]any{}},
+			},
+		},
+	})
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO source_checkpoints (instance_id, revision, checkpoint_json, updated_at)
+		VALUES (?, 4, ?, ?)
+	`, instID, string(legacyCPBytes), t1ISO); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v3 checkpoint: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO messages (
+			id, source_id, external_id, kind, title, content, content_type,
+			received_at, original_url, metadata_json,
+			read_status, triage_status, labels_json, summary, triaged_by, triaged_at, triage_revision
+		) VALUES (
+			'm-r4-10', ?, ?, 'github.issue', 'Unchanged v1.1.0 Issue', 'body', 'text/markdown',
+			?, 'https://github.com/org/r4cp/issues/10', '{"repo_id":89401,"stream":"issues","number":10,"state":"closed","state_reason":"not_planned"}',
+			'read', 'archived', '[]', NULL, 'human', ?, 1
+		)
+	`, instID, fmt.Sprintf("github:%d:issue:10:e1:u%d:k0:%s", repoID, t1.Unix(), fullV110Hash), t1ISO, t1ISO); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed v3 message: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw v3 DB: %v", err)
+	}
+
+	st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("store.Open(v3->v4): %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		switch req.URL.Path {
+		case "/repos/org/r4cp":
+			return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":"org/r4cp","private":false}`, repoID), hdrs), nil
+		case "/repos/org/r4cp/issues":
+			// 100% identical to migrated v1.1.0 entity (state="closed:not_planned", hash=fullV110Hash, watermark=t1ISO)!
+			b, _ := json.Marshal([]map[string]any{{
+				"number": 10, "state": "closed", "state_reason": "not_planned",
+				"title": "Unchanged v1.1.0 Issue", "updated_at": t1ISO,
+				"html_url": "https://github.com/org/r4cp/issues/10",
+				"labels":   []map[string]any{{"name": "wontfix"}, {"name": "Bug"}},
+				"user":     map[string]any{"login": "alice", "type": "User"},
+			}})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		default:
+			return makeMockGHResp(req, 200, `[]`, hdrs), nil
+		}
+	})
+
+	mgr := NewManager(ManagerOptions{
+		Store:           st,
+		Secrets:         newMemSecretsStore(),
+		BaseTransport:   transport,
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: official.OfficialCatalog(),
+	})
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		mgr.Close(closeCtx)
+	})
+
+	v120Path, err := mgr.MaterializeOfficialPlugin("postperch.github-source")
+	if err != nil {
+		t.Fatalf("MaterializeOfficialPlugin: %v", err)
+	}
+	v120Preview, err := mgr.PreviewArtifact(v120Path, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	if _, err := mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             instID,
+		NewArtifactPath:        v120Path,
+		ExpectedArtifactSHA256: v120Preview.ArtifactSHA256,
+		ExpectedManifestHash:   v120Preview.ManifestHash,
+	}); err != nil {
+		t.Fatalf("ReauthorizePlugin: %v", err)
+	}
+
+	// Run 1: upstream completely unchanged -> 0 committed, 0 observed_updated, YET checkpoint MUST persist schema_version=2!
+	s1, err := mgr.SyncNow(ctx, instID)
+	if err != nil {
+		t.Fatalf("SyncNow R4 failed: %v", err)
+	}
+	if s1.Committed != 0 || s1.ObservedUpdated != 0 {
+		t.Fatalf("unchanged v1.1.0->v1.2.0 sync expected Committed=0 ObservedUpdated=0, got %+v", s1)
+	}
+
+	cpAfter, found, err := st.SourceCheckpointGet(ctx, instID)
+	if err != nil || !found {
+		t.Fatalf("SourceCheckpointGet after R4 sync: found=%v err=%v", found, err)
+	}
+	if cpAfter.Revision != 5 {
+		t.Fatalf("expected checkpoint CAS revision 4->5 on v1->v2 persistence, got %d", cpAfter.Revision)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(cpAfter.CheckpointJSON, &doc); err != nil {
+		t.Fatalf("unmarshal persisted checkpoint: %v", err)
+	}
+	if ver, _ := doc["schema_version"].(float64); int(ver) != 2 {
+		t.Fatalf("expected persisted checkpoint schema_version=2, got %v (raw=%s)", doc["schema_version"], string(cpAfter.CheckpointJSON))
+	}
+	if strings.Contains(string(cpAfter.CheckpointJSON), `"items"`) || strings.Contains(string(cpAfter.CheckpointJSON), `"baseline_epoch"`) {
+		t.Fatalf("persisted v2 checkpoint still contains legacy items/baseline_epoch: %s", string(cpAfter.CheckpointJSON))
+	}
+
+	// Run 2 (now already v2, unchanged) -> MUST NOT bump revision unnecessarily (revision stays 5)!
+	s2, err := mgr.SyncNow(ctx, instID)
+	if err != nil || s2.Committed != 0 || s2.ObservedUpdated != 0 {
+		t.Fatalf("second unchanged sync failed: s2=%+v err=%v", s2, err)
+	}
+	cpAfter2, _, _ := st.SourceCheckpointGet(ctx, instID)
+	if cpAfter2.Revision != 5 {
+		t.Fatalf("already-upgraded v2 checkpoint on no-op sync should remain revision=5, got %d", cpAfter2.Revision)
+	}
+}

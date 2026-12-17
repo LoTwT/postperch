@@ -642,6 +642,48 @@ func TestPluginSchemaXEnumAliasesGenericAndGitHubNotifyNormalization(t *testing.
 		t.Fatalf("dangling alias target not in enum must still be rejected")
 	}
 
+	// 1b. R6 regression: when enum explicitly contains "", non-string alias targets (especially null!)
+	//     MUST be rejected and never coerced into "".
+	emptyEnumWithNullAlias := json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"mode": {
+				"type": "string",
+				"title": "模式",
+				"enum": ["", "ok"],
+				"x-enum-aliases": {
+					"old": null,
+					"num": 123,
+					"flag": true,
+					"arr": [],
+					"obj": {},
+					"valid_empty": "",
+					"valid_ok": "ok"
+				}
+			}
+		}
+	}`)
+	specsR6 := parseConfigSchema(emptyEnumWithNullAlias, nil)
+	if len(specsR6) != 1 {
+		t.Fatalf("R6: expected 1 spec, got %d", len(specsR6))
+	}
+	spR6 := specsR6[0]
+	for _, badAlias := range []string{"old", "num", "flag", "arr", "obj"} {
+		if _, exists := spR6.EnumAliases[badAlias]; exists {
+			t.Fatalf("R6: non-string alias target %q must NOT be accepted: %+v", badAlias, spR6.EnumAliases)
+		}
+		if _, err := parseDraftToConfigMap(specsR6, map[string]string{"mode": badAlias}, nil, nil); err == nil {
+			t.Fatalf("R6: submitting ignored non-string alias %q must fail validation", badAlias)
+		}
+	}
+	if spR6.EnumAliases["valid_empty"] != "" || spR6.EnumAliases["valid_ok"] != "ok" {
+		t.Fatalf("R6: explicit string aliases (including \"\") must remain supported: %+v", spR6.EnumAliases)
+	}
+	cfgR6, err := parseDraftToConfigMap(specsR6, map[string]string{"mode": "valid_empty"}, nil, nil)
+	if err != nil || cfgR6["mode"] != "" {
+		t.Fatalf("R6: explicit string alias to \"\" failed: cfg=%+v err=%v", cfgR6, err)
+	}
+
 	// 2. Real UI detail form E2E: legacy github-source instance storing tracked_close_action="notify"
 	//    opens cleanly as "更新实体状态（推送时间线）" and saves normalized "update_entity"!
 	dataDir := t.TempDir()

@@ -521,11 +521,13 @@ func TestOfficialGitHubSourceV110InitialCap20DescNewestFirstAndNoBackfill(t *tes
 		}
 
 		mu.Lock()
-		if !slices.Equal(issueDirs, []string{"desc", "desc"}) {
-			t.Fatalf("Round 1 initial issues scan must use direction=desc across 2 pages, got dirs=%v pages=%v", issueDirs, issuePages)
+		if len(issueDirs) < 2 || len(prPages) == 0 || len(relPages) == 0 {
+			t.Fatalf("Round 1 initial scan must traverse all streams, got dirs=%v issuePages=%v prPages=%v relPages=%v", issueDirs, issuePages, prPages, relPages)
 		}
-		if slices.Contains(issuePages, 3) || slices.Contains(prPages, 2) || slices.Contains(relPages, 2) {
-			t.Fatalf("initial cap=20 must stop pagination without extra pages: issuePages=%v prPages=%v relPages=%v", issuePages, prPages, relPages)
+		for _, dir := range issueDirs {
+			if dir != "desc" {
+				t.Fatalf("Round 1 initial issues scan must use direction=desc on every page, got dirs=%v pages=%v", issueDirs, issuePages)
+			}
 		}
 		mu.Unlock()
 

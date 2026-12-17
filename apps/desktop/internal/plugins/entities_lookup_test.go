@@ -188,6 +188,10 @@ export async function sync(input) {
       return host.entities.lookup("ok-key");
     case "extra_source_arg":
       return host.entities.lookup(["ok-key"], "other-source-key");
+    case "explicit_undefined_second_arg":
+      return host.entities.lookup(["ok-key"], undefined);
+    case "three_args_with_undefined_second":
+      return host.entities.lookup(["ok-key"], undefined, "other-source-key");
     case "too_many_keys": {
       const keys = [];
       for (let i = 0; i < 101; i++) keys.push("k-" + i);
@@ -233,6 +237,8 @@ export async function sync(input) {
 		"obj_arg",
 		"str_arg",
 		"extra_source_arg",
+		"explicit_undefined_second_arg",
+		"three_args_with_undefined_second",
 		"too_many_keys",
 		"key_too_long",
 		"total_bytes_over_64kib",

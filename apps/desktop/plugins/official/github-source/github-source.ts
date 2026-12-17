@@ -299,6 +299,7 @@ interface IssuesResume {
   has_later: boolean;
   max_updated_at: string | null;
   initial_emitted?: number;
+  last_accepted_ms?: number | null;
 }
 
 interface PullsResume {
@@ -308,6 +309,7 @@ interface PullsResume {
   next_url: string | null;
   page_count: number;
   initial_emitted?: number;
+  last_accepted_ms?: number | null;
 }
 
 interface ReleasesResume {
@@ -317,6 +319,7 @@ interface ReleasesResume {
   next_url: string | null;
   page_count: number;
   initial_emitted?: number;
+  last_accepted_ms?: number | null;
 }
 
 type StreamResume = IssuesResume | PullsResume | ReleasesResume;
@@ -352,6 +355,7 @@ interface CheckpointState {
 interface PendingEntityUpdate {
   entry: EntityBatchEntry;
   isInitialNew?: boolean;
+  initialAcceptedMs?: number;
 }
 
 interface GitHubRepoMeta {
@@ -382,6 +386,7 @@ interface RunState {
   totalDeduplicated: number;
   totalObservedUpdated: number;
   commitAborted: boolean;
+  checkpointNeedsUpgrade: boolean;
   rateLimited: RateLimitSignal | null;
   budgetYielded: boolean;
   hasMoreWork: boolean;
@@ -903,6 +908,8 @@ function cloneResume(r: StreamResume | null): StreamResume | null {
       has_later: r.has_later,
       max_updated_at: r.max_updated_at,
       initial_emitted: initEmitted,
+      last_accepted_ms:
+        typeof r.last_accepted_ms === "number" && Number.isFinite(r.last_accepted_ms) ? r.last_accepted_ms : null,
     };
   }
   if (r.kind === "pulls") {
@@ -913,6 +920,8 @@ function cloneResume(r: StreamResume | null): StreamResume | null {
       next_url: r.next_url,
       page_count: r.page_count,
       initial_emitted: initEmitted,
+      last_accepted_ms:
+        typeof r.last_accepted_ms === "number" && Number.isFinite(r.last_accepted_ms) ? r.last_accepted_ms : null,
     };
   }
   return {
@@ -922,6 +931,8 @@ function cloneResume(r: StreamResume | null): StreamResume | null {
     next_url: r.next_url,
     page_count: r.page_count,
     initial_emitted: initEmitted,
+    last_accepted_ms:
+      typeof r.last_accepted_ms === "number" && Number.isFinite(r.last_accepted_ms) ? r.last_accepted_ms : null,
   };
 }
 
@@ -1015,6 +1026,10 @@ function normalizeStreamState(raw: unknown): StreamState {
           typeof r["initial_emitted"] === "number" && Number.isFinite(r["initial_emitted"])
             ? Math.max(0, Math.floor(r["initial_emitted"] as number))
             : 0,
+        last_accepted_ms:
+          typeof r["last_accepted_ms"] === "number" && Number.isFinite(r["last_accepted_ms"])
+            ? (r["last_accepted_ms"] as number)
+            : null,
       };
     } else if (r["kind"] === "pulls" && typeof r["stop_before"] === "string") {
       resume = {
@@ -1027,6 +1042,10 @@ function normalizeStreamState(raw: unknown): StreamState {
           typeof r["initial_emitted"] === "number" && Number.isFinite(r["initial_emitted"])
             ? Math.max(0, Math.floor(r["initial_emitted"] as number))
             : 0,
+        last_accepted_ms:
+          typeof r["last_accepted_ms"] === "number" && Number.isFinite(r["last_accepted_ms"])
+            ? (r["last_accepted_ms"] as number)
+            : null,
       };
     } else if (r["kind"] === "releases" && typeof r["stop_before"] === "string") {
       resume = {
@@ -1039,6 +1058,10 @@ function normalizeStreamState(raw: unknown): StreamState {
           typeof r["initial_emitted"] === "number" && Number.isFinite(r["initial_emitted"])
             ? Math.max(0, Math.floor(r["initial_emitted"] as number))
             : 0,
+        last_accepted_ms:
+          typeof r["last_accepted_ms"] === "number" && Number.isFinite(r["last_accepted_ms"])
+            ? (r["last_accepted_ms"] as number)
+            : null,
       };
     }
   }
@@ -1055,6 +1078,39 @@ function normalizeStreamState(raw: unknown): StreamState {
 
 function isValidStreamName(v: unknown): v is StreamName {
   return v === "issues" || v === "pulls" || v === "releases";
+}
+
+function needsLegacyCheckpointUpgrade(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object") {
+    return false;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj["schema_version"] !== 2) {
+    return true;
+  }
+  const rawRepos = obj["repos"] as Record<string, unknown> | null;
+  if (rawRepos && typeof rawRepos === "object") {
+    const repoKeys = Object.keys(rawRepos);
+    for (let i = 0; i < repoKeys.length; i++) {
+      const repoObj = rawRepos[repoKeys[i]] as Record<string, unknown> | null;
+      if (!repoObj || typeof repoObj !== "object") continue;
+      if (Object.prototype.hasOwnProperty.call(repoObj, "baseline_epoch")) {
+        return true;
+      }
+      const streamNames: StreamName[] = ["issues", "pulls", "releases"];
+      for (let j = 0; j < streamNames.length; j++) {
+        const stObj = repoObj[streamNames[j]] as Record<string, unknown> | null;
+        if (!stObj || typeof stObj !== "object") continue;
+        if (
+          Object.prototype.hasOwnProperty.call(stObj, "items") ||
+          Object.prototype.hasOwnProperty.call(stObj, "baseline_epoch")
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 function loadCheckpoint(raw: unknown, configuredRepos: string[]): CheckpointState {
@@ -1848,6 +1904,7 @@ function commitBatchSegment(run: RunState, entries: EntityBatchEntry[], candidat
     }) as CommitBatchResult;
     // ONLY replace committedCheckpoint AFTER host.commitBatch succeeds!
     run.committedCheckpoint = candidateCP;
+    run.checkpointNeedsUpgrade = false;
     run.pendingBackoffs = {};
     run.currentRev = res.revision;
     run.totalCommitted += res.committed;
@@ -1885,6 +1942,8 @@ function commitPageUpdates(
   let batchJsonBytes = 2; // "[]"
   let subBatchInitialNew = 0;
   let committedInitialDelta = 0;
+  let lastSubBatchAcceptedMs = NaN;
+  let committedLastAcceptedMs = NaN;
 
   for (let i = 0; i < updates.length; i++) {
     const upd = updates[i];
@@ -1908,12 +1967,20 @@ function commitPageUpdates(
         const baseEmitted = typeof midResume.initial_emitted === "number" ? midResume.initial_emitted : 0;
         midResume.initial_emitted = baseEmitted + committedInitialDelta + subBatchInitialNew;
       }
+      const midAcceptedMs = Number.isFinite(lastSubBatchAcceptedMs) ? lastSubBatchAcceptedMs : committedLastAcceptedMs;
+      if (midResume && Number.isFinite(midAcceptedMs)) {
+        midResume.last_accepted_ms = midAcceptedMs;
+      }
       commitBatchSegment(run, batchEntries, midCand);
       committedInitialDelta += subBatchInitialNew;
+      if (Number.isFinite(lastSubBatchAcceptedMs)) {
+        committedLastAcceptedMs = lastSubBatchAcceptedMs;
+      }
       batchEntries = [];
       batchEmitCount = 0;
       batchJsonBytes = 2;
       subBatchInitialNew = 0;
+      lastSubBatchAcceptedMs = NaN;
     }
 
     batchEntries.push(safeEntry);
@@ -1922,6 +1989,9 @@ function commitPageUpdates(
     }
     if (upd.isInitialNew) {
       subBatchInitialNew += 1;
+      if (typeof upd.initialAcceptedMs === "number" && Number.isFinite(upd.initialAcceptedMs)) {
+        lastSubBatchAcceptedMs = upd.initialAcceptedMs;
+      }
     }
     batchJsonBytes += (batchEntries.length === 1 ? 0 : 1) + entryBytes;
   }
@@ -1934,6 +2004,10 @@ function commitPageUpdates(
   if (nextStream.resume && committedInitialDelta + subBatchInitialNew > 0) {
     const baseEmitted = typeof nextStream.resume.initial_emitted === "number" ? nextStream.resume.initial_emitted : 0;
     nextStream.resume.initial_emitted = baseEmitted + committedInitialDelta + subBatchInitialNew;
+  }
+  const finalAcceptedMs = Number.isFinite(lastSubBatchAcceptedMs) ? lastSubBatchAcceptedMs : committedLastAcceptedMs;
+  if (nextStream.resume && Number.isFinite(finalAcceptedMs)) {
+    nextStream.resume.last_accepted_ms = finalAcceptedMs;
   }
 
   const mustCommit =
@@ -2155,7 +2229,10 @@ function syncIssuesStream(
     let newInitialMatched = 0;
     let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
     let reachedHistoryFloor = false;
-    let lastAcceptedMs = NaN;
+    let lastAcceptedMs =
+      typeof workResume.last_accepted_ms === "number" && Number.isFinite(workResume.last_accepted_ms)
+        ? workResume.last_accepted_ms
+        : NaN;
 
     const logicalSinceMs = parseISOMs(workResume.logical_since);
     const expectedSinceISO = formatISOSeconds(logicalSinceMs - 1000);
@@ -2169,25 +2246,25 @@ function syncIssuesStream(
     let pageHadAnchorItem = false;
 
     // Collect candidate entity keys on this page and fetch durable host states in <=100 batches.
+    // Even after reaching max_initial_items_per_stream, continue looking up existing entities
+    // within the lookback window so restored sources never miss tracked state transitions (R2).
     const candidateKeys: string[] = [];
-    if (!reachedInitialCap) {
-      for (let i = 0; i < rawItems.length; i++) {
-        const item = rawItems[i] as Record<string, unknown> | null;
-        if (!item || typeof item !== "object") continue;
-        const num = item["number"];
-        if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-        const rawUpdatedMs = parseISOMs(item["updated_at"]);
-        const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(item["created_at"]);
-        if (!Number.isFinite(updatedMs)) continue;
-        if (isInitialDesc && updatedMs < historyFloorMs) break;
-        if (item["pull_request"] != null) continue;
-        candidateKeys.push("github:" + meta.id + ":issue:" + num);
-      }
+    for (let i = 0; i < rawItems.length; i++) {
+      const item = rawItems[i] as Record<string, unknown> | null;
+      if (!item || typeof item !== "object") continue;
+      const num = item["number"];
+      if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
+      const rawUpdatedMs = parseISOMs(item["updated_at"]);
+      const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(item["created_at"]);
+      if (!Number.isFinite(updatedMs)) continue;
+      if (isInitialDesc && updatedMs < historyFloorMs) break;
+      if (item["pull_request"] != null) continue;
+      candidateKeys.push("github:" + meta.id + ":issue:" + num);
     }
     const existingEntities = lookupEntitiesBatched(candidateKeys);
     const seenOnPage = newNullProtoMap();
 
-    for (let i = 0; i < rawItems.length && !reachedInitialCap; i++) {
+    for (let i = 0; i < rawItems.length; i++) {
       const item = rawItems[i] as Record<string, unknown> | null;
       if (!item || typeof item !== "object") continue;
       const num = item["number"];
@@ -2253,6 +2330,7 @@ function syncIssuesStream(
       let reasonText = "新 Issue";
 
       if (!prev) {
+        if (reachedInitialCap) continue;
         if (updatedMs < historyFloorMs) continue;
         if (isBot) continue;
         if (cfg.issue_state === "open" && closed) continue;
@@ -2380,6 +2458,7 @@ function syncIssuesStream(
       const isInitialNew = isInitialScan && !prev;
       updates.push({
         isInitialNew,
+        initialAcceptedMs: isInitialNew ? updatedMs : undefined,
         entry: {
           entity_key: entityKey,
           observed: { state: currentState, hash: snapHash12 },
@@ -2414,7 +2493,6 @@ function syncIssuesStream(
         lastAcceptedMs = updatedMs;
         if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
           reachedInitialCap = true;
-          break;
         }
       }
     }
@@ -2448,7 +2526,7 @@ function syncIssuesStream(
     };
 
     if (isInitialDesc) {
-      if (reachedInitialCap || reachedHistoryFloor || rawItems.length === 0 || linkRes.kind === "none") {
+      if (reachedHistoryFloor || rawItems.length === 0 || linkRes.kind === "none") {
         const nextWatermark = maxISO(
           run.committedCheckpoint.repos[canonicalRepo].issues.watermark,
           workResume.max_updated_at || workResume.logical_since
@@ -2470,6 +2548,7 @@ function syncIssuesStream(
 
       const nextDescResume = cloneResume(workResume) as IssuesResume;
       nextDescResume.next_url = linkRes.url;
+      nextDescResume.last_accepted_ms = Number.isFinite(lastAcceptedMs) ? lastAcceptedMs : null;
       commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
         applyRepoMetaToCandidate(cp, canonicalRepo, meta);
         const st = cp.repos[canonicalRepo].issues;
@@ -2674,7 +2753,10 @@ function syncPullsStream(
       isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
     let newInitialMatched = 0;
     let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
-    let lastAcceptedMs = NaN;
+    let lastAcceptedMs =
+      typeof workResume.last_accepted_ms === "number" && Number.isFinite(workResume.last_accepted_ms)
+        ? workResume.last_accepted_ms
+        : NaN;
 
     const stopBeforeMs = parseISOMs(workResume.stop_before);
     const updates: PendingEntityUpdate[] = [];
@@ -2682,23 +2764,21 @@ function syncPullsStream(
     let nextCandidateWM = workResume.candidate_watermark;
 
     const candidateKeys: string[] = [];
-    if (!reachedInitialCap) {
-      for (let i = 0; i < rawItems.length; i++) {
-        const pr = rawItems[i] as Record<string, unknown> | null;
-        if (!pr || typeof pr !== "object") continue;
-        const num = pr["number"];
-        if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-        const rawUpdatedMs = parseISOMs(pr["updated_at"]);
-        const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(pr["created_at"]);
-        if (!Number.isFinite(updatedMs)) continue;
-        if (updatedMs < stopBeforeMs) break;
-        candidateKeys.push("github:" + meta.id + ":pr:" + num);
-      }
+    for (let i = 0; i < rawItems.length; i++) {
+      const pr = rawItems[i] as Record<string, unknown> | null;
+      if (!pr || typeof pr !== "object") continue;
+      const num = pr["number"];
+      if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
+      const rawUpdatedMs = parseISOMs(pr["updated_at"]);
+      const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(pr["created_at"]);
+      if (!Number.isFinite(updatedMs)) continue;
+      if (updatedMs < stopBeforeMs) break;
+      candidateKeys.push("github:" + meta.id + ":pr:" + num);
     }
     const existingEntities = lookupEntitiesBatched(candidateKeys);
     const seenOnPage = newNullProtoMap();
 
-    for (let i = 0; i < rawItems.length && !reachedInitialCap; i++) {
+    for (let i = 0; i < rawItems.length; i++) {
       const pr = rawItems[i] as Record<string, unknown> | null;
       if (!pr || typeof pr !== "object") continue;
       const num = pr["number"];
@@ -2750,6 +2830,7 @@ function syncPullsStream(
       let reasonText = draft ? "新草稿 PR" : "新 PR";
 
       if (!prev) {
+        if (reachedInitialCap) continue;
         if (updatedMs < historyFloorMs) continue;
         if (isBot) continue;
         if (draft && !cfg.include_draft_prs) continue;
@@ -2880,6 +2961,7 @@ function syncPullsStream(
       const isInitialNew = isInitialScan && !prev;
       updates.push({
         isInitialNew,
+        initialAcceptedMs: isInitialNew ? updatedMs : undefined,
         entry: {
           entity_key: entityKey,
           observed: { state: currentState, hash: snapHash12 },
@@ -2917,7 +2999,6 @@ function syncPullsStream(
         lastAcceptedMs = updatedMs;
         if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
           reachedInitialCap = true;
-          break;
         }
       }
     }
@@ -2945,7 +3026,7 @@ function syncPullsStream(
       st.resume = stayResume;
     };
 
-    if (reachedStopBefore || reachedInitialCap || linkRes.kind === "none") {
+    if (reachedStopBefore || linkRes.kind === "none") {
       const nextWatermark = maxISO(
         run.committedCheckpoint.repos[canonicalRepo].pulls.watermark,
         nextCandidateWM || workResume.stop_before
@@ -2972,6 +3053,7 @@ function syncPullsStream(
       next_url: linkRes.url,
       page_count: workResume.page_count + 1,
       initial_emitted: emittedBeforePage,
+      last_accepted_ms: Number.isFinite(lastAcceptedMs) ? lastAcceptedMs : null,
     };
     commitPageUpdates(run, canonicalRepo, "pulls", updates, applyPreSplit, (cp) => {
       applyRepoMetaToCandidate(cp, canonicalRepo, meta);
@@ -3075,24 +3157,25 @@ function syncReleasesStream(
       isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
     let newInitialMatched = 0;
     let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
-    let lastAcceptedMs = NaN;
+    let lastAcceptedMs =
+      typeof workResume.last_accepted_ms === "number" && Number.isFinite(workResume.last_accepted_ms)
+        ? workResume.last_accepted_ms
+        : NaN;
 
     const stopBeforeMs = parseISOMs(workResume.stop_before);
     const updates: PendingEntityUpdate[] = [];
     let nextCandidateWM = workResume.candidate_watermark;
 
     const candidateKeys: string[] = [];
-    if (!reachedInitialCap) {
-      for (let i = 0; i < rawItems.length; i++) {
-        const rel = rawItems[i] as Record<string, unknown> | null;
-        if (!rel || typeof rel !== "object") continue;
-        const relId = rel["id"];
-        if (typeof relId !== "number" || !Number.isInteger(relId) || relId <= 0) continue;
-        if (rel["draft"] === true) continue;
-        const isPrerelease = rel["prerelease"] === true;
-        if (!cfg.include_prereleases && isPrerelease) continue;
-        candidateKeys.push("github:" + meta.id + ":release:" + relId);
-      }
+    for (let i = 0; i < rawItems.length; i++) {
+      const rel = rawItems[i] as Record<string, unknown> | null;
+      if (!rel || typeof rel !== "object") continue;
+      const relId = rel["id"];
+      if (typeof relId !== "number" || !Number.isInteger(relId) || relId <= 0) continue;
+      if (rel["draft"] === true) continue;
+      const isPrerelease = rel["prerelease"] === true;
+      if (!cfg.include_prereleases && isPrerelease) continue;
+      candidateKeys.push("github:" + meta.id + ":release:" + relId);
     }
     const existingEntities = lookupEntitiesBatched(candidateKeys);
     const seenOnPage = newNullProtoMap();
@@ -3100,7 +3183,7 @@ function syncReleasesStream(
     let validCount = 0;
     let allValidOlderThanStopBefore = true;
 
-    for (let i = 0; i < rawItems.length && !reachedInitialCap; i++) {
+    for (let i = 0; i < rawItems.length; i++) {
       const rel = rawItems[i] as Record<string, unknown> | null;
       if (!rel || typeof rel !== "object") continue;
 
@@ -3152,6 +3235,7 @@ function syncReleasesStream(
       let reasonText = isPrerelease ? "新预发布版本" : "新正式发布";
 
       if (!prev) {
+        if (reachedInitialCap) continue;
         if (effectiveMs < historyFloorMs) continue;
         if (isBot) continue;
         change = "created";
@@ -3179,8 +3263,18 @@ function syncReleasesStream(
           change = "lifecycle_other";
           reasonText = !isPrerelease && prev.state === "prerelease" ? "预发布转为正式版" : "发布状态变更";
         } else {
+          if (!cfg.notify_on_metadata_changes) {
+            updates.push({
+              entry: {
+                entity_key: entityKey,
+                observed: { state: currentState, hash: snapHash12 },
+                expect: expectPrev,
+              },
+            });
+            continue;
+          }
           change = "update";
-          reasonText = "发布状态或标签变更";
+          reasonText = "元数据变更（标签）";
         }
       }
 
@@ -3219,6 +3313,7 @@ function syncReleasesStream(
       const isInitialNew = isInitialScan && !prev;
       updates.push({
         isInitialNew,
+        initialAcceptedMs: isInitialNew ? effectiveMs : undefined,
         entry: {
           entity_key: entityKey,
           observed: { state: currentState, hash: snapHash12 },
@@ -3253,7 +3348,6 @@ function syncReleasesStream(
         lastAcceptedMs = effectiveMs;
         if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
           reachedInitialCap = true;
-          break;
         }
       }
     }
@@ -3282,7 +3376,7 @@ function syncReleasesStream(
       st.resume = stayResume;
     };
 
-    if (wholePageOlder || emptyRawPage || reachedInitialCap || linkRes.kind === "none") {
+    if (wholePageOlder || emptyRawPage || linkRes.kind === "none") {
       const nextWatermark = maxISO(
         run.committedCheckpoint.repos[canonicalRepo].releases.watermark,
         nextCandidateWM || workResume.stop_before
@@ -3309,6 +3403,7 @@ function syncReleasesStream(
       next_url: linkRes.url,
       page_count: workResume.page_count + 1,
       initial_emitted: emittedBeforePage,
+      last_accepted_ms: Number.isFinite(lastAcceptedMs) ? lastAcceptedMs : null,
     };
     commitPageUpdates(run, canonicalRepo, "releases", updates, applyPreSplit, (cp) => {
       applyRepoMetaToCandidate(cp, canonicalRepo, meta);
@@ -3452,6 +3547,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     totalDeduplicated: 0,
     totalObservedUpdated: 0,
     commitAborted: false,
+    checkpointNeedsUpgrade: needsLegacyCheckpointUpgrade(ctx ? ctx.checkpoint : null),
     rateLimited: null,
     budgetYielded: false,
     hasMoreWork: false,
@@ -3675,7 +3771,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       ? repoIndexMap[sweepQueue[0]]
       : 0;
 
-  const persistControlCheckpoint = (finalQueue: string[], finalFailedAll: boolean): void => {
+  const persistControlCheckpoint = (finalQueue: string[], finalFailedAll: boolean, forceSchemaUpgrade: boolean): void => {
     const ctrlCand = cloneCheckpoint(run.committedCheckpoint);
     ctrlCand.next_repo_index = nextRepoIndex % repoCount;
     ctrlCand.sweep_pending = finalQueue.slice();
@@ -3696,6 +3792,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     const prevDoneJSON = JSON.stringify(run.committedCheckpoint.sweep_done_streams);
     const nextDoneJSON = JSON.stringify(ctrlCand.sweep_done_streams);
     const needsControlCommit =
+      forceSchemaUpgrade ||
       Object.keys(run.pendingBackoffs).length > 0 ||
       ctrlCand.next_repo_index !== run.committedCheckpoint.next_repo_index ||
       ctrlCand.sweep_remaining !== run.committedCheckpoint.sweep_remaining ||
@@ -3709,7 +3806,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
 
   // Case 1: Rate limited — commit remaining control state and return normally with retry_after_ms.
   if (run.rateLimited) {
-    persistControlCheckpoint(sweepQueue, !sweepHadHealthy);
+    persistControlCheckpoint(sweepQueue, !sweepHadHealthy, false);
     host.log(
       "warn",
       "github-source rate limited (" +
@@ -3737,7 +3834,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
 
   // Case 2: Entire logical sweep completed AND every configured repo failed (or all remained in backoff) -> persist control state then throw!
   if (sweepQueue.length === 0 && !sweepHadHealthy && (failedReposThisRun > 0 || (healthyReposThisRun === 0 && skippedBackoffRepos > 0))) {
-    persistControlCheckpoint([], false);
+    persistControlCheckpoint([], false, false);
     if (failedReposThisRun === 1 && repoCount === 1 && lastFatalErr) {
       throw lastFatalErr;
     }
@@ -3753,7 +3850,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   // Case 3: Partial or full sweep succeeded (or yielded with unattempted/unfinished repos remaining).
   const finalRemaining = sweepQueue.length;
   const finalFailedAll = finalRemaining > 0 ? !sweepHadHealthy : false;
-  persistControlCheckpoint(sweepQueue, finalFailedAll);
+  persistControlCheckpoint(sweepQueue, finalFailedAll, healthyReposThisRun > 0 && run.checkpointNeedsUpgrade);
 
   const hasPendingWork =
     finalRemaining > 0 ||

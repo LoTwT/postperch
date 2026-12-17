@@ -35,7 +35,7 @@
 | 7 | `include_releases` | `boolean` | 否 | `true` | 是否同步 Releases（`github.release`，不含裸 Git Tags） |
 | 8 | `include_prereleases` | `boolean` | 否 | `false` | 是否包含标记为 `prerelease` 的 Release（`draft` 始终过滤） |
 | 9 | `tracked_close_action` | `string` (`enum`) | 否 | `"update_entity"` | 枚举 `["update_entity", "ignore"]`（`x-enum-labels`：`更新实体状态（推送时间线）` / `静默忽略关闭`；`x-enum-aliases: { "notify": "update_entity" }`）；运行时同步将旧值 `"notify"` 映射为 `"update_entity"`。控制已跟踪开放实体关闭/合并时推送实体状态更新（`change: "terminal"`）或提交静默 `observed` Entry 仅更新宿主实体状态（零消息/零事件，完整保留后续重开 `revive` 精确检测） |
-| 10 | `notify_on_metadata_changes` | `boolean` | 否 | `false` | 关闭时抑制生命周期未变、仅标题/标签/Reviewer 变动的噪音，并通过静默 `observed` Entry 刷新宿主实体 `observed_hash`（避免后续切回 `true` 时重放历史编辑） |
+| 10 | `notify_on_metadata_changes` | `boolean` | 否 | `false` | 关闭时抑制三流（Issues / PRs / Releases）生命周期未变、仅标题/标签/Reviewer/Release Tag 变动的噪音，并通过静默 `observed` Entry 刷新宿主实体 `observed_hash`（避免后续切回 `true` 时重放历史编辑） |
 | 11 | `ignore_bots` | `boolean` | 否 | `true` | 跳过 `user.type === "Bot"` 或 `login` 以 `[bot]` 结尾（大小写不敏感）的账号，同时检查 Issues/PRs `user` 与 Releases `author` |
 | 12 | `include_labels` | `string[]` | 否 | `[]` | 可选；大小写不敏感命中任一标签才通过，留空不限（不影响 Releases） |
 | 13 | `exclude_labels` | `string[]` | 否 | `[]` | 可选；大小写不敏感命中任一标签则跳过，**优先级严格高于 `include_labels`**（不影响 Releases） |
@@ -51,10 +51,10 @@
    - Go 宿主 `NetworkGuard` 与插件双重校验 `200 OK`、`id > 0`、`full_name` 大小写不敏感匹配、`private === false`；验证通过后宿主原子注册 `/repositories/<repo_id>/{issues,pulls,releases}` 派生分页路径；
    - 若为私有、异常、公转私或 `3xx`，宿主立即撤销运行期核验态与派生绑定（0 流请求），插件记录诊断与仓级退避并跳过该仓；私转公后下轮自动恢复。若仓库 `repo_id` 变更则重置流基线。
 2. **首次基准扫描上限（`max_initial_items_per_stream`，默认 `20`）、重装恢复零重复与方向切换**：
-   - 仅在 `st.watermark == null` 的首次基准扫描生效，后续增量同步不受该上限约束；**仅计入 `host.entities.lookup` 未命中的真正新实体（`isInitialNew`）**，已被宿主持久跟踪且未变化的历史实体零重复入库且不消耗首扫配额；
-   - **卸载并恢复历史来源（无旧 checkpoint）的回看窗口边界**：重装并绑定恢复来源后首次同步无历史 checkpoint，插件按 `initial_lookback_hours` 窗口从新到旧扫描，对窗口内所有已存在宿主实体通过 `host.entities.lookup` 精确比对 `{ state, hash, seq }`——未变化者零重复入库、有真实状态变化者准确续接原实体（`seq + 1`）；而早于 `initial_lookback_hours` 且近期未产生 `updated_at` 变动的更旧条目不在首次回看窗口内，待其下次上游发生更新进入增量窗口时再经 `host.entities.lookup` 无缝挂接原实体；
-   - **Issues 首次扫描（`watermark == null`）采用 `sort=updated&direction=desc`**（附带 `since = history_floor - 1s`），按最新优先收集满 `max_initial_items_per_stream` 条新匹配项（被过滤项与已存在实体不占用配额）即停止翻页，将 `watermark` 推进到已扫描最新时间戳并收紧 `history_floor` 以防止后续增量回补被截断的更旧条目；进入增量阶段（`watermark != null`）后自动切回 `direction=asc` + `since = max(watermark - 60s, history_floor) - 1s` + 跨页同秒 `pass_ids`（上限 `2000`，溢出保护）双轮不动点校验；
-   - **PRs**（`direction=desc`）与 **Releases**（最新在前）同样在首次扫描收集满 `max_initial_items_per_stream` 条新匹配项即停止翻页、推进 `watermark` 并收紧 `history_floor`；
+   - 仅在 `st.watermark == null` 的首次基准扫描生效，后续增量同步不受该上限约束；**首扫配额仅限创建新实体（`!existing`），绝不截断回看窗口内已跟踪实体**：达到配额后继续跳过后续 `!existing` 新条目并完整核对窗口内所有已跟踪实体（`existing != null`）的状态变更或静默更新，仅在越过回看时间下限（`history_floor` / `stop_before`）、分页结束或 `22s` 软超时/页预算让出时停止，历史实体零重复入库且不消耗首扫配额；
+   - **卸载并恢复历史来源（无旧 checkpoint）的回看窗口边界**：重装并绑定恢复来源后首次同步无历史 checkpoint，插件按 `initial_lookback_hours` 窗口从新到旧扫描，对窗口内所有已存在宿主实体通过 `host.entities.lookup` 精确比对 `{ state, hash, seq }`——未变化者零重复入库、有真实状态变化者准确续接原实体（`seq + 1`），即便前序新实体已先占满 `max_initial_items_per_stream` 亦绝不漏检窗口内排在后面的已跟踪实体；而早于 `initial_lookback_hours` 且近期未产生 `updated_at` 变动的更旧条目不在首次回看窗口内，待其下次上游发生更新进入增量窗口时再经 `host.entities.lookup` 无缝挂接原实体；
+   - **Issues 首次扫描（`watermark == null`）采用 `sort=updated&direction=desc`**（附带 `since = history_floor - 1s`），在回看窗口内按最新优先最多入库 `max_initial_items_per_stream` 条新匹配项（被过滤项与已存在实体不占用配额），完整扫完回看窗口（含核对窗口内全部已跟踪实体）后将 `watermark` 推进到已扫描最新时间戳并按末条新入库时间收紧 `history_floor`（防止后续增量回补被配额跳过的更旧未跟踪条目）；进入增量阶段（`watermark != null`）后自动切回 `direction=asc` + `since = max(watermark - 60s, history_floor) - 1s` + 跨页同秒 `pass_ids`（上限 `2000`，溢出保护）双轮不动点校验；
+   - **PRs**（`direction=desc`）与 **Releases**（最新在前）同样仅用 `max_initial_items_per_stream` 限制新实体创建，继续完整核对回看窗口内全部已跟踪实体，窗口结束后推进 `watermark` 并收紧 `history_floor`；
    - 若首次扫描全部条目均被过滤或均已存在且未变化（0 条新增），正常结束扫描并按已扫描最新时间戳或当前扫描锚点推进 `watermark`，避免下轮反复全量回扫。
 3. **实体状态（`observed_state`）与变更语义（`change`）映射**：
    - **实体键（`entity_key`）**：`github:<repo_id>:issue:<number>`、`github:<repo_id>:pr:<number>`、`github:<repo_id>:release:<release_id>`（与 PR-B1 v3→v4 迁移回填格式 100% 对齐）。
@@ -75,8 +75,8 @@
 | 已跟踪开放实体关闭 / PR 合并（`tracked_close_action = "ignore"`） | **静默 `observed` Entry**（无 `emit`，带 `expect`） | — | 零消息、零事件、零水位推进，但把宿主实体 `observed_state` 更新为 `closed*`/`merged`，**根治 N2** |
 | 已跟踪关闭实体重新打开 | 实体 `emit` Entry（带 `expect`） | `revive` | 触发宿主实体复活重现（`entity.resurfaced`），保留人工标签与摘要 |
 | 关闭原因变更 / `draft ↔ open` / `prerelease → published` | 实体 `emit` Entry（带 `expect`） | `lifecycle_other` | 精确表达非终态/非复活的生命周期切换 |
-| 生命周期未变、仅元数据（标题/标签/Reviewer）变化且 `notify_on_metadata_changes = true` | 实体 `emit` Entry（带 `expect`） | `update` | 推送元数据变更观测 |
-| 生命周期未变、仅元数据变化且 `notify_on_metadata_changes = false`（或关闭原因等价对齐） | **静默 `observed` Entry**（无 `emit`，带 `expect`） | — | 静默刷新宿主实体 `observed_hash` / `observed_state`，防止后续开启选项重放历史编辑 |
+| 生命周期未变、仅元数据（标题/标签/Reviewer/Release Tag）变化且 `notify_on_metadata_changes = true` | 实体 `emit` Entry（带 `expect`） | `update` | 推送元数据变更观测（覆盖 Issues / PRs / Releases 三流） |
+| 生命周期未变、仅元数据变化且 `notify_on_metadata_changes = false`（或关闭原因等价对齐） | **静默 `observed` Entry**（无 `emit`，带 `expect`） | — | 静默刷新宿主实体 `observed_hash` / `observed_state`（覆盖 Issues / PRs / Releases 三流），防止后续开启选项重放历史编辑 |
 
    - **API 查询保持 `state=all`**：即便 `issue_state="open"` 或 `pr_state="open"`，请求 `/issues` 与 `/pulls` 仍保持 `state=all`，确保已跟踪的开放实体关闭或合并时可被及时捕获；未通过过滤的未跟踪条目绝不创建宿主实体。
    - **三流状态机与严格三态分页校验**：每仓每流维护 `{ watermark, candidate_watermark, resume, history_floor, scan_anchor }`（**彻底删除 `items` 与 `baseline_epoch`**），每流每轮最多 `5` 页；`parseNextLink` 同步按本次请求实际 `direction` 校验 `Link: rel="next"` 查询语义一致性，任一漂移立即判定 `invalid` 并中止当前流而不推进 `watermark`。

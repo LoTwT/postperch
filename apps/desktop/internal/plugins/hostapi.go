@@ -639,8 +639,8 @@ func handleEntitiesLookup(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *ru
 	if s.entityLookup == nil {
 		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: entity lookup is not configured", ErrUnsupportedRoleCapability))
 	}
-	if len(args) > 1 && !args[1].IsUndefined() {
-		return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.entities.lookup accepts only a single entity_key array argument"))
+	if len(args) != 1 {
+		return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.entities.lookup requires exactly 1 entity_key array argument"))
 	}
 
 	keysVal := engine.Arg(args, 0)
