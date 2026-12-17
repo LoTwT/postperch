@@ -1103,18 +1103,47 @@ func TestDeliveryRetryYieldOrderDedupAndPendingDispatches(t *testing.T) {
 		}
 	}
 
-	// 5. MessageGet lazily settles expired claimed deliveries for the requested message.
+	// 5. MessageGet is a pure read path with zero write side effects: it MUST NOT lazily settle
+	// expired claimed deliveries. Expired lease settlement is performed explicitly by
+	// RecoverExpiredLeases (driven by service.NextDeadlineTimer and startup recovery).
 	cLazy, err := st.DeliveryClaim(ctx, domain.DeliveryClaimInput{TargetID: tgt.TargetID})
 	if err != nil || cLazy.Delivery == nil {
-		t.Fatalf("claim for MessageGet lazy settle: (%+v, %v)", cLazy, err)
+		t.Fatalf("claim for MessageGet pure-read check: (%+v, %v)", cLazy, err)
+	}
+	wmBefore, err := st.GetResourceWatermark(ctx, domain.ResourceURIEvents)
+	if err != nil {
+		t.Fatalf("GetResourceWatermark before MessageGet: %v", err)
 	}
 	clock.Advance(15 * time.Second)
 	msgGetOut, err := st.MessageGet(ctx, cLazy.Delivery.MessageID)
 	if err != nil {
-		t.Fatalf("MessageGet lazy settle: %v", err)
+		t.Fatalf("MessageGet pure read: %v", err)
 	}
-	if len(msgGetOut.Deliveries) != 1 || msgGetOut.Deliveries[0].Status != domain.DeliveryStatusPending {
-		t.Fatalf("MessageGet did not lazily settle expired delivery: %+v", msgGetOut.Deliveries)
+	if len(msgGetOut.Deliveries) != 1 || msgGetOut.Deliveries[0].Status != domain.DeliveryStatusClaimed {
+		t.Fatalf("MessageGet must not mutate expired delivery on read; got %+v", msgGetOut.Deliveries)
+	}
+	wmAfterRead, err := st.GetResourceWatermark(ctx, domain.ResourceURIEvents)
+	if err != nil {
+		t.Fatalf("GetResourceWatermark after MessageGet: %v", err)
+	}
+	if wmAfterRead != wmBefore {
+		t.Fatalf("MessageGet emitted unexpected outbox events: seq %d -> %d", wmBefore, wmAfterRead)
+	}
+
+	// Explicit RecoverExpiredLeases settles the expired lease, and subsequent MessageGet sees pending.
+	recOut, err := st.RecoverExpiredLeases(ctx)
+	if err != nil {
+		t.Fatalf("RecoverExpiredLeases: %v", err)
+	}
+	if recOut.SettledCount != 1 {
+		t.Fatalf("RecoverExpiredLeases settled=%d, want 1", recOut.SettledCount)
+	}
+	msgAfterRecover, err := st.MessageGet(ctx, cLazy.Delivery.MessageID)
+	if err != nil {
+		t.Fatalf("MessageGet after RecoverExpiredLeases: %v", err)
+	}
+	if len(msgAfterRecover.Deliveries) != 1 || msgAfterRecover.Deliveries[0].Status != domain.DeliveryStatusPending {
+		t.Fatalf("expected pending after RecoverExpiredLeases, got %+v", msgAfterRecover.Deliveries)
 	}
 }
 

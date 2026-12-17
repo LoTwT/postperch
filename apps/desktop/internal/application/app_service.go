@@ -567,6 +567,12 @@ func (a *AppService) ListDeliveries(ctx context.Context, in domain.DeliveryListI
 	return a.store.DeliveryList(ctx, in)
 }
 
+// HasAnyDeliveryHistory reports whether any delivery history record exists on a pure read path
+// without acquiring the SQLite write lock or triggering lazy lease settlement.
+func (a *AppService) HasAnyDeliveryHistory(ctx context.Context) (bool, error) {
+	return a.store.HasAnyDeliveryHistory(ctx)
+}
+
 // ListTargetConfigs lists active (or all) target configurations.
 func (a *AppService) ListTargetConfigs(ctx context.Context, includeDeleted bool) ([]domain.TargetConfig, error) {
 	return a.store.TargetConfigList(ctx, includeDeleted)

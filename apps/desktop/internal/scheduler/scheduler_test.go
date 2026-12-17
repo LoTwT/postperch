@@ -158,6 +158,27 @@ func mustPreviewAndInstall(t *testing.T, mgr *Manager, in InstallPluginInput) do
 	return inst
 }
 
+func derivedFingerprintForInstance(ctx context.Context, mgr *Manager, instanceID string, cfg map[string]any) (string, error) {
+	inst, err := mgr.GetPlugin(ctx, instanceID)
+	if err != nil {
+		return "", err
+	}
+	var manifest plugins.Manifest
+	if err := json.Unmarshal(inst.ApprovedManifestJSON, &manifest); err != nil {
+		return "", err
+	}
+	return plugins.ComputeDerivedTargetsFingerprint(&manifest, cfg)
+}
+
+func mustDerivedFingerprint(t *testing.T, mgr *Manager, instanceID string, cfg map[string]any) string {
+	t.Helper()
+	fp, err := derivedFingerprintForInstance(context.Background(), mgr, instanceID, cfg)
+	if err != nil {
+		t.Fatalf("derivedFingerprintForInstance(%q): %v", instanceID, err)
+	}
+	return fp
+}
+
 func randomSecret(t *testing.T) string {
 	t.Helper()
 	var buf [16]byte
@@ -892,10 +913,13 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 		h := newTestHarness(t, func(mOpts *ManagerOptions, _ *store.Options) {
 			mOpts.BeforeMarkSendAttempted = func(del domain.Delivery) {
 				if switched.CompareAndSwap(false, true) {
+					nextCfg := map[string]any{"webhook_url": destB.URL + "/hook"}
+					fp, _ := derivedFingerprintForInstance(context.Background(), mgrRef, "tgt-pre-change", nextCfg)
 					_, _ = mgrRef.UpdatePluginConfig(context.Background(), UpdatePluginConfigInput{
-						InstanceID:          "tgt-pre-change",
-						Config:              map[string]any{"webhook_url": destB.URL + "/hook"},
-						ApproveDerivedHosts: true,
+						InstanceID:                 "tgt-pre-change",
+						Config:                     nextCfg,
+						ApproveDerivedHosts:        true,
+						ExpectedDerivedFingerprint: fp,
 					})
 				}
 			}
@@ -950,10 +974,13 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 				// Let attempt 1 hit Dest A (503 -> abandon -> pending with send_attempted=true).
 				// Right before attempt 2's MarkDeliverySendAttempted, switch config to Dest B!
 				if del.AttemptCount == 2 && switched.CompareAndSwap(false, true) {
+					nextCfg := map[string]any{"webhook_url": destB.URL + "/hook"}
+					fp, _ := derivedFingerprintForInstance(context.Background(), mgrRef, "tgt-cross-retry", nextCfg)
 					_, _ = mgrRef.UpdatePluginConfig(context.Background(), UpdatePluginConfigInput{
-						InstanceID:          "tgt-cross-retry",
-						Config:              map[string]any{"webhook_url": destB.URL + "/hook"},
-						ApproveDerivedHosts: true,
+						InstanceID:                 "tgt-cross-retry",
+						Config:                     nextCfg,
+						ApproveDerivedHosts:        true,
+						ExpectedDerivedFingerprint: fp,
 					})
 				}
 			}

@@ -744,10 +744,13 @@ type derivedTargetsDiff struct {
 	NewAuthEndpoints   []string
 	NewAuthBindingKeys []string
 	NeedsApproval      bool
+	DerivedFingerprint string
 }
 
-// computeDerivedTargetsDiff inspects whether nextCfg derives any host, exact loopback ip:port,
-// or config-derived auth binding endpoint not already present in currentApproval.
+// computeDerivedTargetsDiff uses the single canonical plugins.PreviewDerivedTargets entry point
+// (matching backend normalization and resolution identically) to inspect whether nextCfg derives
+// any host, exact loopback ip:port, or config-derived auth binding not already approved, and
+// captures the canonical SHA-256 DerivedFingerprint for backend binding (N1).
 func computeDerivedTargetsDiff(
 	manifest *plugins.Manifest,
 	currentApproval *plugins.ApprovalRecord,
@@ -756,11 +759,7 @@ func computeDerivedTargetsDiff(
 	if manifest == nil || currentApproval == nil {
 		return derivedTargetsDiff{}, nil
 	}
-	hosts, loopbacks, err := plugins.DeriveNetworkTargetsFromConfig(manifest, nextCfg)
-	if err != nil {
-		return derivedTargetsDiff{}, err
-	}
-	_, derivedBindings, err := plugins.ResolveAuthBindings(manifest, nextCfg)
+	preview, err := plugins.PreviewDerivedTargets(manifest, nextCfg)
 	if err != nil {
 		return derivedTargetsDiff{}, err
 	}
@@ -775,22 +774,22 @@ func computeDerivedTargetsDiff(
 	}
 	approvedAuthKeys := make(map[string]struct{}, len(currentApproval.ApprovedDerivedAuthBinding))
 	for _, b := range currentApproval.ApprovedDerivedAuthBinding {
-		approvedAuthKeys[canonicalAuthBindingKey(b)] = struct{}{}
+		approvedAuthKeys[plugins.CanonicalAuthBindingKey(b)] = struct{}{}
 	}
 
 	var diff derivedTargetsDiff
-	for _, h := range hosts {
+	for _, h := range preview.Hosts {
 		if _, ok := approvedHosts[strings.ToLower(strings.TrimSpace(h))]; !ok {
 			diff.NewHosts = append(diff.NewHosts, h)
 		}
 	}
-	for _, a := range loopbacks {
+	for _, a := range preview.Loopbacks {
 		if _, ok := approvedLoops[strings.ToLower(strings.TrimSpace(a))]; !ok {
 			diff.NewLoopbackAddrs = append(diff.NewLoopbackAddrs, a)
 		}
 	}
-	for _, b := range derivedBindings {
-		key := canonicalAuthBindingKey(b)
+	for _, b := range preview.AuthBindings {
+		key := plugins.CanonicalAuthBindingKey(b)
 		if _, ok := approvedAuthKeys[key]; !ok {
 			diff.NewAuthEndpoints = append(diff.NewAuthEndpoints, formatDerivedAuthEndpointSummary(b))
 			diff.NewAuthBindingKeys = append(diff.NewAuthBindingKeys, key)
@@ -801,32 +800,19 @@ func computeDerivedTargetsDiff(
 	slices.Sort(diff.NewAuthEndpoints)
 	slices.Sort(diff.NewAuthBindingKeys)
 	diff.NeedsApproval = len(diff.NewHosts) > 0 || len(diff.NewLoopbackAddrs) > 0 || len(diff.NewAuthEndpoints) > 0 || len(diff.NewAuthBindingKeys) > 0
+	diff.DerivedFingerprint = preview.Fingerprint
 	return diff, nil
 }
 
-// Fingerprint produces a collision-free canonical key for the exact set of newly derived
-// hosts, loopback ip:port targets, and full normalized derived auth bindings (ExactPaths,
-// PathPrefixes, Methods, SecretRef, Optional, RequirePublicOnly, etc.) so approval checkboxes
-// stay strictly bound to the reviewed snapshot (R3).
+// Fingerprint returns the canonical SHA-256 derived-targets fingerprint from
+// plugins.PreviewDerivedTargets when approval is required, binding both the UI
+// confirmation checkbox and backend UpdatePluginConfig verification to the exact
+// same reviewed snapshot (R3 / N1).
 func (d derivedTargetsDiff) Fingerprint() string {
 	if !d.NeedsApproval {
 		return ""
 	}
-	writeList := func(b *strings.Builder, tag string, items []string) {
-		sorted := slices.Clone(items)
-		slices.Sort(sorted)
-		fmt.Fprintf(b, "%s:%d[", tag, len(sorted))
-		for _, item := range sorted {
-			fmt.Fprintf(b, "%d:%s;", len(item), item)
-		}
-		b.WriteByte(']')
-	}
-	var b strings.Builder
-	writeList(&b, "h", d.NewHosts)
-	writeList(&b, "l", d.NewLoopbackAddrs)
-	writeList(&b, "a", d.NewAuthEndpoints)
-	writeList(&b, "k", d.NewAuthBindingKeys)
-	return b.String()
+	return d.DerivedFingerprint
 }
 
 func formatDerivedAuthEndpointSummary(b plugins.AuthBinding) string {
@@ -860,84 +846,11 @@ func formatDerivedAuthEndpointSummary(b plugins.AuthBinding) string {
 }
 
 func normalizeBindingForDisplay(b plugins.AuthBinding) plugins.AuthBinding {
-	out := b
-	out.SecretRef = strings.TrimSpace(out.SecretRef)
-	out.FromConfigKey = strings.TrimSpace(out.FromConfigKey)
-	out.RepoConfigKey = strings.TrimSpace(out.RepoConfigKey)
-	repoStreams := make([]string, 0, len(out.RepoStreams))
-	for _, st := range out.RepoStreams {
-		st = strings.ToLower(strings.TrimSpace(st))
-		if st != "" && !slices.Contains(repoStreams, st) {
-			repoStreams = append(repoStreams, st)
-		}
-	}
-	slices.Sort(repoStreams)
-	out.RepoStreams = repoStreams
-
-	out.Scheme = strings.ToLower(strings.TrimSpace(out.Scheme))
-	out.Host = strings.ToLower(strings.TrimSpace(out.Host))
-	out.Port = strings.TrimSpace(out.Port)
-	if out.FromConfigKey == "" && out.Port == "" {
-		switch out.Scheme {
-		case "http":
-			out.Port = "80"
-		case "https":
-			out.Port = "443"
-		}
-	}
-	methods := make([]string, 0, len(out.Methods))
-	for _, m := range out.Methods {
-		m = strings.ToUpper(strings.TrimSpace(m))
-		if m != "" && !slices.Contains(methods, m) {
-			methods = append(methods, m)
-		}
-	}
-	slices.Sort(methods)
-	out.Methods = methods
-
-	exactPaths := slices.Clone(out.ExactPaths)
-	slices.Sort(exactPaths)
-	out.ExactPaths = exactPaths
-
-	prefixes := make([]string, 0, len(out.PathPrefixes)+1)
-	if out.PathPrefix != "" {
-		prefixes = append(prefixes, out.PathPrefix)
-	}
-	for _, p := range out.PathPrefixes {
-		if p != "" && !slices.Contains(prefixes, p) {
-			prefixes = append(prefixes, p)
-		}
-	}
-	slices.Sort(prefixes)
-	out.PathPrefix = ""
-	out.PathPrefixes = prefixes
-
-	allowedQuery := make([]string, 0, len(out.AllowedQueryParams))
-	for _, q := range out.AllowedQueryParams {
-		q = strings.TrimSpace(q)
-		if q != "" && !slices.Contains(allowedQuery, q) {
-			allowedQuery = append(allowedQuery, q)
-		}
-	}
-	slices.Sort(allowedQuery)
-	out.AllowedQueryParams = allowedQuery
-
-	out.HeaderName = strings.TrimSpace(out.HeaderName)
-	out.HeaderTemplate = strings.TrimSpace(out.HeaderTemplate)
-	return out
+	return plugins.NormalizeAuthBinding(b)
 }
 
-// canonicalAuthBindingKey encodes EVERY field of a normalized 5-tuple AuthBinding
-// (secret, from_config_key, repo_config_key, repo_streams, optional, require_public_only,
-// scheme, host, port, methods, exact_paths, disallow_query_on_exact, path_prefixes,
-// allowed_query_params, header_name, header_template) without ambiguity (R2).
 func canonicalAuthBindingKey(b plugins.AuthBinding) string {
-	n := normalizeBindingForDisplay(b)
-	raw, err := json.Marshal(n)
-	if err != nil {
-		return fmt.Sprintf("%+v", n)
-	}
-	return string(raw)
+	return plugins.CanonicalAuthBindingKey(b)
 }
 
 // formatAuthBindingDetail renders every component of a normalized 5-tuple AuthBinding

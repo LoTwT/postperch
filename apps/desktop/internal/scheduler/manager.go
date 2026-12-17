@@ -79,12 +79,13 @@ type ReauthorizePluginInput struct {
 
 // UpdatePluginConfigInput updates an installed plugin instance's non-secret configuration.
 type UpdatePluginConfigInput struct {
-	InstanceID          string                    `json:"instance_id"`
-	Config              map[string]any            `json:"config"`
-	ApproveDerivedHosts bool                      `json:"approve_derived_hosts,omitempty"`
-	TargetIdempotency   *domain.TargetIdempotency `json:"target_idempotency,omitempty"`
-	TargetMaxAttempts   *int                      `json:"target_max_attempts,omitempty"`
-	DestinationMetaJSON json.RawMessage           `json:"destination_meta_json,omitempty"`
+	InstanceID                 string                    `json:"instance_id"`
+	Config                     map[string]any            `json:"config"`
+	ApproveDerivedHosts        bool                      `json:"approve_derived_hosts,omitempty"`
+	ExpectedDerivedFingerprint string                    `json:"expected_derived_fingerprint,omitempty"`
+	TargetIdempotency          *domain.TargetIdempotency `json:"target_idempotency,omitempty"`
+	TargetMaxAttempts          *int                      `json:"target_max_attempts,omitempty"`
+	DestinationMetaJSON        json.RawMessage           `json:"destination_meta_json,omitempty"`
 }
 
 // RunRecord captures one bounded, redacted execution diagnostic entry (F17).
@@ -921,6 +922,26 @@ func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigI
 
 		nextApproval := &currentApproval
 		if in.ApproveDerivedHosts {
+			// N1: Enforce "what the user saw is what the backend approves" by requiring an exact
+			// canonical SHA-256 derived-targets fingerprint match before updating ApprovalRecord.
+			if in.ExpectedDerivedFingerprint == "" {
+				return domain.PluginInstance{}, nil, safeRedactError(
+					redactor,
+					redactorErr,
+					fmt.Errorf("%w: %w: expected_derived_fingerprint is required when approve_derived_hosts is true", plugins.ErrApprovalRequired, plugins.ErrDerivedFingerprintMismatch),
+				)
+			}
+			derivedPreview, err := plugins.PreviewDerivedTargets(manifest, cfg)
+			if err != nil {
+				return domain.PluginInstance{}, nil, safeRedactError(redactor, redactorErr, err)
+			}
+			if in.ExpectedDerivedFingerprint != derivedPreview.Fingerprint {
+				return domain.PluginInstance{}, nil, safeRedactError(
+					redactor,
+					redactorErr,
+					fmt.Errorf("%w: %w: expected %s, got %s", plugins.ErrApprovalRequired, plugins.ErrDerivedFingerprintMismatch, in.ExpectedDerivedFingerprint, derivedPreview.Fingerprint),
+				)
+			}
 			nextApproval, err = plugins.UpdateApprovalDerivedTargets(manifest, artifactBytes, cfg, &currentApproval, m.clock.Now())
 			if err != nil {
 				return domain.PluginInstance{}, nil, safeRedactError(redactor, redactorErr, err)

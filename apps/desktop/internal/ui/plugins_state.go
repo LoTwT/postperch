@@ -76,6 +76,7 @@ type pluginsController struct {
 
 	closed       atomic.Bool
 	reloadQueued atomic.Bool
+	reloadDirty  atomic.Bool
 	opCtx        context.Context
 	opCancel     context.CancelFunc
 
@@ -209,25 +210,38 @@ func (p *pluginsController) init() {
 	p.uninstallOpen = mygoui.NewSignal(false)
 	p.uninstallTarget = mygoui.NewSignal[*domain.PluginInstance](nil)
 
-	unsub := p.svc.OnPluginStateChange(func() {
-		if p.closed.Load() {
-			return
-		}
-		if p.reloadQueued.CompareAndSwap(false, true) {
-			p.parent.uiCtx.Post(func() {
-				p.reloadQueued.Store(false)
-				if p.closed.Load() {
-					return
-				}
-				p.Refresh(false)
-			})
-		}
-	})
+	// OnPluginStateChange is subscribed early in inboxController.init() BEFORE initial reads
+	// so plugins installed/updated during startup initialization are never missed (R3).
 	mygoui.OnCleanup(func() {
 		p.closed.Store(true)
 		p.opCancel()
-		unsub()
 	})
+}
+
+func (p *pluginsController) scheduleRefreshFromEvent() {
+	if p.closed.Load() {
+		return
+	}
+	p.reloadDirty.Store(true)
+	if p.reloadQueued.CompareAndSwap(false, true) {
+		p.parent.uiCtx.Post(p.drainRefreshFromEvent)
+	}
+}
+
+func (p *pluginsController) drainRefreshFromEvent() {
+	if p.closed.Load() {
+		p.reloadQueued.Store(false)
+		p.reloadDirty.Store(false)
+		return
+	}
+	p.reloadDirty.Store(false)
+	p.Refresh(false)
+	p.reloadQueued.Store(false)
+	if !p.closed.Load() && p.reloadDirty.Load() {
+		if p.reloadQueued.CompareAndSwap(false, true) {
+			p.parent.uiCtx.Post(p.drainRefreshFromEvent)
+		}
+	}
 }
 
 func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *pluginDetailEditState {
@@ -793,7 +807,7 @@ func (p *pluginsController) recomputeReviewDerivedTargets() {
 	}
 
 	draftCfg := buildDraftConfigForDerivedPreview(rs.ConfigSpecs, strVals, boolVals)
-	hosts, loopbacks, err := plugins.DeriveNetworkTargetsFromConfig(m, draftCfg)
+	preview, err := plugins.PreviewDerivedTargets(m, draftCfg)
 	if err != nil {
 		errMsg := sanitizeUserVisibleSummary(err.Error())
 		p.reviewDerivedPreview.Set(reviewDerivedPreviewState{
@@ -801,32 +815,12 @@ func (p *pluginsController) recomputeReviewDerivedTargets() {
 			Fingerprint: "err:" + errMsg,
 		})
 		return
-	}
-	_, derivedAuth, err := plugins.ResolveAuthBindings(m, draftCfg)
-	if err != nil {
-		errMsg := sanitizeUserVisibleSummary(err.Error())
-		p.reviewDerivedPreview.Set(reviewDerivedPreviewState{
-			Error:       errMsg,
-			Fingerprint: "err:" + errMsg,
-		})
-		return
-	}
-
-	var fp strings.Builder
-	fp.WriteString("h=")
-	fp.WriteString(strings.Join(hosts, ","))
-	fp.WriteString("|l=")
-	fp.WriteString(strings.Join(loopbacks, ","))
-	fp.WriteString("|a=")
-	for _, b := range derivedAuth {
-		fp.WriteString(canonicalAuthBindingKey(b))
-		fp.WriteByte(';')
 	}
 	p.reviewDerivedPreview.Set(reviewDerivedPreviewState{
-		Hosts:        hosts,
-		Loopbacks:    loopbacks,
-		AuthBindings: derivedAuth,
-		Fingerprint:  fp.String(),
+		Hosts:        preview.Hosts,
+		Loopbacks:    preview.Loopbacks,
+		AuthBindings: preview.AuthBindings,
+		Fingerprint:  preview.Fingerprint,
 	})
 }
 
@@ -868,8 +862,10 @@ func (p *pluginsController) OpenReauthorizePreview(instanceID string, newArtifac
 		oldVersion = oldManifest.Version
 	}
 
-	resolvedHosts, resolvedLoopbacks, _ := plugins.DeriveNetworkTargetsFromConfig(&preview.Manifest, curCfg)
-	_, resolvedDerivedAuth, _ := plugins.ResolveAuthBindings(&preview.Manifest, curCfg)
+	resolvedPreview, _ := plugins.PreviewDerivedTargets(&preview.Manifest, curCfg)
+	resolvedHosts := resolvedPreview.Hosts
+	resolvedLoopbacks := resolvedPreview.Loopbacks
+	resolvedDerivedAuth := resolvedPreview.AuthBindings
 	diffs := buildManifestPermissionDiffs(
 		oldManifest,
 		&preview.Manifest,
@@ -1075,10 +1071,16 @@ func (p *pluginsController) SaveSelectedConfig() {
 		return
 	}
 
+	approveDerived := diff.NeedsApproval && p.isDerivedApprovalValid(diff)
+	expectedDerivedFP := ""
+	if approveDerived {
+		expectedDerivedFP = p.approvedDerivedFingerprint.Peek()
+	}
 	in := scheduler.UpdatePluginConfigInput{
-		InstanceID:          es.InstanceID,
-		Config:              cfgMap,
-		ApproveDerivedHosts: diff.NeedsApproval && p.isDerivedApprovalValid(diff),
+		InstanceID:                 es.InstanceID,
+		Config:                     cfgMap,
+		ApproveDerivedHosts:        approveDerived,
+		ExpectedDerivedFingerprint: expectedDerivedFP,
 	}
 	if es.TargetConfig != nil {
 		idem := domain.TargetIdempotency(strings.TrimSpace(p.targetIdemSig.Peek()))
@@ -1545,6 +1547,7 @@ func optionalStringEqual(a, b *string) bool {
 
 func derivedTargetsDiffEqual(a, b derivedTargetsDiff) bool {
 	return a.NeedsApproval == b.NeedsApproval &&
+		a.DerivedFingerprint == b.DerivedFingerprint &&
 		slices.Equal(a.NewHosts, b.NewHosts) &&
 		slices.Equal(a.NewLoopbackAddrs, b.NewLoopbackAddrs) &&
 		slices.Equal(a.NewAuthEndpoints, b.NewAuthEndpoints) &&

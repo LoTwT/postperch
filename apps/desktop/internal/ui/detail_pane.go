@@ -587,7 +587,7 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 			hasURL = true
 		}
 		var dispatchReserve float32
-		if dc := ctrl.deliveries; dc != nil {
+		if dc := ctrl.deliveries; dc != nil && ctrl.showDeliveriesUI() {
 			selID := ctrl.selectedID.Get()
 			targets := dc.activeTargets.Get()
 			dels := ctrl.detail.Get().deliveries
@@ -607,8 +607,13 @@ func renderDockedTriagePanel(ctrl *inboxController) {
 			s.Overflow(s.Clip),
 		).
 		Children(func() {
-			renderDetailDispatchStrip(ctrl)
-			renderSubtleHorizontalRule()
+			mygoui.Show(
+				func() bool { return ctrl.showDeliveriesUI() },
+				func() {
+					renderDetailDispatchStrip(ctrl)
+					renderSubtleHorizontalRule()
+				},
+			)
 
 			mygoui.Show(
 				func() bool { return ctrl.editorExpanded.Get() },

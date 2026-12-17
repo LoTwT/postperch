@@ -220,17 +220,18 @@ func (s *SQLiteStore) MessageCreate(
 }
 
 // MessageGet fetches a single message directly by primary key ID together with its associated
-// deliveries (ordered by created_at ASC, id ASC) inside a serialized BEGIN IMMEDIATE transaction,
-// lazily settling any expired claimed deliveries for that message first.
+// deliveries (ordered by created_at ASC, id ASC) on a pure read-only WAL snapshot path without
+// acquiring writeMu or opening BEGIN IMMEDIATE. Expired delivery lease settlement is owned
+// exclusively by RecoverExpiredLeases / service.NextDeadlineTimer.
 func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.MessageGetOutput, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return domain.MessageGetOutput{}, domain.InvalidArgument("message_id must be a non-empty string")
 	}
 
 	var output domain.MessageGetOutput
-	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+	err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		found, err := scanMessage(
-			wtx.conn.QueryRowContext(
+			conn.QueryRowContext(
 				ctx,
 				"SELECT "+messageSelectColumns+" FROM messages WHERE id = ?",
 				messageID,
@@ -243,18 +244,7 @@ func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.
 			return fmt.Errorf("query message %q: %w", messageID, err)
 		}
 
-		// Lazily settle any expired claimed deliveries associated with this message.
-		if _, _, err := s.settleClaimedDeliveriesTx(
-			ctx,
-			wtx,
-			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE message_id = ? AND status = 'claimed'",
-			[]any{messageID},
-			s.clock.Now(),
-		); err != nil {
-			return err
-		}
-
-		rows, err := wtx.conn.QueryContext(
+		rows, err := conn.QueryContext(
 			ctx,
 			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE message_id = ? ORDER BY created_at ASC, id ASC",
 			messageID,

@@ -731,16 +731,19 @@ func TestMessageGetAndSameMillisecondKeysetPagination(t *testing.T) {
 		t.Fatalf("create latest: %v", err)
 	}
 
-	// R5: Verify MessageGet serializes through writeMu / BEGIN IMMEDIATE rather than bypassing it.
+	// Verify MessageGet is a pure WAL read that returns immediately while another goroutine holds
+	// writeMu / BEGIN IMMEDIATE (never contending with background Source batch write transactions).
 	txEntered := make(chan struct{})
 	releaseTx := make(chan struct{})
 	txDone := make(chan error, 1)
 	go func() {
 		txDone <- st.withImmediateTx(ctx, func(txCtx context.Context, wtx *writeTx) error {
+			if _, err := wtx.conn.ExecContext(txCtx, "UPDATE messages SET title = 'Latest Updated' WHERE id = ?", latest.Message.ID); err != nil {
+				return err
+			}
 			close(txEntered)
 			<-releaseTx
-			_, err := wtx.conn.ExecContext(txCtx, "UPDATE messages SET title = 'Latest Updated' WHERE id = ?", latest.Message.ID)
-			return err
+			return nil
 		})
 	}()
 	select {
@@ -761,10 +764,17 @@ func TestMessageGetAndSameMillisecondKeysetPagination(t *testing.T) {
 
 	select {
 	case res := <-getDone:
+		if res.err != nil {
+			close(releaseTx)
+			t.Fatalf("MessageGet while writeMu/BEGIN IMMEDIATE held failed: %v", res.err)
+		}
+		if res.out.Message.Title != "Latest" {
+			close(releaseTx)
+			t.Fatalf("MessageGet during uncommitted write tx saw %q, want committed 'Latest'", res.out.Message.Title)
+		}
+	case <-time.After(1 * time.Second):
 		close(releaseTx)
-		t.Fatalf("MessageGet returned while writeMu/BEGIN IMMEDIATE was still held: %+v, err=%v", res.out, res.err)
-	case <-time.After(40 * time.Millisecond):
-		// Expected: MessageGet is waiting on writeMu.
+		t.Fatalf("MessageGet blocked while writeMu/BEGIN IMMEDIATE was held")
 	}
 
 	close(releaseTx)
@@ -775,17 +785,6 @@ func TestMessageGetAndSameMillisecondKeysetPagination(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for immediate tx to finish")
-	}
-	select {
-	case res := <-getDone:
-		if res.err != nil {
-			t.Fatalf("MessageGet after tx release failed: %v", res.err)
-		}
-		if res.out.Message.Title != "Latest Updated" {
-			t.Fatalf("MessageGet saw %q, want 'Latest Updated'", res.out.Message.Title)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for MessageGet to finish")
 	}
 
 	// Exact MessageGet & not_found.
@@ -1570,5 +1569,109 @@ func TestCommitHooksRunAfterLockReleaseWithPanicIsolation(t *testing.T) {
 	listener3Mu.Unlock()
 	if afterCount != prevCount {
 		t.Fatalf("unsubscribed hook still received events: %d -> %d", prevCount, afterCount)
+	}
+}
+
+func TestMessageGetPureReadDoesNotBlockOnWriteLock(t *testing.T) {
+	baseTime := time.Date(2026, 4, 3, 10, 0, 0, 0, time.UTC)
+	st := openTestStore(t, Options{
+		Clock:       newStepClock(baseTime),
+		IDGenerator: newSeqIDGen("pure-read"),
+	})
+	ctx := context.Background()
+
+	created, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID:    "src-concurrent",
+		ExternalID:  "ext-1",
+		Kind:        "note",
+		Title:       "Before Write Commit",
+		Content:     "Body content",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate: %v", err)
+	}
+
+	txHeld := make(chan struct{})
+	releaseTx := make(chan struct{})
+	writerErr := make(chan error, 1)
+	go func() {
+		writerErr <- st.withImmediateTx(ctx, func(txCtx context.Context, wtx *writeTx) error {
+			if _, err := wtx.conn.ExecContext(txCtx, "UPDATE messages SET title = 'After Write Commit' WHERE id = ?", created.Message.ID); err != nil {
+				return err
+			}
+			close(txHeld)
+			<-releaseTx
+			return nil
+		})
+	}()
+
+	select {
+	case <-txHeld:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for writer to acquire writeMu + BEGIN IMMEDIATE")
+	}
+
+	// Launch multiple concurrent MessageGet + HasAnyDeliveryHistory readers while writeMu +
+	// BEGIN IMMEDIATE is held; every reader must finish immediately without blocking on writeMu.
+	const readers = 6
+	readErrs := make(chan error, readers*2)
+	for range readers {
+		go func() {
+			got, err := st.MessageGet(ctx, created.Message.ID)
+			if err != nil {
+				readErrs <- fmt.Errorf("MessageGet failed: %w", err)
+				return
+			}
+			if got.Message.Title != "Before Write Commit" {
+				readErrs <- fmt.Errorf("MessageGet saw %q while write tx uncommitted, want 'Before Write Commit'", got.Message.Title)
+				return
+			}
+			readErrs <- nil
+		}()
+		go func() {
+			hasHist, err := st.HasAnyDeliveryHistory(ctx)
+			if err != nil {
+				readErrs <- fmt.Errorf("HasAnyDeliveryHistory failed: %w", err)
+				return
+			}
+			if hasHist {
+				readErrs <- fmt.Errorf("HasAnyDeliveryHistory = true on empty deliveries table, want false")
+				return
+			}
+			readErrs <- nil
+		}()
+	}
+
+	deadline := time.After(1 * time.Second)
+	for i := range readers * 2 {
+		select {
+		case err := <-readErrs:
+			if err != nil {
+				close(releaseTx)
+				t.Fatalf("reader %d: %v", i, err)
+			}
+		case <-deadline:
+			close(releaseTx)
+			t.Fatalf("reader %d blocked while writeMu/BEGIN IMMEDIATE was held", i)
+		}
+	}
+
+	close(releaseTx)
+	select {
+	case err := <-writerErr:
+		if err != nil {
+			t.Fatalf("writer tx failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for writer tx")
+	}
+
+	after, err := st.MessageGet(ctx, created.Message.ID)
+	if err != nil {
+		t.Fatalf("MessageGet after commit: %v", err)
+	}
+	if after.Message.Title != "After Write Commit" {
+		t.Fatalf("MessageGet after commit saw %q, want 'After Write Commit'", after.Message.Title)
 	}
 }

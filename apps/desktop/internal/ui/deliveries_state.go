@@ -128,9 +128,11 @@ type deliveriesController struct {
 	pageLimit int
 
 	// Targets catalog (active for dispatch picker; all including tombstones for historical lookup)
-	activeTargets *mygoui.Signal[[]targetOption]
-	allTargets    []domain.TargetConfig
-	pluginNames   map[string]string
+	activeTargets      *mygoui.Signal[[]targetOption]
+	allTargets         []domain.TargetConfig
+	pluginNames        map[string]string
+	hasInstalledTarget bool
+	showDeliveriesUI   *mygoui.Signal[bool]
 
 	// Inbox detail dispatch controls (R2-A: bind both target_id and immutable instance_id)
 	selectedDispatchTarget         *mygoui.Signal[string]
@@ -205,6 +207,7 @@ func (d *deliveriesController) init() {
 	}
 
 	d.activeTargets = mygoui.NewSignalFunc(activeOpts, targetOptionsEqual)
+	d.showDeliveriesUI = mygoui.NewSignal(d.hasInstalledTarget || d.hasAnyDeliveryHistory() || len(unresolved) > 0)
 	d.selectedDispatchTarget = mygoui.NewSignal(initialSelectedTarget)
 	d.selectedDispatchTargetInstance = mygoui.NewSignal(initialSelectedInstance)
 	d.dispatchExpanded = mygoui.NewSignal(false)
@@ -237,7 +240,9 @@ func (d *deliveriesController) deletePendingDispatch(ctx context.Context, reques
 func (d *deliveriesController) loadTargetCatalog() []targetOption {
 	ctx := context.Background()
 	pNames := make(map[string]string)
+	hasTargetPlugin := false
 	if plugins, err := d.svc.ListPlugins(ctx, domain.Ptr(domain.PluginKindTarget)); err == nil {
+		hasTargetPlugin = len(plugins) > 0
 		for _, p := range plugins {
 			if strings.TrimSpace(p.DisplayName) != "" {
 				pNames[p.InstanceID] = p.DisplayName
@@ -249,6 +254,7 @@ func (d *deliveriesController) loadTargetCatalog() []targetOption {
 	allTargets, err := d.svc.ListTargetConfigs(ctx, true)
 	if err != nil {
 		d.allTargets = nil
+		d.hasInstalledTarget = hasTargetPlugin
 		return []targetOption{}
 	}
 	d.allTargets = allTargets
@@ -268,10 +274,37 @@ func (d *deliveriesController) loadTargetCatalog() []targetOption {
 			PluginInstanceID: cfg.PluginInstanceID,
 		})
 	}
+	d.hasInstalledTarget = hasTargetPlugin || len(active) > 0
 	sort.Slice(active, func(i, j int) bool {
 		return active[i].TargetID < active[j].TargetID
 	})
 	return active
+}
+
+func (d *deliveriesController) hasAnyDeliveryHistory() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), eventBusRefreshTimeout)
+	defer cancel()
+	exists, err := d.svc.HasAnyDeliveryHistory(ctx)
+	return err == nil && exists
+}
+
+// refreshDeliveriesVisibility recomputes whether delivery navigation and inbox dispatch
+// controls should be visible: true iff any Target plugin/config is installed, any delivery
+// history exists, or any unresolved pending dispatch intent exists. If the user is currently
+// on SectionDeliveries when visibility becomes false (e.g. after uninstalling the last Target),
+// smoothly fall back to SectionInbox.
+func (d *deliveriesController) refreshDeliveriesVisibility() {
+	if d.showDeliveriesUI == nil {
+		return
+	}
+	hasPending := d.unresolvedPending != nil && len(d.unresolvedPending.Peek()) > 0
+	show := d.hasInstalledTarget || d.hasAnyDeliveryHistory() || hasPending
+	d.showDeliveriesUI.Set(show)
+	if !show && d.inbox != nil && d.inbox.activeSection != nil &&
+		d.inbox.activeSection.Peek() == SectionDeliveries &&
+		d.inbox.opts.DeliveriesView == nil {
+		d.inbox.NavigateToSection(SectionInbox)
+	}
 }
 
 func (d *deliveriesController) refreshTargetCatalog() {
@@ -298,6 +331,7 @@ func (d *deliveriesController) refreshTargetCatalog() {
 			d.selectedDispatchTargetInstance.Set("")
 			d.selectionInvalidated = true
 		}
+		d.refreshDeliveriesVisibility()
 		return
 	}
 
@@ -307,6 +341,7 @@ func (d *deliveriesController) refreshTargetCatalog() {
 		d.selectedDispatchTarget.Set(active[0].TargetID)
 		d.selectedDispatchTargetInstance.Set(active[0].InstanceID)
 	}
+	d.refreshDeliveriesVisibility()
 }
 
 func (d *deliveriesController) findActiveTarget(targetID string) *domain.TargetConfig {
@@ -448,6 +483,7 @@ func (d *deliveriesController) refreshUnresolvedPendingState() {
 	if notice != "" {
 		d.autoReconciledNotice.Set(notice)
 	}
+	d.refreshDeliveriesVisibility()
 }
 
 // DismissAutoReconciledNotice hides the startup auto-reconciliation info banner.
@@ -662,6 +698,7 @@ func (d *deliveriesController) refreshDeliveriesFromEventBus() {
 	// Refresh unresolved pending intents display without auto-replaying anything.
 	unresolved, _ := d.reconcilePendingDispatchesRaw()
 	d.unresolvedPending.Set(unresolved)
+	d.refreshDeliveriesVisibility()
 
 	next := d.queryDeliveryPages(d.statusFilter.Peek(), d.loadedPages)
 	d.listState.Set(next)
