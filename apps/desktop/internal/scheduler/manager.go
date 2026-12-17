@@ -58,6 +58,7 @@ type InstallPluginInput struct {
 	Secrets                map[string]string        `json:"secrets,omitempty"`
 	Enabled                *bool                    `json:"enabled,omitempty"`
 	Paused                 bool                     `json:"paused,omitempty"`
+	RestoreSourceKey       string                   `json:"restore_source_key,omitempty"`
 	TargetID               string                   `json:"target_id,omitempty"`
 	TargetIdempotency      domain.TargetIdempotency `json:"target_idempotency,omitempty"`
 	TargetMaxAttempts      int                      `json:"target_max_attempts,omitempty"`
@@ -580,6 +581,14 @@ func (m *Manager) InstallPlugin(ctx context.Context, in InstallPluginInput) (dom
 		return domain.PluginInstance{}, fmt.Errorf("%w: %w: expected manifest hash %s, got %s", plugins.ErrApprovalRequired, plugins.ErrPermissionExpanded, expectedManifestHash, actualManifestHash)
 	}
 
+	if in.RestoreSourceKey != "" && strings.TrimSpace(in.RestoreSourceKey) == "" {
+		return domain.PluginInstance{}, domain.InvalidArgument("restore_source_key must not be whitespace-only")
+	}
+	restoreSourceKey := strings.TrimSpace(in.RestoreSourceKey)
+	if restoreSourceKey != "" && domain.PluginKind(manifest.Role) != domain.PluginKindSource {
+		return domain.PluginInstance{}, domain.InvalidArgument("restore_source_key is only allowed for source plugins")
+	}
+
 	cfg := in.Config
 	if cfg == nil {
 		cfg = map[string]any{}
@@ -703,13 +712,14 @@ func (m *Manager) InstallPlugin(ctx context.Context, in InstallPluginInput) (dom
 			}
 		}
 
-		// Phase 2: atomically verify reservationToken, publish target_configs, and activate.
-		activated, _, activateErr := m.store.PluginInstanceActivateWithTarget(
+		// Phase 2: atomically verify reservationToken, bind/restore source or publish target_configs, and activate.
+		activated, _, activateErr := m.store.PluginInstanceActivateWithSourceAndTarget(
 			ctx,
 			reserved.InstanceID,
 			reservationToken,
 			enabled,
 			in.Paused,
+			restoreSourceKey,
 			targetIn,
 		)
 		if activateErr != nil {

@@ -1081,10 +1081,11 @@ func (s *SQLiteStore) DeliveryClaim(
 				return err
 			}
 
-			msg, err := scanMessage(
+			msg, err := scanProjectedMessage(
 				wtx.conn.QueryRowContext(
 					ctx,
-					"SELECT "+messageSelectColumns+" FROM messages WHERE id = ?",
+					"SELECT "+projectedMessageSelectColumns+
+						" FROM messages m JOIN entities e ON e.id = m.entity_id WHERE m.id = ?",
 					claimed.MessageID,
 				),
 			)

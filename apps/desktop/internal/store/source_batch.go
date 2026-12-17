@@ -92,12 +92,18 @@ func (s *SQLiteStore) CommitSourceBatch(
 			}
 		}
 
+		// 1.5 Resolve active source_key bound to input.InstanceID (refuse unbound/tombstoned instances).
+		sourceKey, err := resolveActiveSourceKeyTx(ctx, wtx.conn, input.InstanceID)
+		if err != nil {
+			return err
+		}
+
 		// 2. Read current checkpoint revision & payload.
 		var (
 			currentRev    int64
 			currentCPNull sql.NullString
 		)
-		err := wtx.conn.QueryRowContext(
+		err = wtx.conn.QueryRowContext(
 			ctx,
 			"SELECT revision, checkpoint_json FROM source_checkpoints WHERE instance_id = ?",
 			input.InstanceID,
@@ -151,7 +157,7 @@ func (s *SQLiteStore) CommitSourceBatch(
 			}
 		}
 
-		// 5. Insert/deduplicate all messages with source_id hard-bound to input.InstanceID.
+		// 5. Insert/deduplicate all messages with source_id hard-bound to resolved active source_key.
 		nowISO := domain.FormatUTC(s.clock.Now())
 		outMessages := make([]domain.Message, 0, len(input.Messages))
 		insertedCount := 0
@@ -159,8 +165,8 @@ func (s *SQLiteStore) CommitSourceBatch(
 
 		for idx, rawMsg := range input.Messages {
 			msgInput := rawMsg
-			// Hard-bind source_id = instance.InstanceID so plugins can never forge another source.
-			msgInput.SourceID = input.InstanceID
+			// Hard-bind source_id = resolved active source_key so plugins can never forge another source.
+			msgInput.SourceID = sourceKey
 			if err := domain.ValidateMessageCreateInput(msgInput); err != nil {
 				return fmt.Errorf("messages[%d]: %w", idx, err)
 			}
@@ -174,10 +180,11 @@ func (s *SQLiteStore) CommitSourceBatch(
 				normalizedOccurredAt = &norm
 			}
 
-			existing, lookupErr := scanMessage(
+			existing, lookupErr := scanProjectedMessage(
 				wtx.conn.QueryRowContext(
 					ctx,
-					"SELECT "+messageSelectColumns+" FROM messages WHERE source_id = ? AND external_id = ?",
+					"SELECT "+projectedMessageSelectColumns+
+						" FROM messages m JOIN entities e ON e.id = m.entity_id WHERE m.source_id = ? AND m.external_id = ?",
 					msgInput.SourceID,
 					msgInput.ExternalID,
 				),
@@ -191,7 +198,8 @@ func (s *SQLiteStore) CommitSourceBatch(
 				return fmt.Errorf("lookup message (%q, %q): %w", msgInput.SourceID, msgInput.ExternalID, lookupErr)
 			}
 
-			id := s.idGen.NextID()
+			msgID := s.idGen.NextID()
+			entityID := s.idGen.NextID()
 			var occurredAtArg any
 			if normalizedOccurredAt != nil {
 				occurredAtArg = *normalizedOccurredAt
@@ -210,12 +218,13 @@ func (s *SQLiteStore) CommitSourceBatch(
 			_, err := wtx.conn.ExecContext(
 				ctx,
 				`INSERT INTO messages (
-					id, source_id, external_id, kind, title, content, content_type,
+					id, entity_id, source_id, external_id, observation_seq, change,
+					kind, title, content, content_type,
 					received_at, occurred_at, original_url, metadata_json,
 					read_status, read_at, triage_status, labels_json,
 					summary, triaged_by, triaged_at, triage_revision
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', NULL, 'untriaged', '[]', NULL, NULL, NULL, 0)`,
-				id,
+				) VALUES (?, NULL, ?, ?, 1, 'created', ?, ?, ?, ?, ?, ?, ?, ?, 'unread', NULL, 'untriaged', '[]', NULL, NULL, NULL, 0)`,
+				msgID,
 				msgInput.SourceID,
 				msgInput.ExternalID,
 				msgInput.Kind,
@@ -231,10 +240,43 @@ func (s *SQLiteStore) CommitSourceBatch(
 				return fmt.Errorf("insert batch message[%d]: %w", idx, err)
 			}
 
+			if _, err := wtx.conn.ExecContext(
+				ctx,
+				`INSERT INTO entities (
+					id, source_key, entity_key, observed_state, observed_hash,
+					observation_seq, head_message_id, original_url, last_activity_at,
+					read_status, read_at, triage_status, triaged_by, triaged_at,
+					last_human_status, human_dismiss_protected, triage_revision,
+					labels_json, summary, created_at, updated_at
+				) VALUES (?, ?, ?, '', '', 1, ?, ?, ?, 'unread', NULL, 'untriaged', NULL, NULL, NULL, 0, 0, '[]', NULL, ?, ?)`,
+				entityID,
+				sourceKey,
+				"msg:"+msgID,
+				msgID,
+				originalURLArg,
+				nowISO,
+				nowISO,
+				nowISO,
+			); err != nil {
+				return fmt.Errorf("insert 1:1 entity for batch message[%d]: %w", idx, err)
+			}
+
+			if _, err := wtx.conn.ExecContext(
+				ctx,
+				"UPDATE messages SET entity_id = ? WHERE id = ?",
+				entityID,
+				msgID,
+			); err != nil {
+				return fmt.Errorf("link batch message[%d] to entity %q: %w", idx, entityID, err)
+			}
+
 			persisted := domain.Message{
-				ID:             id,
+				ID:             msgID,
+				EntityID:       entityID,
 				SourceID:       msgInput.SourceID,
 				ExternalID:     msgInput.ExternalID,
+				ObservationSeq: 1,
+				Change:         domain.ObservationChangeCreated,
 				Kind:           msgInput.Kind,
 				Title:          msgInput.Title,
 				Content:        msgInput.Content,

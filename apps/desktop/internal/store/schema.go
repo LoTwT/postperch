@@ -1,23 +1,33 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 )
 
 // SupportedSchemaVersion is the current independent Desktop SQLite schema version.
 // Desktop intentionally does not migrate or import legacy TypeScript v1 databases.
-// Baseline Desktop v1/v2 databases (with DesktopApplicationID) upgrade transactionally to v3.
-const SupportedSchemaVersion = 3
+// Baseline Desktop v1/v2/v3 databases (with DesktopApplicationID) upgrade transactionally to v4.
+const SupportedSchemaVersion = 4
 
 // DesktopApplicationID identifies SQLite files created by PostPerch Desktop ("PPD1" in ASCII).
 // Together with SupportedSchemaVersion and schema verification, this prevents opening legacy
 // TypeScript v1 databases (which also use user_version=1 with application_id=0).
 const DesktopApplicationID int32 = 0x50504431
+
+const githubSourcePluginID = "postperch.github-source"
+
+var githubExternalIDPattern = regexp.MustCompile(`^github:(\d+):(issue|pr|release):(\d+):`)
 
 const desktopSchemaV1SQL = `
 CREATE TABLE messages (
@@ -178,6 +188,121 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 `
 
+const desktopSchemaV3ToV4DDL = `
+CREATE TABLE sources (
+  source_key TEXT PRIMARY KEY,
+  plugin_id TEXT NOT NULL DEFAULT '',
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('active', 'tombstoned')),
+  bound_instance_id TEXT REFERENCES plugin_instances(instance_id),
+  auto_archive_on_terminal INTEGER NOT NULL DEFAULT 0 CHECK(auto_archive_on_terminal IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK(
+    (status = 'active' AND bound_instance_id IS NOT NULL) OR
+    (status = 'tombstoned' AND bound_instance_id IS NULL)
+  )
+);
+
+CREATE UNIQUE INDEX idx_sources_active_instance
+  ON sources (bound_instance_id)
+  WHERE status = 'active';
+
+CREATE TABLE entities (
+  id TEXT PRIMARY KEY,
+  source_key TEXT NOT NULL REFERENCES sources(source_key),
+  entity_key TEXT NOT NULL,
+  observed_state TEXT NOT NULL DEFAULT '',
+  observed_hash TEXT NOT NULL DEFAULT '',
+  observation_seq INTEGER NOT NULL DEFAULT 1,
+  head_message_id TEXT NOT NULL REFERENCES messages(id),
+  original_url TEXT,
+  last_activity_at TEXT NOT NULL,
+  read_status TEXT NOT NULL DEFAULT 'unread' CHECK(read_status IN ('unread', 'read')),
+  read_at TEXT,
+  triage_status TEXT NOT NULL DEFAULT 'untriaged' CHECK(triage_status IN ('untriaged', 'triaged', 'archived', 'dismissed')),
+  triaged_by TEXT CHECK(triaged_by IS NULL OR triaged_by IN ('human', 'agent', 'system')),
+  triaged_at TEXT,
+  last_human_status TEXT CHECK(last_human_status IS NULL OR last_human_status IN ('untriaged', 'triaged', 'archived', 'dismissed')),
+  human_dismiss_protected INTEGER NOT NULL DEFAULT 0 CHECK(human_dismiss_protected IN (0, 1)),
+  triage_revision INTEGER NOT NULL DEFAULT 0,
+  labels_json TEXT NOT NULL DEFAULT '[]',
+  summary TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(source_key, entity_key)
+);
+
+CREATE INDEX idx_entities_triage_activity
+  ON entities (triage_status, last_activity_at DESC, id DESC);
+
+CREATE INDEX idx_entities_activity
+  ON entities (last_activity_at DESC, id DESC);
+
+CREATE INDEX idx_entities_source_activity
+  ON entities (source_key, last_activity_at DESC, id DESC);
+
+CREATE INDEX idx_entities_original_url
+  ON entities (original_url)
+  WHERE original_url IS NOT NULL;
+
+ALTER TABLE messages ADD COLUMN entity_id TEXT REFERENCES entities(id);
+ALTER TABLE messages ADD COLUMN change TEXT NOT NULL DEFAULT 'created';
+ALTER TABLE messages ADD COLUMN observation_seq INTEGER NOT NULL DEFAULT 1;
+
+CREATE TABLE used_instance_ids (
+  instance_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
+`
+
+const desktopSchemaV4PostBackfillSQL = `
+CREATE UNIQUE INDEX idx_messages_entity_observation_seq
+  ON messages (entity_id, observation_seq);
+`
+
+type schemaMigration struct {
+	fromVersion int
+	toVersion   int
+	verifyFrom  func(ctx context.Context, conn *sql.Conn) error
+	apply       func(ctx context.Context, s *SQLiteStore, conn *sql.Conn) error
+	verifyTo    func(ctx context.Context, conn *sql.Conn) error
+}
+
+var desktopSchemaMigrations = []schemaMigration{
+	{
+		fromVersion: 1,
+		toVersion:   2,
+		verifyFrom:  verifyDesktopSchemaV1,
+		apply: func(ctx context.Context, _ *SQLiteStore, conn *sql.Conn) error {
+			if _, err := conn.ExecContext(ctx, desktopSchemaV1ToV2SQL); err != nil {
+				return fmt.Errorf("upgrade desktop schema v1 -> v2: %w", err)
+			}
+			return nil
+		},
+		verifyTo: verifyDesktopSchemaV2,
+	},
+	{
+		fromVersion: 2,
+		toVersion:   3,
+		verifyFrom:  verifyDesktopSchemaV2,
+		apply: func(ctx context.Context, _ *SQLiteStore, conn *sql.Conn) error {
+			if _, err := conn.ExecContext(ctx, desktopSchemaV2ToV3SQL); err != nil {
+				return fmt.Errorf("upgrade desktop schema v2 -> v3: %w", err)
+			}
+			return nil
+		},
+		verifyTo: verifyDesktopSchemaV3,
+	},
+	{
+		fromVersion: 3,
+		toVersion:   4,
+		verifyFrom:  verifyDesktopSchemaV3,
+		apply:       applyDesktopSchemaV3ToV4,
+		verifyTo:    verifyDesktopSchemaV4,
+	},
+}
+
 func (s *SQLiteStore) initSchema(ctx context.Context) error {
 	return s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		var version int
@@ -194,7 +319,7 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 			return domain.UnsupportedSchemaVersion(version, SupportedSchemaVersion)
 		}
 
-		if version == 1 || version == 2 {
+		if version >= 1 && version < SupportedSchemaVersion {
 			if appID != DesktopApplicationID {
 				return domain.UnsupportedSchema(
 					fmt.Sprintf(
@@ -205,21 +330,7 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 					),
 				)
 			}
-			if version == 1 {
-				if err := verifyDesktopSchemaV1(ctx, wtx.conn); err != nil {
-					return err
-				}
-				if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1ToV2SQL); err != nil {
-					return fmt.Errorf("upgrade desktop schema v1 -> v2: %w", err)
-				}
-			}
-			if err := verifyDesktopSchemaV2(ctx, wtx.conn); err != nil {
-				return err
-			}
-			if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV2ToV3SQL); err != nil {
-				return fmt.Errorf("upgrade desktop schema v2 -> v3: %w", err)
-			}
-			if err := verifyDesktopSchemaV3(ctx, wtx.conn); err != nil {
+			if err := s.runOrderedMigrationsTx(ctx, wtx.conn, version); err != nil {
 				return err
 			}
 			if _, err := wtx.conn.ExecContext(
@@ -242,10 +353,7 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 					),
 				)
 			}
-			if err := verifyDesktopSchemaV3(ctx, wtx.conn); err != nil {
-				return err
-			}
-			return nil
+			return verifyDesktopSchemaV4(ctx, wtx.conn)
 		}
 
 		// version == 0: reject non-desktop application_id or any pre-existing user schema object
@@ -271,11 +379,8 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 		if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1SQL); err != nil {
 			return fmt.Errorf("apply desktop schema v1: %w", err)
 		}
-		if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV1ToV2SQL); err != nil {
-			return fmt.Errorf("apply desktop schema v2 tables: %w", err)
-		}
-		if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV2ToV3SQL); err != nil {
-			return fmt.Errorf("apply desktop schema v3 tables: %w", err)
+		if err := s.runOrderedMigrationsTx(ctx, wtx.conn, 1); err != nil {
+			return err
 		}
 
 		nowISO := domain.FormatUTC(s.clock.Now())
@@ -308,6 +413,875 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 	})
 }
 
+func (s *SQLiteStore) runOrderedMigrationsTx(ctx context.Context, conn *sql.Conn, startVersion int) error {
+	cur := startVersion
+	for _, mig := range desktopSchemaMigrations {
+		if mig.toVersion <= cur {
+			continue
+		}
+		if mig.fromVersion != cur {
+			return fmt.Errorf("non-contiguous schema migration chain: at v%d, next requires v%d", cur, mig.fromVersion)
+		}
+		if mig.verifyFrom != nil {
+			if err := mig.verifyFrom(ctx, conn); err != nil {
+				return err
+			}
+		}
+		if err := mig.apply(ctx, s, conn); err != nil {
+			return err
+		}
+		if mig.verifyTo != nil {
+			if err := mig.verifyTo(ctx, conn); err != nil {
+				return err
+			}
+		}
+		cur = mig.toVersion
+	}
+	if cur != SupportedSchemaVersion {
+		return fmt.Errorf("schema migrations ended at v%d, expected v%d", cur, SupportedSchemaVersion)
+	}
+	return nil
+}
+
+func applyDesktopSchemaV3ToV4(ctx context.Context, s *SQLiteStore, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, desktopSchemaV3ToV4DDL); err != nil {
+		return fmt.Errorf("upgrade desktop schema v3 -> v4 DDL: %w", err)
+	}
+
+	nowISO := domain.FormatUTC(s.clock.Now())
+
+	// Step 1: Backfill active sources from active source plugin_instances
+	// (excluding Target instances and unpublished Phase-1 install reservation placeholders).
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT INTO sources (
+			source_key, plugin_id, display_name, status, bound_instance_id,
+			auto_archive_on_terminal, created_at, updated_at
+		)
+		SELECT
+			pi.instance_id,
+			pi.plugin_id,
+			pi.display_name,
+			'active',
+			pi.instance_id,
+			0,
+			pi.created_at,
+			pi.updated_at
+		FROM plugin_instances pi
+		WHERE pi.kind = 'source'
+		  AND NOT EXISTS (
+			SELECT 1 FROM plugin_kv kv
+			WHERE kv.instance_id = pi.instance_id
+			  AND kv.key = ?
+		  )`,
+		installReservationKVKey,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill active sources: %w", err)
+	}
+
+	// Step 2: Backfill orphan message sources as non-restorable tombstones (plugin_id = '').
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT INTO sources (
+			source_key, plugin_id, display_name, status, bound_instance_id,
+			auto_archive_on_terminal, created_at, updated_at
+		)
+		SELECT DISTINCT
+			m.source_id,
+			'',
+			m.source_id,
+			'tombstoned',
+			NULL,
+			0,
+			?,
+			?
+		FROM messages m
+		WHERE m.source_id NOT IN (SELECT source_key FROM sources)`,
+		nowISO,
+		nowISO,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill orphan tombstoned sources: %w", err)
+	}
+
+	// Step 3: Permanently record all previously-seen instance_ids and source keys so uninstalled
+	// instance_ids can never be reused for new installs (preventing secret namespace collisions).
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO used_instance_ids (instance_id, created_at)
+		 SELECT instance_id, created_at FROM plugin_instances`,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill used_instance_ids from plugin_instances: %w", err)
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO used_instance_ids (instance_id, created_at)
+		 SELECT source_key, created_at FROM sources`,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill used_instance_ids from sources: %w", err)
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO used_instance_ids (instance_id, created_at)
+		 SELECT DISTINCT source_id, ? FROM messages`,
+		nowISO,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill used_instance_ids from messages: %w", err)
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO used_instance_ids (instance_id, created_at)
+		 SELECT DISTINCT plugin_instance_id, ? FROM target_configs
+		 WHERE plugin_instance_id IS NOT NULL AND TRIM(plugin_instance_id) != ''`,
+		nowISO,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill used_instance_ids from target_configs: %w", err)
+	}
+
+	if err := backfillEntitiesV3ToV4(ctx, s, conn); err != nil {
+		return err
+	}
+
+	if _, err := conn.ExecContext(ctx, desktopSchemaV4PostBackfillSQL); err != nil {
+		return fmt.Errorf("v3->v4 create post-backfill indexes: %w", err)
+	}
+
+	if err := verifyDesktopSchemaV4Integrity(ctx, conn); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+type legacyV3MessageRow struct {
+	id             string
+	sourceID       string
+	externalID     string
+	kind           string
+	receivedAt     string
+	originalURL    sql.NullString
+	metadataJSON   sql.NullString
+	readStatus     string
+	readAt         sql.NullString
+	triageStatus   string
+	labelsJSON     string
+	summary        sql.NullString
+	triagedBy      sql.NullString
+	triagedAt      sql.NullString
+	triageRevision int64
+}
+
+type githubCheckpointSnapshot struct {
+	observedState string
+	observedHash  string
+	eventTS       int64
+	observedTS    int64
+	seqK          int64
+	hasValidLS    bool
+	repoKey       string
+}
+
+type entityGroupKey struct {
+	sourceKey string
+	entityKey string
+}
+
+func backfillEntitiesV3ToV4(ctx context.Context, s *SQLiteStore, conn *sql.Conn) error {
+	// Load source metadata (plugin_id and active bound_instance_id).
+	sourcePluginByKey := make(map[string]string)
+	activeGitHubSources := make(map[string]string) // source_key -> bound_instance_id
+	srcRows, err := conn.QueryContext(ctx, "SELECT source_key, plugin_id, bound_instance_id FROM sources")
+	if err != nil {
+		return fmt.Errorf("v3->v4 load sources: %w", err)
+	}
+	for srcRows.Next() {
+		var (
+			sourceKey string
+			pluginID  string
+			boundInst sql.NullString
+		)
+		if err := srcRows.Scan(&sourceKey, &pluginID, &boundInst); err != nil {
+			_ = srcRows.Close()
+			return fmt.Errorf("v3->v4 scan source: %w", err)
+		}
+		sourcePluginByKey[sourceKey] = pluginID
+		if pluginID == githubSourcePluginID && boundInst.Valid && boundInst.String != "" {
+			activeGitHubSources[sourceKey] = boundInst.String
+		}
+	}
+	if err := srcRows.Err(); err != nil {
+		_ = srcRows.Close()
+		return fmt.Errorf("v3->v4 iterate sources: %w", err)
+	}
+	if err := srcRows.Close(); err != nil {
+		return fmt.Errorf("v3->v4 close sources: %w", err)
+	}
+
+	// Absorb silent/latest observed_state & observed_hash from active github-source checkpoints.
+	cpSnapshots := make(map[entityGroupKey]githubCheckpointSnapshot)
+	for sourceKey, instID := range activeGitHubSources {
+		var cpJSON sql.NullString
+		err := conn.QueryRowContext(
+			ctx,
+			"SELECT checkpoint_json FROM source_checkpoints WHERE instance_id = ?",
+			instID,
+		).Scan(&cpJSON)
+		if errors.Is(err, sql.ErrNoRows) || !cpJSON.Valid || strings.TrimSpace(cpJSON.String) == "" {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("v3->v4 read github checkpoint for %q: %w", instID, err)
+		}
+		extractGitHubCheckpointSnapshots(sourceKey, cpJSON.String, cpSnapshots)
+	}
+
+	// Load all legacy messages in deterministic chronological order.
+	msgRows, err := conn.QueryContext(
+		ctx,
+		`SELECT
+			id, source_id, external_id, kind, received_at, original_url, metadata_json,
+			read_status, read_at, triage_status, labels_json, summary,
+			triaged_by, triaged_at, triage_revision
+		 FROM messages
+		 ORDER BY received_at ASC, id ASC`,
+	)
+	if err != nil {
+		return fmt.Errorf("v3->v4 load messages: %w", err)
+	}
+	var allMsgs []legacyV3MessageRow
+	for msgRows.Next() {
+		var row legacyV3MessageRow
+		if err := msgRows.Scan(
+			&row.id,
+			&row.sourceID,
+			&row.externalID,
+			&row.kind,
+			&row.receivedAt,
+			&row.originalURL,
+			&row.metadataJSON,
+			&row.readStatus,
+			&row.readAt,
+			&row.triageStatus,
+			&row.labelsJSON,
+			&row.summary,
+			&row.triagedBy,
+			&row.triagedAt,
+			&row.triageRevision,
+		); err != nil {
+			_ = msgRows.Close()
+			return fmt.Errorf("v3->v4 scan message: %w", err)
+		}
+		allMsgs = append(allMsgs, row)
+	}
+	if err := msgRows.Err(); err != nil {
+		_ = msgRows.Close()
+		return fmt.Errorf("v3->v4 iterate messages: %w", err)
+	}
+	if err := msgRows.Close(); err != nil {
+		return fmt.Errorf("v3->v4 close messages: %w", err)
+	}
+
+	// Group messages deterministically by (source_key, entity_key).
+	groupOrder := make([]entityGroupKey, 0, len(allMsgs))
+	groups := make(map[entityGroupKey][]legacyV3MessageRow, len(allMsgs))
+	for _, msg := range allMsgs {
+		isGitHubSource := sourcePluginByKey[msg.sourceID] == githubSourcePluginID
+		entityKey := deriveBackfillEntityKey(msg, isGitHubSource)
+		gk := entityGroupKey{sourceKey: msg.sourceID, entityKey: entityKey}
+		if _, exists := groups[gk]; !exists {
+			groupOrder = append(groupOrder, gk)
+		}
+		groups[gk] = append(groups[gk], msg)
+	}
+
+	for _, gk := range groupOrder {
+		msgs := groups[gk]
+		first := msgs[0]
+		head := msgs[len(msgs)-1]
+		entityID := s.idGen.NextID()
+
+		// Choose inherited triage state: latest human decision > latest agent decision > head message.
+		chosen := chooseInheritedTriageMessage(msgs)
+		var maxRevision int64
+		for _, m := range msgs {
+			if m.triageRevision > maxRevision {
+				maxRevision = m.triageRevision
+			}
+		}
+
+		// Determine human_dismiss_protected & last_human_status from the latest human decision.
+		var (
+			lastHumanStatus       any
+			humanDismissProtected int
+		)
+		if chosen.triagedBy.Valid &&
+			chosen.triagedBy.String == string(domain.TriageActorHuman) &&
+			chosen.triageStatus != string(domain.TriageStatusUntriaged) {
+			lastHumanStatus = chosen.triageStatus
+			humanDismissProtected = 1
+		}
+
+		// Original URL: head's URL or most recent non-empty URL in group.
+		var originalURL any
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].originalURL.Valid && strings.TrimSpace(msgs[i].originalURL.String) != "" {
+				originalURL = msgs[i].originalURL.String
+				break
+			}
+		}
+
+		// Read status comes from the latest observation (head).
+		readStatus := head.readStatus
+		if readStatus != string(domain.ReadStatusRead) {
+			readStatus = string(domain.ReadStatusUnread)
+		}
+		var readAt any
+		if readStatus == string(domain.ReadStatusRead) && head.readAt.Valid {
+			readAt = head.readAt.String
+		}
+
+		// Observed state & hash: prefer active github checkpoint, else derive from head metadata/external_id.
+		observedState := ""
+		observedHash := ""
+		if snap, ok := cpSnapshots[gk]; ok {
+			observedState = snap.observedState
+			observedHash = snap.observedHash
+		} else if strings.HasPrefix(gk.entityKey, "github:") {
+			observedState = deriveGitHubObservedStateFromMetadata(gk.entityKey, head.metadataJSON)
+			observedHash = deriveGitHubObservedHashFromExternalID(head.externalID)
+		}
+
+		// Validate and normalize legacy labels_json into a valid JSON string array
+		// without mutating immutable legacy messages.labels_json rows.
+		labelsJSON := normalizeLegacyLabelsJSON(chosen.labelsJSON)
+
+		triageStatus := chosen.triageStatus
+		if !domain.TriageStatus(triageStatus).IsValid() {
+			triageStatus = string(domain.TriageStatusUntriaged)
+		}
+
+		var triagedByArg any
+		if chosen.triagedBy.Valid && domain.TriageActor(chosen.triagedBy.String).IsValid() {
+			triagedByArg = chosen.triagedBy.String
+		}
+		var triagedAtArg any
+		if chosen.triagedAt.Valid {
+			triagedAtArg = chosen.triagedAt.String
+		}
+		var summaryArg any
+		if chosen.summary.Valid {
+			summaryArg = chosen.summary.String
+		}
+
+		updatedAt := head.receivedAt
+		if chosen.triagedAt.Valid && chosen.triagedAt.String > updatedAt {
+			updatedAt = chosen.triagedAt.String
+		}
+		if head.readAt.Valid && head.readAt.String > updatedAt {
+			updatedAt = head.readAt.String
+		}
+
+		if _, err := conn.ExecContext(
+			ctx,
+			`INSERT INTO entities (
+				id, source_key, entity_key, observed_state, observed_hash,
+				observation_seq, head_message_id, original_url, last_activity_at,
+				read_status, read_at, triage_status, triaged_by, triaged_at,
+				last_human_status, human_dismiss_protected, triage_revision,
+				labels_json, summary, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			entityID,
+			gk.sourceKey,
+			gk.entityKey,
+			observedState,
+			observedHash,
+			int64(len(msgs)),
+			head.id,
+			originalURL,
+			head.receivedAt,
+			readStatus,
+			readAt,
+			triageStatus,
+			triagedByArg,
+			triagedAtArg,
+			lastHumanStatus,
+			humanDismissProtected,
+			maxRevision,
+			labelsJSON,
+			summaryArg,
+			first.receivedAt,
+			updatedAt,
+		); err != nil {
+			return fmt.Errorf("v3->v4 insert entity (%q, %q): %w", gk.sourceKey, gk.entityKey, err)
+		}
+
+		// Update each message row with entity_id, 1..N observation_seq, and inferred change.
+		prevState := ""
+		for idx, m := range msgs {
+			seq := int64(idx + 1)
+			change := domain.ObservationChangeCreated
+			curState := ""
+			if strings.HasPrefix(gk.entityKey, "github:") {
+				curState = deriveGitHubObservedStateFromMetadata(gk.entityKey, m.metadataJSON)
+			}
+			if idx > 0 {
+				change = inferBackfillChange(gk.entityKey, prevState, curState)
+			}
+			prevState = curState
+
+			if _, err := conn.ExecContext(
+				ctx,
+				`UPDATE messages
+				 SET entity_id = ?, observation_seq = ?, change = ?
+				 WHERE id = ?`,
+				entityID,
+				seq,
+				string(change),
+				m.id,
+			); err != nil {
+				return fmt.Errorf("v3->v4 update message %q entity link: %w", m.id, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+func deriveBackfillEntityKey(msg legacyV3MessageRow, isGitHubSource bool) string {
+	if m := githubExternalIDPattern.FindStringSubmatch(msg.externalID); m != nil {
+		return fmt.Sprintf("github:%s:%s:%s", m[1], m[2], m[3])
+	}
+	if isGitHubSource {
+		if key := deriveGitHubEntityKeyFromMetadata(msg.metadataJSON); key != "" {
+			return key
+		}
+	}
+	return "msg:" + msg.id
+}
+
+func deriveGitHubEntityKeyFromMetadata(raw sql.NullString) string {
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return ""
+	}
+	var meta struct {
+		RepoID    int64  `json:"repo_id"`
+		Stream    string `json:"stream"`
+		Number    int64  `json:"number"`
+		ReleaseID int64  `json:"release_id"`
+	}
+	if err := json.Unmarshal([]byte(raw.String), &meta); err != nil || meta.RepoID <= 0 {
+		return ""
+	}
+	switch meta.Stream {
+	case "issues":
+		if meta.Number > 0 {
+			return fmt.Sprintf("github:%d:issue:%d", meta.RepoID, meta.Number)
+		}
+	case "pulls":
+		if meta.Number > 0 {
+			return fmt.Sprintf("github:%d:pr:%d", meta.RepoID, meta.Number)
+		}
+	case "releases":
+		if meta.ReleaseID > 0 {
+			return fmt.Sprintf("github:%d:release:%d", meta.RepoID, meta.ReleaseID)
+		}
+	}
+	return ""
+}
+
+func chooseInheritedTriageMessage(msgs []legacyV3MessageRow) legacyV3MessageRow {
+	bestIdx := -1
+	bestTime := ""
+	// Priority 1: latest human decision.
+	for i, m := range msgs {
+		if !m.triagedBy.Valid || m.triagedBy.String != string(domain.TriageActorHuman) {
+			continue
+		}
+		ts := m.triagedAt.String
+		if bestIdx == -1 || ts > bestTime || (ts == bestTime && i > bestIdx) {
+			bestIdx = i
+			bestTime = ts
+		}
+	}
+	if bestIdx >= 0 {
+		return msgs[bestIdx]
+	}
+
+	// Priority 2: latest agent decision.
+	for i, m := range msgs {
+		if !m.triagedBy.Valid || m.triagedBy.String != string(domain.TriageActorAgent) {
+			continue
+		}
+		ts := m.triagedAt.String
+		if bestIdx == -1 || ts > bestTime || (ts == bestTime && i > bestIdx) {
+			bestIdx = i
+			bestTime = ts
+		}
+	}
+	if bestIdx >= 0 {
+		return msgs[bestIdx]
+	}
+
+	// Priority 3: latest (head) message state.
+	return msgs[len(msgs)-1]
+}
+
+func normalizeLegacyLabelsJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "[]"
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawItems); err != nil || rawItems == nil {
+		return "[]"
+	}
+	labels := make([]string, 0, len(rawItems))
+	for _, item := range rawItems {
+		if strings.TrimSpace(string(item)) == "null" {
+			return "[]"
+		}
+		var s string
+		if err := json.Unmarshal(item, &s); err != nil {
+			return "[]"
+		}
+		labels = append(labels, s)
+	}
+	encoded, err := json.Marshal(labels)
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
+}
+
+type legacyGitHubCheckpointEnvelope struct {
+	Repos map[string]json.RawMessage `json:"repos"`
+}
+
+type legacyGitHubRepoCheckpointRaw struct {
+	RepoID   *int64          `json:"repo_id"`
+	Issues   json.RawMessage `json:"issues"`
+	Pulls    json.RawMessage `json:"pulls"`
+	Releases json.RawMessage `json:"releases"`
+}
+
+type legacyGitHubStreamCheckpointRaw struct {
+	BaselineEpoch float64                    `json:"baseline_epoch"`
+	Items         map[string]json.RawMessage `json:"items"`
+}
+
+type legacyGitHubItemFingerprint struct {
+	H         string  `json:"h"`
+	C         *bool   `json:"c"`
+	LS        *string `json:"ls"`
+	U         float64 `json:"u"`
+	T         float64 `json:"t"`
+	K         float64 `json:"k"`
+	TS        float64 `json:"ts"`
+	E         float64 `json:"e"`
+	UpdatedAt string  `json:"updated_at"`
+}
+
+func extractGitHubCheckpointSnapshots(
+	sourceKey string,
+	rawJSON string,
+	out map[entityGroupKey]githubCheckpointSnapshot,
+) {
+	var env legacyGitHubCheckpointEnvelope
+	if err := json.Unmarshal([]byte(rawJSON), &env); err != nil || len(env.Repos) == 0 {
+		return
+	}
+	repoKeys := make([]string, 0, len(env.Repos))
+	for rk := range env.Repos {
+		repoKeys = append(repoKeys, rk)
+	}
+	sort.Strings(repoKeys)
+
+	for _, repoKey := range repoKeys {
+		trimmedRepo := bytes.TrimSpace(env.Repos[repoKey])
+		if len(trimmedRepo) == 0 || trimmedRepo[0] != '{' {
+			continue
+		}
+		var repo legacyGitHubRepoCheckpointRaw
+		if err := json.Unmarshal(trimmedRepo, &repo); err != nil {
+			continue
+		}
+		if repo.RepoID == nil || *repo.RepoID <= 0 {
+			continue
+		}
+		repoID := *repo.RepoID
+		extractGitHubStreamSnapshots(sourceKey, repoKey, repoID, "issue", repo.Issues, out)
+		extractGitHubStreamSnapshots(sourceKey, repoKey, repoID, "pr", repo.Pulls, out)
+		extractGitHubStreamSnapshots(sourceKey, repoKey, repoID, "release", repo.Releases, out)
+	}
+}
+
+func extractGitHubStreamSnapshots(
+	sourceKey string,
+	repoKey string,
+	repoID int64,
+	kind string,
+	streamRaw json.RawMessage,
+	out map[entityGroupKey]githubCheckpointSnapshot,
+) {
+	trimmedStream := bytes.TrimSpace(streamRaw)
+	if len(trimmedStream) == 0 || trimmedStream[0] != '{' {
+		return
+	}
+	var stream legacyGitHubStreamCheckpointRaw
+	if err := json.Unmarshal(trimmedStream, &stream); err != nil || len(stream.Items) == 0 {
+		return
+	}
+	itemKeys := make([]string, 0, len(stream.Items))
+	for itemID := range stream.Items {
+		itemKeys = append(itemKeys, itemID)
+	}
+	sort.Strings(itemKeys)
+
+	baselineEpoch := int64(stream.BaselineEpoch)
+	for _, itemID := range itemKeys {
+		if strings.TrimSpace(itemID) == "" {
+			continue
+		}
+		trimmedItem := bytes.TrimSpace(stream.Items[itemID])
+		if len(trimmedItem) == 0 || trimmedItem[0] != '{' {
+			continue
+		}
+		var fp legacyGitHubItemFingerprint
+		if err := json.Unmarshal(trimmedItem, &fp); err != nil {
+			continue
+		}
+		var (
+			observedState string
+			hasValidLS    bool
+			ok            bool
+		)
+		switch kind {
+		case "issue":
+			observedState, hasValidLS, ok = mapGitHubIssueLS(fp.LS, fp.C)
+		case "pr":
+			observedState, hasValidLS, ok = mapGitHubPRLS(fp.LS, fp.C)
+		case "release":
+			observedState, hasValidLS, ok = mapGitHubReleaseLS(fp.LS, fp.C)
+		default:
+			continue
+		}
+		if !ok {
+			continue
+		}
+		eventTS, observedTS := extractGitHubFingerprintTimestamps(fp, baselineEpoch)
+		cand := githubCheckpointSnapshot{
+			observedState: observedState,
+			observedHash:  fp.H,
+			eventTS:       eventTS,
+			observedTS:    observedTS,
+			seqK:          int64(fp.K),
+			hasValidLS:    hasValidLS,
+			repoKey:       repoKey,
+		}
+		gk := entityGroupKey{
+			sourceKey: sourceKey,
+			entityKey: fmt.Sprintf("github:%d:%s:%s", repoID, kind, itemID),
+		}
+		if existing, exists := out[gk]; !exists || githubCheckpointSnapshotBetter(cand, existing) {
+			out[gk] = cand
+		}
+	}
+}
+
+func extractGitHubFingerprintTimestamps(fp legacyGitHubItemFingerprint, baselineEpoch int64) (int64, int64) {
+	observedTS := int64(fp.T)
+	if observedTS <= 0 && baselineEpoch > 0 {
+		observedTS = baselineEpoch
+	}
+	if fp.U > 0 {
+		return int64(fp.U), observedTS
+	}
+	if fp.TS > 0 {
+		return int64(fp.TS), observedTS
+	}
+	if fp.E > 0 {
+		return int64(fp.E), observedTS
+	}
+	if ts := strings.TrimSpace(fp.UpdatedAt); ts != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+			return parsed.Unix(), observedTS
+		}
+		if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+			return parsed.Unix(), observedTS
+		}
+	}
+	if observedTS > 0 {
+		return observedTS, observedTS
+	}
+	return 0, 0
+}
+
+func githubCheckpointSnapshotBetter(a, b githubCheckpointSnapshot) bool {
+	if a.eventTS != b.eventTS {
+		return a.eventTS > b.eventTS
+	}
+	if a.observedTS != b.observedTS {
+		return a.observedTS > b.observedTS
+	}
+	if a.seqK != b.seqK {
+		return a.seqK > b.seqK
+	}
+	if a.hasValidLS != b.hasValidLS {
+		return a.hasValidLS
+	}
+	if a.repoKey != b.repoKey {
+		return a.repoKey < b.repoKey
+	}
+	if a.observedState != b.observedState {
+		return a.observedState < b.observedState
+	}
+	return a.observedHash < b.observedHash
+}
+
+func mapGitHubIssueLS(ls *string, closed *bool) (string, bool, bool) {
+	if ls != nil {
+		switch *ls {
+		case "o":
+			return "open", true, true
+		case "cn":
+			return "closed:not_planned", true, true
+		case "cd":
+			return "closed:duplicate", true, true
+		case "c":
+			return "closed", true, true
+		}
+		if strings.HasPrefix(*ls, "c:") && len(*ls) > 2 {
+			return "closed:" + strings.TrimPrefix(*ls, "c:"), true, true
+		}
+	}
+	if closed != nil {
+		if *closed {
+			return "closed", false, true
+		}
+		return "open", false, true
+	}
+	return "", false, false
+}
+
+func mapGitHubPRLS(ls *string, closed *bool) (string, bool, bool) {
+	if ls != nil {
+		switch *ls {
+		case "m":
+			return "merged", true, true
+		case "c":
+			return "closed", true, true
+		case "d":
+			return "draft", true, true
+		case "o":
+			return "open", true, true
+		}
+	}
+	if closed != nil {
+		if *closed {
+			return "closed", false, true
+		}
+		return "open", false, true
+	}
+	return "", false, false
+}
+
+func mapGitHubReleaseLS(ls *string, closed *bool) (string, bool, bool) {
+	if ls != nil {
+		switch *ls {
+		case "p":
+			return "prerelease", true, true
+		case "s":
+			return "published", true, true
+		}
+	}
+	if closed != nil {
+		if *closed {
+			return "published", false, true
+		}
+		return "prerelease", false, true
+	}
+	return "", false, false
+}
+
+func deriveGitHubObservedStateFromMetadata(entityKey string, raw sql.NullString) string {
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return ""
+	}
+	var meta struct {
+		Stream          string `json:"stream"`
+		State           string `json:"state"`
+		StateReason     string `json:"state_reason"`
+		EffectiveStatus string `json:"effective_status"`
+		Draft           bool   `json:"draft"`
+		Merged          bool   `json:"merged"`
+		Prerelease      bool   `json:"prerelease"`
+	}
+	if err := json.Unmarshal([]byte(raw.String), &meta); err != nil {
+		return ""
+	}
+	switch {
+	case strings.Contains(entityKey, ":issue:") || meta.Stream == "issues":
+		if strings.EqualFold(meta.State, "closed") {
+			reason := strings.TrimSpace(strings.ToLower(meta.StateReason))
+			if reason != "" && reason != "completed" {
+				return "closed:" + reason
+			}
+			return "closed"
+		}
+		return "open"
+	case strings.Contains(entityKey, ":pr:") || meta.Stream == "pulls":
+		if meta.Merged || strings.EqualFold(meta.EffectiveStatus, "merged") {
+			return "merged"
+		}
+		if strings.EqualFold(meta.State, "closed") || strings.EqualFold(meta.EffectiveStatus, "closed") {
+			return "closed"
+		}
+		if meta.Draft || strings.EqualFold(meta.EffectiveStatus, "draft") {
+			return "draft"
+		}
+		return "open"
+	case strings.Contains(entityKey, ":release:") || meta.Stream == "releases":
+		if meta.Prerelease {
+			return "prerelease"
+		}
+		return "published"
+	default:
+		return ""
+	}
+}
+
+func deriveGitHubObservedHashFromExternalID(externalID string) string {
+	idx := strings.LastIndex(externalID, ":")
+	if idx < 0 || idx+1 >= len(externalID) {
+		return ""
+	}
+	return externalID[idx+1:]
+}
+
+func isGitHubTerminalState(state string) bool {
+	return state == "closed" || state == "merged" || strings.HasPrefix(state, "closed:")
+}
+
+func inferBackfillChange(entityKey, prevState, curState string) domain.ObservationChange {
+	if !strings.HasPrefix(entityKey, "github:") || prevState == "" || curState == "" || prevState == curState {
+		return domain.ObservationChangeUpdate
+	}
+	if strings.Contains(entityKey, ":release:") {
+		if prevState != curState {
+			return domain.ObservationChangeLifecycleOther
+		}
+		return domain.ObservationChangeUpdate
+	}
+	prevTerm := isGitHubTerminalState(prevState)
+	curTerm := isGitHubTerminalState(curState)
+	if !prevTerm && curTerm {
+		return domain.ObservationChangeTerminal
+	}
+	if prevTerm && !curTerm {
+		return domain.ObservationChangeRevive
+	}
+	return domain.ObservationChangeLifecycleOther
+}
+
 func verifyDesktopSchemaV1(ctx context.Context, conn *sql.Conn) error {
 	requiredTables := []string{
 		"messages",
@@ -322,7 +1296,7 @@ func verifyDesktopSchemaV1(ctx context.Context, conn *sql.Conn) error {
 	if err := verifyRequiredTables(ctx, conn, requiredTables); err != nil {
 		return err
 	}
-	return verifyMessagesTriageRevisionColumn(ctx, conn)
+	return verifyTableHasColumns(ctx, conn, "messages", []string{"triage_revision"})
 }
 
 func verifyDesktopSchemaV2(ctx context.Context, conn *sql.Conn) error {
@@ -337,6 +1311,95 @@ func verifyDesktopSchemaV3(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 	return verifyRequiredTables(ctx, conn, []string{"app_settings"})
+}
+
+func verifyDesktopSchemaV4(ctx context.Context, conn *sql.Conn) error {
+	if err := verifyDesktopSchemaV3(ctx, conn); err != nil {
+		return err
+	}
+	if err := verifyRequiredTables(ctx, conn, []string{"sources", "entities", "used_instance_ids"}); err != nil {
+		return err
+	}
+	if err := verifyTableHasColumns(ctx, conn, "used_instance_ids", []string{"instance_id", "created_at"}); err != nil {
+		return err
+	}
+	if err := verifyTableHasColumns(ctx, conn, "messages", []string{"entity_id", "change", "observation_seq"}); err != nil {
+		return err
+	}
+	if err := verifyTableHasColumns(ctx, conn, "sources", []string{
+		"source_key", "plugin_id", "display_name", "status", "bound_instance_id", "auto_archive_on_terminal",
+	}); err != nil {
+		return err
+	}
+	if err := verifyTableHasColumns(ctx, conn, "entities", []string{
+		"id", "source_key", "entity_key", "observed_state", "observed_hash", "observation_seq",
+		"head_message_id", "original_url", "last_activity_at", "read_status", "read_at",
+		"triage_status", "triaged_by", "triaged_at", "last_human_status", "human_dismiss_protected",
+		"triage_revision", "labels_json", "summary",
+	}); err != nil {
+		return err
+	}
+	return verifyDesktopSchemaV4Integrity(ctx, conn)
+}
+
+func verifyDesktopSchemaV4Integrity(ctx context.Context, conn *sql.Conn) error {
+	var nullEntityCount int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM messages WHERE entity_id IS NULL").Scan(&nullEntityCount); err != nil {
+		return fmt.Errorf("verify messages.entity_id not null: %w", err)
+	}
+	if nullEntityCount > 0 {
+		return domain.UnsupportedSchema(fmt.Sprintf("desktop schema v4 integrity error: %d messages have NULL entity_id", nullEntityCount))
+	}
+
+	var headMismatchCount int
+	if err := conn.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM entities e
+		 JOIN messages m ON m.id = e.head_message_id
+		 WHERE m.entity_id != e.id`,
+	).Scan(&headMismatchCount); err != nil {
+		return fmt.Errorf("verify entities.head_message_id ownership: %w", err)
+	}
+	if headMismatchCount > 0 {
+		return domain.UnsupportedSchema(fmt.Sprintf("desktop schema v4 integrity error: %d entities have mismatched head_message_id", headMismatchCount))
+	}
+
+	var sourceMismatchCount int
+	if err := conn.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM messages m
+		 JOIN entities e ON e.id = m.entity_id
+		 WHERE m.source_id != e.source_key`,
+	).Scan(&sourceMismatchCount); err != nil {
+		return fmt.Errorf("verify messages.source_id == entities.source_key: %w", err)
+	}
+	if sourceMismatchCount > 0 {
+		return domain.UnsupportedSchema(fmt.Sprintf("desktop schema v4 integrity error: %d messages have source_id != entities.source_key", sourceMismatchCount))
+	}
+
+	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("run PRAGMA foreign_key_check: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+	if rows.Next() {
+		var (
+			table  string
+			rowid  sql.NullInt64
+			parent string
+			fkid   int
+		)
+		_ = rows.Scan(&table, &rowid, &parent, &fkid)
+		return domain.UnsupportedSchema(
+			fmt.Sprintf("desktop schema v4 foreign_key_check failed on table %q (parent %q)", table, parent),
+		)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate PRAGMA foreign_key_check: %w", err)
+	}
+	return nil
 }
 
 func verifyRequiredTables(ctx context.Context, conn *sql.Conn, requiredTables []string) error {
@@ -357,16 +1420,16 @@ func verifyRequiredTables(ctx context.Context, conn *sql.Conn, requiredTables []
 	return nil
 }
 
-func verifyMessagesTriageRevisionColumn(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, "PRAGMA table_info(messages)")
+func verifyTableHasColumns(ctx context.Context, conn *sql.Conn, table string, required []string) error {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
-		return fmt.Errorf("inspect messages columns: %w", err)
+		return fmt.Errorf("inspect %s columns: %w", table, err)
 	}
 	defer func() {
 		_ = rows.Close()
 	}()
 
-	hasTriageRevision := false
+	present := make(map[string]struct{})
 	for rows.Next() {
 		var (
 			cid        int
@@ -377,17 +1440,17 @@ func verifyMessagesTriageRevisionColumn(ctx context.Context, conn *sql.Conn) err
 			pk         int
 		)
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
-			return fmt.Errorf("scan messages table_info: %w", err)
+			return fmt.Errorf("scan %s table_info: %w", table, err)
 		}
-		if name == "triage_revision" {
-			hasTriageRevision = true
-		}
+		present[name] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate messages table_info: %w", err)
+		return fmt.Errorf("iterate %s table_info: %w", table, err)
 	}
-	if !hasTriageRevision {
-		return domain.UnsupportedSchema(`desktop schema missing required column "messages.triage_revision"`)
+	for _, col := range required {
+		if _, ok := present[col]; !ok {
+			return domain.UnsupportedSchema(fmt.Sprintf("desktop schema missing required column %q.%q", table, col))
+		}
 	}
 	return nil
 }

@@ -1547,7 +1547,7 @@ func TestCommitHooksRunAfterLockReleaseWithPanicIsolation(t *testing.T) {
 		gotTypes = append(gotTypes, ev.Type)
 	}
 	listener3Mu.Unlock()
-	if !slices.Contains(gotTypes, domain.EventMessageReceived) || !slices.Contains(gotTypes, domain.EventMessageReadChanged) {
+	if !slices.Contains(gotTypes, domain.EventMessageReceived) || !slices.Contains(gotTypes, domain.EventEntityReadChanged) {
 		t.Fatalf("Hook 3 did not receive expected events after Hook 2 panicked: %v", gotTypes)
 	}
 

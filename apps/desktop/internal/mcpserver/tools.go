@@ -12,35 +12,43 @@ import (
 )
 
 const (
-	ToolMessageList   = "message_list"
-	ToolMessageGet    = "message_get"
-	ToolMessageTriage = "message_triage"
-	ToolEventList     = "event_list"
+	ToolEntityList   = "entity_list"
+	ToolEntityGet    = "entity_get"
+	ToolEntityTriage = "entity_triage"
+	ToolMessageGet   = "message_get"
+	ToolEventList    = "event_list"
 )
 
 var (
-	messageListAllowedKeys = map[string]struct{}{
-		"source_id":       {},
-		"kind":            {},
-		"read_status":     {},
-		"triage_status":   {},
-		"triaged_by":      {},
-		"label":           {},
-		"received_after":  {},
-		"received_before": {},
-		"limit":           {},
-		"cursor":          {},
+	entityListAllowedKeys = map[string]struct{}{
+		"source_key":    {},
+		"read_status":   {},
+		"triage_status": {},
+		"triaged_by":    {},
+		"label":         {},
+		"limit":         {},
+		"cursor":        {},
 	}
-	messageGetAllowedKeys = map[string]struct{}{
-		"message_id": {},
+	entityGetAllowedKeys = map[string]struct{}{
+		"entity_id":              {},
+		"observations_limit":     {},
+		"before_observation_seq": {},
 	}
-	messageTriageAllowedKeys = map[string]struct{}{
-		"message_id":        {},
+	entityTriageAllowedKeys = map[string]struct{}{
+		"entity_id":         {},
 		"triage_status":     {},
 		"actor":             {},
 		"expected_revision": {},
+		"based_on_seq":      {},
 		"summary":           {},
 		"labels":            {},
+	}
+	entityTriageNullableKeys = map[string]struct{}{
+		"summary": {},
+		"labels":  {},
+	}
+	messageGetAllowedKeys = map[string]struct{}{
+		"message_id": {},
 	}
 	eventListAllowedKeys = map[string]struct{}{
 		"after_seq": {},
@@ -70,10 +78,12 @@ type DeliverySummary struct {
 	DeliveredAt  *string               `json:"delivered_at,omitempty"`
 }
 
-// MessageGetMCPOutput is the external MCP response payload for message_get.
+// MessageGetMCPOutput is the external MCP response payload for message_get,
+// with bounded delivery summaries (LIMIT 50 + has_more).
 type MessageGetMCPOutput struct {
 	Message    domain.Message    `json:"message"`
 	Deliveries []DeliverySummary `json:"deliveries"`
+	HasMore    bool              `json:"has_more"`
 }
 
 func toDeliverySummary(d domain.Delivery) DeliverySummary {
@@ -93,20 +103,21 @@ func toDeliverySummary(d domain.Delivery) DeliverySummary {
 	return summary
 }
 
-// messageTriageArgs intentionally excludes override_human so external MCP agents cannot
-// pass or bypass human triage protection. Unknown fields and case-folded aliases are
-// rejected by decodeStrictJSONObject.
-type messageTriageArgs struct {
-	MessageID        string                      `json:"message_id"`
+// entityTriageArgs intentionally excludes override_human so external MCP agents cannot
+// pass or bypass human triage protection. Unknown fields, duplicate keys, case-folded aliases,
+// and unexpected nulls are rejected by decodeStrictJSONObject.
+type entityTriageArgs struct {
+	EntityID         string                      `json:"entity_id"`
 	TriageStatus     domain.TriageStatus         `json:"triage_status"`
 	Actor            json.RawMessage             `json:"actor,omitempty"`
 	ExpectedRevision *int64                      `json:"expected_revision"`
+	BasedOnSeq       *int64                      `json:"based_on_seq,omitempty"`
 	Summary          domain.FieldPatch[string]   `json:"summary,omitzero"`
 	Labels           domain.FieldPatch[[]string] `json:"labels,omitzero"`
 }
 
-type messageTriageOutput struct {
-	Message domain.Message `json:"message"`
+type entityTriageOutput struct {
+	Entity domain.Entity `json:"entity"`
 }
 
 type toolErrorEnvelope struct {
@@ -115,80 +126,76 @@ type toolErrorEnvelope struct {
 
 func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 	server.AddTool(&mcp.Tool{
-		Name:        ToolMessageList,
-		Description: "List messages in the inbox with optional filters and stable keyset pagination ordered by (received_at DESC, id DESC).",
+		Name:        ToolEntityList,
+		Description: "List inbox entities with optional filters and stable keyset pagination ordered by (last_activity_at DESC, id DESC).",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"additionalProperties": false,
 			"properties": {
-				"source_id": { "type": "string" },
-				"kind": { "type": "string" },
+				"source_key": { "type": "string" },
 				"read_status": { "type": "string", "enum": ["unread", "read"] },
 				"triage_status": { "type": "string", "enum": ["untriaged", "triaged", "archived", "dismissed"] },
-				"triaged_by": { "type": "string", "enum": ["human", "agent"] },
+				"triaged_by": { "type": "string", "enum": ["human", "agent", "system"] },
 				"label": { "type": "string" },
-				"received_after": { "type": "string", "description": "Inclusive lower bound RFC 3339 timestamp with timezone." },
-				"received_before": { "type": "string", "description": "Inclusive upper bound RFC 3339 timestamp with timezone." },
 				"limit": { "type": "integer", "minimum": 1, "maximum": 100 },
 				"cursor": { "type": "string" }
 			}
 		}`),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		var in domain.MessageListInput
-		if err := decodeStrictJSONObject(req.Params.Arguments, messageListAllowedKeys, &in, true); err != nil {
+		var in domain.EntityListInput
+		if err := decodeStrictJSONObject(req.Params.Arguments, entityListAllowedKeys, nil, &in, true); err != nil {
 			return domainErrorToolResult(err), nil
 		}
-		out, err := st.MessageList(ctx, in)
+		out, err := st.EntityList(ctx, in)
 		if err != nil {
 			return handleStoreToolError(err)
 		}
-		if out.Messages == nil {
-			out.Messages = []domain.Message{}
+		if out.Entities == nil {
+			out.Entities = []domain.EntityListItem{}
 		}
 		return okToolResult(out)
 	})
 
 	server.AddTool(&mcp.Tool{
-		Name:        ToolMessageGet,
-		Description: "Read a single message by primary key message_id along with its associated delivery summaries.",
+		Name:        ToolEntityGet,
+		Description: "Read a single entity by entity_id together with its head message snapshot and bounded recent observations ordered by observation_seq DESC (pure read, zero side effects).",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"additionalProperties": false,
 			"properties": {
-				"message_id": { "type": "string", "description": "Message ID." }
+				"entity_id": { "type": "string", "description": "Entity ID." },
+				"observations_limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum recent observations to return (default 10, max 50)." },
+				"before_observation_seq": { "type": "integer", "minimum": 1, "description": "Exclusive upper bound observation_seq for reverse pagination." }
 			},
-			"required": ["message_id"]
+			"required": ["entity_id"]
 		}`),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		var args messageGetArgs
-		if err := decodeStrictJSONObject(req.Params.Arguments, messageGetAllowedKeys, &args, false); err != nil {
+		var in domain.EntityGetInput
+		if err := decodeStrictJSONObject(req.Params.Arguments, entityGetAllowedKeys, nil, &in, false); err != nil {
 			return domainErrorToolResult(err), nil
 		}
-		out, err := st.MessageGet(ctx, args.MessageID)
+		out, err := st.EntityGet(ctx, in)
 		if err != nil {
 			return handleStoreToolError(err)
 		}
-		summaries := make([]DeliverySummary, 0, len(out.Deliveries))
-		for _, del := range out.Deliveries {
-			summaries = append(summaries, toDeliverySummary(del))
+		if out.Observations == nil {
+			out.Observations = []domain.EntityObservationSummary{}
 		}
-		return okToolResult(MessageGetMCPOutput{
-			Message:    out.Message,
-			Deliveries: summaries,
-		})
+		return okToolResult(out)
 	})
 
 	server.AddTool(&mcp.Tool{
-		Name:        ToolMessageTriage,
-		Description: "Atomically update a message's triage status, summary, and labels as agent with expected_revision CAS and human triage protection.",
+		Name:        ToolEntityTriage,
+		Description: "Atomically update an entity's triage status, summary, and labels as agent with expected_revision CAS, optional based_on_seq staleness guard, and human triage protection.",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"additionalProperties": false,
 			"properties": {
-				"message_id": { "type": "string" },
+				"entity_id": { "type": "string" },
 				"triage_status": { "type": "string", "enum": ["untriaged", "triaged", "archived", "dismissed"] },
 				"actor": { "type": "string", "enum": ["agent"], "description": "Optional; external MCP always enforces actor = \"agent\"." },
-				"expected_revision": { "type": "integer", "minimum": 0, "description": "Expected message triage_revision for optimistic concurrency CAS." },
+				"expected_revision": { "type": "integer", "minimum": 0, "description": "Expected entity triage_revision for optimistic concurrency CAS." },
+				"based_on_seq": { "type": "integer", "minimum": 1, "description": "Optional entity observation_seq the agent inspected; rejects stale writes with stale_observation." },
 				"summary": { "type": ["string", "null"], "description": "Tri-state patch: omit to preserve, null to clear, non-empty string to set." },
 				"labels": {
 					"type": ["array", "null"],
@@ -196,11 +203,11 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 					"description": "Tri-state patch: omit to preserve, null or [] to clear, non-empty string array to replace."
 				}
 			},
-			"required": ["message_id", "triage_status", "expected_revision"]
+			"required": ["entity_id", "triage_status", "expected_revision"]
 		}`),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		var args messageTriageArgs
-		if err := decodeStrictJSONObject(req.Params.Arguments, messageTriageAllowedKeys, &args, false); err != nil {
+		var args entityTriageArgs
+		if err := decodeStrictJSONObject(req.Params.Arguments, entityTriageAllowedKeys, entityTriageNullableKeys, &args, false); err != nil {
 			return domainErrorToolResult(err), nil
 		}
 		if args.Actor != nil {
@@ -213,18 +220,50 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 			return domainErrorToolResult(domain.InvalidArgument("expected_revision is required")), nil
 		}
 
-		msg, err := st.MessageTriage(ctx, domain.MessageTriageInput{
-			MessageID:        args.MessageID,
+		ent, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+			EntityID:         args.EntityID,
 			TriageStatus:     args.TriageStatus,
 			Actor:            domain.TriageActorAgent,
 			ExpectedRevision: *args.ExpectedRevision,
+			BasedOnSeq:       args.BasedOnSeq,
 			Summary:          args.Summary,
 			Labels:           args.Labels,
 		})
 		if err != nil {
 			return handleStoreToolError(err)
 		}
-		return okToolResult(messageTriageOutput{Message: msg})
+		return okToolResult(entityTriageOutput{Entity: ent})
+	})
+
+	server.AddTool(&mcp.Tool{
+		Name:        ToolMessageGet,
+		Description: "Read a single immutable message observation snapshot by message_id along with bounded delivery summaries (max 50 + has_more; pure read, zero side effects).",
+		InputSchema: json.RawMessage(`{
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"message_id": { "type": "string", "description": "Message ID." }
+			},
+			"required": ["message_id"]
+		}`),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args messageGetArgs
+		if err := decodeStrictJSONObject(req.Params.Arguments, messageGetAllowedKeys, nil, &args, false); err != nil {
+			return domainErrorToolResult(err), nil
+		}
+		out, err := st.MessageGetBoundedDeliveries(ctx, args.MessageID, domain.DefaultMessageGetDeliveriesLimit)
+		if err != nil {
+			return handleStoreToolError(err)
+		}
+		summaries := make([]DeliverySummary, 0, len(out.Deliveries))
+		for _, del := range out.Deliveries {
+			summaries = append(summaries, toDeliverySummary(del))
+		}
+		return okToolResult(MessageGetMCPOutput{
+			Message:    out.Message,
+			Deliveries: summaries,
+			HasMore:    out.DeliveriesHasMore,
+		})
 	})
 
 	server.AddTool(&mcp.Tool{
@@ -244,6 +283,10 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 							"message.received",
 							"message.read_changed",
 							"message.triaged",
+							"entity.observed",
+							"entity.triaged",
+							"entity.resurfaced",
+							"entity.read_changed",
 							"delivery.pending",
 							"delivery.claimed",
 							"delivery.delivered",
@@ -259,7 +302,7 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 		}`),
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var in domain.EventListInput
-		if err := decodeStrictJSONObject(req.Params.Arguments, eventListAllowedKeys, &in, true); err != nil {
+		if err := decodeStrictJSONObject(req.Params.Arguments, eventListAllowedKeys, nil, &in, true); err != nil {
 			return domainErrorToolResult(err), nil
 		}
 		out, err := st.EventList(ctx, in)

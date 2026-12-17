@@ -54,12 +54,53 @@ func (s TriageStatus) IsValid() bool {
 type TriageActor string
 
 const (
-	TriageActorHuman TriageActor = "human"
-	TriageActorAgent TriageActor = "agent"
+	TriageActorHuman  TriageActor = "human"
+	TriageActorAgent  TriageActor = "agent"
+	TriageActorSystem TriageActor = "system"
 )
 
 func (a TriageActor) IsValid() bool {
+	return a == TriageActorHuman || a == TriageActorAgent || a == TriageActorSystem
+}
+
+// IsExternalActor reports whether the actor is permitted on external write APIs (UI/MCP).
+// TriageActorSystem is reserved exclusively for internal host state-machine transitions.
+func (a TriageActor) IsExternalActor() bool {
 	return a == TriageActorHuman || a == TriageActorAgent
+}
+
+type SourceStatus string
+
+const (
+	SourceStatusActive     SourceStatus = "active"
+	SourceStatusTombstoned SourceStatus = "tombstoned"
+)
+
+func (s SourceStatus) IsValid() bool {
+	return s == SourceStatusActive || s == SourceStatusTombstoned
+}
+
+type ObservationChange string
+
+const (
+	ObservationChangeCreated        ObservationChange = "created"
+	ObservationChangeTerminal       ObservationChange = "terminal"
+	ObservationChangeRevive         ObservationChange = "revive"
+	ObservationChangeLifecycleOther ObservationChange = "lifecycle_other"
+	ObservationChangeUpdate         ObservationChange = "update"
+)
+
+func (c ObservationChange) IsValid() bool {
+	switch c {
+	case ObservationChangeCreated,
+		ObservationChangeTerminal,
+		ObservationChangeRevive,
+		ObservationChangeLifecycleOther,
+		ObservationChangeUpdate:
+		return true
+	default:
+		return false
+	}
 }
 
 type TargetIdempotency string
@@ -126,35 +167,229 @@ func (s PendingDispatchStatus) IsValid() bool {
 }
 
 const (
-	DefaultMessageListLimit  = 20
-	DefaultDeliveryListLimit = 20
-	DefaultEventListLimit    = 50
-	DefaultMaxAttempts       = 3
-	MinListLimit             = 1
-	MaxListLimit             = 100
+	DefaultMessageListLimit          = 20
+	DefaultEntityListLimit           = 20
+	DefaultEntityObservationLimit    = 10
+	MaxEntityObservationLimit        = 50
+	DefaultMessageGetDeliveriesLimit = 50
+	DefaultDeliveryListLimit         = 20
+	DefaultEventListLimit            = 50
+	DefaultMaxAttempts               = 3
+	MinListLimit                     = 1
+	MaxListLimit                     = 100
 )
 
-// Message represents a persisted inbox item in PostPerch Desktop.
+// Source represents a durable logical source identity that outlives plugin uninstall/reinstall.
+type Source struct {
+	SourceKey             string       `json:"source_key"`
+	PluginID              string       `json:"plugin_id"`
+	DisplayName           string       `json:"display_name"`
+	Status                SourceStatus `json:"status"`
+	BoundInstanceID       *string      `json:"bound_instance_id,omitempty"`
+	AutoArchiveOnTerminal bool         `json:"auto_archive_on_terminal"`
+	CreatedAt             string       `json:"created_at"`
+	UpdatedAt             string       `json:"updated_at"`
+}
+
+func (s Source) Clone() Source {
+	out := s
+	out.BoundInstanceID = clonePtr(s.BoundInstanceID)
+	return out
+}
+
+type SourceListInput struct {
+	Status   *SourceStatus `json:"status,omitempty"`
+	PluginID *string       `json:"plugin_id,omitempty"`
+}
+
+// Entity is the single source of truth for inbox triage, read status, labels, summary,
+// and latest observed upstream state across one or more immutable observation messages.
+type Entity struct {
+	ID                    string        `json:"id"`
+	SourceKey             string        `json:"source_key"`
+	EntityKey             string        `json:"entity_key"`
+	ObservedState         string        `json:"observed_state"`
+	ObservedHash          string        `json:"observed_hash"`
+	ObservationSeq        int64         `json:"observation_seq"`
+	HeadMessageID         string        `json:"head_message_id"`
+	OriginalURL           *string       `json:"original_url,omitempty"`
+	LastActivityAt        string        `json:"last_activity_at"`
+	ReadStatus            ReadStatus    `json:"read_status"`
+	ReadAt                *string       `json:"read_at,omitempty"`
+	TriageStatus          TriageStatus  `json:"triage_status"`
+	TriagedBy             *TriageActor  `json:"triaged_by,omitempty"`
+	TriagedAt             *string       `json:"triaged_at,omitempty"`
+	LastHumanStatus       *TriageStatus `json:"last_human_status,omitempty"`
+	HumanDismissProtected bool          `json:"human_dismiss_protected"`
+	TriageRevision        int64         `json:"triage_revision"`
+	Labels                []string      `json:"labels"`
+	Summary               *string       `json:"summary,omitempty"`
+	CreatedAt             string        `json:"created_at"`
+	UpdatedAt             string        `json:"updated_at"`
+}
+
+func (e Entity) Clone() Entity {
+	out := e
+	out.OriginalURL = clonePtr(e.OriginalURL)
+	out.ReadAt = clonePtr(e.ReadAt)
+	out.TriagedBy = clonePtr(e.TriagedBy)
+	out.TriagedAt = clonePtr(e.TriagedAt)
+	out.LastHumanStatus = clonePtr(e.LastHumanStatus)
+	out.Summary = clonePtr(e.Summary)
+	if len(e.Labels) == 0 {
+		out.Labels = []string{}
+	} else {
+		out.Labels = make([]string, len(e.Labels))
+		copy(out.Labels, e.Labels)
+	}
+	return out
+}
+
+// EntityListItem enriches an Entity with lightweight head snapshot summary fields for listing.
+type EntityListItem struct {
+	Entity
+	HeadTitle         string            `json:"head_title"`
+	HeadKind          string            `json:"head_kind"`
+	HeadContentType   ContentType       `json:"head_content_type"`
+	HeadReceivedAt    string            `json:"head_received_at"`
+	HeadOccurredAt    *string           `json:"head_occurred_at,omitempty"`
+	HeadChange        ObservationChange `json:"head_change"`
+	SourceDisplayName string            `json:"source_display_name,omitempty"`
+}
+
+func (i EntityListItem) Clone() EntityListItem {
+	out := i
+	out.Entity = i.Entity.Clone()
+	out.HeadOccurredAt = clonePtr(i.HeadOccurredAt)
+	return out
+}
+
+type EntityListInput struct {
+	SourceKey    *string       `json:"source_key,omitempty"`
+	ReadStatus   *ReadStatus   `json:"read_status,omitempty"`
+	TriageStatus *TriageStatus `json:"triage_status,omitempty"`
+	TriagedBy    *TriageActor  `json:"triaged_by,omitempty"`
+	Label        *string       `json:"label,omitempty"`
+	Limit        *int          `json:"limit,omitempty"`
+	Cursor       *string       `json:"cursor,omitempty"`
+}
+
+type EntityListOutput struct {
+	Entities   []EntityListItem `json:"entities"`
+	NextCursor *string          `json:"next_cursor"`
+}
+
+// EntityObservationSummary is a bounded lightweight timeline entry returned by entity_get.
+type EntityObservationSummary struct {
+	MessageID      string            `json:"message_id"`
+	ObservationSeq int64             `json:"observation_seq"`
+	Change         ObservationChange `json:"change"`
+	Kind           string            `json:"kind"`
+	Title          string            `json:"title"`
+	ReceivedAt     string            `json:"received_at"`
+	OccurredAt     *string           `json:"occurred_at,omitempty"`
+	OriginalURL    *string           `json:"original_url,omitempty"`
+}
+
+func (o EntityObservationSummary) Clone() EntityObservationSummary {
+	out := o
+	out.OccurredAt = clonePtr(o.OccurredAt)
+	out.OriginalURL = clonePtr(o.OriginalURL)
+	return out
+}
+
+type EntityGetInput struct {
+	EntityID             string `json:"entity_id"`
+	ObservationsLimit    *int   `json:"observations_limit,omitempty"`
+	BeforeObservationSeq *int64 `json:"before_observation_seq,omitempty"`
+}
+
+type EntityGetOutput struct {
+	Entity              Entity                     `json:"entity"`
+	HeadMessage         Message                    `json:"head_message"`
+	Observations        []EntityObservationSummary `json:"observations"`
+	HasMoreObservations bool                       `json:"has_more_observations"`
+	NextBeforeSeq       *int64                     `json:"next_before_seq,omitempty"`
+}
+
+type EntitySetReadInput struct {
+	EntityID string `json:"entity_id"`
+	Read     bool   `json:"read"`
+}
+
+// EntityTriageInput requests an atomic entity triage update with strict human protection,
+// expected_revision CAS, and optional based_on_seq staleness detection.
+type EntityTriageInput struct {
+	EntityID         string               `json:"entity_id"`
+	TriageStatus     TriageStatus         `json:"triage_status"`
+	Actor            TriageActor          `json:"actor"`
+	ExpectedRevision int64                `json:"expected_revision"`
+	BasedOnSeq       *int64               `json:"based_on_seq,omitempty"`
+	Summary          FieldPatch[string]   `json:"summary,omitzero"`
+	Labels           FieldPatch[[]string] `json:"labels,omitzero"`
+	// ExplicitStatus signals an explicit human status action (e.g. clicking "退回待分拣" or
+	// selecting a status button) even when TriageStatus equals the current status.
+	// When false and TriageStatus == current.TriageStatus, human saves never alter status
+	// ownership or human_dismiss_protected.
+	ExplicitStatus bool `json:"-"`
+}
+
+// EntityObserveEmit carries an immutable observation snapshot to append to an entity.
+type EntityObserveEmit struct {
+	ExternalID  string            `json:"external_id"`
+	Change      ObservationChange `json:"change"`
+	Kind        string            `json:"kind"`
+	Title       string            `json:"title"`
+	Content     string            `json:"content"`
+	ContentType ContentType       `json:"content_type"`
+	OccurredAt  *string           `json:"occurred_at,omitempty"`
+	OriginalURL *string           `json:"original_url,omitempty"`
+	Metadata    json.RawMessage   `json:"metadata,omitempty"`
+}
+
+// EntityObserveInput applies either a silent observed_state/observed_hash update (Emit == nil)
+// or appends a new observation message with full 7x4 triage linkage rules (Emit != nil).
+type EntityObserveInput struct {
+	SourceKey     string             `json:"source_key"`
+	EntityKey     string             `json:"entity_key"`
+	ObservedState string             `json:"observed_state"`
+	ObservedHash  string             `json:"observed_hash"`
+	Emit          *EntityObserveEmit `json:"emit,omitempty"`
+}
+
+type EntityObserveOutput struct {
+	Entity       Entity   `json:"entity"`
+	Message      *Message `json:"message,omitempty"`
+	Created      bool     `json:"created"`
+	Deduplicated bool     `json:"deduplicated"`
+	Resurfaced   bool     `json:"resurfaced"`
+	AutoArchived bool     `json:"auto_archived"`
+}
+
+// Message represents a persisted immutable observation snapshot with live entity state projection.
 type Message struct {
-	ID             string          `json:"id"`
-	SourceID       string          `json:"source_id"`
-	ExternalID     string          `json:"external_id"`
-	Kind           string          `json:"kind"`
-	Title          string          `json:"title"`
-	Content        string          `json:"content"`
-	ContentType    ContentType     `json:"content_type"`
-	ReceivedAt     string          `json:"received_at"`
-	OccurredAt     *string         `json:"occurred_at,omitempty"`
-	OriginalURL    *string         `json:"original_url,omitempty"`
-	Metadata       json.RawMessage `json:"metadata,omitempty"`
-	ReadStatus     ReadStatus      `json:"read_status"`
-	ReadAt         *string         `json:"read_at,omitempty"`
-	TriageStatus   TriageStatus    `json:"triage_status"`
-	Labels         []string        `json:"labels"`
-	Summary        *string         `json:"summary,omitempty"`
-	TriagedBy      *TriageActor    `json:"triaged_by,omitempty"`
-	TriagedAt      *string         `json:"triaged_at,omitempty"`
-	TriageRevision int64           `json:"triage_revision"`
+	ID             string            `json:"id"`
+	EntityID       string            `json:"entity_id,omitempty"`
+	SourceID       string            `json:"source_id"`
+	ExternalID     string            `json:"external_id"`
+	ObservationSeq int64             `json:"observation_seq,omitempty"`
+	Change         ObservationChange `json:"change,omitempty"`
+	Kind           string            `json:"kind"`
+	Title          string            `json:"title"`
+	Content        string            `json:"content"`
+	ContentType    ContentType       `json:"content_type"`
+	ReceivedAt     string            `json:"received_at"`
+	OccurredAt     *string           `json:"occurred_at,omitempty"`
+	OriginalURL    *string           `json:"original_url,omitempty"`
+	Metadata       json.RawMessage   `json:"metadata,omitempty"`
+	ReadStatus     ReadStatus        `json:"read_status"`
+	ReadAt         *string           `json:"read_at,omitempty"`
+	TriageStatus   TriageStatus      `json:"triage_status"`
+	Labels         []string          `json:"labels"`
+	Summary        *string           `json:"summary,omitempty"`
+	TriagedBy      *TriageActor      `json:"triaged_by,omitempty"`
+	TriagedAt      *string           `json:"triaged_at,omitempty"`
+	TriageRevision int64             `json:"triage_revision"`
 }
 
 // Clone returns a deep copy of the message so callers cannot mutate shared slices or pointers.
@@ -258,6 +493,7 @@ type MessageTriageInput struct {
 	ExpectedRevision int64                `json:"expected_revision"`
 	Summary          FieldPatch[string]   `json:"summary,omitzero"`
 	Labels           FieldPatch[[]string] `json:"labels,omitzero"`
+	ExplicitStatus   bool                 `json:"-"`
 }
 
 type EventListInput struct {
@@ -389,8 +625,9 @@ func (d Delivery) Clone() Delivery {
 }
 
 type MessageGetOutput struct {
-	Message    Message    `json:"message"`
-	Deliveries []Delivery `json:"deliveries"`
+	Message           Message    `json:"message"`
+	Deliveries        []Delivery `json:"deliveries"`
+	DeliveriesHasMore bool       `json:"deliveries_has_more,omitempty"`
 }
 
 type DeliveryCreateInput struct {

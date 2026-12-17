@@ -751,7 +751,7 @@ func TestStrictToolWhitelistSchemasAndArguments(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. Exact 4 whitelisted tools.
+	// 1. Exact 5 whitelisted tools (message_list and message_triage removed).
 	listRes, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
@@ -760,33 +760,36 @@ func TestStrictToolWhitelistSchemasAndArguments(t *testing.T) {
 	var triageTool *mcp.Tool
 	for _, tool := range listRes.Tools {
 		toolNames = append(toolNames, tool.Name)
-		if tool.Name == ToolMessageTriage {
+		if tool.Name == ToolEntityTriage {
 			triageTool = tool
 		}
 	}
 	slices.Sort(toolNames)
-	wantTools := []string{"event_list", "message_get", "message_list", "message_triage"}
+	wantTools := []string{"entity_get", "entity_list", "entity_triage", "event_list", "message_get"}
 	if !slices.Equal(toolNames, wantTools) {
 		t.Fatalf("ListTools = %v, want exact whitelist %v", toolNames, wantTools)
 	}
 
-	// Verify message_triage schema excludes override_human and restricts actor to "agent".
+	// Verify entity_triage schema excludes override_human and restricts actor to "agent".
 	schemaBytes, err := json.Marshal(triageTool.InputSchema)
 	if err != nil {
 		t.Fatalf("marshal triage schema: %v", err)
 	}
 	schemaText := string(schemaBytes)
 	if strings.Contains(schemaText, "override_human") {
-		t.Fatalf("message_triage schema must NOT contain override_human: %s", schemaText)
+		t.Fatalf("entity_triage schema must NOT contain override_human: %s", schemaText)
 	}
-	if strings.Contains(schemaText, `"human"`) {
-		t.Fatalf("message_triage schema must NOT allow actor=human: %s", schemaText)
+	if strings.Contains(schemaText, `"human"`) || strings.Contains(schemaText, `"system"`) {
+		t.Fatalf("entity_triage schema must NOT allow actor=human/system: %s", schemaText)
 	}
 
-	// 2. Every forbidden tool must fail with JSON-RPC error.
+	// 2. Every forbidden or removed tool must fail with JSON-RPC error.
 	forbiddenTools := []string{
+		"message_list",
+		"message_triage",
 		"message_create",
 		"message_set_read",
+		"entity_set_read",
 		"delivery_create",
 		"delivery_get",
 		"delivery_list",
@@ -802,31 +805,47 @@ func TestStrictToolWhitelistSchemasAndArguments(t *testing.T) {
 		}
 	}
 
-	// 3. Strict DisallowUnknownFields + trailing token + non-object rejection.
+	// 3. Strict DisallowUnknownFields + trailing token + non-object + null rejection.
 	var target messageGetArgs
-	if err := decodeStrictJSONObject(json.RawMessage(`{"message_id":"m1"} {"extra":1}`), messageGetAllowedKeys, &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+	if err := decodeStrictJSONObject(json.RawMessage(`{"message_id":"m1"} {"extra":1}`), messageGetAllowedKeys, nil, &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument for trailing JSON object, got %v", err)
 	}
-	if err := decodeStrictJSONObject(json.RawMessage(`{"message_id":"m1"} garbage`), messageGetAllowedKeys, &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+	if err := decodeStrictJSONObject(json.RawMessage(`{"message_id":"m1"} garbage`), messageGetAllowedKeys, nil, &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument for trailing garbage token, got %v", err)
 	}
-	if err := decodeStrictJSONObject(json.RawMessage(`null`), messageGetAllowedKeys, &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+	if err := decodeStrictJSONObject(json.RawMessage(`null`), messageGetAllowedKeys, nil, &target, false); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument for null arguments, got %v", err)
 	}
-	if err := decodeStrictJSONObject(json.RawMessage(`[]`), messageGetAllowedKeys, &target, true); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+	if err := decodeStrictJSONObject(json.RawMessage(`[]`), messageGetAllowedKeys, nil, &target, true); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 		t.Fatalf("expected invalid_argument for array arguments, got %v", err)
 	}
 
-	// Unknown fields rejected via live MCP calls on all 4 tools.
+	// Unknown fields, unexpected nulls, negative/float/out-of-range integers rejected on all 5 tools.
 	for _, tc := range []struct {
 		tool string
 		args map[string]any
 	}{
-		{ToolMessageList, map[string]any{"unknown_field": true}},
+		{ToolEntityList, map[string]any{"unknown_field": true}},
+		{ToolEntityList, map[string]any{"limit": nil}},
+		{ToolEntityList, map[string]any{"limit": 0}},
+		{ToolEntityList, map[string]any{"limit": 101}},
+		{ToolEntityList, map[string]any{"limit": 1.5}},
+		{ToolEntityGet, map[string]any{"entity_id": "e1", "extra": 1}},
+		{ToolEntityGet, map[string]any{"entity_id": "e1", "observations_limit": 51}},
+		{ToolEntityGet, map[string]any{"entity_id": "e1", "observations_limit": 0}},
+		{ToolEntityGet, map[string]any{"entity_id": "e1", "before_observation_seq": 0}},
+		{ToolEntityGet, map[string]any{"entity_id": "e1", "before_observation_seq": nil}},
+		{ToolEntityTriage, map[string]any{"entity_id": "e1", "triage_status": "triaged", "expected_revision": 0, "override_human": true}},
+		{ToolEntityTriage, map[string]any{"entity_id": "e1", "triage_status": "triaged", "expected_revision": 0, "override_human": false}},
+		{ToolEntityTriage, map[string]any{"entity_id": "e1", "triage_status": "triaged", "expected_revision": -1}},
+		{ToolEntityTriage, map[string]any{"entity_id": "e1", "triage_status": "triaged", "expected_revision": 0.5}},
+		{ToolEntityTriage, map[string]any{"entity_id": "e1", "triage_status": "triaged", "expected_revision": 0, "based_on_seq": 0}},
+		{ToolEntityTriage, map[string]any{"entity_id": "e1", "triage_status": "triaged", "expected_revision": 0, "based_on_seq": nil}},
 		{ToolMessageGet, map[string]any{"message_id": "m1", "extra": 1}},
-		{ToolMessageTriage, map[string]any{"message_id": "m1", "triage_status": "triaged", "expected_revision": 0, "override_human": true}},
-		{ToolMessageTriage, map[string]any{"message_id": "m1", "triage_status": "triaged", "expected_revision": 0, "override_human": false}},
 		{ToolEventList, map[string]any{"after_seq": 0, "bogus": "nope"}},
+		{ToolEventList, map[string]any{"after_seq": -1}},
+		{ToolEventList, map[string]any{"after_seq": nil}},
+		{ToolEventList, map[string]any{"limit": 101}},
 	} {
 		res, err := session.CallTool(ctx, &mcp.CallToolParams{
 			Name:      tc.tool,
@@ -902,31 +921,44 @@ func TestWhitelistedToolsBehaviorTriageProtectionCASAndTriState(t *testing.T) {
 	session, cleanup := connectGoMCPClient(t, st.Endpoint, token, nil)
 	defer cleanup()
 
-	// 1. message_list with filter & keyset pagination.
+	// 1. entity_list with filter & keyset pagination.
 	listRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      ToolMessageList,
+		Name:      ToolEntityList,
 		Arguments: map[string]any{"limit": 1},
 	})
 	if err != nil {
-		t.Fatalf("message_list: %v", err)
+		t.Fatalf("entity_list: %v", err)
 	}
-	page1 := parseToolJSON[domain.MessageListOutput](t, listRes)
-	if len(page1.Messages) != 1 || page1.NextCursor == nil {
-		t.Fatalf("expected 1 message + next_cursor, got %+v", page1)
+	page1 := parseToolJSON[domain.EntityListOutput](t, listRes)
+	if len(page1.Entities) != 1 || page1.NextCursor == nil {
+		t.Fatalf("expected 1 entity + next_cursor, got %+v", page1)
 	}
 	listRes2, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      ToolMessageList,
+		Name:      ToolEntityList,
 		Arguments: map[string]any{"limit": 1, "cursor": *page1.NextCursor},
 	})
 	if err != nil {
-		t.Fatalf("message_list page2: %v", err)
+		t.Fatalf("entity_list page2: %v", err)
 	}
-	page2 := parseToolJSON[domain.MessageListOutput](t, listRes2)
-	if len(page2.Messages) != 1 || page2.Messages[0].ID == page1.Messages[0].ID {
-		t.Fatalf("expected distinct second page message, got %+v", page2)
+	page2 := parseToolJSON[domain.EntityListOutput](t, listRes2)
+	if len(page2.Entities) != 1 || page2.Entities[0].ID == page1.Entities[0].ID {
+		t.Fatalf("expected distinct second page entity, got %+v", page2)
 	}
 
-	// 2. message_get by primary key (F11) returns message + sanitized delivery summary (R3).
+	// 1b. entity_get returns entity + head snapshot + bounded recent observations (pure read).
+	entGetRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolEntityGet,
+		Arguments: map[string]any{"entity_id": m1.Message.EntityID, "observations_limit": 10},
+	})
+	if err != nil {
+		t.Fatalf("entity_get: %v", err)
+	}
+	entGot := parseToolJSON[domain.EntityGetOutput](t, entGetRes)
+	if entGot.Entity.ID != m1.Message.EntityID || entGot.HeadMessage.ID != m1.Message.ID || len(entGot.Observations) != 1 || entGot.Entity.ReadStatus != domain.ReadStatusUnread {
+		t.Fatalf("unexpected entity_get output: %+v", entGot)
+	}
+
+	// 2. message_get by primary key (F11) returns message + sanitized bounded delivery summary (R3).
 	getRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      ToolMessageGet,
 		Arguments: map[string]any{"message_id": m1.Message.ID},
@@ -935,7 +967,7 @@ func TestWhitelistedToolsBehaviorTriageProtectionCASAndTriState(t *testing.T) {
 		t.Fatalf("message_get: %v", err)
 	}
 	got := parseToolJSON[MessageGetMCPOutput](t, getRes)
-	if got.Message.ID != m1.Message.ID || len(got.Deliveries) != 1 || got.Deliveries[0].TargetID != "webhook-1" {
+	if got.Message.ID != m1.Message.ID || len(got.Deliveries) != 1 || got.Deliveries[0].TargetID != "webhook-1" || got.HasMore {
 		t.Fatalf("unexpected message_get output: %+v", got)
 	}
 
@@ -951,54 +983,57 @@ func TestWhitelistedToolsBehaviorTriageProtectionCASAndTriState(t *testing.T) {
 		t.Fatalf("expected not_found, got %q", domErr.Code)
 	}
 
-	// 3. message_triage: reject actor="human", actor=null, missing expected_revision.
+	// 3. entity_triage: reject actor="human", actor="system", actor=null, missing expected_revision, based_on_seq > current.
 	for _, badArgs := range []map[string]any{
-		{"message_id": m1.Message.ID, "triage_status": "triaged", "expected_revision": 0, "actor": "human"},
-		{"message_id": m1.Message.ID, "triage_status": "triaged", "expected_revision": 0, "actor": nil},
-		{"message_id": m1.Message.ID, "triage_status": "triaged", "actor": "agent"},
+		{"entity_id": m1.Message.EntityID, "triage_status": "triaged", "expected_revision": 0, "actor": "human"},
+		{"entity_id": m1.Message.EntityID, "triage_status": "triaged", "expected_revision": 0, "actor": "system"},
+		{"entity_id": m1.Message.EntityID, "triage_status": "triaged", "expected_revision": 0, "actor": nil},
+		{"entity_id": m1.Message.EntityID, "triage_status": "triaged", "actor": "agent"},
+		{"entity_id": m1.Message.EntityID, "triage_status": "triaged", "expected_revision": 0, "based_on_seq": 99},
 	} {
 		res, err := session.CallTool(ctx, &mcp.CallToolParams{
-			Name:      ToolMessageTriage,
+			Name:      ToolEntityTriage,
 			Arguments: badArgs,
 		})
 		if err != nil {
-			t.Fatalf("message_triage(%v): %v", badArgs, err)
+			t.Fatalf("entity_triage(%v): %v", badArgs, err)
 		}
 		if domErr := parseToolError(t, res); domErr.Code != domain.ErrCodeInvalidArgument {
-			t.Fatalf("message_triage(%v): got %q, want invalid_argument", badArgs, domErr.Code)
+			t.Fatalf("entity_triage(%v): got %q, want invalid_argument", badArgs, domErr.Code)
 		}
 	}
 
-	// 4. message_triage with actor omitted -> host hardcodes actor="agent", sets lossless labels & summary.
+	// 4. entity_triage with actor omitted -> host hardcodes actor="agent", sets lossless labels & summary.
 	triage1Res, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: ToolMessageTriage,
+		Name: ToolEntityTriage,
 		Arguments: map[string]any{
-			"message_id":        m1.Message.ID,
+			"entity_id":         m1.Message.EntityID,
 			"triage_status":     "triaged",
 			"expected_revision": 0,
+			"based_on_seq":      1,
 			"summary":           "Agent summary",
 			"labels":            []string{" a, b ", "line1\nline2"},
 		},
 	})
 	if err != nil {
-		t.Fatalf("message_triage 1: %v", err)
+		t.Fatalf("entity_triage 1: %v", err)
 	}
-	t1 := parseToolJSON[messageTriageOutput](t, triage1Res)
-	if t1.Message.TriagedBy == nil || *t1.Message.TriagedBy != domain.TriageActorAgent {
-		t.Fatalf("expected triaged_by=agent, got %+v", t1.Message.TriagedBy)
+	t1 := parseToolJSON[entityTriageOutput](t, triage1Res)
+	if t1.Entity.TriagedBy == nil || *t1.Entity.TriagedBy != domain.TriageActorAgent {
+		t.Fatalf("expected triaged_by=agent, got %+v", t1.Entity.TriagedBy)
 	}
-	if t1.Message.TriageRevision != 1 || t1.Message.Summary == nil || *t1.Message.Summary != "Agent summary" {
-		t.Fatalf("unexpected triage1 output: %+v", t1.Message)
+	if t1.Entity.TriageRevision != 1 || t1.Entity.Summary == nil || *t1.Entity.Summary != "Agent summary" {
+		t.Fatalf("unexpected triage1 output: %+v", t1.Entity)
 	}
-	if !slices.Equal(t1.Message.Labels, []string{" a, b ", "line1\nline2"}) {
-		t.Fatalf("expected lossless labels preserved, got %#v", t1.Message.Labels)
+	if !slices.Equal(t1.Entity.Labels, []string{" a, b ", "line1\nline2"}) {
+		t.Fatalf("expected lossless labels preserved, got %#v", t1.Entity.Labels)
 	}
 
 	// 5. Tri-state patch: omit summary (preserve) + null labels (clear).
 	triage2Res, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: ToolMessageTriage,
+		Name: ToolEntityTriage,
 		Arguments: map[string]any{
-			"message_id":        m1.Message.ID,
+			"entity_id":         m1.Message.EntityID,
 			"triage_status":     "dismissed",
 			"actor":             "agent",
 			"expected_revision": 1,
@@ -1006,66 +1041,66 @@ func TestWhitelistedToolsBehaviorTriageProtectionCASAndTriState(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("message_triage 2: %v", err)
+		t.Fatalf("entity_triage 2: %v", err)
 	}
-	t2 := parseToolJSON[messageTriageOutput](t, triage2Res)
-	if t2.Message.TriageRevision != 2 || t2.Message.Summary == nil || *t2.Message.Summary != "Agent summary" {
-		t.Fatalf("expected summary preserved on omit, got %+v", t2.Message)
+	t2 := parseToolJSON[entityTriageOutput](t, triage2Res)
+	if t2.Entity.TriageRevision != 2 || t2.Entity.Summary == nil || *t2.Entity.Summary != "Agent summary" {
+		t.Fatalf("expected summary preserved on omit, got %+v", t2.Entity)
 	}
-	if len(t2.Message.Labels) != 0 {
-		t.Fatalf("expected labels cleared on null, got %#v", t2.Message.Labels)
+	if len(t2.Entity.Labels) != 0 {
+		t.Fatalf("expected labels cleared on null, got %#v", t2.Entity.Labels)
 	}
 
 	// 6. Tri-state patch: null summary (clear) + omit labels (preserve).
 	triage3Res, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: ToolMessageTriage,
+		Name: ToolEntityTriage,
 		Arguments: map[string]any{
-			"message_id":        m1.Message.ID,
+			"entity_id":         m1.Message.EntityID,
 			"triage_status":     "dismissed",
 			"expected_revision": 2,
 			"summary":           nil,
 		},
 	})
 	if err != nil {
-		t.Fatalf("message_triage 3: %v", err)
+		t.Fatalf("entity_triage 3: %v", err)
 	}
-	t3 := parseToolJSON[messageTriageOutput](t, triage3Res)
-	if t3.Message.TriageRevision != 3 || t3.Message.Summary != nil {
-		t.Fatalf("expected summary cleared on null, got %+v", t3.Message)
+	t3 := parseToolJSON[entityTriageOutput](t, triage3Res)
+	if t3.Entity.TriageRevision != 3 || t3.Entity.Summary != nil {
+		t.Fatalf("expected summary cleared on null, got %+v", t3.Entity)
 	}
 
-	// 7. Stale expected_revision -> triage_conflict with current snapshot.
+	// 7. Stale expected_revision -> triage_conflict with CurrentEntity snapshot (both revisions).
 	conflictRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: ToolMessageTriage,
+		Name: ToolEntityTriage,
 		Arguments: map[string]any{
-			"message_id":        m1.Message.ID,
+			"entity_id":         m1.Message.EntityID,
 			"triage_status":     "archived",
 			"expected_revision": 1,
 		},
 	})
 	if err != nil {
-		t.Fatalf("message_triage conflict: %v", err)
+		t.Fatalf("entity_triage conflict: %v", err)
 	}
 	conflictErr := parseToolError(t, conflictRes)
-	if conflictErr.Code != domain.ErrCodeTriageConflict || conflictErr.Current == nil || conflictErr.Current.TriageRevision != 3 {
-		t.Fatalf("expected triage_conflict with current revision 3, got %+v", conflictErr)
+	if conflictErr.Code != domain.ErrCodeTriageConflict || conflictErr.CurrentEntity == nil || conflictErr.CurrentEntity.TriageRevision != 3 || conflictErr.CurrentEntity.ObservationSeq != 1 {
+		t.Fatalf("expected triage_conflict with current_entity revision 3 / obs_seq 1, got %+v", conflictErr)
 	}
 
-	// 8. Human-triaged message protected (R6, even if expected_revision is stale).
+	// 8. Human-triaged entity protected (even if expected_revision is stale).
 	protectedRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: ToolMessageTriage,
+		Name: ToolEntityTriage,
 		Arguments: map[string]any{
-			"message_id":        m2.Message.ID,
+			"entity_id":         m2.Message.EntityID,
 			"triage_status":     "dismissed",
 			"expected_revision": 0,
 		},
 	})
 	if err != nil {
-		t.Fatalf("message_triage protected: %v", err)
+		t.Fatalf("entity_triage protected: %v", err)
 	}
 	protectedErr := parseToolError(t, protectedRes)
-	if protectedErr.Code != domain.ErrCodeHumanTriageProtected || protectedErr.Current == nil || protectedErr.Current.TriageStatus != domain.TriageStatusArchived {
-		t.Fatalf("expected human_triage_protected with current archived snapshot, got %+v", protectedErr)
+	if protectedErr.Code != domain.ErrCodeHumanTriageProtected || protectedErr.CurrentEntity == nil || protectedErr.CurrentEntity.TriageStatus != domain.TriageStatusArchived {
+		t.Fatalf("expected human_triage_protected with current_entity archived snapshot, got %+v", protectedErr)
 	}
 
 	// 9. event_list single snapshot returns events, latest_seq, next_after_seq, has_more.
@@ -1908,15 +1943,15 @@ func TestStrictJSONRejectsCaseFoldedAndDuplicateKeys(t *testing.T) {
 	}{
 		{
 			name: "case_folded_actor_override",
-			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"message_triage","arguments":{"message_id":%q,"actor":"human","ACTOR":"agent","expected_revision":0,"triage_status":"triaged"}}}`, msgOut.Message.ID),
+			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"entity_triage","arguments":{"entity_id":%q,"actor":"human","ACTOR":"agent","expected_revision":0,"triage_status":"triaged"}}}`, msgOut.Message.EntityID),
 		},
 		{
 			name: "uppercase_actor_alias",
-			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"message_triage","arguments":{"message_id":%q,"ACTOR":"agent","expected_revision":0,"triage_status":"triaged"}}}`, msgOut.Message.ID),
+			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"entity_triage","arguments":{"entity_id":%q,"ACTOR":"agent","expected_revision":0,"triage_status":"triaged"}}}`, msgOut.Message.EntityID),
 		},
 		{
 			name: "exact_duplicate_actor_key",
-			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"message_triage","arguments":{"message_id":%q,"actor":"human","actor":"agent","expected_revision":0,"triage_status":"triaged"}}}`, msgOut.Message.ID),
+			body: fmt.Sprintf(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"entity_triage","arguments":{"entity_id":%q,"actor":"human","actor":"agent","expected_revision":0,"triage_status":"triaged"}}}`, msgOut.Message.EntityID),
 		},
 		{
 			name: "case_folded_message_id_on_message_get",

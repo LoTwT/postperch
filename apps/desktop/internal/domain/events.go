@@ -12,6 +12,10 @@ const (
 	EventMessageReceived    EventType = "message.received"
 	EventMessageReadChanged EventType = "message.read_changed"
 	EventMessageTriaged     EventType = "message.triaged"
+	EventEntityObserved     EventType = "entity.observed"
+	EventEntityTriaged      EventType = "entity.triaged"
+	EventEntityResurfaced   EventType = "entity.resurfaced"
+	EventEntityReadChanged  EventType = "entity.read_changed"
 	EventDeliveryPending    EventType = "delivery.pending"
 	EventDeliveryClaimed    EventType = "delivery.claimed"
 	EventDeliveryDelivered  EventType = "delivery.delivered"
@@ -37,6 +41,10 @@ func IsValidEventType(t EventType) bool {
 	case EventMessageReceived,
 		EventMessageReadChanged,
 		EventMessageTriaged,
+		EventEntityObserved,
+		EventEntityTriaged,
+		EventEntityResurfaced,
+		EventEntityReadChanged,
 		EventDeliveryPending,
 		EventDeliveryClaimed,
 		EventDeliveryDelivered,
@@ -50,6 +58,24 @@ func IsValidEventType(t EventType) bool {
 
 func IsMessageEvent(t EventType) bool {
 	return strings.HasPrefix(string(t), "message.")
+}
+
+func IsEntityEvent(t EventType) bool {
+	switch t {
+	case EventEntityObserved,
+		EventEntityTriaged,
+		EventEntityResurfaced,
+		EventEntityReadChanged:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsInboxEvent reports whether an event advances the postperch://inbox watermark and triggers
+// inbox resource update notifications.
+func IsInboxEvent(t EventType) bool {
+	return IsMessageEvent(t) || IsEntityEvent(t)
 }
 
 func IsDeliveryEvent(t EventType) bool {
@@ -78,7 +104,7 @@ func AffectedResourceURIs(events []DomainEvent) []string {
 	uris := []string{ResourceURIEvents}
 
 	for _, ev := range events {
-		if IsMessageEvent(ev.Type) {
+		if IsInboxEvent(ev.Type) {
 			if _, ok := seen[ResourceURIInbox]; !ok {
 				seen[ResourceURIInbox] = struct{}{}
 				uris = append(uris, ResourceURIInbox)
@@ -172,6 +198,166 @@ func NewMessageTriagedEvent(msg Message, recordedAt string) (NewDomainEvent, err
 		RecordedAt: recordedAt,
 		EntityID:   msg.ID,
 		SourceID:   msg.SourceID,
+		Payload:    payload,
+	}, nil
+}
+
+func NewEntityObservedEvent(
+	entity Entity,
+	messageID string,
+	change ObservationChange,
+	recordedAt string,
+) (NewDomainEvent, error) {
+	payload, err := json.Marshal(struct {
+		EntityID       string            `json:"entity_id"`
+		SourceKey      string            `json:"source_key"`
+		EntityKey      string            `json:"entity_key"`
+		MessageID      string            `json:"message_id"`
+		Change         ObservationChange `json:"change"`
+		ObservedState  string            `json:"observed_state"`
+		ObservationSeq int64             `json:"observation_seq"`
+		TriageStatus   TriageStatus      `json:"triage_status"`
+		TriageRevision int64             `json:"triage_revision"`
+		ReadStatus     ReadStatus        `json:"read_status"`
+	}{
+		EntityID:       entity.ID,
+		SourceKey:      entity.SourceKey,
+		EntityKey:      entity.EntityKey,
+		MessageID:      messageID,
+		Change:         change,
+		ObservedState:  entity.ObservedState,
+		ObservationSeq: entity.ObservationSeq,
+		TriageStatus:   entity.TriageStatus,
+		TriageRevision: entity.TriageRevision,
+		ReadStatus:     entity.ReadStatus,
+	})
+	if err != nil {
+		return NewDomainEvent{}, err
+	}
+	return NewDomainEvent{
+		Type:       EventEntityObserved,
+		RecordedAt: recordedAt,
+		EntityID:   entity.ID,
+		SourceID:   entity.SourceKey,
+		Payload:    payload,
+	}, nil
+}
+
+func NewEntityTriagedEvent(
+	entity Entity,
+	actor TriageActor,
+	reason string,
+	recordedAt string,
+) (NewDomainEvent, error) {
+	labels := entity.Labels
+	if labels == nil {
+		labels = []string{}
+	}
+	var actorPtr *TriageActor
+	if actor != "" {
+		a := actor
+		actorPtr = &a
+	}
+	payload, err := json.Marshal(struct {
+		EntityID       string       `json:"entity_id"`
+		MessageID      string       `json:"message_id,omitempty"`
+		TriageStatus   TriageStatus `json:"triage_status"`
+		Actor          *TriageActor `json:"actor,omitempty"`
+		TriagedBy      *TriageActor `json:"triaged_by,omitempty"`
+		Labels         []string     `json:"labels"`
+		TriagedAt      *string      `json:"triaged_at,omitempty"`
+		Summary        *string      `json:"summary,omitempty"`
+		ObservationSeq int64        `json:"observation_seq"`
+		TriageRevision int64        `json:"triage_revision"`
+		Reason         string       `json:"reason,omitempty"`
+	}{
+		EntityID:       entity.ID,
+		MessageID:      entity.HeadMessageID,
+		TriageStatus:   entity.TriageStatus,
+		Actor:          actorPtr,
+		TriagedBy:      entity.TriagedBy,
+		Labels:         labels,
+		TriagedAt:      entity.TriagedAt,
+		Summary:        entity.Summary,
+		ObservationSeq: entity.ObservationSeq,
+		TriageRevision: entity.TriageRevision,
+		Reason:         reason,
+	})
+	if err != nil {
+		return NewDomainEvent{}, err
+	}
+	return NewDomainEvent{
+		Type:       EventEntityTriaged,
+		RecordedAt: recordedAt,
+		EntityID:   entity.ID,
+		SourceID:   entity.SourceKey,
+		Payload:    payload,
+	}, nil
+}
+
+func NewEntityResurfacedEvent(
+	entity Entity,
+	messageID string,
+	previousStatus TriageStatus,
+	reason string,
+	recordedAt string,
+) (NewDomainEvent, error) {
+	actor := TriageActorSystem
+	payload, err := json.Marshal(struct {
+		EntityID       string       `json:"entity_id"`
+		MessageID      string       `json:"message_id"`
+		ObservationSeq int64        `json:"observation_seq"`
+		TriageRevision int64        `json:"triage_revision"`
+		PreviousStatus TriageStatus `json:"previous_status"`
+		TriageStatus   TriageStatus `json:"triage_status"`
+		Actor          TriageActor  `json:"actor"`
+		Reason         string       `json:"reason"`
+	}{
+		EntityID:       entity.ID,
+		MessageID:      messageID,
+		ObservationSeq: entity.ObservationSeq,
+		TriageRevision: entity.TriageRevision,
+		PreviousStatus: previousStatus,
+		TriageStatus:   entity.TriageStatus,
+		Actor:          actor,
+		Reason:         reason,
+	})
+	if err != nil {
+		return NewDomainEvent{}, err
+	}
+	return NewDomainEvent{
+		Type:       EventEntityResurfaced,
+		RecordedAt: recordedAt,
+		EntityID:   entity.ID,
+		SourceID:   entity.SourceKey,
+		Payload:    payload,
+	}, nil
+}
+
+func NewEntityReadChangedEvent(entity Entity, recordedAt string) (NewDomainEvent, error) {
+	payload, err := json.Marshal(struct {
+		EntityID       string     `json:"entity_id"`
+		MessageID      string     `json:"message_id,omitempty"`
+		ObservationSeq int64      `json:"observation_seq"`
+		TriageRevision int64      `json:"triage_revision"`
+		ReadStatus     ReadStatus `json:"read_status"`
+		ReadAt         *string    `json:"read_at,omitempty"`
+	}{
+		EntityID:       entity.ID,
+		MessageID:      entity.HeadMessageID,
+		ObservationSeq: entity.ObservationSeq,
+		TriageRevision: entity.TriageRevision,
+		ReadStatus:     entity.ReadStatus,
+		ReadAt:         entity.ReadAt,
+	})
+	if err != nil {
+		return NewDomainEvent{}, err
+	}
+	return NewDomainEvent{
+		Type:       EventEntityReadChanged,
+		RecordedAt: recordedAt,
+		EntityID:   entity.ID,
+		SourceID:   entity.SourceKey,
 		Payload:    payload,
 	}, nil
 }

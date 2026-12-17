@@ -632,7 +632,9 @@ func TestM5FullBaseEndToEndAcceptance(t *testing.T) {
 			"MCP_TOKEN="+token1,
 			"CONTROL_URL="+controlSrv.URL,
 			"AGENT_MSG_ID="+agentMsg.ID,
+			"AGENT_ENTITY_ID="+agentMsg.EntityID,
 			"HUMAN_MSG_ID="+humanMsg.ID,
+			"HUMAN_ENTITY_ID="+humanMsg.EntityID,
 			"EXPECTED_VERSION="+desktopVersion,
 		)
 
@@ -1299,7 +1301,9 @@ const endpoint = process.env.MCP_ENDPOINT
 const token1 = process.env.MCP_TOKEN
 const controlUrl = process.env.CONTROL_URL
 const agentMsgId = process.env.AGENT_MSG_ID
+const agentEntityId = process.env.AGENT_ENTITY_ID
 const humanMsgId = process.env.HUMAN_MSG_ID
+const humanEntityId = process.env.HUMAN_ENTITY_ID
 const expectedVersion = process.env.EXPECTED_VERSION
 
 const { Client } = await import(pathToFileURL(path.join(sdkBase, "client/index.js")).href)
@@ -1366,10 +1370,11 @@ assert.ok(oldSessionId && oldSessionId.length > 0, "expected Mcp-Session-Id")
 
 const toolsResp = await client1.listTools()
 assert.deepEqual(toolsResp.tools.map((t) => t.name).sort(), [
+  "entity_get",
+  "entity_list",
+  "entity_triage",
   "event_list",
   "message_get",
-  "message_list",
-  "message_triage",
 ])
 
 const resourcesResp = await client1.listResources()
@@ -1378,27 +1383,28 @@ assert.deepEqual(resourcesResp.resources.map((r) => r.uri).sort(), [
   "postperch://inbox",
 ])
 
-// Agent triage of untriaged Canary message
+// Agent triage of untriaged Canary entity
 const triageRes = await client1.callTool({
-  name: "message_triage",
+  name: "entity_triage",
   arguments: {
-    message_id: agentMsgId,
+    entity_id: agentEntityId,
     triage_status: "triaged",
     expected_revision: 0,
+    based_on_seq: 1,
     summary: "M5 agent triaged for delivery",
     labels: ["m5-agent", "ready"],
   },
 })
 assert.ok(!triageRes.isError)
 const triaged = parseToolText(triageRes)
-assert.equal(triaged.message.triaged_by, "agent")
-assert.equal(triaged.message.triage_revision, 1)
+assert.equal(triaged.entity.triaged_by, "agent")
+assert.equal(triaged.entity.triage_revision, 1)
 
 // Human triage protection MUST block external Agent
 const protectedRes = await client1.callTool({
-  name: "message_triage",
+  name: "entity_triage",
   arguments: {
-    message_id: humanMsgId,
+    entity_id: humanEntityId,
     triage_status: "dismissed",
     expected_revision: 1,
   },
@@ -1408,9 +1414,9 @@ assert.equal(parseToolText(protectedRes).error.code, "human_triage_protected")
 
 // Disallowed override_human field MUST return invalid_argument
 const overrideRes = await client1.callTool({
-  name: "message_triage",
+  name: "entity_triage",
   arguments: {
-    message_id: humanMsgId,
+    entity_id: humanEntityId,
     triage_status: "dismissed",
     expected_revision: 1,
     override_human: true,
@@ -1475,7 +1481,7 @@ const transport2 = new StreamableHTTPClientTransport(new URL(endpoint), {
 const client2 = new Client({ name: "postperch-m5-acceptance-2", version: "1.0.0" })
 await client2.connect(transport2)
 const toolsAfter = await client2.listTools()
-assert.equal(toolsAfter.tools.length, 4)
+assert.equal(toolsAfter.tools.length, 5)
 await transport2.terminateSession()
 await client2.close()
 

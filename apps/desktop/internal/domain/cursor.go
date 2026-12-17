@@ -12,6 +12,7 @@ type CursorKind string
 
 const (
 	CursorKindMessage  CursorKind = "message"
+	CursorKindEntity   CursorKind = "entity"
 	CursorKindDelivery CursorKind = "delivery"
 )
 

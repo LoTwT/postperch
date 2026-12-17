@@ -108,17 +108,9 @@ func (s *SQLiteStore) PluginInstanceReserveInstall(
 	reservationToken := s.idGen.NextID()
 	var reserved domain.PluginInstance
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		var existingID string
-		err := wtx.conn.QueryRowContext(
-			ctx,
-			"SELECT instance_id FROM plugin_instances WHERE instance_id = ?",
-			placeholder.InstanceID,
-		).Scan(&existingID)
-		if err == nil {
-			return domain.Conflict(fmt.Sprintf("plugin instance %q already exists", placeholder.InstanceID))
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("check existing plugin instance %q: %w", placeholder.InstanceID, err)
+		nowISO := domain.FormatUTC(s.clock.Now())
+		if err := checkAndReserveInstanceIDTx(ctx, wtx.conn, placeholder.InstanceID, nowISO); err != nil {
+			return err
 		}
 		if validatedTarget != nil {
 			if existing, found, err := queryActiveTargetConfigTx(ctx, wtx.conn, validatedTarget.TargetID); err != nil {
@@ -128,8 +120,7 @@ func (s *SQLiteStore) PluginInstanceReserveInstall(
 			}
 		}
 
-		nowISO := domain.FormatUTC(s.clock.Now())
-		_, err = wtx.conn.ExecContext(
+		_, err := wtx.conn.ExecContext(
 			ctx,
 			`INSERT INTO plugin_instances (
 				instance_id, plugin_id, kind, display_name, artifact_path,
@@ -169,9 +160,8 @@ func (s *SQLiteStore) PluginInstanceReserveInstall(
 	return reserved, reservationToken, nil
 }
 
-// PluginInstanceActivateWithTarget executes Phase 2 of two-phase plugin installation (R5):
-// verifies ownership via reservationToken, removes the temporary reservation marker, atomically
-// publishes the bound target_configs row (if any), and activates plugin_instances in ONE BEGIN IMMEDIATE tx.
+// PluginInstanceActivateWithTarget executes Phase 2 of two-phase plugin installation (R5)
+// without restoring a tombstoned source.
 func (s *SQLiteStore) PluginInstanceActivateWithTarget(
 	ctx context.Context,
 	instanceID string,
@@ -180,11 +170,31 @@ func (s *SQLiteStore) PluginInstanceActivateWithTarget(
 	paused bool,
 	targetIn *domain.TargetConfigCreateInput,
 ) (domain.PluginInstance, *domain.TargetConfig, error) {
+	return s.PluginInstanceActivateWithSourceAndTarget(ctx, instanceID, reservationToken, enabled, paused, "", targetIn)
+}
+
+// PluginInstanceActivateWithSourceAndTarget executes Phase 2 of two-phase plugin installation (R5):
+// verifies ownership via reservationToken, removes the temporary reservation marker, atomically
+// creates or restores the bound sources row (for kind=="source") or publishes target_configs
+// (for kind=="target"), and activates plugin_instances in ONE BEGIN IMMEDIATE transaction.
+func (s *SQLiteStore) PluginInstanceActivateWithSourceAndTarget(
+	ctx context.Context,
+	instanceID string,
+	reservationToken string,
+	enabled bool,
+	paused bool,
+	restoreSourceKey string,
+	targetIn *domain.TargetConfigCreateInput,
+) (domain.PluginInstance, *domain.TargetConfig, error) {
 	if strings.TrimSpace(instanceID) == "" {
 		return domain.PluginInstance{}, nil, domain.InvalidArgument("instance_id must be a non-empty string")
 	}
 	if strings.TrimSpace(reservationToken) == "" {
 		return domain.PluginInstance{}, nil, domain.InvalidArgument("reservation_token must be a non-empty string")
+	}
+	trimmedRestoreKey := strings.TrimSpace(restoreSourceKey)
+	if restoreSourceKey != "" && trimmedRestoreKey == "" {
+		return domain.PluginInstance{}, nil, domain.InvalidArgument("restore_source_key must not be whitespace-only")
 	}
 
 	var validatedTarget *domain.ValidatedTargetConfigCreateInput
@@ -219,6 +229,9 @@ func (s *SQLiteStore) PluginInstanceActivateWithTarget(
 		if err := verifyInstallReservationTokenTx(ctx, wtx.conn, instanceID, reservationToken); err != nil {
 			return err
 		}
+		if trimmedRestoreKey != "" && cur.Kind != domain.PluginKindSource {
+			return domain.InvalidArgument("restore_source_key is only allowed for source plugins")
+		}
 
 		nowISO := domain.FormatUTC(s.clock.Now())
 
@@ -229,6 +242,60 @@ func (s *SQLiteStore) PluginInstanceActivateWithTarget(
 			installReservationKVKey,
 		); err != nil {
 			return fmt.Errorf("clear install reservation token for %q: %w", instanceID, err)
+		}
+
+		if cur.Kind == domain.PluginKindSource {
+			if trimmedRestoreKey != "" {
+				res, err := wtx.conn.ExecContext(
+					ctx,
+					`UPDATE sources
+					 SET status = 'active',
+					     bound_instance_id = ?,
+					     display_name = ?,
+					     updated_at = ?
+					 WHERE source_key = ?
+					   AND plugin_id = ?
+					   AND status = 'tombstoned'
+					   AND bound_instance_id IS NULL`,
+					cur.InstanceID,
+					cur.DisplayName,
+					nowISO,
+					trimmedRestoreKey,
+					cur.PluginID,
+				)
+				if err != nil {
+					return fmt.Errorf("restore tombstoned source %q: %w", trimmedRestoreKey, err)
+				}
+				affected, err := res.RowsAffected()
+				if err != nil {
+					return fmt.Errorf("check restored source %q rows affected: %w", trimmedRestoreKey, err)
+				}
+				if affected != 1 {
+					return domain.Conflict(
+						fmt.Sprintf(
+							"tombstoned source %q for plugin %q is unavailable or already restored",
+							trimmedRestoreKey,
+							cur.PluginID,
+						),
+					)
+				}
+			} else {
+				if _, err := wtx.conn.ExecContext(
+					ctx,
+					`INSERT INTO sources (
+						source_key, plugin_id, display_name, status, bound_instance_id,
+						auto_archive_on_terminal, created_at, updated_at
+					) VALUES (?, ?, ?, 'active', ?, 0, ?, ?)`,
+					cur.InstanceID,
+					cur.PluginID,
+					cur.DisplayName,
+					cur.InstanceID,
+					nowISO,
+					nowISO,
+				); err != nil {
+					return fmt.Errorf("create active source for instance %q: %w", cur.InstanceID, err)
+				}
+			}
 		}
 
 		if validatedTarget != nil {
@@ -335,6 +402,55 @@ func (s *SQLiteStore) PluginInstanceRollbackReserved(
 	})
 }
 
+func checkAndReserveInstanceIDTx(ctx context.Context, conn *sql.Conn, instanceID, nowISO string) error {
+	var existingID string
+	err := conn.QueryRowContext(
+		ctx,
+		"SELECT instance_id FROM plugin_instances WHERE instance_id = ?",
+		instanceID,
+	).Scan(&existingID)
+	if err == nil {
+		return domain.Conflict(fmt.Sprintf("plugin instance %q already exists", instanceID))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check existing plugin instance %q: %w", instanceID, err)
+	}
+
+	err = conn.QueryRowContext(
+		ctx,
+		"SELECT instance_id FROM used_instance_ids WHERE instance_id = ?",
+		instanceID,
+	).Scan(&existingID)
+	if err == nil {
+		return domain.Conflict(fmt.Sprintf("plugin instance_id %q was previously used and cannot be reused", instanceID))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check used_instance_ids for %q: %w", instanceID, err)
+	}
+
+	err = conn.QueryRowContext(
+		ctx,
+		"SELECT source_key FROM sources WHERE source_key = ?",
+		instanceID,
+	).Scan(&existingID)
+	if err == nil {
+		return domain.Conflict(fmt.Sprintf("plugin instance_id %q conflicts with existing source_key and cannot be reused", instanceID))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check sources.source_key for %q: %w", instanceID, err)
+	}
+
+	if _, err := conn.ExecContext(
+		ctx,
+		"INSERT INTO used_instance_ids (instance_id, created_at) VALUES (?, ?)",
+		instanceID,
+		nowISO,
+	); err != nil {
+		return fmt.Errorf("record used_instance_id %q: %w", instanceID, err)
+	}
+	return nil
+}
+
 func verifyInstallReservationTokenTx(ctx context.Context, conn *sql.Conn, instanceID, reservationToken string) error {
 	var storedToken string
 	err := conn.QueryRowContext(
@@ -400,24 +516,15 @@ func (s *SQLiteStore) PluginInstanceCreateWithTarget(
 		createdTarget *domain.TargetConfig
 	)
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		var existingID string
-		err := wtx.conn.QueryRowContext(
-			ctx,
-			"SELECT instance_id FROM plugin_instances WHERE instance_id = ?",
-			inst.InstanceID,
-		).Scan(&existingID)
-		if err == nil {
-			return domain.Conflict(fmt.Sprintf("plugin instance %q already exists", inst.InstanceID))
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("check existing plugin instance %q: %w", inst.InstanceID, err)
+		nowISO := domain.FormatUTC(s.clock.Now())
+		if err := checkAndReserveInstanceIDTx(ctx, wtx.conn, inst.InstanceID, nowISO); err != nil {
+			return err
 		}
 
-		nowISO := domain.FormatUTC(s.clock.Now())
 		enabledInt := boolToInt(inst.Enabled)
 		pausedInt := boolToInt(inst.Paused)
 
-		_, err = wtx.conn.ExecContext(
+		_, err := wtx.conn.ExecContext(
 			ctx,
 			`INSERT INTO plugin_instances (
 				instance_id, plugin_id, kind, display_name, artifact_path,
@@ -446,6 +553,24 @@ func (s *SQLiteStore) PluginInstanceCreateWithTarget(
 		)
 		if err != nil {
 			return fmt.Errorf("insert plugin instance %q: %w", inst.InstanceID, err)
+		}
+
+		if inst.Kind == domain.PluginKindSource {
+			if _, err := wtx.conn.ExecContext(
+				ctx,
+				`INSERT INTO sources (
+					source_key, plugin_id, display_name, status, bound_instance_id,
+					auto_archive_on_terminal, created_at, updated_at
+				) VALUES (?, ?, ?, 'active', ?, 0, ?, ?)`,
+				inst.InstanceID,
+				inst.PluginID,
+				inst.DisplayName,
+				inst.InstanceID,
+				nowISO,
+				nowISO,
+			); err != nil {
+				return fmt.Errorf("create active source for plugin instance %q: %w", inst.InstanceID, err)
+			}
 		}
 
 		if validatedTarget != nil {
@@ -1301,7 +1426,7 @@ func (s *SQLiteStore) PluginInstanceRecordRunState(
 }
 
 // PluginInstanceRollbackNewWithTarget removes a freshly created plugin instance and its
-// freshly created (never-used) target_configs row when post-DB secret storage fails during install.
+// freshly created (never-used) target_configs/sources row when post-DB secret storage fails during install.
 func (s *SQLiteStore) PluginInstanceRollbackNewWithTarget(ctx context.Context, instanceID, targetInstanceID string) error {
 	if strings.TrimSpace(instanceID) == "" {
 		return domain.InvalidArgument("instance_id must be a non-empty string")
@@ -1317,6 +1442,9 @@ func (s *SQLiteStore) PluginInstanceRollbackNewWithTarget(ctx context.Context, i
 				return fmt.Errorf("rollback target config %q: %w", targetInstanceID, err)
 			}
 		}
+		if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM sources WHERE bound_instance_id = ?", instanceID); err != nil {
+			return fmt.Errorf("rollback source for instance %q: %w", instanceID, err)
+		}
 		if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM plugin_instances WHERE instance_id = ?", instanceID); err != nil {
 			return fmt.Errorf("rollback plugin instance %q: %w", instanceID, err)
 		}
@@ -1330,13 +1458,28 @@ func (s *SQLiteStore) PluginInstanceRollbackNewWithTarget(ctx context.Context, i
 	})
 }
 
-// PluginInstanceDelete removes a plugin instance along with its isolated plugin_kv and source_checkpoints.
+// PluginInstanceDelete tombstones any active bound source row (preserving display_name, entities,
+// and historical messages) and removes the plugin instance along with its isolated plugin_kv and
+// source_checkpoints inside ONE BEGIN IMMEDIATE transaction.
 func (s *SQLiteStore) PluginInstanceDelete(ctx context.Context, instanceID string) error {
 	if strings.TrimSpace(instanceID) == "" {
 		return domain.InvalidArgument("instance_id must be a non-empty string")
 	}
 
 	return s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		nowISO := domain.FormatUTC(s.clock.Now())
+		// Tombstone active bound source BEFORE deleting plugin_instances to satisfy FK constraint.
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			`UPDATE sources
+			 SET status = 'tombstoned', bound_instance_id = NULL, updated_at = ?
+			 WHERE bound_instance_id = ? AND status = 'active'`,
+			nowISO,
+			instanceID,
+		); err != nil {
+			return fmt.Errorf("tombstone bound source for %q: %w", instanceID, err)
+		}
+
 		res, err := wtx.conn.ExecContext(
 			ctx,
 			"DELETE FROM plugin_instances WHERE instance_id = ?",

@@ -1786,12 +1786,28 @@ func TestR5ConcurrentUninstallAndReinstallCannotClobberNewInstanceOrSecrets(t *t
 		t.Fatalf("timed out waiting for install #1 to reach 2nd secret write")
 	}
 
-	// Launch concurrent uninstall + fresh reinstall while install #1 is stalled.
-	reinstallDone := make(chan error, 1)
+	// Launch concurrent uninstall + reuse attempt (must be rejected under R2) + fresh install
+	// with a new instance_id while install #1 is stalled.
+	type concurrentResult struct {
+		reuseErr error
+		freshErr error
+	}
+	reinstallDone := make(chan concurrentResult, 1)
 	go func() {
 		_ = mgr.UninstallPlugin(ctx, "inst-r5-race")
-		_, i2Err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		_, reuseErr := mgr.InstallPlugin(ctx, InstallPluginInput{
 			InstanceID:             "inst-r5-race",
+			ArtifactPath:           targetPath,
+			ExpectedArtifactSHA256: preview.ArtifactSHA256,
+			ExpectedManifestHash:   preview.ManifestHash,
+			Config:                 map[string]any{"webhook_url": "http://127.0.0.1:42102/reuse"},
+			Secrets:                map[string]string{"webhook_token": newToken, "hmac_secret": newHMAC},
+			TargetID:               "tgt-r5-race",
+			TargetIdempotency:      domain.TargetIdempotencyDeliveryID,
+			TargetMaxAttempts:      3,
+		})
+		_, freshErr := mgr.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID:             "inst-r5-race-v2",
 			ArtifactPath:           targetPath,
 			ExpectedArtifactSHA256: preview.ArtifactSHA256,
 			ExpectedManifestHash:   preview.ManifestHash,
@@ -1801,14 +1817,14 @@ func TestR5ConcurrentUninstallAndReinstallCannotClobberNewInstanceOrSecrets(t *t
 			TargetIdempotency:      domain.TargetIdempotencyDeliveryID,
 			TargetMaxAttempts:      3,
 		})
-		reinstallDone <- i2Err
+		reinstallDone <- concurrentResult{reuseErr: reuseErr, freshErr: freshErr}
 	}()
 
 	// Verify reinstall is serialized behind install #1 (must NOT overtake while install #1 holds lifecycle lock).
 	select {
-	case rErr := <-reinstallDone:
+	case res := <-reinstallDone:
 		close(releaseFirstInstall)
-		t.Fatalf("R5 violation: concurrent reinstall overtook in-flight install #1 (err=%v)", rErr)
+		t.Fatalf("R5 violation: concurrent reinstall overtook in-flight install #1 (res=%+v)", res)
 	case <-time.After(30 * time.Millisecond):
 	}
 
@@ -1825,16 +1841,19 @@ func TestR5ConcurrentUninstallAndReinstallCannotClobberNewInstanceOrSecrets(t *t
 	}
 
 	select {
-	case rErr := <-reinstallDone:
-		if rErr != nil {
-			t.Fatalf("expected fresh reinstall #2 to succeed cleanly after install #1 rolled back, got %v", rErr)
+	case res := <-reinstallDone:
+		if !domain.IsErrorCode(res.reuseErr, domain.ErrCodeConflict) {
+			t.Fatalf("expected reusing rolled-back instance_id to return conflict, got %v", res.reuseErr)
+		}
+		if res.freshErr != nil {
+			t.Fatalf("expected fresh install with new instance_id to succeed cleanly after install #1 rolled back, got %v", res.freshErr)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for reinstall #2")
 	}
 
 	// Assert the new instance, its target, and its secrets are 100% intact!
-	inst, err := mgr.GetPlugin(ctx, "inst-r5-race")
+	inst, err := mgr.GetPlugin(ctx, "inst-r5-race-v2")
 	if err != nil {
 		t.Fatalf("R5 violation: new instance missing after install #1 rollback: %v", err)
 	}
@@ -1846,15 +1865,15 @@ func TestR5ConcurrentUninstallAndReinstallCannotClobberNewInstanceOrSecrets(t *t
 		t.Fatalf("R5 violation: new target_configs missing or wrong: (%+v, %v)", tc, err)
 	}
 	prov := NewSecretsStoreProvider(failSec)
-	if got, err := prov.GetSecret(ctx, "inst-r5-race", "webhook_token"); err != nil || got != newToken {
+	if got, err := prov.GetSecret(ctx, "inst-r5-race-v2", "webhook_token"); err != nil || got != newToken {
 		t.Fatalf("R5 violation: new webhook_token clobbered: (%q, %v)", got, err)
 	}
-	if got, err := prov.GetSecret(ctx, "inst-r5-race", "hmac_secret"); err != nil || got != newHMAC {
+	if got, err := prov.GetSecret(ctx, "inst-r5-race-v2", "hmac_secret"); err != nil || got != newHMAC {
 		t.Fatalf("R5 violation: new hmac_secret clobbered: (%q, %v)", got, err)
 	}
 
-	// Part 2: Store-level reservation ownership token directly blocks stale rollback/activation
-	// even if an out-of-band delete+reinstall replaced the placeholder row.
+	// Part 2: Store-level instance_id non-reuse blocks re-reserving a deleted ID, and
+	// reservation ownership token directly blocks stale rollback/activation.
 	_, oldResToken, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
 		InstanceID:           "inst-r5-token-check",
 		PluginID:             inst.PluginID,
@@ -1872,8 +1891,21 @@ func TestR5ConcurrentUninstallAndReinstallCannotClobberNewInstanceOrSecrets(t *t
 	if err := st.PluginInstanceDelete(ctx, "inst-r5-token-check"); err != nil {
 		t.Fatalf("out-of-band delete: %v", err)
 	}
-	_, newResToken, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+	if _, _, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
 		InstanceID:           "inst-r5-token-check",
+		PluginID:             inst.PluginID,
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Reused Instance",
+		ArtifactPath:         inst.ArtifactPath,
+		ApprovedSHA256:       inst.ApprovedSHA256,
+		ApprovedManifestJSON: inst.ApprovedManifestJSON,
+		ApprovalRecordJSON:   inst.ApprovalRecordJSON,
+		ConfigJSON:           inst.ConfigJSON,
+	}, nil); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("expected reusing deleted instance_id to return conflict, got %v", err)
+	}
+	_, newResToken, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+		InstanceID:           "inst-r5-token-check-v2",
 		PluginID:             inst.PluginID,
 		Kind:                 domain.PluginKindSource,
 		DisplayName:          "New Instance",
@@ -1886,16 +1918,19 @@ func TestR5ConcurrentUninstallAndReinstallCannotClobberNewInstanceOrSecrets(t *t
 	if err != nil {
 		t.Fatalf("ReserveInstall #2: %v", err)
 	}
-	if _, _, err := st.PluginInstanceActivateWithTarget(ctx, "inst-r5-token-check", newResToken, true, false, nil); err != nil {
+	if err := st.PluginInstanceRollbackReserved(ctx, "inst-r5-token-check-v2", oldResToken); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("R5 violation: wrong reservation token rollback must return conflict, got %v", err)
+	}
+	if _, _, err := st.PluginInstanceActivateWithTarget(ctx, "inst-r5-token-check-v2", oldResToken, true, false, nil); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("R5 violation: wrong reservation token activate must return conflict, got %v", err)
+	}
+	if _, _, err := st.PluginInstanceActivateWithTarget(ctx, "inst-r5-token-check-v2", newResToken, true, false, nil); err != nil {
 		t.Fatalf("Activate #2: %v", err)
 	}
-	if err := st.PluginInstanceRollbackReserved(ctx, "inst-r5-token-check", oldResToken); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
-		t.Fatalf("R5 violation: stale reservation token rollback must return conflict, got %v", err)
+	if err := st.PluginInstanceRollbackReserved(ctx, "inst-r5-token-check-v2", newResToken); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("R5 violation: post-activation stale reservation token rollback must return conflict, got %v", err)
 	}
-	if _, _, err := st.PluginInstanceActivateWithTarget(ctx, "inst-r5-token-check", oldResToken, true, false, nil); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
-		t.Fatalf("R5 violation: stale reservation token activate must return conflict, got %v", err)
-	}
-	stillThere, err := st.PluginInstanceGet(ctx, "inst-r5-token-check")
+	stillThere, err := st.PluginInstanceGet(ctx, "inst-r5-token-check-v2")
 	if err != nil || stillThere.DisplayName != "New Instance" || !stillThere.Enabled {
 		t.Fatalf("R5 violation: newer instance damaged by stale rollback: (%+v, %v)", stillThere, err)
 	}

@@ -231,12 +231,13 @@ type TriageDraft struct {
 	BaseSummary  *string
 	BaseLabels   []string
 
-	Status       domain.TriageStatus
-	StatusDirty  bool
-	SummaryText  string
-	SummaryDirty bool
-	Labels       []string
-	LabelsDirty  bool
+	Status         domain.TriageStatus
+	StatusDirty    bool
+	StatusExplicit bool
+	SummaryText    string
+	SummaryDirty   bool
+	Labels         []string
+	LabelsDirty    bool
 
 	// In-flight label editor inputs (R2: isolated per message & immune to background refreshes)
 	NewLabelInput        string
@@ -252,7 +253,7 @@ func (d *TriageDraft) IsDirty() bool {
 	if d == nil {
 		return false
 	}
-	return d.StatusDirty || d.SummaryDirty || d.LabelsDirty
+	return d.StatusDirty || d.StatusExplicit || d.SummaryDirty || d.LabelsDirty
 }
 
 func (d *TriageDraft) HasInFlightLabelInput() bool {
@@ -281,8 +282,11 @@ func (d *TriageDraft) RebaseFromServer(fresh domain.Message, adoptStatus bool) {
 	d.BaseSummary = cloneStringPtr(fresh.Summary)
 	d.BaseLabels = cloneStringSlice(fresh.Labels)
 
-	if adoptStatus || !d.StatusDirty {
+	if adoptStatus || (!d.StatusDirty && !d.StatusExplicit) {
 		d.Status = fresh.TriageStatus
+	}
+	if adoptStatus {
+		d.StatusExplicit = false
 	}
 	d.StatusDirty = (d.Status != d.BaseStatus)
 
@@ -1529,6 +1533,7 @@ func (c *inboxController) SetDraftStatus(st domain.TriageStatus) {
 	}
 	d.Status = st
 	d.StatusDirty = (st != d.BaseStatus)
+	d.StatusExplicit = true
 	c.editorStatus.Set(st)
 	c.commitDraftDirtyState(d)
 }
@@ -1781,6 +1786,7 @@ func (c *inboxController) QuickTriage(targetStatus domain.TriageStatus) {
 		ExpectedRevision: expectedRev,
 		Summary:          domain.Preserve[string](),
 		Labels:           domain.Preserve[[]string](),
+		ExplicitStatus:   true,
 	}
 	c.executeTriage(input, true)
 }
@@ -1799,10 +1805,12 @@ func (c *inboxController) SubmitDraft() {
 	targetStatus := c.editorStatus.Peek()
 	summaryPatch := domain.Preserve[string]()
 	labelsPatch := domain.Preserve[[]string]()
+	explicitStatus := false
 
 	if d != nil {
 		expectedRev = d.BaseRevision
 		targetStatus = d.Status
+		explicitStatus = d.StatusDirty || d.StatusExplicit
 		if d.SummaryDirty {
 			if strings.TrimSpace(d.SummaryText) == "" {
 				summaryPatch = domain.Clear[string]()
@@ -1826,6 +1834,7 @@ func (c *inboxController) SubmitDraft() {
 		ExpectedRevision: expectedRev,
 		Summary:          summaryPatch,
 		Labels:           labelsPatch,
+		ExplicitStatus:   explicitStatus,
 	}
 	c.executeTriage(input, false)
 }
@@ -1884,6 +1893,7 @@ func (c *inboxController) applySuccessfulTriage(updated domain.Message, quickSta
 		if d := c.drafts[id]; d != nil && d.HasInFlightLabelInput() {
 			// Preserve any in-flight label typing across full draft save while rebasing committed fields.
 			d.StatusDirty = false
+			d.StatusExplicit = false
 			d.SummaryDirty = false
 			d.LabelsDirty = false
 			d.RebaseFromServer(fresh, true)
