@@ -39,7 +39,7 @@ func renderTriageConflictDialog(ctrl *inboxController) {
 				if cs == nil {
 					return ""
 				}
-				return fmt.Sprintf("%s#%d#%d", cs.MessageID, cs.ServerLatest.TriageRevision, cs.ConflictCount)
+				return fmt.Sprintf("%s#%d#%d#%d", cs.EntityID, cs.ServerLatest.TriageRevision, cs.ServerLatest.ObservationSeq, cs.ConflictCount)
 			},
 			func(_ string) {
 				cs := ctrl.conflictState.Peek()
@@ -63,8 +63,18 @@ func renderTriageConflictDialog(ctrl *inboxController) {
 							s.Padding(2, 8),
 							s.Radius(paperSky.RadiusControl),
 						)
+						if cs.ServerLatest.ObservationSeq > 0 {
+							mygoui.Text(fmt.Sprintf("观测 #%d", cs.ServerLatest.ObservationSeq)).Style(
+								s.FontSize(12),
+								s.FontFeatures("tnum"),
+								s.TextColor(paperSky.TextSecondary),
+								s.Background(paperSky.SurfaceSubtle),
+								s.Padding(2, 8),
+								s.Radius(paperSky.RadiusControl),
+							)
+						}
 					})
-					mygoui.Text(cs.MessageTitle).Style(
+					mygoui.Text(cs.EntityTitle).Style(
 						s.FontSize(13),
 						s.TextColor(paperSky.TextSecondary),
 						s.MaxLines(1),
@@ -266,6 +276,18 @@ func renderActorBadge(actor *domain.TriageActor) {
 			s.FontWeight(s.Medium),
 			s.TextColor(paperSky.AgentFg),
 			s.Background(paperSky.AgentBg),
+			s.Padding(2, 8),
+			s.Radius(paperSky.RadiusControl),
+			s.NoShrink(true),
+		)
+		return
+	}
+	if *actor == domain.TriageActorSystem {
+		mygoui.Text("系统").Style(
+			s.FontSize(12),
+			s.FontWeight(s.Medium),
+			s.TextColor(paperSky.TextMuted),
+			s.Background(paperSky.SurfaceSubtle),
 			s.Padding(2, 8),
 			s.Radius(paperSky.RadiusControl),
 			s.NoShrink(true),

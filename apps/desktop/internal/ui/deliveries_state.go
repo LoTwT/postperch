@@ -749,9 +749,22 @@ func (d *deliveriesController) DispatchSelectedMessage() {
 		return
 	}
 
+	// Dispatch the exact currently viewed observation snapshot (selectedMessageID),
+	// verifying it belongs to the currently selected entity before creating any delivery.
+	if det.entity.ID == "" || det.entity.ID != d.inbox.selectedEntityID.Peek() {
+		return
+	}
+	targetMsgID := det.viewingMessage.ID
+	if targetMsgID == "" || det.viewingMessage.EntityID != det.entity.ID {
+		return
+	}
+	if selMsgID := d.inbox.selectedMessageID.Peek(); selMsgID != "" && selMsgID != targetMsgID {
+		return
+	}
+
 	// R1: Always check core SQLite for terminal "unknown" deliveries for (message_id, target_id)
 	// matching the active target instance before creating any new delivery.
-	existingUnknown, err := d.findLatestUnknownDeliveryForInstance(det.message.ID, activeTarget.TargetID, activeTarget.InstanceID)
+	existingUnknown, err := d.findLatestUnknownDeliveryForInstance(targetMsgID, activeTarget.TargetID, activeTarget.InstanceID)
 	if err != nil {
 		d.dispatchFeedback.Set("")
 		d.dispatchError.Set("核查历史交付状态失败：" + sanitizeUntrustedText(err.Error()))
@@ -764,7 +777,7 @@ func (d *deliveriesController) DispatchSelectedMessage() {
 		return
 	}
 
-	del, dispatchErr, cleanupErr := d.executeDispatchForInstance(det.message.ID, activeTarget.TargetID, activeTarget.InstanceID, 0)
+	del, dispatchErr, cleanupErr := d.executeDispatchForInstance(targetMsgID, activeTarget.TargetID, activeTarget.InstanceID, 0)
 	if dispatchErr != nil {
 		d.dispatchFeedback.Set("")
 		d.dispatchError.Set("发起外发失败：" + sanitizeUntrustedText(dispatchErr.Error()))
@@ -776,7 +789,11 @@ func (d *deliveriesController) DispatchSelectedMessage() {
 		return
 	}
 	d.dispatchError.Set("")
-	d.dispatchFeedback.Set(fmt.Sprintf("已创建交付 %s（请求编号 %s）", formatShortID(del.ID), formatShortID(del.RequestID)))
+	if det.entity.ObservationSeq > 1 && det.viewingMessage.ObservationSeq > 0 {
+		d.dispatchFeedback.Set(fmt.Sprintf("已外发快照 #%d · 创建交付 %s（请求编号 %s）", det.viewingMessage.ObservationSeq, formatShortID(del.ID), formatShortID(del.RequestID)))
+	} else {
+		d.dispatchFeedback.Set(fmt.Sprintf("已创建交付 %s（请求编号 %s）", formatShortID(del.ID), formatShortID(del.RequestID)))
+	}
 }
 
 func (d *deliveriesController) findLatestUnknownDeliveryForInstance(

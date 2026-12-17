@@ -264,7 +264,7 @@ func TestDeliveriesDefaultUnknownSixStateFilterPaginationAndEventBusLiveRefresh(
 	if err := tt.Click("查看原消息"); err != nil {
 		t.Fatalf("click 查看原消息: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if _, ok := tt.Find("detail-message-title"); !ok {
 		t.Fatalf("expected Inbox detail pane after clicking 查看原消息")
 	}
@@ -332,7 +332,7 @@ func TestInboxDetailDispatchPersistsPendingFirstAndCoexistsMultipleIntents(t *te
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("select message: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// Click "发起外发" twice while DeliveryCreate fails -> TWO independent pending intents persist!
 	if err := tt.Click("发起外发"); err != nil {
@@ -773,7 +773,7 @@ func TestUntrustedPayloadSafeRedactionConfigVersionHintsAndThreeViewportBounds(t
 			if err := vt.Click("msg-row-" + msgID); err != nil {
 				t.Fatalf("%s select msg: %v", vp.name, err)
 			}
-			vt.Frame()
+			waitForInboxIdle(t, vt, nil)
 			headerRect, okH := vt.Find("detail-header")
 			bodyRect, okB := vt.Find("message-body-scroll")
 			triageRect, okT := vt.Find("triage-editor-panel")
@@ -1014,6 +1014,7 @@ func TestR1InboxDispatchOpensUnknownConfirmModalAndNeverBypasses(t *testing.T) {
 	if err := tt.Click("msg-row-" + mUnkOut.Message.ID); err != nil {
 		t.Fatalf("select mUnk: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("发起外发"); err != nil {
 		t.Fatalf("click 发起外发 on message with unknown delivery: %v", err)
 	}
@@ -1057,6 +1058,7 @@ func TestR1InboxDispatchOpensUnknownConfirmModalAndNeverBypasses(t *testing.T) {
 	if err := tt.Click("msg-row-" + mFailOut.Message.ID); err != nil {
 		t.Fatalf("select mFail: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("发起外发"); err != nil {
 		t.Fatalf("click 发起外发 on message with failed delivery: %v", err)
 	}
@@ -1561,7 +1563,7 @@ func TestR5Long50CharTargetNameZeroHorizontalOverflowAt900x600(t *testing.T) {
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("select msg: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	detailPane, okDetail := tt.Find("detail-pane")
 	pillRect, okPill := tt.Find("target-pick-webhook-long50")
@@ -1663,7 +1665,7 @@ func TestR6CompleteRedactionAndNoRawInternalFieldNamesInUI(t *testing.T) {
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("select msg: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	assertNoRawFieldNames("inbox-detail")
 
 	// 2. Check Deliveries view (auto-reconciled notice + recovery panel + detail error payload).
@@ -1724,6 +1726,7 @@ func TestR2AInboxSelectedTargetRecreatedBlocksDispatchAndClearsSelection(t *test
 	if err := tt.Click("msg-row-" + msgOut.Message.ID); err != nil {
 		t.Fatalf("select message: %v", err)
 	}
+	waitForInboxIdle(t, tt, nil)
 	if err := tt.Click("target-pick-webhook-inbox-swap"); err != nil {
 		t.Fatalf("select target A: %v", err)
 	}
@@ -1903,7 +1906,7 @@ func TestR5InboxDispatchScrollViewScrollsToPendingActionsAt900x600(t *testing.T)
 	if err := tt.Click("msg-row-" + msgID); err != nil {
 		t.Fatalf("select msg: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	detailPane, okDetail := tt.Find("detail-pane")
 	scrollRect, okScroll := tt.Find("detail-dispatch-section")
@@ -2035,7 +2038,7 @@ func TestDeliveriesUIConditionalVisibilityAndScreenshots(t *testing.T) {
 	if err := tt.Click("msg-row-" + m1.Message.ID); err != nil {
 		t.Fatalf("select m1: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// 1. No Target plugin, no delivery history, no pending dispatches -> Deliveries UI MUST be hidden.
 	if _, ok := tt.Find("nav-交付记录"); ok {
@@ -2148,7 +2151,7 @@ func TestDeliveriesUIConditionalVisibilityAndScreenshots(t *testing.T) {
 		if err := vt.Click("msg-row-" + msg.Message.ID); err != nil {
 			t.Fatalf("select msg: %v", err)
 		}
-		vt.Frame()
+		waitForInboxIdle(t, vt, nil)
 		if _, ok := vt.Find("nav-交付记录"); !ok {
 			t.Fatalf("expected nav-交付记录 visible when delivery history exists even after target deletion")
 		}
@@ -2265,7 +2268,7 @@ func TestR1ClickMessageDoesNotBlockOnWriteLock(t *testing.T) {
 
 	start := time.Now()
 	clickErr := tt.Click("msg-row-" + msg.Message.ID)
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	elapsed := time.Since(start)
 
 	close(releaseTx)

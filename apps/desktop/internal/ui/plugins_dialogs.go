@@ -123,7 +123,7 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 						s.Shrink(1),
 					).
 					Children(func() {
-						mygoui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
+						mygoui.Column().Style(s.Width(s.Fill), s.PaddingRight(10), s.Gap(14)).Children(func() {
 							// Identity & SHA-256 / Manifest Hash summary
 							mygoui.Column().
 								Style(
@@ -387,6 +387,11 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 									})
 							}
 
+							// Install-only: Source Restore vs New Independent Source explicit choice (when tombstones exist)
+							if !isReauth && m.Role == plugins.RoleSource && len(rs.TombstonedSources) > 0 {
+								renderSourceRestoreChoiceSection(pc, rs.TombstonedSources)
+							}
+
 							// Install-only: Display name, Target strategy, Manifest-driven initial config, Write-only secrets
 							if !isReauth {
 								mygoui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
@@ -530,6 +535,201 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 	})
 }
 
+// renderSourceRestoreChoiceSection renders the explicit New Independent Source vs Restore Historical Source
+// selector when installing a Source plugin that has restorable tombstoned sources under the same plugin_id.
+func renderSourceRestoreChoiceSection(pc *pluginsController, tombstones []domain.Source) {
+	isNew := func() bool { return pc.reviewRestoreMode.Get() != "restore" }
+	isRestore := func() bool { return pc.reviewRestoreMode.Get() == "restore" }
+
+	mygoui.Column().
+		Label("review-source-restore-section").
+		Style(
+			s.Width(s.Fill),
+			s.Padding(12, 14),
+			s.Gap(10),
+			s.Radius(paperSky.RadiusSurface),
+			s.Background(paperSky.SurfaceCanvas),
+			s.BorderWidth(1),
+			s.BorderColor(paperSky.BorderSubtle),
+		).
+		Children(func() {
+			mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+				mygoui.Text("历史来源归属选择").Style(
+					s.FontSize(13),
+					s.FontWeight(s.Semibold),
+					s.TextColor(paperSky.TextPrimary),
+				)
+				mygoui.Text(fmt.Sprintf("发现 %d 个已卸载历史来源", len(tombstones))).Style(
+					s.FontSize(12),
+					s.FontFeatures("tnum"),
+					s.TextColor(paperSky.TextAccent),
+					s.Background(paperSky.AccentSoft),
+					s.Padding(2, 8),
+					s.Radius(paperSky.RadiusControl),
+				)
+			})
+
+			// Explicit two-choice selector: New Independent Source (default) vs Restore Historical Source
+			mygoui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Stretch)).Children(func() {
+				mygoui.Column().
+					Label("restore-mode-new").
+					Style(
+						s.Grow(1),
+						s.Width(0),
+						s.Padding(10, 12),
+						s.Gap(4),
+						s.Radius(paperSky.RadiusControl),
+						s.Background(paperSky.SurfaceElevated),
+						s.BorderWidth(1),
+						s.BorderColor(paperSky.BorderDefault),
+						s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(paperSky.SurfaceSubtle)),
+						s.When(isNew,
+							s.Background(paperSky.AccentSoft),
+							s.BorderColor(paperSky.AccentPrimary),
+						),
+					).
+					OnClick(func() { pc.SelectReviewRestoreMode("new") }).
+					Children(func() {
+						mygoui.Text("新建独立来源（默认）").Style(
+							s.FontSize(13),
+							s.FontWeight(s.Semibold),
+							s.TextColor(paperSky.TextPrimary),
+							s.When(isNew, s.TextColor(paperSky.TextAccent)),
+						)
+						mygoui.Text("作为全新来源接入，与历史已卸载来源的观测和分拣记录完全隔离。").Style(
+							s.Width(s.Fill),
+							s.FontSize(12),
+							s.TextColor(paperSky.TextSecondary),
+						)
+					})
+
+				mygoui.Column().
+					Label("restore-mode-restore").
+					Style(
+						s.Grow(1),
+						s.Width(0),
+						s.Padding(10, 12),
+						s.Gap(4),
+						s.Radius(paperSky.RadiusControl),
+						s.Background(paperSky.SurfaceElevated),
+						s.BorderWidth(1),
+						s.BorderColor(paperSky.BorderDefault),
+						s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(paperSky.SurfaceSubtle)),
+						s.When(isRestore,
+							s.Background(paperSky.AccentSoft),
+							s.BorderColor(paperSky.AccentPrimary),
+						),
+					).
+					OnClick(func() { pc.SelectReviewRestoreMode("restore") }).
+					Children(func() {
+						mygoui.Text("恢复历史来源").Style(
+							s.FontSize(13),
+							s.FontWeight(s.Semibold),
+							s.TextColor(paperSky.TextPrimary),
+							s.When(isRestore, s.TextColor(paperSky.TextAccent)),
+						)
+						mygoui.Text("将本次新安装实例重新绑定至下方选中的历史已卸载来源，延续既有实体时间线。").Style(
+							s.Width(s.Fill),
+							s.FontSize(12),
+							s.TextColor(paperSky.TextSecondary),
+						)
+					})
+			})
+
+			// Tombstoned source picker + mandatory security & lookback notices when restore mode is chosen
+			mygoui.Show(isRestore, func() {
+				mygoui.Column().
+					Label("restore-source-picker").
+					Style(s.Width(s.Fill), s.Gap(8)).
+					Children(func() {
+						mygoui.Text("选择要恢复的历史来源").Style(
+							s.FontSize(12),
+							s.FontWeight(s.Semibold),
+							s.TextColor(paperSky.TextSecondary),
+						)
+
+						for _, src := range tombstones {
+							sItem := src
+							srcKey := sItem.SourceKey
+							dispName := strings.TrimSpace(sItem.DisplayName)
+							if dispName == "" {
+								dispName = formatShortID(srcKey)
+							}
+							isPicked := func() bool { return pc.reviewRestoreSourceKey.Get() == srcKey }
+
+							mygoui.Row().
+								Label("restore-source-opt-"+srcKey).
+								Style(
+									s.Width(s.Fill),
+									s.Align(s.Center),
+									s.Gap(8),
+									s.Padding(8, 10),
+									s.Radius(paperSky.RadiusControl),
+									s.Background(paperSky.SurfaceElevated),
+									s.BorderWidth(1),
+									s.BorderColor(paperSky.BorderDefault),
+									s.Cursor(s.CursorPointer),
+									s.Hover(s.Background(paperSky.SurfaceSubtle)),
+									s.When(isPicked,
+										s.Background(paperSky.AccentSoft),
+										s.BorderColor(paperSky.AccentPrimary),
+									),
+								).
+								OnClick(func() { pc.SelectReviewRestoreSource(srcKey) }).
+								Children(func() {
+									mygoui.Text(dispName).Style(
+										s.Grow(1),
+										s.Width(0),
+										s.FontSize(13),
+										s.FontWeight(s.Medium),
+										s.TextColor(paperSky.TextPrimary),
+										s.MaxLines(1),
+										s.Ellipsis("…"),
+										s.When(isPicked, s.TextColor(paperSky.TextAccent), s.FontWeight(s.Semibold)),
+									)
+									mygoui.Text(fmt.Sprintf("卸载于 %s · %s", formatCompactTimestamp(sItem.UpdatedAt), formatShortID(srcKey))).Style(
+										s.FontSize(12),
+										s.FontFeatures("tnum"),
+										s.TextColor(paperSky.TextMuted),
+										s.NoShrink(true),
+									)
+								})
+						}
+
+						// Mandatory security isolation & lookback window boundary notices
+						mygoui.Column().
+							Label("restore-source-notices").
+							Style(
+								s.Width(s.Fill),
+								s.Padding(10, 12),
+								s.Gap(6),
+								s.Radius(paperSky.RadiusControl),
+								s.Background(paperSky.WarningBg),
+							).
+							Children(func() {
+								mygoui.Text("恢复历史来源须知").Style(
+									s.FontSize(12),
+									s.FontWeight(s.Bold),
+									s.TextColor(paperSky.WarningFg),
+								)
+								mygoui.Text("1. 权限与凭据隔离：新制品将接入该历史来源的既有观测与分拣记录，绝不继承旧授权或旧凭据。").Style(
+									s.Width(s.Fill),
+									s.FontSize(12),
+									s.TextColor(paperSky.TextPrimary),
+								)
+								mygoui.Text("2. 回看窗口边界：恢复后首扫仍受回看窗口与首扫上限约束，停机超过回看窗口的极旧状态变更不自动回溯。").Style(
+									s.Width(s.Fill),
+									s.FontSize(12),
+									s.TextColor(paperSky.TextPrimary),
+								)
+							})
+					})
+			})
+		})
+}
+
 // renderPluginUninstallDialog displays a secondary confirmation modal before uninstalling a plugin.
 func renderPluginUninstallDialog(ctrl *inboxController) {
 	pc := ctrl.plugins
@@ -585,6 +785,16 @@ func renderPluginUninstallDialog(ctrl *inboxController) {
 					s.FontSize(13),
 					s.TextColor(paperSky.TextSecondary),
 				)
+				if target.Kind == domain.PluginKindSource {
+					mygoui.Text("历史观测记录、分拣状态与来源名称将完整保留；日后重装同一插件时，可选择恢复该历史来源或新建独立来源。").Style(
+						s.Width(s.Fill),
+						s.FontSize(12),
+						s.TextColor(paperSky.TextSecondary),
+						s.Background(paperSky.SurfaceCanvas),
+						s.Padding(8, 10),
+						s.Radius(paperSky.RadiusControl),
+					)
+				}
 				if target.Kind == domain.PluginKindTarget {
 					mygoui.Text("目标配置将被软删除以保留历史交付记录，既有在途交付不会改投至其他目标。").Style(
 						s.Width(s.Fill),

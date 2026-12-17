@@ -62,12 +62,16 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 
 	stripMaxHeight := func() s.Length {
 		sz := ctrl.uiCtx.Size().Get()
-		selID := ctrl.selectedID.Get()
+		selID := ctrl.selectedMessageID.Get()
 		targets := dc.activeTargets.Get()
 		dels := ctrl.detail.Get().deliveries
 		pending := dc.PendingForMessage(selID)
 		exp := dc.dispatchExpanded.Get()
-		return s.Px(computeDispatchStripReserve(sz.Width, sz.Height, len(targets) > 0, len(dels) > 0, len(pending) > 0, exp) + 12)
+		reserve := computeDispatchStripReserve(sz.Width, sz.Height, len(targets) > 0, len(dels) > 0, len(pending) > 0, exp)
+		if isCompactDetailLayout(sz.Width, sz.Height) {
+			return s.Px(reserve)
+		}
+		return s.Px(reserve + 12)
 	}
 
 	selectedLongTargetName := func() string {
@@ -112,6 +116,39 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 							s.FontWeight(s.Semibold),
 							s.TextColor(paperSky.TextSecondary),
 							s.NoShrink(true),
+						)
+
+						// Show exact observation snapshot sequence being dispatched when entity has >1 observation
+						mygoui.Show(
+							func() bool {
+								det := ctrl.detail.Get()
+								return det.loaded && det.entity.ObservationSeq > 1
+							},
+							func() {
+								isHist := func() bool { return ctrl.detail.Get().IsViewingHistorical() }
+								mygoui.Text(func() string {
+									det := ctrl.detail.Get()
+									if det.IsViewingHistorical() {
+										return fmt.Sprintf("历史快照 #%d", det.viewingMessage.ObservationSeq)
+									}
+									return fmt.Sprintf("快照 #%d", det.viewingMessage.ObservationSeq)
+								}).
+									Label("dispatch-snapshot-badge").
+									Style(
+										s.FontSize(12),
+										s.FontWeight(s.Medium),
+										s.FontFeatures("tnum"),
+										s.TextColor(paperSky.TextAccent),
+										s.Background(paperSky.AccentSoft),
+										s.Padding(2, 6),
+										s.Radius(paperSky.RadiusControl),
+										s.NoShrink(true),
+										s.When(isHist,
+											s.TextColor(paperSky.WarningFg),
+											s.Background(paperSky.WarningBg),
+										),
+									)
+							},
 						)
 
 						mygoui.Show(
@@ -215,10 +252,10 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 
 						// Unresolved pending intents badge for this message
 						mygoui.Show(
-							func() bool { return len(dc.PendingForMessage(ctrl.selectedID.Get())) > 0 },
+							func() bool { return len(dc.PendingForMessage(ctrl.selectedMessageID.Get())) > 0 },
 							func() {
 								mygoui.Text(func() string {
-									return fmt.Sprintf("未决意图 ×%d", len(dc.PendingForMessage(ctrl.selectedID.Get())))
+									return fmt.Sprintf("未决意图 ×%d", len(dc.PendingForMessage(ctrl.selectedMessageID.Get())))
 								}).Style(
 									s.FontSize(12),
 									s.FontWeight(s.Semibold),
@@ -295,7 +332,7 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 
 				// Unresolved pending dispatch intents belonging to this message (R2 / R3 / R5)
 				mygoui.Show(
-					func() bool { return len(dc.PendingForMessage(ctrl.selectedID.Get())) > 0 },
+					func() bool { return len(dc.PendingForMessage(ctrl.selectedMessageID.Get())) > 0 },
 					func() {
 						mygoui.Column().
 							Label("detail-pending-dispatches").
@@ -316,7 +353,7 @@ func renderDetailDispatchStrip(ctrl *inboxController) {
 									s.TextColor(paperSky.WarningFg),
 								)
 								mygoui.For(
-									func() []unresolvedPendingItem { return dc.PendingForMessage(ctrl.selectedID.Get()) },
+									func() []unresolvedPendingItem { return dc.PendingForMessage(ctrl.selectedMessageID.Get()) },
 									func(item unresolvedPendingItem) string {
 										return fmt.Sprintf("%s:%s:%t:%s", item.Dispatch.RequestID, item.State, item.CanResend, item.MatchedDeliveryID)
 									},

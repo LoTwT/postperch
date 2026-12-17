@@ -248,7 +248,7 @@ func TestCanaryVerticalSliceImportSyncNativeViewAndTargetDelivery(t *testing.T) 
 	}
 
 	// Verify ResourceEventBus refreshed the thin native MyGo view automatically.
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasText("Canary Vertical Slice Item") {
 		t.Fatalf("expected Canary message title in native view, got texts: %v", tt.Texts())
 	}

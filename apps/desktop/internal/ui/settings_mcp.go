@@ -480,13 +480,13 @@ func renderMCPSettingsWorkspace(ctrl *inboxController) {
 										s.Background(paperSky.SurfaceCanvas),
 									).
 									Children(func() {
-										mygoui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+										mygoui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
 											mygoui.Text("外部 AI Agent 权限边界").Style(
 												s.FontSize(14),
 												s.FontWeight(s.Semibold),
 												s.TextColor(paperSky.TextPrimary),
 											)
-											mygoui.Text("最小权限白名单").Style(
+											mygoui.Text("最小权限白名单 · 5 工具").Style(
 												s.FontSize(12),
 												s.TextColor(paperSky.AgentFg),
 												s.Background(paperSky.AgentBg),
@@ -495,9 +495,11 @@ func renderMCPSettingsWorkspace(ctrl *inboxController) {
 											)
 										})
 
-										renderBoundaryLine("允许", "只读查询消息列表与单条消息详情（含关联交付状态摘要）。", true)
-										renderBoundaryLine("允许", "执行 Agent 分拣（写摘要、标签与状态），但严格保护人工分拣结果，绝不可覆盖人工已分拣消息。", true)
-										renderBoundaryLine("允许", "按增量序号拉取事件记录并订阅收件箱与事件变更通知。", true)
+										renderBoundaryLine("允许", "entity_list — 按分组、已读状态、来源或标签只读分页查询收件箱事项列表。", true)
+										renderBoundaryLine("允许", "entity_get — 按事项编号只读查看当前分拣状态、最新快照与有界观测时间线。", true)
+										renderBoundaryLine("允许", "entity_triage — 唯一写工具，强制以 Agent 身份提交分拣状态、摘要与标签（带版本乐观锁与观测序号校验，严格保护人工决定，绝不可覆盖或绕过人工保护）。", true)
+										renderBoundaryLine("允许", "message_get — 按观测快照编号只读查看不可变正文、元数据与有界交付摘要（不改动已读状态）。", true)
+										renderBoundaryLine("允许", "event_list — 按增量序号只读拉取事项与交付变更事件，配合收件箱与事件变更订阅。", true)
 										renderBoundaryLine("禁止", "不可创建新消息、不可修改已读状态、不可发起或干预任何外发目标交付。", false)
 										renderBoundaryLine("隔离", "强制校验本地回环地址、请求来源与高熵 Bearer 令牌；轮换令牌或关闭服务将立即断开在途实时流并吊销旧会话。", false)
 									})

@@ -18,15 +18,14 @@ import (
 )
 
 const (
-	defaultInboxPageLimit       = 50
-	eventBusRefreshTimeout      = 5 * time.Second
-	defaultInboxRetryBackoff    = 250 * time.Millisecond
-	defaultInboxMaxRetryBackoff = 5 * time.Second
+	defaultInboxPageLimit          = 50
+	defaultDetailObservationsLimit = 10
+	eventBusRefreshTimeout         = 5 * time.Second
+	defaultInboxRetryBackoff       = 250 * time.Millisecond
+	defaultInboxMaxRetryBackoff    = 5 * time.Second
 )
 
 // ShellSection identifies the active top-level workspace section in the left rail.
-// PR-4a owns SectionInbox; SectionDeliveries (PR-4b) and Settings sections (PR-4c)
-// expose clean extension slots on MainViewOptions so subsequent PRs integrate cleanly.
 type ShellSection string
 
 const (
@@ -94,7 +93,7 @@ func groupSpecByID(id InboxGroup) inboxGroupSpec {
 	return inboxGroupSpecs[0]
 }
 
-// ShellContext exposes shell-level services to extension views plugged in by PR-4b / PR-4c.
+// ShellContext exposes shell-level services to extension views plugged in by MainViewOptions.
 type ShellContext struct {
 	AppService    *application.AppService
 	ActiveSection *mygoui.Signal[ShellSection]
@@ -181,8 +180,72 @@ func (n *ShellNavigator) attach(postFn func(func()), navFn func(ShellSection)) f
 	}
 }
 
+// inboxViewHandle gives deterministic tests (waitForInboxIdle) safe access to the mounted
+// inboxController lifecycle without exposing internal implementation details publicly.
+type inboxViewHandle struct {
+	mu   sync.Mutex
+	ctrl *inboxController
+}
+
+func newInboxViewHandle() *inboxViewHandle {
+	return &inboxViewHandle{}
+}
+
+func (h *inboxViewHandle) attach(ctrl *inboxController) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.ctrl = ctrl
+	h.mu.Unlock()
+}
+
+func (h *inboxViewHandle) controller() *inboxController {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ctrl
+}
+
+func (h *inboxViewHandle) Close() {
+	if ctrl := h.controller(); ctrl != nil {
+		ctrl.Close()
+	}
+}
+
+var (
+	activeInboxControllersMu sync.Mutex
+	activeInboxControllers   = make(map[*inboxController]struct{})
+)
+
+func registerActiveInboxController(c *inboxController) {
+	activeInboxControllersMu.Lock()
+	activeInboxControllers[c] = struct{}{}
+	activeInboxControllersMu.Unlock()
+}
+
+func unregisterActiveInboxController(c *inboxController) {
+	activeInboxControllersMu.Lock()
+	delete(activeInboxControllers, c)
+	activeInboxControllersMu.Unlock()
+}
+
+func snapshotActiveInboxControllers() []*inboxController {
+	activeInboxControllersMu.Lock()
+	out := make([]*inboxController, 0, len(activeInboxControllers))
+	for c := range activeInboxControllers {
+		if !c.closed.Load() {
+			out = append(out, c)
+		}
+	}
+	activeInboxControllersMu.Unlock()
+	return out
+}
+
 // MainViewOptions configures NewMainViewWithOptions, including injectable external URL
-// opening, custom page size for testing pagination, and extension slots for PR-4b / PR-4c.
+// opening, custom page size for testing pagination, and extension slots.
 type MainViewOptions struct {
 	OpenURL             func(rawURL string) error
 	PickPluginFile      func() (string, error)
@@ -198,10 +261,12 @@ type MainViewOptions struct {
 	GeneralSettingsView func(ctx *ShellContext)
 	DiagnosticsView     func(ctx *ShellContext)
 
-	// Internal hooks used by startup timing, dispatch persistence ordering, and fault-injection tests.
+	// Internal hooks used by startup timing, async single-flight, and fault-injection tests.
+	viewHandle            *inboxViewHandle
 	afterSubscribe        func()
 	afterInitialLoad      func()
-	listMessages          func(ctx context.Context, in domain.MessageListInput) (domain.MessageListOutput, error)
+	listEntities          func(ctx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error)
+	getEntity             func(ctx context.Context, in domain.EntityGetInput) (domain.EntityGetOutput, error)
 	getMessage            func(ctx context.Context, messageID string) (domain.MessageGetOutput, error)
 	inboxRefreshTimeout   time.Duration
 	inboxRetryBackoff     time.Duration
@@ -211,25 +276,38 @@ type MainViewOptions struct {
 }
 
 type sourceOption struct {
-	ID          string
+	ID          string // durable source_key
 	DisplayName string
-	FromPlugin  bool
+	FromPlugin  bool // active bound source plugin
+	Tombstoned  bool // uninstalled plugin source (status=tombstoned && plugin_id!="")
+}
+
+type sourceDisplayInfo struct {
+	DisplayName string
+	Status      domain.SourceStatus
+	PluginID    string
+}
+
+func (s sourceDisplayInfo) IsUninstalledPlugin() bool {
+	return s.Status == domain.SourceStatusTombstoned && strings.TrimSpace(s.PluginID) != ""
 }
 
 type inboxListState struct {
-	messages   []domain.Message
+	entities   []domain.EntityListItem
 	nextCursor *string
 	errMsg     string
 }
 
-// TriageDraft holds unsaved per-message edits, isolated by message ID so switching
-// messages or receiving background refreshes never loses or cross-contaminates drafts.
+// TriageDraft holds unsaved per-entity edits, isolated by entity ID so switching
+// entities, inspecting historical observations, or receiving background refreshes
+// never loses or cross-contaminates drafts.
 type TriageDraft struct {
-	MessageID    string
-	BaseRevision int64
-	BaseStatus   domain.TriageStatus
-	BaseSummary  *string
-	BaseLabels   []string
+	EntityID           string
+	BaseRevision       int64
+	BaseObservationSeq int64
+	BaseStatus         domain.TriageStatus
+	BaseSummary        *string
+	BaseLabels         []string
 
 	Status         domain.TriageStatus
 	StatusDirty    bool
@@ -239,7 +317,7 @@ type TriageDraft struct {
 	Labels         []string
 	LabelsDirty    bool
 
-	// In-flight label editor inputs (R2: isolated per message & immune to background refreshes)
+	// In-flight label editor inputs (R2: isolated per entity & immune to background refreshes)
 	NewLabelInput        string
 	EditingLabelIndex    int
 	EditingLabelOrig     string
@@ -273,11 +351,12 @@ func (d *TriageDraft) HasPendingEdits() bool {
 // RebaseFromServer updates this draft's server baseline from fresh while preserving
 // any fields the user actually dirtied and any in-flight label editor inputs (R1 / R2).
 // Non-dirty fields synchronize to fresh so subsequent edits never resurrect stale values.
-func (d *TriageDraft) RebaseFromServer(fresh domain.Message, adoptStatus bool) {
+func (d *TriageDraft) RebaseFromServer(fresh domain.Entity, adoptStatus bool) {
 	if d == nil {
 		return
 	}
 	d.BaseRevision = fresh.TriageRevision
+	d.BaseObservationSeq = fresh.ObservationSeq
 	d.BaseStatus = fresh.TriageStatus
 	d.BaseSummary = cloneStringPtr(fresh.Summary)
 	d.BaseLabels = cloneStringSlice(fresh.Labels)
@@ -333,14 +412,14 @@ func (d *TriageDraft) Clone() *TriageDraft {
 }
 
 // TriageConflictState captures an atomic CAS triage_conflict response so the user can
-// compare server-latest state against their local draft and either discard or retry
+// compare server-latest entity state against their local draft and either discard or retry
 // using the displayed server revision (never unconditional overwrite).
 type TriageConflictState struct {
-	MessageID           string
-	MessageTitle        string
-	AttemptedInput      domain.MessageTriageInput
+	EntityID            string
+	EntityTitle         string
+	AttemptedInput      domain.EntityTriageInput
 	QuickStatusOnly     bool
-	ServerLatest        domain.Message
+	ServerLatest        domain.Entity
 	LocalStatus         domain.TriageStatus
 	LocalSummary        string
 	LocalSummaryChanged bool
@@ -351,29 +430,71 @@ type TriageConflictState struct {
 }
 
 type detailState struct {
-	loaded     bool
-	message    domain.Message
-	deliveries []domain.Delivery
-	errMsg     string
+	loaded              bool
+	entity              domain.Entity
+	headMessage         domain.Message
+	viewingMessage      domain.Message
+	observations        []domain.EntityObservationSummary
+	hasMoreObservations bool
+	nextBeforeSeq       *int64
+	deliveries          []domain.Delivery
+	sourceDisplayName   string
+	sourceTombstoned    bool
+	errMsg              string
+}
+
+func (d detailState) IsViewingHistorical() bool {
+	return d.loaded &&
+		d.viewingMessage.ID != "" &&
+		d.entity.HeadMessageID != "" &&
+		d.viewingMessage.ID != d.entity.HeadMessageID
+}
+
+type inboxFilterKey struct {
+	group      InboxGroup
+	unreadOnly bool
+	sourceKey  string
+	label      string
 }
 
 // inboxController manages all reactive state and AppService interactions for the desktop shell.
-// All mutations happen on the MyGo UI main thread (or are marshaled via uiCtx.Post).
+// All signal mutations happen on the MyGo UI main thread (or are marshaled via uiCtx.Post).
 type inboxController struct {
 	svc       *application.AppService
 	uiCtx     *mygoui.Context
 	opts      MainViewOptions
 	pageLimit int
 
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+
 	closed                atomic.Bool
 	pendingReload         atomic.Bool
+	inboxReloadInFlight   atomic.Bool
 	inboxReloadQueued     atomic.Bool
-	inboxReloadDirty      atomic.Bool
+	asyncInFlight         atomic.Int32
+	asyncWakeCh           chan struct{}
 	pendingDeliveryReload atomic.Bool
 	deliveryReloadQueued  atomic.Bool
 	pendingPluginReload   atomic.Bool
 	ready                 atomic.Bool
 	initialInboxReadyOnce atomic.Bool
+
+	// Monotonic generation counters (UI-thread owned) to discard out-of-order async responses.
+	// detailReqGen tracks user-initiated entity/observation navigation; bgDetailReqGen tracks
+	// passive background refreshes so background refreshes never cancel or supersede user navigation.
+	listReqGen           uint64
+	listResetGen         uint64
+	listResetInFlight    bool
+	activeFilterKey      inboxFilterKey
+	detailReqGen         uint64
+	activeUserDetailGen  uint64
+	userDetailInFlight   bool
+	detailRefreshPending atomic.Bool
+	bgDetailReqGen       uint64
+	listCancel           context.CancelFunc
+	detailCancel         context.CancelFunc
 
 	inboxRetryMu       sync.Mutex
 	inboxRetryCancel   func()
@@ -383,7 +504,7 @@ type inboxController struct {
 	// Outbound dispatch, cross-restart pending_dispatches recovery, and Deliveries view controller
 	deliveries *deliveriesController
 
-	// PR-4c Plugins, External MCP, General Settings, and Runtime Diagnostics controllers
+	// Plugins, External MCP, General Settings, and Runtime Diagnostics controllers
 	plugins         *pluginsController
 	mcpSettings     *mcpSettingsController
 	generalSettings *generalSettingsController
@@ -396,6 +517,7 @@ type inboxController struct {
 	sourcePluginCount   *mygoui.Signal[int]
 	reapprovalCount     *mygoui.Signal[int]
 	sourceOptions       *mygoui.Signal[[]sourceOption]
+	sourceCatalog       *mygoui.Signal[map[string]sourceDisplayInfo]
 	cachedPluginSources []sourceOption
 	knownLabels         *mygoui.Signal[[]string]
 
@@ -411,34 +533,39 @@ type inboxController struct {
 	listState   *mygoui.Signal[inboxListState]
 	loadedPages int
 
-	// Selected message & reader (bodyContent is kept in a dedicated string signal
-	// so background metadata refreshes never disturb text selection or scroll position)
-	selectedID   *mygoui.Signal[string]
-	detail       *mygoui.Signal[detailState]
-	bodyContent  *mygoui.Signal[string]
-	serverLatest *mygoui.Signal[*domain.Message]
+	// Dual selection state (selectedEntityID + selectedMessageID) & reader.
+	// bodyContent is kept in a dedicated string signal so background metadata refreshes
+	// never disturb active text selection or scroll position (F1).
+	selectedEntityID  *mygoui.Signal[string]
+	selectedMessageID *mygoui.Signal[string]
+	detail            *mygoui.Signal[detailState]
+	bodyContent       *mygoui.Signal[string]
+	serverLatest      *mygoui.Signal[*domain.Entity]
+	timelineExpanded  *mygoui.Signal[bool]
+	loadingMoreObs    *mygoui.Signal[bool]
 
-	// Per-message unsaved drafts (keyed by message ID)
+	// Per-entity unsaved drafts (keyed by entity ID)
 	drafts map[string]*TriageDraft
 
-	// Active editor signals for the currently selected message
-	editorExpanded       *mygoui.Signal[bool]
-	editorStatus         *mygoui.Signal[domain.TriageStatus]
-	editorSummary        *mygoui.Signal[string]
-	editorLabels         *mygoui.Signal[[]string]
-	editorDirty          *mygoui.Signal[bool]
-	editorSummaryDirty   *mygoui.Signal[bool]
-	editorLabelsDirty    *mygoui.Signal[bool]
-	newLabelInput        *mygoui.Signal[string]
-	labelError           *mygoui.Signal[string]
-	editingLabelIndex    *mygoui.Signal[int]
-	editingLabelText     *mygoui.Signal[string]
-	editingLabelOrphaned *mygoui.Signal[bool]
-	orphanedLabelOrig    *mygoui.Signal[string]
-	orphanedLabelText    *mygoui.Signal[string]
-	actionFeedback       *mygoui.Signal[string]
-	actionError          *mygoui.Signal[string]
-	serverUpdateNotice   *mygoui.Signal[string]
+	// Active editor signals for the currently selected entity
+	editorExpanded         *mygoui.Signal[bool]
+	editorStatus           *mygoui.Signal[domain.TriageStatus]
+	editorSummary          *mygoui.Signal[string]
+	editorLabels           *mygoui.Signal[[]string]
+	editorDirty            *mygoui.Signal[bool]
+	editorSummaryDirty     *mygoui.Signal[bool]
+	editorLabelsDirty      *mygoui.Signal[bool]
+	newLabelInput          *mygoui.Signal[string]
+	labelError             *mygoui.Signal[string]
+	editingLabelIndex      *mygoui.Signal[int]
+	editingLabelText       *mygoui.Signal[string]
+	editingLabelOrphaned   *mygoui.Signal[bool]
+	orphanedLabelOrig      *mygoui.Signal[string]
+	orphanedLabelText      *mygoui.Signal[string]
+	actionFeedback         *mygoui.Signal[string]
+	actionError            *mygoui.Signal[string]
+	serverUpdateNotice     *mygoui.Signal[string]
+	staleObservationNotice *mygoui.Signal[string]
 
 	// Atomic CAS conflict modal
 	conflictOpen  *mygoui.Signal[bool]
@@ -456,11 +583,15 @@ func newInboxController(svc *application.AppService, uiCtx *mygoui.Context, opts
 	if limit < domain.MinListLimit || limit > domain.MaxListLimit {
 		limit = defaultInboxPageLimit
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	c := &inboxController{
 		svc:         svc,
 		uiCtx:       uiCtx,
 		opts:        opts,
 		pageLimit:   limit,
+		bgCtx:       bgCtx,
+		bgCancel:    bgCancel,
+		asyncWakeCh: make(chan struct{}, 1),
 		loadedPages: 1,
 		drafts:      make(map[string]*TriageDraft),
 	}
@@ -472,7 +603,80 @@ func newInboxController(svc *application.AppService, uiCtx *mygoui.Context, opts
 	return c
 }
 
+func (c *inboxController) notifyAsyncWake() {
+	select {
+	case c.asyncWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *inboxController) finishAsyncOp() {
+	c.asyncInFlight.Add(-1)
+	c.notifyAsyncWake()
+}
+
+func (c *inboxController) isIdle() bool {
+	if c == nil || c.closed.Load() {
+		return true
+	}
+	return !c.inboxReloadInFlight.Load() &&
+		!c.inboxReloadQueued.Load() &&
+		!c.detailRefreshPending.Load() &&
+		c.asyncInFlight.Load() == 0
+}
+
+// flushPendingDetailRefresh coalesces any skipped/superseded background detail refresh
+// once user-initiated detail navigation finishes (success, error, or cancellation).
+func (c *inboxController) flushPendingDetailRefresh() {
+	if c.closed.Load() || !c.ready.Load() || c.userDetailInFlight {
+		return
+	}
+	if !c.detailRefreshPending.Swap(false) {
+		return
+	}
+	if c.selectedEntityID.Peek() == "" {
+		return
+	}
+	c.scheduleInboxEventBusRefresh()
+}
+
+func (c *inboxController) refreshTimeout() time.Duration {
+	if c.opts.inboxRefreshTimeout > 0 {
+		return c.opts.inboxRefreshTimeout
+	}
+	return eventBusRefreshTimeout
+}
+
+func (c *inboxController) bumpListReqGen() uint64 {
+	c.listReqGen++
+	return c.listReqGen
+}
+
+func (c *inboxController) bumpDetailReqGen() uint64 {
+	c.detailReqGen++
+	return c.detailReqGen
+}
+
+func (c *inboxController) bumpBgDetailReqGen() uint64 {
+	c.bgDetailReqGen++
+	return c.bgDetailReqGen
+}
+
+func (c *inboxController) currentFilterKey() inboxFilterKey {
+	return inboxFilterKey{
+		group:      c.activeGroup.Peek(),
+		unreadOnly: c.unreadOnly.Peek(),
+		sourceKey:  c.sourceFilter.Peek(),
+		label:      c.labelFilter.Peek(),
+	}
+}
+
 func (c *inboxController) init() {
+	registerActiveInboxController(c)
+	if c.opts.viewHandle != nil {
+		c.opts.viewHandle.attach(c)
+	}
+
 	// Subscribe BEFORE initial SQLite query so no post-commit event in the gap is lost.
 	unsubInbox := c.svc.EventBus().Subscribe(domain.ResourceURIInbox, func(_ string) {
 		if c.closed.Load() {
@@ -547,7 +751,12 @@ func (c *inboxController) init() {
 			c.plugins.scheduleRefreshFromEvent()
 		}
 	})
+	unsubShutdown := c.svc.RegisterShutdownHook(func(ctx context.Context) {
+		c.Close()
+		c.waitBackground(ctx)
+	})
 	mygoui.OnCleanup(func() {
+		unsubShutdown()
 		c.Close()
 		unsubInbox()
 		unsubDeliveryEvents()
@@ -559,10 +768,11 @@ func (c *inboxController) init() {
 		c.opts.afterSubscribe()
 	}
 
-	initialList := c.queryListPages(GroupUntriaged, false, "", "", 1)
-	initialSources, initialPluginSources, initialPluginCount, initialSourceCount, initialReapprovalCount := c.loadSourcesAndPluginCountCtx(context.Background(), initialList.messages)
-	c.cachedPluginSources = initialPluginSources
-	initialLabels := collectKnownLabels(initialList.messages, nil)
+	initialList := c.queryListPagesCtx(context.Background(), GroupUntriaged, false, "", "", 1)
+	initialCat := c.loadSourcesAndPluginCountCtx(context.Background(), initialList.entities, "")
+	c.cachedPluginSources = initialCat.pluginSources
+	c.activeFilterKey = inboxFilterKey{group: GroupUntriaged}
+	initialLabels := collectKnownLabels(initialList.entities, nil)
 
 	if c.opts.afterInitialLoad != nil {
 		c.opts.afterInitialLoad()
@@ -570,10 +780,11 @@ func (c *inboxController) init() {
 
 	c.activeSection = mygoui.NewSignal(SectionInbox)
 	c.mcpStatus = mygoui.NewSignalFunc(c.svc.MCPStatus(), mcpStatusEqual)
-	c.pluginCount = mygoui.NewSignal(initialPluginCount)
-	c.sourcePluginCount = mygoui.NewSignal(initialSourceCount)
-	c.reapprovalCount = mygoui.NewSignal(initialReapprovalCount)
-	c.sourceOptions = mygoui.NewSignalFunc(initialSources, sourceOptionsEqual)
+	c.pluginCount = mygoui.NewSignal(initialCat.pluginCount)
+	c.sourcePluginCount = mygoui.NewSignal(initialCat.sourcePluginCount)
+	c.reapprovalCount = mygoui.NewSignal(initialCat.reapprovalCount)
+	c.sourceOptions = mygoui.NewSignalFunc(initialCat.options, sourceOptionsEqual)
+	c.sourceCatalog = mygoui.NewSignalFunc(initialCat.catalog, sourceCatalogEqual)
 	c.knownLabels = mygoui.NewSignalFunc(initialLabels, slices.Equal[[]string])
 
 	c.activeGroup = mygoui.NewSignal(GroupUntriaged)
@@ -585,10 +796,13 @@ func (c *inboxController) init() {
 
 	c.listState = mygoui.NewSignalFunc(initialList, inboxListStateEqual)
 
-	c.selectedID = mygoui.NewSignal("")
+	c.selectedEntityID = mygoui.NewSignal("")
+	c.selectedMessageID = mygoui.NewSignal("")
 	c.detail = mygoui.NewSignalFunc(detailState{}, detailStateEqual)
 	c.bodyContent = mygoui.NewSignal("")
-	c.serverLatest = mygoui.NewSignalFunc[*domain.Message](nil, messagePtrEqual)
+	c.serverLatest = mygoui.NewSignalFunc[*domain.Entity](nil, entityPtrEqual)
+	c.timelineExpanded = mygoui.NewSignal(true)
+	c.loadingMoreObs = mygoui.NewSignal(false)
 
 	c.editorExpanded = mygoui.NewSignal(true)
 	c.editorStatus = mygoui.NewSignal(domain.TriageStatusUntriaged)
@@ -607,6 +821,7 @@ func (c *inboxController) init() {
 	c.actionFeedback = mygoui.NewSignal("")
 	c.actionError = mygoui.NewSignal("")
 	c.serverUpdateNotice = mygoui.NewSignal("")
+	c.staleObservationNotice = mygoui.NewSignal("")
 
 	c.conflictOpen = mygoui.NewSignal(false)
 	c.conflictState = mygoui.NewSignalFunc[*TriageConflictState](nil, conflictStateEqual)
@@ -731,9 +946,9 @@ func (c *inboxController) writeClipboardText(text string) error {
 	return nil
 }
 
-func (c *inboxController) buildListInput(group InboxGroup, unreadOnly bool, sourceID, label string, cursor *string) domain.MessageListInput {
+func (c *inboxController) buildEntityListInput(group InboxGroup, unreadOnly bool, sourceKey, label string, cursor *string) domain.EntityListInput {
 	spec := groupSpecByID(group)
-	in := domain.MessageListInput{
+	in := domain.EntityListInput{
 		TriageStatus: domain.Ptr(spec.TriageStatus),
 		TriagedBy:    spec.TriagedBy,
 		Limit:        domain.Ptr(c.pageLimit),
@@ -742,8 +957,8 @@ func (c *inboxController) buildListInput(group InboxGroup, unreadOnly bool, sour
 	if unreadOnly {
 		in.ReadStatus = domain.Ptr(domain.ReadStatusUnread)
 	}
-	if sourceID != "" {
-		in.SourceID = domain.Ptr(sourceID)
+	if sourceKey != "" {
+		in.SourceKey = domain.Ptr(sourceKey)
 	}
 	if label != "" {
 		// Exact lossless label filter — never trim.
@@ -752,35 +967,48 @@ func (c *inboxController) buildListInput(group InboxGroup, unreadOnly bool, sour
 	return in
 }
 
-func (c *inboxController) queryListPages(group InboxGroup, unreadOnly bool, sourceID, label string, pages int) inboxListState {
-	return c.queryListPagesCtx(context.Background(), group, unreadOnly, sourceID, label, pages)
+func (c *inboxController) listEntitiesFn(ctx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
+	if c.opts.listEntities != nil {
+		return c.opts.listEntities(ctx, in)
+	}
+	return c.svc.ListEntities(ctx, in)
 }
 
-func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGroup, unreadOnly bool, sourceID, label string, pages int) inboxListState {
+func (c *inboxController) getEntityFn(ctx context.Context, in domain.EntityGetInput) (domain.EntityGetOutput, error) {
+	if c.opts.getEntity != nil {
+		return c.opts.getEntity(ctx, in)
+	}
+	return c.svc.GetEntity(ctx, in)
+}
+
+func (c *inboxController) getMessageFn(ctx context.Context, messageID string) (domain.MessageGetOutput, error) {
+	if c.opts.getMessage != nil {
+		return c.opts.getMessage(ctx, messageID)
+	}
+	return c.svc.GetMessage(ctx, messageID)
+}
+
+func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGroup, unreadOnly bool, sourceKey, label string, pages int) inboxListState {
 	if pages < 1 {
 		pages = 1
 	}
 	var (
-		all        []domain.Message
+		all        []domain.EntityListItem
 		seen       = make(map[string]struct{})
 		cursor     *string
 		nextCursor *string
 	)
-	listFn := c.svc.ListMessages
-	if c.opts.listMessages != nil {
-		listFn = c.opts.listMessages
-	}
 	for page := 0; page < pages; page++ {
-		out, err := listFn(ctx, c.buildListInput(group, unreadOnly, sourceID, label, cursor))
+		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(group, unreadOnly, sourceKey, label, cursor))
 		if err != nil {
 			return inboxListState{
 				errMsg: "读取收件箱失败：" + err.Error(),
 			}
 		}
-		for _, m := range out.Messages {
-			if _, ok := seen[m.ID]; !ok {
-				seen[m.ID] = struct{}{}
-				all = append(all, m)
+		for _, item := range out.Entities {
+			if _, ok := seen[item.ID]; !ok {
+				seen[item.ID] = struct{}{}
+				all = append(all, item)
 			}
 		}
 		nextCursor = out.NextCursor
@@ -790,16 +1018,29 @@ func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGrou
 		cursor = nextCursor
 	}
 	return inboxListState{
-		messages:   all,
+		entities:   all,
 		nextCursor: nextCursor,
 	}
 }
 
-func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, msgs []domain.Message) ([]sourceOption, []sourceOption, int, int, int) {
+type sourceCatalogSnapshot struct {
+	options           []sourceOption
+	pluginSources     []sourceOption
+	catalog           map[string]sourceDisplayInfo
+	pluginCount       int
+	sourcePluginCount int
+	reapprovalCount   int
+}
+
+func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, entities []domain.EntityListItem, activeFilter string) sourceCatalogSnapshot {
+	catalog := make(map[string]sourceDisplayInfo)
 	var pluginSources []sourceOption
 	var pluginCount int
 	var sourcePluginCount int
 	var reapprovalCount int
+
+	enabledInstances := make(map[string]bool)
+	instanceDisplayNames := make(map[string]string)
 	if allPlugins, err := c.svc.ListPlugins(ctx, nil); err == nil {
 		pluginCount = len(allPlugins)
 		for _, inst := range allPlugins {
@@ -808,48 +1049,94 @@ func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, msgs
 			}
 			if inst.Kind == domain.PluginKindSource {
 				sourcePluginCount++
-			}
-			if inst.Kind == domain.PluginKindSource && inst.Enabled {
-				name := inst.DisplayName
-				if strings.TrimSpace(name) == "" {
-					name = inst.InstanceID
+				if inst.Enabled {
+					enabledInstances[inst.InstanceID] = true
 				}
+				if strings.TrimSpace(inst.DisplayName) != "" {
+					instanceDisplayNames[inst.InstanceID] = inst.DisplayName
+				}
+			}
+		}
+	}
+
+	if allSources, err := c.svc.ListSources(ctx, domain.SourceListInput{}); err == nil {
+		for _, src := range allSources {
+			name := strings.TrimSpace(src.DisplayName)
+			if name == "" && src.BoundInstanceID != nil {
+				name = instanceDisplayNames[*src.BoundInstanceID]
+			}
+			if name == "" {
+				name = src.SourceKey
+			}
+			info := sourceDisplayInfo{
+				DisplayName: name,
+				Status:      src.Status,
+				PluginID:    src.PluginID,
+			}
+			catalog[src.SourceKey] = info
+
+			if src.Status == domain.SourceStatusActive && src.BoundInstanceID != nil && enabledInstances[*src.BoundInstanceID] {
 				pluginSources = append(pluginSources, sourceOption{
-					ID:          inst.InstanceID,
+					ID:          src.SourceKey,
 					DisplayName: name,
 					FromPlugin:  true,
+					Tombstoned:  false,
 				})
 			}
 		}
 	}
-	return c.buildSourceOptions(pluginSources, msgs), pluginSources, pluginCount, sourcePluginCount, reapprovalCount
+
+	options := buildSourceOptions(pluginSources, catalog, entities, activeFilter)
+	return sourceCatalogSnapshot{
+		options:           options,
+		pluginSources:     pluginSources,
+		catalog:           catalog,
+		pluginCount:       pluginCount,
+		sourcePluginCount: sourcePluginCount,
+		reapprovalCount:   reapprovalCount,
+	}
 }
 
-func (c *inboxController) buildSourceOptions(pluginSources []sourceOption, msgs []domain.Message) []sourceOption {
-	seen := make(map[string]sourceOption, len(pluginSources)+len(msgs)+1)
+func buildSourceOptions(
+	pluginSources []sourceOption,
+	catalog map[string]sourceDisplayInfo,
+	entities []domain.EntityListItem,
+	activeFilter string,
+) []sourceOption {
+	seen := make(map[string]sourceOption, len(pluginSources)+len(entities)+1)
 	for _, opt := range pluginSources {
 		seen[opt.ID] = opt
 	}
-	for _, m := range msgs {
-		if m.SourceID == "" {
-			continue
-		}
-		if _, ok := seen[m.SourceID]; !ok {
-			seen[m.SourceID] = sourceOption{
-				ID:          m.SourceID,
-				DisplayName: m.SourceID,
-				FromPlugin:  false,
+	resolveOpt := func(sourceKey, fallbackName string) sourceOption {
+		name := strings.TrimSpace(fallbackName)
+		tombstoned := false
+		if info, ok := catalog[sourceKey]; ok {
+			if strings.TrimSpace(info.DisplayName) != "" {
+				name = info.DisplayName
 			}
+			tombstoned = info.IsUninstalledPlugin()
+		}
+		if name == "" {
+			name = sourceKey
+		}
+		return sourceOption{
+			ID:          sourceKey,
+			DisplayName: name,
+			FromPlugin:  false,
+			Tombstoned:  tombstoned,
 		}
 	}
-	if cur := c.sourceFilter; cur != nil {
-		if active := cur.Peek(); active != "" {
-			if _, ok := seen[active]; !ok {
-				seen[active] = sourceOption{
-					ID:          active,
-					DisplayName: active,
-				}
-			}
+	for _, ent := range entities {
+		if ent.SourceKey == "" {
+			continue
+		}
+		if _, ok := seen[ent.SourceKey]; !ok {
+			seen[ent.SourceKey] = resolveOpt(ent.SourceKey, ent.SourceDisplayName)
+		}
+	}
+	if activeFilter != "" {
+		if _, ok := seen[activeFilter]; !ok {
+			seen[activeFilter] = resolveOpt(activeFilter, "")
 		}
 	}
 	out := make([]sourceOption, 0, len(seen))
@@ -860,9 +1147,95 @@ func (c *inboxController) buildSourceOptions(pluginSources []sourceOption, msgs 
 		if out[i].FromPlugin != out[j].FromPlugin {
 			return out[i].FromPlugin
 		}
+		if out[i].Tombstoned != out[j].Tombstoned {
+			return !out[i].Tombstoned
+		}
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+func resolveSourceDisplayFromCatalog(catalog map[string]sourceDisplayInfo, sourceKey, fallbackDisplayName string) (name string, tombstoned bool) {
+	if info, ok := catalog[sourceKey]; ok {
+		name = strings.TrimSpace(info.DisplayName)
+		tombstoned = info.IsUninstalledPlugin()
+	}
+	if name == "" {
+		name = strings.TrimSpace(fallbackDisplayName)
+	}
+	if name == "" {
+		name = sourceKey
+	}
+	return name, tombstoned
+}
+
+func (c *inboxController) resolveSourceDisplayReactive(sourceKey, fallbackDisplayName string) (string, bool) {
+	if c == nil || c.sourceCatalog == nil {
+		if strings.TrimSpace(fallbackDisplayName) != "" {
+			return fallbackDisplayName, false
+		}
+		return sourceKey, false
+	}
+	return resolveSourceDisplayFromCatalog(c.sourceCatalog.Get(), sourceKey, fallbackDisplayName)
+}
+
+func (c *inboxController) resolveSourceDisplayPeek(sourceKey, fallbackDisplayName string) (string, bool) {
+	if c == nil || c.sourceCatalog == nil {
+		if strings.TrimSpace(fallbackDisplayName) != "" {
+			return fallbackDisplayName, false
+		}
+		return sourceKey, false
+	}
+	return resolveSourceDisplayFromCatalog(c.sourceCatalog.Peek(), sourceKey, fallbackDisplayName)
+}
+
+func (c *inboxController) applySourceCatalogSnapshot(snap sourceCatalogSnapshot, entities []domain.EntityListItem) {
+	c.cachedPluginSources = snap.pluginSources
+	c.pluginCount.Set(snap.pluginCount)
+	c.sourcePluginCount.Set(snap.sourcePluginCount)
+	c.reapprovalCount.Set(snap.reapprovalCount)
+	c.sourceCatalog.Set(snap.catalog)
+	c.sourceOptions.Set(buildSourceOptions(snap.pluginSources, snap.catalog, entities, c.sourceFilter.Peek()))
+
+	var detailEnt *domain.Entity
+	if det := c.detail.Peek(); det.loaded {
+		e := det.entity
+		detailEnt = &e
+		// Refresh detail header display name / tombstoned status if the source catalog changed.
+		dispName, tomb := resolveSourceDisplayFromCatalog(snap.catalog, det.entity.SourceKey, det.sourceDisplayName)
+		if dispName != det.sourceDisplayName || tomb != det.sourceTombstoned {
+			updatedDet := det
+			updatedDet.sourceDisplayName = dispName
+			updatedDet.sourceTombstoned = tomb
+			c.detail.Set(updatedDet)
+		}
+	}
+	c.knownLabels.Set(collectKnownLabels(entities, detailEnt))
+}
+
+func (c *inboxController) syncDerivedCatalogs(entities []domain.EntityListItem) {
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+	defer cancel()
+	snap := c.loadSourcesAndPluginCountCtx(ctx, entities, c.sourceFilter.Peek())
+	c.applySourceCatalogSnapshot(snap, entities)
+}
+
+// syncEntityDerivedCatalogs updates entity-derived source options and known labels using
+// the cached plugin & source catalog without redundantly querying ListPlugins on inbox bursts.
+func (c *inboxController) syncEntityDerivedCatalogs(entities []domain.EntityListItem, refreshedCatalog map[string]sourceDisplayInfo) {
+	cat := c.sourceCatalog.Peek()
+	if refreshedCatalog != nil {
+		cat = refreshedCatalog
+		c.sourceCatalog.Set(refreshedCatalog)
+	}
+	c.sourceOptions.Set(buildSourceOptions(c.cachedPluginSources, cat, entities, c.sourceFilter.Peek()))
+
+	var detailEnt *domain.Entity
+	if det := c.detail.Peek(); det.loaded {
+		e := det.entity
+		detailEnt = &e
+	}
+	c.knownLabels.Set(collectKnownLabels(entities, detailEnt))
 }
 
 func (c *inboxController) notifyInitialInboxReady(state inboxListState) {
@@ -872,7 +1245,7 @@ func (c *inboxController) notifyInitialInboxReady(state inboxListState) {
 	if !c.initialInboxReadyOnce.CompareAndSwap(false, true) {
 		return
 	}
-	loadedCount := len(state.messages)
+	loadedCount := len(state.entities)
 	cb := c.opts.OnInitialInboxReady
 	c.uiCtx.Post(func() {
 		if c.closed.Load() {
@@ -882,55 +1255,31 @@ func (c *inboxController) notifyInitialInboxReady(state inboxListState) {
 	})
 }
 
-func (c *inboxController) reloadListResetPagination() {
-	c.loadedPages = 1
-	next := c.queryListPages(
-		c.activeGroup.Peek(),
-		c.unreadOnly.Peek(),
-		c.sourceFilter.Peek(),
-		c.labelFilter.Peek(),
-		1,
-	)
-	c.listState.Set(next)
-	c.syncDerivedCatalogs(next.messages)
-	c.notifyInitialInboxReady(next)
-}
-
-func (c *inboxController) syncDerivedCatalogs(msgs []domain.Message) {
-	ctx, cancel := context.WithTimeout(context.Background(), eventBusRefreshTimeout)
-	defer cancel()
-	sources, pluginSources, pCount, srcCount, reappCount := c.loadSourcesAndPluginCountCtx(ctx, msgs)
-	c.cachedPluginSources = pluginSources
-	c.pluginCount.Set(pCount)
-	c.sourcePluginCount.Set(srcCount)
-	c.reapprovalCount.Set(reappCount)
-	c.sourceOptions.Set(sources)
-
-	var detailMsg *domain.Message
-	if det := c.detail.Peek(); det.loaded {
-		m := det.message
-		detailMsg = &m
-	}
-	c.knownLabels.Set(collectKnownLabels(msgs, detailMsg))
-}
-
-// syncMessageDerivedCatalogs updates message-derived source options and known labels using
-// the cached plugin source catalog without redundantly querying ListPlugins on inbox bursts.
-func (c *inboxController) syncMessageDerivedCatalogs(msgs []domain.Message) {
-	c.sourceOptions.Set(c.buildSourceOptions(c.cachedPluginSources, msgs))
-
-	var detailMsg *domain.Message
-	if det := c.detail.Peek(); det.loaded {
-		m := det.message
-		detailMsg = &m
-	}
-	c.knownLabels.Set(collectKnownLabels(msgs, detailMsg))
-}
-
-// Close marks the inbox controller closed and cancels any pending background retry timer.
+// Close marks the inbox controller closed, cancels background contexts and retry timers,
+// and unregisters it from the active test controller set.
 func (c *inboxController) Close() {
-	c.closed.Store(true)
+	if c.closed.Swap(true) {
+		return
+	}
+	unregisterActiveInboxController(c)
+	c.bgCancel()
 	c.stopInboxRetryTimer()
+	c.inboxReloadQueued.Store(false)
+	c.inboxReloadInFlight.Store(false)
+	c.detailRefreshPending.Store(false)
+	c.notifyAsyncWake()
+}
+
+func (c *inboxController) waitBackground(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		c.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 func (c *inboxController) stopInboxRetryTimer() {
@@ -1003,226 +1352,591 @@ func (c *inboxController) scheduleInboxRetryTimer() {
 	}
 }
 
-// scheduleInboxEventBusRefresh coalesces bursty postperch://inbox notifications onto the UI
-// thread using an atomic dirty + queued CAS handoff so bursts collapse into minimal refreshes
-// while strictly guaranteeing the last-arriving committed state is never missed.
+// scheduleInboxEventBusRefresh coalesces bursty postperch://inbox notifications into an
+// async single-flight refresh cycle. inboxReloadInFlight remains true across the ENTIRE
+// lifecycle (UI snapshot -> background SQLite goroutine -> uiCtx.Post UI state commit),
+// ensuring bursts never stack concurrent SQLite queries against the 4-connection pool.
 func (c *inboxController) scheduleInboxEventBusRefresh() {
 	if c.closed.Load() {
 		return
 	}
-	c.inboxReloadDirty.Store(true)
-	if c.inboxReloadQueued.CompareAndSwap(false, true) {
-		c.uiCtx.Post(c.drainInboxEventBusRefresh)
+	c.inboxReloadQueued.Store(true)
+	if c.inboxReloadInFlight.CompareAndSwap(false, true) {
+		c.asyncInFlight.Add(1)
+		c.uiCtx.Post(c.startSingleFlightInboxRefresh)
+		c.notifyAsyncWake()
 	}
 }
 
-func (c *inboxController) drainInboxEventBusRefresh() {
-	if c.closed.Load() || !c.ready.Load() {
-		c.inboxReloadQueued.Store(false)
-		c.inboxReloadDirty.Store(false)
-		c.stopInboxRetryTimer()
-		return
-	}
-	c.inboxReloadDirty.Store(false)
-	listOK, detailOK := c.refreshFromEventBus()
+type asyncDetailResult struct {
+	entityID       string
+	requestedMsgID string
+	fellBackToHead bool
+	entOut         domain.EntityGetOutput
+	msgOut         domain.MessageGetOutput
+	sourceInfo     *sourceDisplayInfo
+	notFound       bool
+	err            error
+}
 
-	if listOK && detailOK {
-		c.stopInboxRetryTimer()
-		c.inboxReloadQueued.Store(false)
-		if !c.closed.Load() && c.inboxReloadDirty.Load() {
-			if c.inboxReloadQueued.CompareAndSwap(false, true) {
-				c.uiCtx.Post(c.drainInboxEventBusRefresh)
+func (c *inboxController) fetchDetailAsyncPayload(
+	ctx context.Context,
+	entityID string,
+	requestedMsgID string,
+	obsLimit int,
+	followLatest bool,
+	knownCatalog map[string]sourceDisplayInfo,
+) asyncDetailResult {
+	if obsLimit < defaultDetailObservationsLimit {
+		obsLimit = defaultDetailObservationsLimit
+	}
+	if obsLimit > domain.MaxEntityObservationLimit {
+		obsLimit = domain.MaxEntityObservationLimit
+	}
+	entOut, err := c.getEntityFn(ctx, domain.EntityGetInput{
+		EntityID:          entityID,
+		ObservationsLimit: domain.Ptr(obsLimit),
+	})
+	if err != nil {
+		return asyncDetailResult{
+			entityID:       entityID,
+			requestedMsgID: requestedMsgID,
+			notFound:       domain.IsErrorCode(err, domain.ErrCodeNotFound),
+			err:            err,
+		}
+	}
+
+	targetMsgID := requestedMsgID
+	if targetMsgID == "" || followLatest {
+		targetMsgID = entOut.Entity.HeadMessageID
+	}
+
+	fellBackToHead := false
+	msgOut, err := c.getMessageFn(ctx, targetMsgID)
+	if err != nil {
+		// If a requested historical message disappeared, fall back cleanly to head; otherwise surface transient error.
+		if domain.IsErrorCode(err, domain.ErrCodeNotFound) && targetMsgID != entOut.Entity.HeadMessageID {
+			fellBackToHead = true
+			targetMsgID = entOut.Entity.HeadMessageID
+			msgOut, err = c.getMessageFn(ctx, targetMsgID)
+		}
+		if err != nil {
+			return asyncDetailResult{
+				entityID:       entityID,
+				requestedMsgID: targetMsgID,
+				notFound:       domain.IsErrorCode(err, domain.ErrCodeNotFound),
+				err:            err,
 			}
 		}
-		return
+	}
+	if msgOut.Message.EntityID != entOut.Entity.ID {
+		return asyncDetailResult{
+			entityID:       entityID,
+			requestedMsgID: targetMsgID,
+			err:            fmt.Errorf("message %s belongs to entity %s, expected %s", msgOut.Message.ID, msgOut.Message.EntityID, entOut.Entity.ID),
+		}
 	}
 
-	// Transient failure (e.g. timeout): keep dirty set and schedule bounded backoff retry
-	// without overwriting previously loaded good UI state or tight-looping uiCtx.Post.
-	c.inboxReloadDirty.Store(true)
-	c.inboxReloadQueued.Store(false)
-	if !c.closed.Load() {
-		c.scheduleInboxRetryTimer()
+	var srcInfo *sourceDisplayInfo
+	if info, ok := knownCatalog[entOut.Entity.SourceKey]; ok {
+		cp := info
+		srcInfo = &cp
+	} else if src, sErr := c.svc.GetSource(ctx, entOut.Entity.SourceKey); sErr == nil {
+		name := strings.TrimSpace(src.DisplayName)
+		if name == "" {
+			name = src.SourceKey
+		}
+		srcInfo = &sourceDisplayInfo{
+			DisplayName: name,
+			Status:      src.Status,
+			PluginID:    src.PluginID,
+		}
+	}
+
+	return asyncDetailResult{
+		entityID:       entityID,
+		requestedMsgID: targetMsgID,
+		fellBackToHead: fellBackToHead,
+		entOut:         entOut,
+		msgOut:         msgOut,
+		sourceInfo:     srcInfo,
 	}
 }
 
-func (c *inboxController) refreshFromEventBusWithRetry() {
-	listOK, detailOK := c.refreshFromEventBus()
-	if listOK && detailOK {
-		c.stopInboxRetryTimer()
-		return
-	}
-	if !c.closed.Load() {
-		c.inboxReloadDirty.Store(true)
-		c.scheduleInboxRetryTimer()
-	}
-}
-
-// refreshFromEventBus refreshes the list and active message metadata without disturbing
-// unsaved drafts, text selection, or scroll position. It reports (listOK, detailOK) so
-// transient timeouts/errors preserve prior UI state and trigger bounded backoff retries.
-func (c *inboxController) refreshFromEventBus() (listOK bool, detailOK bool) {
+func (c *inboxController) startSingleFlightInboxRefresh() {
 	if c.closed.Load() || !c.ready.Load() {
-		return true, true
+		c.inboxReloadQueued.Store(false)
+		c.inboxReloadInFlight.Store(false)
+		c.stopInboxRetryTimer()
+		c.finishAsyncOp()
+		return
 	}
-	timeout := c.opts.inboxRefreshTimeout
-	if timeout <= 0 {
-		timeout = eventBusRefreshTimeout
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+	c.inboxReloadQueued.Store(false)
 
-	next := c.queryListPagesCtx(
-		ctx,
-		c.activeGroup.Peek(),
-		c.unreadOnly.Peek(),
-		c.sourceFilter.Peek(),
-		c.labelFilter.Peek(),
-		c.loadedPages,
-	)
-	if next.errMsg != "" {
-		// Preserve previously loaded good list instead of overwriting UI with a transient error.
-		if prev := c.listState.Peek(); prev.errMsg != "" {
-			c.listState.Set(next)
+	fk := c.currentFilterKey()
+	group := fk.group
+	unreadOnly := fk.unreadOnly
+	sourceFilter := fk.sourceKey
+	labelFilter := fk.label
+	pages := c.loadedPages
+	selEntityID := c.selectedEntityID.Peek()
+	selMsgID := c.selectedMessageID.Peek()
+	prevDetail := c.detail.Peek()
+	draft := c.drafts[selEntityID]
+
+	obsLimit := defaultDetailObservationsLimit
+	if prevDetail.loaded && prevDetail.entity.ID == selEntityID && len(prevDetail.observations) > obsLimit {
+		obsLimit = len(prevDetail.observations)
+	}
+	// Follow latest head automatically ONLY when no explicit historical snapshot is targeted
+	// and the user was already viewing head for this entity with no dirty draft.
+	followLatest := selMsgID == "" ||
+		(prevDetail.loaded && prevDetail.entity.ID == selEntityID && !prevDetail.IsViewingHistorical() && (draft == nil || !draft.IsDirty()))
+
+	listGen := c.bumpListReqGen()
+	if c.listResetInFlight {
+		if c.listCancel != nil {
+			c.listCancel()
+			c.listCancel = nil
 		}
-		listOK = false
-	} else {
-		c.listState.Set(next)
-		c.syncMessageDerivedCatalogs(next.messages)
-		c.notifyInitialInboxReady(next)
-		listOK = true
+		c.listResetGen = listGen
 	}
 
-	selID := c.selectedID.Peek()
-	if selID == "" {
-		return listOK, true
+	// Never bump detailReqGen or hijack an in-flight user-initiated entity/observation navigation.
+	// If user navigation is in flight, record detailRefreshPending so a coalesced catch-up runs
+	// once userDetailInFlight settles without spinning during navigation (R7).
+	shouldFetchDetail := selEntityID != "" && !c.userDetailInFlight
+	if selEntityID != "" && c.userDetailInFlight {
+		c.detailRefreshPending.Store(true)
 	}
-	if ctx.Err() != nil {
-		return listOK, false
+	var snapDetailGen uint64
+	var bgDetailGen uint64
+	if shouldFetchDetail {
+		snapDetailGen = c.detailReqGen
+		bgDetailGen = c.bumpBgDetailReqGen()
 	}
-	getFn := c.svc.GetMessage
-	if c.opts.getMessage != nil {
-		getFn = c.opts.getMessage
-	}
-	out, err := getFn(ctx, selID)
-	if err != nil {
-		// Preserve existing detail and draft if background refresh encounters a transient error.
-		if domain.IsErrorCode(err, domain.ErrCodeNotFound) {
-			return listOK, true
+
+	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
+	timeout := c.refreshTimeout()
+
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		ctx, cancel := context.WithTimeout(c.bgCtx, timeout)
+		defer cancel()
+
+		nextList := c.queryListPagesCtx(ctx, group, unreadOnly, sourceFilter, labelFilter, pages)
+
+		// Refresh source catalog only if any returned entity references an unknown source_key.
+		var refreshedCatalog map[string]sourceDisplayInfo
+		if nextList.errMsg == "" {
+			needsSourceRefresh := false
+			for _, ent := range nextList.entities {
+				if _, ok := knownCatalog[ent.SourceKey]; !ok {
+					needsSourceRefresh = true
+					break
+				}
+			}
+			if needsSourceRefresh && ctx.Err() == nil {
+				if allSources, sErr := c.svc.ListSources(ctx, domain.SourceListInput{}); sErr == nil {
+					refreshedCatalog = make(map[string]sourceDisplayInfo, len(allSources))
+					for _, src := range allSources {
+						name := strings.TrimSpace(src.DisplayName)
+						if name == "" {
+							name = src.SourceKey
+						}
+						refreshedCatalog[src.SourceKey] = sourceDisplayInfo{
+							DisplayName: name,
+							Status:      src.Status,
+							PluginID:    src.PluginID,
+						}
+					}
+					knownCatalog = refreshedCatalog
+				}
+			}
 		}
-		return listOK, false
-	}
-	fresh := out.Message.Clone()
-	c.serverLatest.Set(&fresh)
-	c.bodyContent.Set(fresh.Content) // No-op when content is unchanged; keeps selection intact!
 
-	draft := c.drafts[selID]
+		var detRes *asyncDetailResult
+		if shouldFetchDetail {
+			if ctx.Err() != nil {
+				detRes = &asyncDetailResult{entityID: selEntityID, requestedMsgID: selMsgID, err: ctx.Err()}
+			} else {
+				res := c.fetchDetailAsyncPayload(ctx, selEntityID, selMsgID, obsLimit, followLatest, knownCatalog)
+				detRes = &res
+			}
+		}
+
+		if c.closed.Load() {
+			c.inboxReloadInFlight.Store(false)
+			c.finishAsyncOp()
+			return
+		}
+
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			if c.closed.Load() || !c.ready.Load() {
+				c.inboxReloadInFlight.Store(false)
+				return
+			}
+
+			if listGen == c.listResetGen {
+				c.listResetInFlight = false
+			}
+
+			listOK := true
+			if listGen == c.listReqGen && fk == c.currentFilterKey() {
+				if nextList.errMsg != "" {
+					// Preserve previously loaded good list instead of overwriting UI with a transient error.
+					if prev := c.listState.Peek(); prev.errMsg != "" {
+						c.listState.Set(nextList)
+					}
+					listOK = false
+				} else {
+					c.activeFilterKey = fk
+					c.listState.Set(nextList)
+					c.syncEntityDerivedCatalogs(nextList.entities, refreshedCatalog)
+					c.notifyInitialInboxReady(nextList)
+				}
+			}
+
+			detailOK := true
+			if detRes != nil {
+				if bgDetailGen == c.bgDetailReqGen &&
+					snapDetailGen == c.detailReqGen &&
+					!c.userDetailInFlight &&
+					c.selectedEntityID.Peek() == detRes.entityID {
+					detailOK = c.applyBackgroundDetailResult(*detRes, selEntityID, selMsgID, followLatest)
+				} else if c.selectedEntityID.Peek() != "" && (c.userDetailInFlight || snapDetailGen != c.detailReqGen) {
+					if c.userDetailInFlight {
+						c.detailRefreshPending.Store(true)
+					} else if c.selectedEntityID.Peek() == detRes.entityID {
+						c.detailRefreshPending.Store(true)
+						c.flushPendingDetailRefresh()
+					}
+				}
+			}
+
+			if listOK && detailOK {
+				c.stopInboxRetryTimer()
+				c.inboxReloadInFlight.Store(false)
+				if !c.closed.Load() && c.inboxReloadQueued.Load() {
+					if c.inboxReloadInFlight.CompareAndSwap(false, true) {
+						c.asyncInFlight.Add(1)
+						c.uiCtx.Post(c.startSingleFlightInboxRefresh)
+						c.notifyAsyncWake()
+					}
+				}
+				return
+			}
+
+			// Transient failure (e.g. timeout): preserve prior UI state and schedule bounded backoff retry.
+			c.inboxReloadQueued.Store(true)
+			c.inboxReloadInFlight.Store(false)
+			if !c.closed.Load() {
+				c.scheduleInboxRetryTimer()
+			}
+		})
+		c.notifyAsyncWake()
+	}()
+}
+
+func (c *inboxController) applyBackgroundDetailResult(
+	res asyncDetailResult,
+	targetEntityID string,
+	targetMessageID string,
+	followLatest bool,
+) bool {
+	if res.err != nil {
+		if res.notFound {
+			return true
+		}
+		return false
+	}
+
+	freshEnt := res.entOut.Entity.Clone()
+	freshHead := res.entOut.HeadMessage.Clone()
+	freshViewing := res.msgOut.Message.Clone()
+
+	// Hard invariant checks: never apply a mismatched entity or cross-entity message snapshot.
+	if freshEnt.ID == "" || freshEnt.ID != targetEntityID || c.selectedEntityID.Peek() != freshEnt.ID {
+		return true
+	}
+	if freshViewing.EntityID != freshEnt.ID {
+		return true
+	}
+	if !followLatest && targetMessageID != "" {
+		if c.selectedMessageID.Peek() != targetMessageID {
+			return true
+		}
+		if !res.fellBackToHead && freshViewing.ID != targetMessageID {
+			return true
+		}
+	}
+
+	obs := cloneObservations(res.entOut.Observations)
+
+	dispName, tomb := c.resolveSourceDisplayPeek(freshEnt.SourceKey, "")
+	if res.sourceInfo != nil {
+		dispName = res.sourceInfo.DisplayName
+		tomb = res.sourceInfo.IsUninstalledPlugin()
+	}
+
+	c.serverLatest.Set(&freshEnt)
+
+	draft := c.drafts[freshEnt.ID]
 	if draft != nil && draft.IsDirty() {
-		// Never overwrite unsaved draft or in-flight label inputs!
-		// Only refresh non-draft display metadata (read status, deliveries).
+		// Never overwrite unsaved draft, active text selection, or in-flight label inputs!
+		// Refresh read status, timeline observations, head pointer, observed_state, and deliveries.
 		prevDetail := c.detail.Peek()
-		merged := prevDetail.message.Clone()
-		if !prevDetail.loaded {
-			merged = fresh.Clone()
+		mergedEnt := prevDetail.entity.Clone()
+		viewingMsg := prevDetail.viewingMessage.Clone()
+		if !prevDetail.loaded || prevDetail.entity.ID != freshEnt.ID || viewingMsg.EntityID != freshEnt.ID {
+			mergedEnt = freshEnt.Clone()
+			viewingMsg = freshViewing.Clone()
 		} else {
-			merged.ReadStatus = fresh.ReadStatus
-			merged.ReadAt = cloneStringPtr(fresh.ReadAt)
+			mergedEnt.ReadStatus = freshEnt.ReadStatus
+			mergedEnt.ReadAt = cloneStringPtr(freshEnt.ReadAt)
+			mergedEnt.ObservedState = freshEnt.ObservedState
+			mergedEnt.ObservedHash = freshEnt.ObservedHash
+			mergedEnt.ObservationSeq = freshEnt.ObservationSeq
+			mergedEnt.HeadMessageID = freshEnt.HeadMessageID
+			mergedEnt.LastActivityAt = freshEnt.LastActivityAt
+			viewingMsg.ReadStatus = freshEnt.ReadStatus
+			viewingMsg.ReadAt = cloneStringPtr(freshEnt.ReadAt)
 		}
 		c.detail.Set(detailState{
-			loaded:     true,
-			message:    merged,
-			deliveries: out.Deliveries,
+			loaded:              true,
+			entity:              mergedEnt,
+			headMessage:         freshHead,
+			viewingMessage:      viewingMsg,
+			observations:        obs,
+			hasMoreObservations: res.entOut.HasMoreObservations,
+			nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+			deliveries:          res.msgOut.Deliveries,
+			sourceDisplayName:   dispName,
+			sourceTombstoned:    tomb,
 		})
-		if fresh.TriageRevision != draft.BaseRevision {
+		if freshEnt.ObservationSeq > draft.BaseObservationSeq {
+			c.staleObservationNotice.Set(fmt.Sprintf(
+				"该事项已有新观测（#%d），当前编辑基于快照 #%d，本地草稿已保留。",
+				freshEnt.ObservationSeq,
+				draft.BaseObservationSeq,
+			))
+		} else {
+			c.staleObservationNotice.Set("")
+		}
+		if freshEnt.TriageRevision != draft.BaseRevision {
 			c.serverUpdateNotice.Set(fmt.Sprintf(
-				"此消息在后台已更新至版本 #%d（%s · %s），本地草稿已保留。",
-				fresh.TriageRevision,
-				formatTriageActorLabel(fresh.TriagedBy),
-				formatTriageStatusLabel(fresh.TriageStatus),
+				"此事项在后台已更新至版本 #%d（%s · %s），本地草稿已保留。",
+				freshEnt.TriageRevision,
+				formatTriageActorLabel(freshEnt.TriagedBy),
+				formatTriageStatusLabel(freshEnt.TriageStatus),
 			))
 		}
-		// If the conflict modal is already open for this message, keep it in sync with the latest server snapshot.
+		// Keep conflict modal synchronized if open for this entity (track both TriageRevision AND ObservationSeq).
 		if c.conflictOpen.Peek() {
-			if cs := c.conflictState.Peek(); cs != nil && cs.MessageID == selID && fresh.TriageRevision > cs.ServerLatest.TriageRevision {
+			if cs := c.conflictState.Peek(); cs != nil && cs.EntityID == freshEnt.ID &&
+				(freshEnt.TriageRevision > cs.ServerLatest.TriageRevision || freshEnt.ObservationSeq > cs.ServerLatest.ObservationSeq) {
 				updatedCS := *cs
-				updatedCS.ServerLatest = fresh.Clone()
-				updatedCS.ErrorHint = fmt.Sprintf(
-					"服务端已更新至版本 #%d，请重新核对后再确认覆盖。",
-					fresh.TriageRevision,
-				)
+				updatedCS.ServerLatest = freshEnt.Clone()
+				if freshHead.Title != "" {
+					updatedCS.EntityTitle = freshHead.Title
+				}
+				if freshEnt.ObservationSeq > cs.ServerLatest.ObservationSeq && freshEnt.TriageRevision == cs.ServerLatest.TriageRevision {
+					updatedCS.ErrorHint = fmt.Sprintf(
+						"服务端已收到新观测（观测 #%d · 版本 #%d），请重新核对后再确认覆盖。",
+						freshEnt.ObservationSeq,
+						freshEnt.TriageRevision,
+					)
+				} else {
+					updatedCS.ErrorHint = fmt.Sprintf(
+						"服务端已更新至版本 #%d（观测 #%d），请重新核对后再确认覆盖。",
+						freshEnt.TriageRevision,
+						freshEnt.ObservationSeq,
+					)
+				}
 				c.conflictState.Set(&updatedCS)
 			}
 		}
-		return listOK, true
+		return true
 	}
 
+	// Update selectedMessageID & bodyContent only when viewing snapshot actually changed;
+	// identical content is a signal no-op and preserves active text selection & scroll (F1).
+	c.selectedMessageID.Set(freshViewing.ID)
+	c.bodyContent.Set(freshViewing.Content)
+
 	if draft != nil && draft.HasInFlightLabelInput() {
-		// User has an in-flight inline label edit or new-label draft (R2):
-		// update server metadata without closing/clearing the active label input.
 		prevDetail := c.detail.Peek()
 		c.detail.Set(detailState{
-			loaded:     true,
-			message:    fresh,
-			deliveries: out.Deliveries,
+			loaded:              true,
+			entity:              freshEnt,
+			headMessage:         freshHead,
+			viewingMessage:      freshViewing,
+			observations:        obs,
+			hasMoreObservations: res.entOut.HasMoreObservations,
+			nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+			deliveries:          res.msgOut.Deliveries,
+			sourceDisplayName:   dispName,
+			sourceTombstoned:    tomb,
 		})
-		if !prevDetail.loaded || !messageEqual(prevDetail.message, fresh) {
-			draft.RebaseFromServer(fresh, true)
+		if !prevDetail.loaded || !entityEqual(prevDetail.entity, freshEnt) {
+			draft.RebaseFromServer(freshEnt, true)
 			c.applyDraftToEditor(draft)
 			c.commitDraftDirtyState(draft)
 		}
 		c.serverUpdateNotice.Set("")
-		return listOK, true
+		c.staleObservationNotice.Set("")
+		return true
 	}
 
-	// Clean state (no unsaved draft or in-flight label edits): safely sync detail and editor.
+	// Clean state (no unsaved draft or in-flight label edits).
 	prevDetail := c.detail.Peek()
 	c.detail.Set(detailState{
-		loaded:     true,
-		message:    fresh,
-		deliveries: out.Deliveries,
+		loaded:              true,
+		entity:              freshEnt,
+		headMessage:         freshHead,
+		viewingMessage:      freshViewing,
+		observations:        obs,
+		hasMoreObservations: res.entOut.HasMoreObservations,
+		nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+		deliveries:          res.msgOut.Deliveries,
+		sourceDisplayName:   dispName,
+		sourceTombstoned:    tomb,
 	})
-	if !prevDetail.loaded || !messageEqual(prevDetail.message, fresh) {
-		c.syncEditorFromMessage(fresh)
+	if !prevDetail.loaded || !entityEqual(prevDetail.entity, freshEnt) {
+		c.syncEditorFromEntity(freshEnt)
 	}
 	c.serverUpdateNotice.Set("")
-	return listOK, true
+	c.staleObservationNotice.Set("")
+	return true
 }
 
-// LoadMore appends the next keyset page without altering selection, drafts, or scroll position.
+// reloadListResetPagination asynchronously reloads page 1 for the active filters,
+// clearing pagination state immediately on the UI thread, cancelling any superseded list request,
+// and discarding stale out-of-order responses via listReqGen + activeFilterKey.
+func (c *inboxController) reloadListResetPagination() {
+	if c.closed.Load() {
+		return
+	}
+	if c.listCancel != nil {
+		c.listCancel()
+		c.listCancel = nil
+	}
+	c.loadedPages = 1
+	fk := c.currentFilterKey()
+	c.activeFilterKey = fk
+	gen := c.bumpListReqGen()
+	c.listResetInFlight = true
+	c.listResetGen = gen
+
+	// Immediately clear stale nextCursor on the UI thread so LoadMore cannot run against old filter pages.
+	if prev := c.listState.Peek(); prev.nextCursor != nil {
+		prev.nextCursor = nil
+		c.listState.Set(prev)
+	}
+
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+	c.listCancel = cancel
+
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer cancel()
+		next := c.queryListPagesCtx(ctx, fk.group, fk.unreadOnly, fk.sourceKey, fk.label, 1)
+		var catSnap *sourceCatalogSnapshot
+		if next.errMsg == "" && ctx.Err() == nil {
+			s := c.loadSourcesAndPluginCountCtx(ctx, next.entities, fk.sourceKey)
+			catSnap = &s
+		}
+
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
+		}
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			if gen == c.listResetGen {
+				c.listResetInFlight = false
+			}
+			if c.closed.Load() || gen != c.listReqGen || fk != c.currentFilterKey() {
+				return
+			}
+			c.activeFilterKey = fk
+			c.listState.Set(next)
+			if catSnap != nil {
+				c.applySourceCatalogSnapshot(*catSnap, next.entities)
+			}
+			c.notifyInitialInboxReady(next)
+		})
+		c.notifyAsyncWake()
+	}()
+}
+
+// LoadMore asynchronously appends the next keyset page without altering selection, drafts, or scroll position.
 func (c *inboxController) LoadMore() {
+	if c.closed.Load() || c.listResetInFlight {
+		return
+	}
 	cur := c.listState.Peek()
 	if cur.nextCursor == nil || cur.errMsg != "" {
 		return
 	}
-	out, err := c.svc.ListMessages(context.Background(), c.buildListInput(
-		c.activeGroup.Peek(),
-		c.unreadOnly.Peek(),
-		c.sourceFilter.Peek(),
-		c.labelFilter.Peek(),
-		cur.nextCursor,
-	))
-	if err != nil {
-		c.actionError.Set("加载更多消息失败：" + err.Error())
+	fk := c.currentFilterKey()
+	if fk != c.activeFilterKey {
 		return
 	}
-	seen := make(map[string]struct{}, len(cur.messages)+len(out.Messages))
-	merged := make([]domain.Message, 0, len(cur.messages)+len(out.Messages))
-	for _, m := range cur.messages {
-		seen[m.ID] = struct{}{}
-		merged = append(merged, m)
+	cursorVal := *cur.nextCursor
+	gen := c.bumpListReqGen()
+
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+	if c.listCancel != nil {
+		c.listCancel()
 	}
-	for _, m := range out.Messages {
-		if _, exists := seen[m.ID]; !exists {
-			seen[m.ID] = struct{}{}
-			merged = append(merged, m)
+	c.listCancel = cancel
+
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer cancel()
+		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(fk.group, fk.unreadOnly, fk.sourceKey, fk.label, &cursorVal))
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
 		}
-	}
-	c.loadedPages++
-	c.listState.Set(inboxListState{
-		messages:   merged,
-		nextCursor: out.NextCursor,
-	})
-	c.syncDerivedCatalogs(merged)
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			if c.closed.Load() || c.listResetInFlight || gen != c.listReqGen || fk != c.currentFilterKey() || fk != c.activeFilterKey {
+				return
+			}
+			if err != nil {
+				c.actionError.Set("加载更多事项失败：" + err.Error())
+				return
+			}
+			latestCur := c.listState.Peek()
+			seen := make(map[string]struct{}, len(latestCur.entities)+len(out.Entities))
+			merged := make([]domain.EntityListItem, 0, len(latestCur.entities)+len(out.Entities))
+			for _, item := range latestCur.entities {
+				seen[item.ID] = struct{}{}
+				merged = append(merged, item)
+			}
+			for _, item := range out.Entities {
+				if _, exists := seen[item.ID]; !exists {
+					seen[item.ID] = struct{}{}
+					merged = append(merged, item)
+				}
+			}
+			c.loadedPages++
+			c.listState.Set(inboxListState{
+				entities:   merged,
+				nextCursor: out.NextCursor,
+			})
+			c.syncDerivedCatalogs(merged)
+		})
+		c.notifyAsyncWake()
+	}()
 }
 
 // SelectGroup switches the active inbox group and resets pagination.
@@ -1241,13 +1955,13 @@ func (c *inboxController) ToggleUnreadOnly() {
 	c.reloadListResetPagination()
 }
 
-// SetSourceFilter sets or clears the source_id overlay filter.
-func (c *inboxController) SetSourceFilter(sourceID string) {
+// SetSourceFilter sets or clears the source_key overlay filter.
+func (c *inboxController) SetSourceFilter(sourceKey string) {
 	c.NavigateToSection(SectionInbox)
-	if c.sourceFilter.Peek() == sourceID {
+	if c.sourceFilter.Peek() == sourceKey {
 		return
 	}
-	c.sourceFilter.Set(sourceID)
+	c.sourceFilter.Set(sourceKey)
 	c.reloadListResetPagination()
 }
 
@@ -1285,119 +1999,474 @@ func (c *inboxController) ClearAllOverlayFilters() {
 	c.reloadListResetPagination()
 }
 
-// SelectMessage loads the full detail for messageID WITHOUT automatically marking it read.
-// Switching messages preserves any unsaved draft for the previous message and restores
-// any existing unsaved draft for messageID.
-func (c *inboxController) SelectMessage(messageID string) {
-	if messageID == "" {
+// SelectEntity asynchronously loads the entity's latest head snapshot and observation timeline
+// WITHOUT automatically marking it read. Switching entities preserves any unsaved draft for the
+// previous entity and restores any existing unsaved draft for entityID.
+func (c *inboxController) SelectEntity(entityID string) {
+	c.SelectEntityObservation(entityID, "")
+}
+
+// SelectEntityObservation selects entityID and displays targetMessageID (or entity head when empty)
+// asynchronously with detailReqGen out-of-order protection and strict cross-entity isolation.
+func (c *inboxController) SelectEntityObservation(entityID, targetMessageID string) {
+	if entityID == "" || c.closed.Load() {
 		return
 	}
-	if c.selectedID.Peek() == messageID {
+	prevEntityID := c.selectedEntityID.Peek()
+	if !c.userDetailInFlight && prevEntityID == entityID {
 		det := c.detail.Peek()
-		if det.loaded && det.errMsg == "" {
+		wantMsg := targetMessageID
+		if wantMsg == "" && det.loaded {
+			wantMsg = det.entity.HeadMessageID
+		}
+		if det.loaded && det.errMsg == "" && wantMsg != "" && det.viewingMessage.ID == wantMsg && c.selectedMessageID.Peek() == wantMsg {
 			return
 		}
 	}
 
-	out, err := c.svc.GetMessage(context.Background(), messageID)
-	if err != nil {
-		c.selectedID.Set(messageID)
+	if c.detailCancel != nil {
+		c.detailCancel()
+		c.detailCancel = nil
+	}
+	gen := c.bumpDetailReqGen()
+	c.userDetailInFlight = true
+	c.activeUserDetailGen = gen
+
+	c.selectedEntityID.Set(entityID)
+	c.selectedMessageID.Set(targetMessageID)
+	if prevEntityID != entityID {
+		// Synchronously clear the previous entity's detail & body so background refreshes,
+		// triage submissions, and manual dispatches can never target the old entity during load.
+		c.detail.Set(detailState{loaded: false})
+		c.bodyContent.Set("")
+		c.serverLatest.Set(nil)
+	}
+
+	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+	c.detailCancel = cancel
+
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer cancel()
+		res := c.fetchDetailAsyncPayload(ctx, entityID, targetMessageID, defaultDetailObservationsLimit, targetMessageID == "", knownCatalog)
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
+		}
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			if gen == c.activeUserDetailGen {
+				c.userDetailInFlight = false
+				defer c.flushPendingDetailRefresh()
+			}
+			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
+				return
+			}
+			c.applySelectedEntityDetailResult(res, entityID, targetMessageID)
+		})
+		c.notifyAsyncWake()
+	}()
+}
+
+func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult, targetEntityID, targetMessageID string) {
+	if c.selectedEntityID.Peek() != targetEntityID {
+		return
+	}
+	if res.err != nil {
+		c.selectedEntityID.Set(res.entityID)
 		c.detail.Set(detailState{
 			loaded: false,
-			errMsg: "加载消息详情失败：" + err.Error(),
+			errMsg: "加载事项详情失败：" + res.err.Error(),
 		})
 		c.bodyContent.Set("")
 		return
 	}
 
-	msg := out.Message.Clone()
+	ent := res.entOut.Entity.Clone()
+	headMsg := res.entOut.HeadMessage.Clone()
+	viewMsg := res.msgOut.Message.Clone()
+
+	// Hard invariant checks: discard any mismatched entity or observation snapshot.
+	if ent.ID == "" || ent.ID != targetEntityID || viewMsg.EntityID != ent.ID {
+		return
+	}
+	if targetMessageID != "" && !res.fellBackToHead && viewMsg.ID != targetMessageID {
+		return
+	}
+
+	obs := cloneObservations(res.entOut.Observations)
+
+	dispName, tomb := c.resolveSourceDisplayPeek(ent.SourceKey, "")
+	if res.sourceInfo != nil {
+		dispName = res.sourceInfo.DisplayName
+		tomb = res.sourceInfo.IsUninstalledPlugin()
+	}
+
 	c.actionFeedback.Set("")
 	c.actionError.Set("")
 	c.labelError.Set("")
 	c.serverUpdateNotice.Set("")
+	c.staleObservationNotice.Set("")
 	if c.deliveries != nil {
 		c.deliveries.dispatchFeedback.Set("")
 		c.deliveries.dispatchError.Set("")
 		c.deliveries.refreshTargetCatalog()
 	}
 
-	c.serverLatest.Set(&msg)
-	c.bodyContent.Set(msg.Content)
+	c.serverLatest.Set(&ent)
+	c.selectedEntityID.Set(ent.ID)
+	c.selectedMessageID.Set(viewMsg.ID)
+	c.bodyContent.Set(viewMsg.Content)
 	c.detail.Set(detailState{
-		loaded:     true,
-		message:    msg,
-		deliveries: out.Deliveries,
+		loaded:              true,
+		entity:              ent,
+		headMessage:         headMsg,
+		viewingMessage:      viewMsg,
+		observations:        obs,
+		hasMoreObservations: res.entOut.HasMoreObservations,
+		nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+		deliveries:          res.msgOut.Deliveries,
+		sourceDisplayName:   dispName,
+		sourceTombstoned:    tomb,
 	})
-	c.selectedID.Set(messageID)
 
-	if draft, exists := c.drafts[messageID]; exists && draft.HasPendingEdits() {
-		if !draft.IsDirty() && msg.TriageRevision != draft.BaseRevision {
-			draft.RebaseFromServer(msg, true)
+	if draft, exists := c.drafts[ent.ID]; exists && draft.HasPendingEdits() {
+		if !draft.IsDirty() && (ent.TriageRevision != draft.BaseRevision || ent.ObservationSeq != draft.BaseObservationSeq) {
+			draft.RebaseFromServer(ent, true)
 		}
 		c.applyDraftToEditor(draft)
-		if draft.IsDirty() && msg.TriageRevision != draft.BaseRevision {
+		if draft.IsDirty() && ent.ObservationSeq > draft.BaseObservationSeq {
+			c.staleObservationNotice.Set(fmt.Sprintf(
+				"该事项已有新观测（#%d），当前编辑基于快照 #%d，本地草稿已保留。",
+				ent.ObservationSeq,
+				draft.BaseObservationSeq,
+			))
+		}
+		if draft.IsDirty() && ent.TriageRevision != draft.BaseRevision {
 			c.serverUpdateNotice.Set(fmt.Sprintf(
-				"此消息在服务端已更新至版本 #%d（%s · %s），已恢复你未保存的本地草稿。",
-				msg.TriageRevision,
-				formatTriageActorLabel(msg.TriagedBy),
-				formatTriageStatusLabel(msg.TriageStatus),
+				"此事项在服务端已更新至版本 #%d（%s · %s），已恢复你未保存的本地草稿。",
+				ent.TriageRevision,
+				formatTriageActorLabel(ent.TriagedBy),
+				formatTriageStatusLabel(ent.TriageStatus),
 			))
 		}
 	} else {
-		delete(c.drafts, messageID)
-		c.syncEditorFromMessage(msg)
+		delete(c.drafts, ent.ID)
+		c.syncEditorFromEntity(ent)
 	}
-	c.syncMessageDerivedCatalogs(c.listState.Peek().messages)
+	c.syncEntityDerivedCatalogs(c.listState.Peek().entities, nil)
 }
 
-// SelectAdjacentMessage moves selection down (+1) or up (-1) in the current list.
-func (c *inboxController) SelectAdjacentMessage(delta int) {
-	msgs := c.listState.Peek().messages
-	if len(msgs) == 0 {
+// SelectObservation switches the currently viewed immutable observation snapshot within the
+// selected entity without losing any unsaved entity triage draft.
+func (c *inboxController) SelectObservation(messageID string) {
+	if messageID == "" || c.closed.Load() {
 		return
 	}
-	curID := c.selectedID.Peek()
+	det := c.detail.Peek()
+	if !det.loaded {
+		return
+	}
+	entityID := det.entity.ID
+	if c.selectedEntityID.Peek() != entityID {
+		return
+	}
+	if !c.userDetailInFlight && det.viewingMessage.ID == messageID && c.selectedMessageID.Peek() == messageID {
+		return
+	}
+
+	if c.detailCancel != nil {
+		c.detailCancel()
+		c.detailCancel = nil
+	}
+	gen := c.bumpDetailReqGen()
+	c.selectedMessageID.Set(messageID)
+
+	// If the requested snapshot is already rendered (e.g. fast click #12 -> #10 -> #12 while #10 is in flight),
+	// bumping detailReqGen & cancelling detailCancel guarantees the superseded request is discarded cleanly,
+	// and any skipped background detail refresh is flushed immediately (R7).
+	if det.viewingMessage.ID == messageID && det.viewingMessage.EntityID == entityID {
+		c.userDetailInFlight = false
+		c.activeUserDetailGen = gen
+		c.flushPendingDetailRefresh()
+		return
+	}
+
+	c.userDetailInFlight = true
+	c.activeUserDetailGen = gen
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+	c.detailCancel = cancel
+
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer cancel()
+		msgOut, err := c.getMessageFn(ctx, messageID)
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
+		}
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			if gen == c.activeUserDetailGen {
+				c.userDetailInFlight = false
+				defer c.flushPendingDetailRefresh()
+			}
+			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID || c.selectedMessageID.Peek() != messageID {
+				return
+			}
+			curDet := c.detail.Peek()
+			if !curDet.loaded || curDet.entity.ID != entityID {
+				return
+			}
+			if err != nil {
+				if curDet.viewingMessage.ID != "" && curDet.viewingMessage.EntityID == entityID {
+					c.selectedMessageID.Set(curDet.viewingMessage.ID)
+				}
+				c.actionError.Set("加载历史观测快照失败：" + sanitizeUntrustedText(err.Error()))
+				return
+			}
+			viewMsg := msgOut.Message.Clone()
+			if viewMsg.EntityID != entityID || viewMsg.ID != messageID {
+				return
+			}
+			c.actionError.Set("")
+			if c.deliveries != nil {
+				c.deliveries.dispatchFeedback.Set("")
+				c.deliveries.dispatchError.Set("")
+			}
+			c.selectedMessageID.Set(viewMsg.ID)
+			c.bodyContent.Set(viewMsg.Content)
+			nextDet := curDet
+			nextDet.viewingMessage = viewMsg
+			nextDet.deliveries = msgOut.Deliveries
+			c.detail.Set(nextDet)
+		})
+		c.notifyAsyncWake()
+	}()
+}
+
+// ReturnToLatestObservation jumps back to the selected entity's latest head observation.
+func (c *inboxController) ReturnToLatestObservation() {
+	det := c.detail.Peek()
+	if !det.loaded || det.entity.HeadMessageID == "" {
+		return
+	}
+	c.SelectObservation(det.entity.HeadMessageID)
+}
+
+// AdoptLatestObservationForDraft asynchronously loads the entity's latest observation snapshot and
+// advances draft.BaseObservationSeq ONLY after the latest observation successfully loads into the detail view.
+func (c *inboxController) AdoptLatestObservationForDraft() {
+	if c.closed.Load() {
+		return
+	}
+	det := c.detail.Peek()
+	if !det.loaded {
+		return
+	}
+	entityID := det.entity.ID
+	if c.selectedEntityID.Peek() != entityID {
+		return
+	}
+	obsLimit := defaultDetailObservationsLimit
+	if len(det.observations) > obsLimit {
+		obsLimit = len(det.observations)
+	}
+
+	if c.detailCancel != nil {
+		c.detailCancel()
+		c.detailCancel = nil
+	}
+	gen := c.bumpDetailReqGen()
+	c.userDetailInFlight = true
+	c.activeUserDetailGen = gen
+	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
+
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+	c.detailCancel = cancel
+
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer cancel()
+		res := c.fetchDetailAsyncPayload(ctx, entityID, "", obsLimit, true, knownCatalog)
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
+		}
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			if gen == c.activeUserDetailGen {
+				c.userDetailInFlight = false
+				defer c.flushPendingDetailRefresh()
+			}
+			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
+				return
+			}
+			if res.err != nil {
+				// Failure/timeout MUST preserve original BaseObservationSeq and staleObservationNotice.
+				c.actionFeedback.Set("")
+				c.actionError.Set("切换至最新快照失败：" + sanitizeUntrustedText(res.err.Error()))
+				return
+			}
+			freshEnt := res.entOut.Entity.Clone()
+			freshHead := res.entOut.HeadMessage.Clone()
+			freshViewing := res.msgOut.Message.Clone()
+			if freshEnt.ID != entityID || freshViewing.EntityID != entityID {
+				return
+			}
+
+			dispName, tomb := c.resolveSourceDisplayPeek(freshEnt.SourceKey, "")
+			if res.sourceInfo != nil {
+				dispName = res.sourceInfo.DisplayName
+				tomb = res.sourceInfo.IsUninstalledPlugin()
+			}
+
+			c.serverLatest.Set(&freshEnt)
+			c.selectedMessageID.Set(freshViewing.ID)
+			c.bodyContent.Set(freshViewing.Content)
+			c.detail.Set(detailState{
+				loaded:              true,
+				entity:              freshEnt,
+				headMessage:         freshHead,
+				viewingMessage:      freshViewing,
+				observations:        cloneObservations(res.entOut.Observations),
+				hasMoreObservations: res.entOut.HasMoreObservations,
+				nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+				deliveries:          res.msgOut.Deliveries,
+				sourceDisplayName:   dispName,
+				sourceTombstoned:    tomb,
+			})
+			if d := c.drafts[entityID]; d != nil {
+				d.BaseObservationSeq = freshEnt.ObservationSeq
+			}
+			c.staleObservationNotice.Set("")
+			c.actionError.Set("")
+			c.actionFeedback.Set(fmt.Sprintf("已切换至最新观测快照 #%d，本地草稿已保留", freshEnt.ObservationSeq))
+		})
+		c.notifyAsyncWake()
+	}()
+}
+
+// LoadEarlierObservations pages earlier observations (before_observation_seq) into the timeline.
+func (c *inboxController) LoadEarlierObservations() {
+	if c.closed.Load() || c.loadingMoreObs.Peek() {
+		return
+	}
+	det := c.detail.Peek()
+	if !det.loaded || !det.hasMoreObservations || det.nextBeforeSeq == nil {
+		return
+	}
+	entityID := det.entity.ID
+	beforeSeq := *det.nextBeforeSeq
+	gen := c.detailReqGen
+	c.loadingMoreObs.Set(true)
+
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer cancel()
+		out, err := c.getEntityFn(ctx, domain.EntityGetInput{
+			EntityID:             entityID,
+			ObservationsLimit:    domain.Ptr(defaultDetailObservationsLimit),
+			BeforeObservationSeq: &beforeSeq,
+		})
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
+		}
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			c.loadingMoreObs.Set(false)
+			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
+				return
+			}
+			if err != nil {
+				c.actionError.Set("加载更早观测失败：" + sanitizeUntrustedText(err.Error()))
+				return
+			}
+			curDet := c.detail.Peek()
+			if !curDet.loaded || curDet.entity.ID != entityID {
+				return
+			}
+			seen := make(map[string]struct{}, len(curDet.observations)+len(out.Observations))
+			merged := make([]domain.EntityObservationSummary, 0, len(curDet.observations)+len(out.Observations))
+			for _, o := range curDet.observations {
+				seen[o.MessageID] = struct{}{}
+				merged = append(merged, o)
+			}
+			for _, o := range out.Observations {
+				if _, exists := seen[o.MessageID]; !exists {
+					seen[o.MessageID] = struct{}{}
+					merged = append(merged, o)
+				}
+			}
+			nextDet := curDet
+			nextDet.observations = merged
+			nextDet.hasMoreObservations = out.HasMoreObservations
+			nextDet.nextBeforeSeq = cloneInt64Ptr(out.NextBeforeSeq)
+			c.detail.Set(nextDet)
+		})
+		c.notifyAsyncWake()
+	}()
+}
+
+// SelectAdjacentEntity moves selection down (+1) or up (-1) in the current entity list.
+func (c *inboxController) SelectAdjacentEntity(delta int) {
+	items := c.listState.Peek().entities
+	if len(items) == 0 {
+		return
+	}
+	curID := c.selectedEntityID.Peek()
 	if curID == "" {
 		if delta >= 0 {
-			c.SelectMessage(msgs[0].ID)
+			c.SelectEntity(items[0].ID)
 		} else {
-			c.SelectMessage(msgs[len(msgs)-1].ID)
+			c.SelectEntity(items[len(items)-1].ID)
 		}
 		return
 	}
 	idx := -1
-	for i, m := range msgs {
-		if m.ID == curID {
+	for i, item := range items {
+		if item.ID == curID {
 			idx = i
 			break
 		}
 	}
 	if idx < 0 {
-		c.SelectMessage(msgs[0].ID)
+		c.SelectEntity(items[0].ID)
 		return
 	}
 	next := idx + delta
 	if next < 0 {
 		next = 0
 	}
-	if next >= len(msgs) {
-		next = len(msgs) - 1
+	if next >= len(items) {
+		next = len(items) - 1
 	}
 	if next != idx {
-		c.SelectMessage(msgs[next].ID)
+		c.SelectEntity(items[next].ID)
 	}
 }
 
-// ToggleSelectedRead explicitly toggles read/unread status for the selected message.
+// ToggleSelectedRead explicitly toggles read/unread status for the selected entity via SetEntityRead.
 func (c *inboxController) ToggleSelectedRead() {
 	det := c.detail.Peek()
 	if !det.loaded {
 		return
 	}
-	wantRead := det.message.ReadStatus != domain.ReadStatusRead
-	updated, err := c.svc.SetMessageRead(context.Background(), domain.MessageSetReadInput{
-		MessageID: det.message.ID,
-		Read:      wantRead,
+	wantRead := det.entity.ReadStatus != domain.ReadStatusRead
+	updated, err := c.svc.SetEntityRead(context.Background(), domain.EntitySetReadInput{
+		EntityID: det.entity.ID,
+		Read:     wantRead,
 	})
 	if err != nil {
 		c.actionError.Set("更新已读状态失败：" + err.Error())
@@ -1409,17 +2478,19 @@ func (c *inboxController) ToggleSelectedRead() {
 	} else {
 		c.actionFeedback.Set("已标为未读")
 	}
-	// Preserve any active triage draft while reflecting the new read status.
+	// Preserve any active triage draft and selected observation while reflecting the new read status.
 	curDet := c.detail.Peek()
-	merged := curDet.message.Clone()
-	merged.ReadStatus = updated.ReadStatus
-	merged.ReadAt = cloneStringPtr(updated.ReadAt)
-	c.detail.Set(detailState{
-		loaded:     true,
-		message:    merged,
-		deliveries: curDet.deliveries,
-	})
-	c.refreshFromEventBusWithRetry()
+	mergedEnt := curDet.entity.Clone()
+	mergedEnt.ReadStatus = updated.ReadStatus
+	mergedEnt.ReadAt = cloneStringPtr(updated.ReadAt)
+	mergedView := curDet.viewingMessage.Clone()
+	mergedView.ReadStatus = updated.ReadStatus
+	mergedView.ReadAt = cloneStringPtr(updated.ReadAt)
+	nextDet := curDet
+	nextDet.entity = mergedEnt
+	nextDet.viewingMessage = mergedView
+	c.detail.Set(nextDet)
+	c.scheduleInboxEventBusRefresh()
 }
 
 // FocusTriageEditor expands the triage editor panel, scrolls it to the summary input,
@@ -1462,30 +2533,35 @@ func (c *inboxController) ensureDraftForSelected() *TriageDraft {
 	if !det.loaded {
 		return nil
 	}
-	id := det.message.ID
+	id := det.entity.ID
 	if d, ok := c.drafts[id]; ok {
 		return d
 	}
-	base := det.message
+	base := det.entity
+	baseSeq := base.ObservationSeq
+	if det.viewingMessage.ObservationSeq > 0 {
+		baseSeq = det.viewingMessage.ObservationSeq
+	}
 	d := &TriageDraft{
-		MessageID:         id,
-		BaseRevision:      base.TriageRevision,
-		BaseStatus:        base.TriageStatus,
-		BaseSummary:       cloneStringPtr(base.Summary),
-		BaseLabels:        cloneStringSlice(base.Labels),
-		Status:            base.TriageStatus,
-		SummaryText:       stringPtrValue(base.Summary),
-		Labels:            cloneStringSlice(base.Labels),
-		EditingLabelIndex: -1,
+		EntityID:           id,
+		BaseRevision:       base.TriageRevision,
+		BaseObservationSeq: baseSeq,
+		BaseStatus:         base.TriageStatus,
+		BaseSummary:        cloneStringPtr(base.Summary),
+		BaseLabels:         cloneStringSlice(base.Labels),
+		Status:             base.TriageStatus,
+		SummaryText:        stringPtrValue(base.Summary),
+		Labels:             cloneStringSlice(base.Labels),
+		EditingLabelIndex:  -1,
 	}
 	c.drafts[id] = d
 	return d
 }
 
-func (c *inboxController) syncEditorFromMessage(msg domain.Message) {
-	c.editorStatus.Set(msg.TriageStatus)
-	c.editorSummary.Set(stringPtrValue(msg.Summary))
-	c.editorLabels.Set(cloneStringSlice(msg.Labels))
+func (c *inboxController) syncEditorFromEntity(ent domain.Entity) {
+	c.editorStatus.Set(ent.TriageStatus)
+	c.editorSummary.Set(stringPtrValue(ent.Summary))
+	c.editorLabels.Set(cloneStringSlice(ent.Labels))
 	c.editorDirty.Set(false)
 	c.editorSummaryDirty.Set(false)
 	c.editorLabelsDirty.Set(false)
@@ -1519,13 +2595,13 @@ func (c *inboxController) commitDraftDirtyState(d *TriageDraft) {
 	c.editorSummaryDirty.Set(d.SummaryDirty)
 	c.editorLabelsDirty.Set(d.LabelsDirty)
 	if !d.HasPendingEdits() {
-		if latest := c.serverLatest.Peek(); latest == nil || latest.TriageRevision == d.BaseRevision {
-			delete(c.drafts, d.MessageID)
+		if latest := c.serverLatest.Peek(); latest == nil || (latest.TriageRevision == d.BaseRevision && latest.ObservationSeq == d.BaseObservationSeq) {
+			delete(c.drafts, d.EntityID)
 		}
 	}
 }
 
-// SetDraftStatus updates the selected message's draft triage_status without altering summary or labels.
+// SetDraftStatus updates the selected entity's draft triage_status without altering summary or labels.
 func (c *inboxController) SetDraftStatus(st domain.TriageStatus) {
 	d := c.ensureDraftForSelected()
 	if d == nil {
@@ -1550,7 +2626,7 @@ func (c *inboxController) OnSummaryInputChanged() {
 	c.commitDraftDirtyState(d)
 }
 
-// OnNewLabelInputChanged persists in-flight new-label input per message (R2).
+// OnNewLabelInputChanged persists in-flight new-label input per entity (R2).
 func (c *inboxController) OnNewLabelInputChanged() {
 	d := c.ensureDraftForSelected()
 	if d == nil {
@@ -1560,7 +2636,7 @@ func (c *inboxController) OnNewLabelInputChanged() {
 	c.commitDraftDirtyState(d)
 }
 
-// OnEditingLabelTextChanged persists in-flight inline label edit text per message (R2).
+// OnEditingLabelTextChanged persists in-flight inline label edit text per entity (R2).
 func (c *inboxController) OnEditingLabelTextChanged() {
 	d := c.ensureDraftForSelected()
 	if d == nil {
@@ -1613,7 +2689,7 @@ func (c *inboxController) SaveOrphanedLabelAsNew() bool {
 
 // DiscardOrphanedLabelEdit dismisses the orphaned label recovery card without touching NewLabelInput (R2).
 func (c *inboxController) DiscardOrphanedLabelEdit() {
-	if selID := c.selectedID.Peek(); selID != "" {
+	if selID := c.selectedEntityID.Peek(); selID != "" {
 		if d := c.drafts[selID]; d != nil {
 			d.EditingLabelOrphaned = false
 			d.OrphanedLabelOrig = ""
@@ -1668,7 +2744,7 @@ func (c *inboxController) StartEditLabel(idx int) {
 
 // CancelEditLabel closes inline raw-value label editing without changing the label.
 func (c *inboxController) CancelEditLabel() {
-	if selID := c.selectedID.Peek(); selID != "" {
+	if selID := c.selectedEntityID.Peek(); selID != "" {
 		if d := c.drafts[selID]; d != nil {
 			d.EditingLabelIndex = -1
 			d.EditingLabelOrig = ""
@@ -1737,33 +2813,60 @@ func (c *inboxController) RemoveDraftLabel(idx int) {
 	c.commitDraftDirtyState(d)
 }
 
-// DiscardDraftAndReloadLatest discards unsaved edits for the selected message and loads
-// the freshest server snapshot.
+// DiscardDraftAndReloadLatest discards unsaved edits for the selected entity and loads
+// the freshest server snapshot and latest observation head.
 func (c *inboxController) DiscardDraftAndReloadLatest() {
-	selID := c.selectedID.Peek()
+	selID := c.selectedEntityID.Peek()
 	if selID == "" {
 		return
 	}
 	delete(c.drafts, selID)
 	c.serverUpdateNotice.Set("")
+	c.staleObservationNotice.Set("")
 	c.actionError.Set("")
 	c.actionFeedback.Set("已加载最新状态")
 
-	out, err := c.svc.GetMessage(context.Background(), selID)
-	if err != nil {
-		c.actionError.Set("加载最新消息失败：" + err.Error())
+	if c.detailCancel != nil {
+		c.detailCancel()
+		c.detailCancel = nil
+	}
+	c.bumpDetailReqGen()
+	c.userDetailInFlight = false
+	c.detailRefreshPending.Store(false)
+
+	ctx := context.Background()
+	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
+	res := c.fetchDetailAsyncPayload(ctx, selID, "", defaultDetailObservationsLimit, true, knownCatalog)
+	if res.err != nil {
+		c.actionError.Set("加载最新事项失败：" + res.err.Error())
 		return
 	}
-	fresh := out.Message.Clone()
-	c.serverLatest.Set(&fresh)
-	c.bodyContent.Set(fresh.Content)
+	ent := res.entOut.Entity.Clone()
+	headMsg := res.entOut.HeadMessage.Clone()
+	viewMsg := res.msgOut.Message.Clone()
+	dispName, tomb := c.resolveSourceDisplayPeek(ent.SourceKey, "")
+	if res.sourceInfo != nil {
+		dispName = res.sourceInfo.DisplayName
+		tomb = res.sourceInfo.IsUninstalledPlugin()
+	}
+
+	c.serverLatest.Set(&ent)
+	c.selectedMessageID.Set(viewMsg.ID)
+	c.bodyContent.Set(viewMsg.Content)
 	c.detail.Set(detailState{
-		loaded:     true,
-		message:    fresh,
-		deliveries: out.Deliveries,
+		loaded:              true,
+		entity:              ent,
+		headMessage:         headMsg,
+		viewingMessage:      viewMsg,
+		observations:        cloneObservations(res.entOut.Observations),
+		hasMoreObservations: res.entOut.HasMoreObservations,
+		nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+		deliveries:          res.msgOut.Deliveries,
+		sourceDisplayName:   dispName,
+		sourceTombstoned:    tomb,
 	})
-	c.syncEditorFromMessage(fresh)
-	c.refreshFromEventBusWithRetry()
+	c.syncEditorFromEntity(ent)
+	c.scheduleInboxEventBusRefresh()
 }
 
 // QuickTriage submits an atomic human status transition (including "退回待分拣" -> untriaged)
@@ -1773,17 +2876,20 @@ func (c *inboxController) QuickTriage(targetStatus domain.TriageStatus) {
 	if !det.loaded {
 		return
 	}
-	id := det.message.ID
-	expectedRev := det.message.TriageRevision
+	id := det.entity.ID
+	expectedRev := det.entity.TriageRevision
+	basedOnSeq := det.entity.ObservationSeq
 	if d := c.drafts[id]; d != nil {
 		expectedRev = d.BaseRevision
+		basedOnSeq = d.BaseObservationSeq
 	}
 
-	input := domain.MessageTriageInput{
-		MessageID:        id,
+	input := domain.EntityTriageInput{
+		EntityID:         id,
 		TriageStatus:     targetStatus,
 		Actor:            domain.TriageActorHuman,
 		ExpectedRevision: expectedRev,
+		BasedOnSeq:       domain.Ptr(basedOnSeq),
 		Summary:          domain.Preserve[string](),
 		Labels:           domain.Preserve[[]string](),
 		ExplicitStatus:   true,
@@ -1791,17 +2897,18 @@ func (c *inboxController) QuickTriage(targetStatus domain.TriageStatus) {
 	c.executeTriage(input, true)
 }
 
-// SubmitDraft saves the user's draft triage edits with strict tri-state FieldPatch and CAS.
-// Editing summary alone sends Labels=PatchPreserve; editing labels alone sends Summary=PatchPreserve.
+// SubmitDraft saves the user's draft triage edits with strict tri-state FieldPatch, CAS,
+// BasedOnSeq staleness check, and R1 ExplicitStatus preservation.
 func (c *inboxController) SubmitDraft() {
 	det := c.detail.Peek()
 	if !det.loaded {
 		return
 	}
-	id := det.message.ID
+	id := det.entity.ID
 	d := c.drafts[id]
 
-	expectedRev := det.message.TriageRevision
+	expectedRev := det.entity.TriageRevision
+	basedOnSeq := det.entity.ObservationSeq
 	targetStatus := c.editorStatus.Peek()
 	summaryPatch := domain.Preserve[string]()
 	labelsPatch := domain.Preserve[[]string]()
@@ -1809,6 +2916,7 @@ func (c *inboxController) SubmitDraft() {
 
 	if d != nil {
 		expectedRev = d.BaseRevision
+		basedOnSeq = d.BaseObservationSeq
 		targetStatus = d.Status
 		explicitStatus = d.StatusDirty || d.StatusExplicit
 		if d.SummaryDirty {
@@ -1827,11 +2935,12 @@ func (c *inboxController) SubmitDraft() {
 		}
 	}
 
-	input := domain.MessageTriageInput{
-		MessageID:        id,
+	input := domain.EntityTriageInput{
+		EntityID:         id,
 		TriageStatus:     targetStatus,
 		Actor:            domain.TriageActorHuman,
 		ExpectedRevision: expectedRev,
+		BasedOnSeq:       domain.Ptr(basedOnSeq),
 		Summary:          summaryPatch,
 		Labels:           labelsPatch,
 		ExplicitStatus:   explicitStatus,
@@ -1839,13 +2948,19 @@ func (c *inboxController) SubmitDraft() {
 	c.executeTriage(input, false)
 }
 
-func (c *inboxController) executeTriage(input domain.MessageTriageInput, quickStatusOnly bool) {
-	updated, err := c.svc.TriageMessage(context.Background(), input)
+func (c *inboxController) executeTriage(input domain.EntityTriageInput, quickStatusOnly bool) {
+	updated, err := c.svc.TriageEntity(context.Background(), input)
 	if err != nil {
 		var domErr *domain.Error
-		if errors.As(err, &domErr) && domErr.Code == domain.ErrCodeTriageConflict {
-			c.openOrUpdateConflictDialog(input, quickStatusOnly, domErr)
-			return
+		if errors.As(err, &domErr) {
+			switch domErr.Code {
+			case domain.ErrCodeTriageConflict:
+				c.openOrUpdateConflictDialog(input, quickStatusOnly, domErr)
+				return
+			case domain.ErrCodeStaleObservation:
+				c.handleStaleObservationError(input, domErr)
+				return
+			}
 		}
 		c.actionError.Set("保存分拣失败：" + err.Error())
 		return
@@ -1854,35 +2969,75 @@ func (c *inboxController) executeTriage(input domain.MessageTriageInput, quickSt
 	c.applySuccessfulTriage(updated, quickStatusOnly)
 }
 
-func (c *inboxController) applySuccessfulTriage(updated domain.Message, quickStatusOnly bool) {
+func (c *inboxController) handleStaleObservationError(input domain.EntityTriageInput, domErr *domain.Error) {
+	// If the conflict confirmation dialog is already open for this entity, advance its
+	// ServerLatest (including ObservationSeq) so the user can review and confirm without looping.
+	if c.conflictOpen.Peek() {
+		if cs := c.conflictState.Peek(); cs != nil && cs.EntityID == input.EntityID {
+			c.openOrUpdateConflictDialog(input, cs.QuickStatusOnly, domErr)
+			c.scheduleInboxEventBusRefresh()
+			return
+		}
+	}
+
+	var latestSeq int64
+	if domErr.CurrentEntity != nil {
+		cp := domErr.CurrentEntity.Clone()
+		latestSeq = cp.ObservationSeq
+		c.serverLatest.Set(&cp)
+	}
+	baseSeq := int64(0)
+	if input.BasedOnSeq != nil {
+		baseSeq = *input.BasedOnSeq
+	}
+	if latestSeq > 0 && baseSeq > 0 {
+		c.staleObservationNotice.Set(fmt.Sprintf(
+			"该事项已有新观测（#%d），当前编辑基于快照 #%d，本地草稿已保留。请点击「切换至最新快照」核对后再保存。",
+			latestSeq,
+			baseSeq,
+		))
+	} else {
+		c.staleObservationNotice.Set("该事项已有更新的观测快照，本地草稿已保留。请切换至最新快照核对后再保存。")
+	}
+	c.actionError.Set("")
+	// Trigger an async single-flight refresh so the latest observation appears in the timeline immediately.
+	c.scheduleInboxEventBusRefresh()
+}
+
+func (c *inboxController) applySuccessfulTriage(updated domain.Entity, quickStatusOnly bool) {
 	c.conflictOpen.Set(false)
 	c.conflictState.Set(nil)
 	c.actionError.Set("")
 	c.serverUpdateNotice.Set("")
+	c.staleObservationNotice.Set("")
 
 	id := updated.ID
 	fresh := updated.Clone()
 	c.serverLatest.Set(&fresh)
 
 	curDet := c.detail.Peek()
-	c.detail.Set(detailState{
-		loaded:     true,
-		message:    fresh,
-		deliveries: curDet.deliveries,
-	})
+	nextDet := curDet
+	nextDet.loaded = true
+	nextDet.entity = fresh
+	nextDet.viewingMessage.TriageStatus = fresh.TriageStatus
+	nextDet.viewingMessage.TriagedBy = cloneActorPtr(fresh.TriagedBy)
+	nextDet.viewingMessage.TriagedAt = cloneStringPtr(fresh.TriagedAt)
+	nextDet.viewingMessage.TriageRevision = fresh.TriageRevision
+	nextDet.viewingMessage.Summary = cloneStringPtr(fresh.Summary)
+	nextDet.viewingMessage.Labels = cloneStringSlice(fresh.Labels)
+	c.detail.Set(nextDet)
 
 	if quickStatusOnly {
 		if d := c.drafts[id]; d != nil && d.HasPendingEdits() {
 			// R1 & R2: rebuild draft baseline from the returned server snapshot,
 			// preserving truly modified fields and in-flight label inputs while
-			// syncing non-dirty fields (e.g. server-updated labels) so subsequent
-			// saves never resurrect stale values.
+			// syncing non-dirty fields so subsequent saves never resurrect stale values.
 			d.RebaseFromServer(fresh, true)
 			c.applyDraftToEditor(d)
 			c.commitDraftDirtyState(d)
 		} else {
 			delete(c.drafts, id)
-			c.syncEditorFromMessage(fresh)
+			c.syncEditorFromEntity(fresh)
 		}
 		if fresh.TriageStatus == domain.TriageStatusUntriaged {
 			c.actionFeedback.Set("已退回待分拣")
@@ -1891,7 +3046,6 @@ func (c *inboxController) applySuccessfulTriage(updated domain.Message, quickSta
 		}
 	} else {
 		if d := c.drafts[id]; d != nil && d.HasInFlightLabelInput() {
-			// Preserve any in-flight label typing across full draft save while rebasing committed fields.
 			d.StatusDirty = false
 			d.StatusExplicit = false
 			d.SummaryDirty = false
@@ -1901,26 +3055,30 @@ func (c *inboxController) applySuccessfulTriage(updated domain.Message, quickSta
 			c.commitDraftDirtyState(d)
 		} else {
 			delete(c.drafts, id)
-			c.syncEditorFromMessage(fresh)
+			c.syncEditorFromEntity(fresh)
 		}
 		c.actionFeedback.Set("已保存分拣")
 	}
 
-	c.refreshFromEventBusWithRetry()
+	c.scheduleInboxEventBusRefresh()
 }
 
 func (c *inboxController) openOrUpdateConflictDialog(
-	input domain.MessageTriageInput,
+	input domain.EntityTriageInput,
 	quickStatusOnly bool,
 	domErr *domain.Error,
 ) {
-	var serverSnap domain.Message
-	if domErr.Current != nil {
-		serverSnap = domErr.Current.Clone()
-	} else if out, err := c.svc.GetMessage(context.Background(), input.MessageID); err == nil {
-		serverSnap = out.Message.Clone()
+	var serverSnap domain.Entity
+	entityTitle := c.detail.Peek().headMessage.Title
+	if domErr.CurrentEntity != nil {
+		serverSnap = domErr.CurrentEntity.Clone()
+	} else if out, err := c.getEntityFn(context.Background(), domain.EntityGetInput{EntityID: input.EntityID}); err == nil {
+		serverSnap = out.Entity.Clone()
+		if out.HeadMessage.Title != "" {
+			entityTitle = out.HeadMessage.Title
+		}
 	} else {
-		c.actionError.Set("检测到并发更新，但无法读取最新消息：" + err.Error())
+		c.actionError.Set("检测到并发更新，但无法读取最新事项：" + err.Error())
 		return
 	}
 
@@ -1933,18 +3091,28 @@ func (c *inboxController) openOrUpdateConflictDialog(
 
 	prev := c.conflictState.Peek()
 	conflictCount := 1
-	hint := "你编辑期间该消息已被其他操作更新。请对比服务端最新状态与本地草稿后决定。"
-	if prev != nil && prev.MessageID == input.MessageID && c.conflictOpen.Peek() {
+	hint := "你编辑期间该事项已被其他操作更新。请对比服务端最新状态与本地草稿后决定。"
+	if prev != nil && prev.EntityID == input.EntityID && c.conflictOpen.Peek() {
 		conflictCount = prev.ConflictCount + 1
-		hint = fmt.Sprintf(
-			"确认覆盖期间服务端再次发生更新（最新版本 #%d），已阻止无条件覆盖，请重新核对。",
-			serverSnap.TriageRevision,
-		)
+		if domErr.Code == domain.ErrCodeStaleObservation ||
+			(serverSnap.ObservationSeq > prev.ServerLatest.ObservationSeq && serverSnap.TriageRevision == prev.ServerLatest.TriageRevision) {
+			hint = fmt.Sprintf(
+				"确认覆盖期间服务端收到新观测（观测 #%d · 版本 #%d），已阻止无条件覆盖，请重新核对。",
+				serverSnap.ObservationSeq,
+				serverSnap.TriageRevision,
+			)
+		} else {
+			hint = fmt.Sprintf(
+				"确认覆盖期间服务端再次发生更新（最新版本 #%d · 观测 #%d），已阻止无条件覆盖，请重新核对。",
+				serverSnap.TriageRevision,
+				serverSnap.ObservationSeq,
+			)
+		}
 	}
 
 	cs := &TriageConflictState{
-		MessageID:           input.MessageID,
-		MessageTitle:        serverSnap.Title,
+		EntityID:            input.EntityID,
+		EntityTitle:         entityTitle,
 		AttemptedInput:      input,
 		QuickStatusOnly:     quickStatusOnly,
 		ServerLatest:        serverSnap,
@@ -1968,30 +3136,57 @@ func (c *inboxController) ResolveConflictDiscard() {
 	if cs == nil {
 		return
 	}
-	delete(c.drafts, cs.MessageID)
+	delete(c.drafts, cs.EntityID)
 	c.serverUpdateNotice.Set("")
+	c.staleObservationNotice.Set("")
 	c.actionError.Set("")
 	c.actionFeedback.Set("已放弃本地草稿并加载服务端最新状态")
 
-	out, err := c.svc.GetMessage(context.Background(), cs.MessageID)
-	if err == nil {
-		fresh := out.Message.Clone()
-		c.serverLatest.Set(&fresh)
+	if c.detailCancel != nil {
+		c.detailCancel()
+		c.detailCancel = nil
+	}
+	c.bumpDetailReqGen()
+	c.userDetailInFlight = false
+	c.detailRefreshPending.Store(false)
+
+	ctx := context.Background()
+	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
+	res := c.fetchDetailAsyncPayload(ctx, cs.EntityID, "", defaultDetailObservationsLimit, true, knownCatalog)
+	if res.err == nil {
+		ent := res.entOut.Entity.Clone()
+		headMsg := res.entOut.HeadMessage.Clone()
+		viewMsg := res.msgOut.Message.Clone()
+		dispName, tomb := c.resolveSourceDisplayPeek(ent.SourceKey, "")
+		if res.sourceInfo != nil {
+			dispName = res.sourceInfo.DisplayName
+			tomb = res.sourceInfo.IsUninstalledPlugin()
+		}
+		c.serverLatest.Set(&ent)
+		c.selectedMessageID.Set(viewMsg.ID)
+		c.bodyContent.Set(viewMsg.Content)
 		c.detail.Set(detailState{
-			loaded:     true,
-			message:    fresh,
-			deliveries: out.Deliveries,
+			loaded:              true,
+			entity:              ent,
+			headMessage:         headMsg,
+			viewingMessage:      viewMsg,
+			observations:        cloneObservations(res.entOut.Observations),
+			hasMoreObservations: res.entOut.HasMoreObservations,
+			nextBeforeSeq:       cloneInt64Ptr(res.entOut.NextBeforeSeq),
+			deliveries:          res.msgOut.Deliveries,
+			sourceDisplayName:   dispName,
+			sourceTombstoned:    tomb,
 		})
-		c.syncEditorFromMessage(fresh)
+		c.syncEditorFromEntity(ent)
 	} else {
 		fresh := cs.ServerLatest.Clone()
-		c.detail.Set(detailState{
-			loaded:  true,
-			message: fresh,
-		})
-		c.syncEditorFromMessage(fresh)
+		curDet := c.detail.Peek()
+		curDet.loaded = true
+		curDet.entity = fresh
+		c.detail.Set(curDet)
+		c.syncEditorFromEntity(fresh)
 	}
-	c.refreshFromEventBusWithRetry()
+	c.scheduleInboxEventBusRefresh()
 }
 
 // ResolveConflictOverwrite retries the human triage mutation using CAS against the exact
@@ -2005,12 +3200,13 @@ func (c *inboxController) ResolveConflictOverwrite() {
 	retryInput := cs.AttemptedInput
 	retryInput.Actor = domain.TriageActorHuman
 	retryInput.ExpectedRevision = cs.ServerLatest.TriageRevision
+	retryInput.BasedOnSeq = domain.Ptr(cs.ServerLatest.ObservationSeq)
 	c.executeTriage(retryInput, cs.QuickStatusOnly)
 }
 
 // handleDeliveryEventBusUpdate coalesces committed delivery.% EventBus notifications
-// onto the UI thread, updating both the Deliveries workspace and the selected inbox
-// message's delivery summary without disturbing text selection or unsaved triage drafts.
+// onto the UI thread, updating both the Deliveries workspace and the selected observation
+// snapshot's delivery summary without disturbing text selection or unsaved triage drafts.
 func (c *inboxController) handleDeliveryEventBusUpdate() {
 	c.deliveryReloadQueued.Store(false)
 	if c.closed.Load() || !c.ready.Load() {
@@ -2023,38 +3219,45 @@ func (c *inboxController) handleDeliveryEventBusUpdate() {
 }
 
 // refreshSelectedMessageDeliveries refreshes only the deliveries slice of the currently
-// selected inbox message, preserving body selection and any unsaved triage draft.
+// viewed observation snapshot (selectedMessageID), preserving body selection and triage drafts.
 func (c *inboxController) refreshSelectedMessageDeliveries() {
-	selID := c.selectedID.Peek()
-	if selID == "" {
+	selMsgID := c.selectedMessageID.Peek()
+	if selMsgID == "" {
 		return
 	}
 	prev := c.detail.Peek()
-	if !prev.loaded || prev.message.ID != selID {
+	if !prev.loaded || prev.viewingMessage.ID != selMsgID {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), eventBusRefreshTimeout)
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
 	defer cancel()
-	out, err := c.svc.GetMessage(ctx, selID)
+	out, err := c.getMessageFn(ctx, selMsgID)
 	if err != nil {
 		return
 	}
-	c.detail.Set(detailState{
-		loaded:     true,
-		message:    prev.message,
-		deliveries: out.Deliveries,
-	})
+	if c.selectedMessageID.Peek() != selMsgID {
+		return
+	}
+	nextDet := prev
+	nextDet.deliveries = out.Deliveries
+	c.detail.Set(nextDet)
 }
 
-// NavigateToMessage jumps from the Deliveries view straight to the original message in
-// Inbox, aligning the inbox group and clearing blocking overlay filters without marking read.
+// NavigateToMessage jumps from Deliveries or Diagnostics straight to the exact historical
+// observation snapshot messageID inside its owning entity, aligning the inbox group and
+// clearing blocking overlay filters without marking the entity read.
 func (c *inboxController) NavigateToMessage(messageID string) {
-	if messageID == "" {
+	if messageID == "" || c.closed.Load() {
 		return
 	}
-	out, err := c.svc.GetMessage(context.Background(), messageID)
+	out, err := c.getMessageFn(context.Background(), messageID)
 	if err != nil {
 		c.actionError.Set("定位原消息失败：" + sanitizeUntrustedText(err.Error()))
+		return
+	}
+	entityID := out.Message.EntityID
+	if entityID == "" {
+		c.actionError.Set("定位原消息失败：消息未关联事项")
 		return
 	}
 
@@ -2076,9 +3279,9 @@ func (c *inboxController) NavigateToMessage(messageID string) {
 	c.labelFilterInput.Set("")
 	c.showLabelFilterUI.Set(false)
 	c.activeGroup.Set(targetGroup)
-	c.reloadListResetPagination()
-	c.SelectMessage(messageID)
 	c.activeSection.Set(SectionInbox)
+	c.reloadListResetPagination()
+	c.SelectEntityObservation(entityID, messageID)
 }
 
 // OpenExternalURL validates rawURL against http/https and invokes the host/injected opener.
@@ -2097,7 +3300,7 @@ func (c *inboxController) OpenExternalURL(rawURL string) {
 	c.actionError.Set("")
 }
 
-func collectKnownLabels(msgs []domain.Message, extra *domain.Message) []string {
+func collectKnownLabels(entities []domain.EntityListItem, extra *domain.Entity) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	add := func(labels []string) {
@@ -2108,8 +3311,8 @@ func collectKnownLabels(msgs []domain.Message, extra *domain.Message) []string {
 			}
 		}
 	}
-	for _, m := range msgs {
-		add(m.Labels)
+	for _, item := range entities {
+		add(item.Labels)
 	}
 	if extra != nil {
 		add(extra.Labels)
@@ -2133,6 +3336,41 @@ func cloneStringPtr(p *string) *string {
 	}
 	v := *p
 	return &v
+}
+
+func cloneInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneActorPtr(p *domain.TriageActor) *domain.TriageActor {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneObservations(in []domain.EntityObservationSummary) []domain.EntityObservationSummary {
+	if len(in) == 0 {
+		return []domain.EntityObservationSummary{}
+	}
+	out := make([]domain.EntityObservationSummary, len(in))
+	for i, o := range in {
+		out[i] = o.Clone()
+	}
+	return out
+}
+
+func cloneSourceCatalog(in map[string]sourceDisplayInfo) map[string]sourceDisplayInfo {
+	out := make(map[string]sourceDisplayInfo, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func stringPtrValue(p *string) string {
@@ -2166,8 +3404,68 @@ func formatTriageActorLabel(actor *domain.TriageActor) string {
 		return "Agent"
 	case domain.TriageActorHuman:
 		return "人工"
+	case domain.TriageActorSystem:
+		return "系统"
 	default:
 		return string(*actor)
+	}
+}
+
+func formatObservationChangeLabel(ch domain.ObservationChange) string {
+	switch ch {
+	case domain.ObservationChangeCreated:
+		return "首次创建"
+	case domain.ObservationChangeTerminal:
+		return "上游关闭"
+	case domain.ObservationChangeRevive:
+		return "重新打开"
+	case domain.ObservationChangeLifecycleOther:
+		return "状态变更"
+	case domain.ObservationChangeUpdate:
+		return "内容更新"
+	default:
+		if ch == "" {
+			return "观测"
+		}
+		return sanitizeUntrustedText(string(ch))
+	}
+}
+
+func isTerminalObservedState(state string) bool {
+	low := strings.ToLower(strings.TrimSpace(state))
+	if low == "" {
+		return false
+	}
+	return low == "closed" ||
+		strings.HasPrefix(low, "closed:") ||
+		low == "merged" ||
+		low == "terminal" ||
+		low == "archived"
+}
+
+func formatObservedStateLabel(state string) string {
+	trimmed := strings.TrimSpace(state)
+	if trimmed == "" {
+		return ""
+	}
+	low := strings.ToLower(trimmed)
+	switch {
+	case low == "open":
+		return "开放中"
+	case low == "draft":
+		return "草稿"
+	case low == "merged":
+		return "已合并"
+	case low == "closed" || strings.HasPrefix(low, "closed:"):
+		return "已关闭"
+	case low == "prerelease":
+		return "预发布"
+	case low == "published":
+		return "已发布"
+	case low == "archived":
+		return "已归档"
+	default:
+		return sanitizeUntrustedText(trimmed)
 	}
 }
 
@@ -2187,9 +3485,9 @@ func formatLoadedStatus(st inboxListState) string {
 		return "读取失败"
 	}
 	if st.nextCursor != nil {
-		return fmt.Sprintf("已载入最近 %d+ 条", len(st.messages))
+		return fmt.Sprintf("已载入最近 %d+ 条", len(st.entities))
 	}
-	return fmt.Sprintf("已载入 %d 条", len(st.messages))
+	return fmt.Sprintf("已载入 %d 条", len(st.entities))
 }
 
 func formatMCPStatusBadge(status mcpserver.Status) string {
@@ -2221,6 +3519,18 @@ func sourceOptionsEqual(a, b []sourceOption) bool {
 	return true
 }
 
+func sourceCatalogEqual(a, b map[string]sourceDisplayInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
 func inboxListStateEqual(a, b inboxListState) bool {
 	if a.errMsg != b.errMsg {
 		return false
@@ -2231,15 +3541,30 @@ func inboxListStateEqual(a, b inboxListState) bool {
 	if a.nextCursor != nil && b.nextCursor != nil && *a.nextCursor != *b.nextCursor {
 		return false
 	}
-	return messageSlicesEqual(a.messages, b.messages)
+	return entityListItemSlicesEqual(a.entities, b.entities)
 }
 
 func detailStateEqual(a, b detailState) bool {
-	if a.loaded != b.loaded || a.errMsg != b.errMsg {
+	if a.loaded != b.loaded ||
+		a.errMsg != b.errMsg ||
+		a.hasMoreObservations != b.hasMoreObservations ||
+		a.sourceDisplayName != b.sourceDisplayName ||
+		a.sourceTombstoned != b.sourceTombstoned ||
+		!equalOptInt64(a.nextBeforeSeq, b.nextBeforeSeq) {
 		return false
 	}
-	if !messageEqual(a.message, b.message) {
+	if !entityEqual(a.entity, b.entity) ||
+		!messageEqual(a.headMessage, b.headMessage) ||
+		!messageEqual(a.viewingMessage, b.viewingMessage) {
 		return false
+	}
+	if len(a.observations) != len(b.observations) {
+		return false
+	}
+	for i := range a.observations {
+		if !observationSummaryEqual(a.observations[i], b.observations[i]) {
+			return false
+		}
 	}
 	if len(a.deliveries) != len(b.deliveries) {
 		return false
@@ -2252,17 +3577,75 @@ func detailStateEqual(a, b detailState) bool {
 	return true
 }
 
-func messagePtrEqual(a, b *domain.Message) bool {
+func entityPtrEqual(a, b *domain.Entity) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	return messageEqual(*a, *b)
+	return entityEqual(*a, *b)
+}
+
+func entityEqual(a, b domain.Entity) bool {
+	return a.ID == b.ID &&
+		a.SourceKey == b.SourceKey &&
+		a.EntityKey == b.EntityKey &&
+		a.ObservedState == b.ObservedState &&
+		a.ObservedHash == b.ObservedHash &&
+		a.ObservationSeq == b.ObservationSeq &&
+		a.HeadMessageID == b.HeadMessageID &&
+		equalOptString(a.OriginalURL, b.OriginalURL) &&
+		a.LastActivityAt == b.LastActivityAt &&
+		a.ReadStatus == b.ReadStatus &&
+		equalOptString(a.ReadAt, b.ReadAt) &&
+		a.TriageStatus == b.TriageStatus &&
+		equalOptActor(a.TriagedBy, b.TriagedBy) &&
+		equalOptString(a.TriagedAt, b.TriagedAt) &&
+		a.HumanDismissProtected == b.HumanDismissProtected &&
+		a.TriageRevision == b.TriageRevision &&
+		equalOptString(a.Summary, b.Summary) &&
+		slices.Equal(a.Labels, b.Labels)
+}
+
+func entityListItemEqual(a, b domain.EntityListItem) bool {
+	return entityEqual(a.Entity, b.Entity) &&
+		a.HeadTitle == b.HeadTitle &&
+		a.HeadKind == b.HeadKind &&
+		a.HeadContentType == b.HeadContentType &&
+		a.HeadReceivedAt == b.HeadReceivedAt &&
+		equalOptString(a.HeadOccurredAt, b.HeadOccurredAt) &&
+		a.HeadChange == b.HeadChange &&
+		a.SourceDisplayName == b.SourceDisplayName
+}
+
+func entityListItemSlicesEqual(a, b []domain.EntityListItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !entityListItemEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func observationSummaryEqual(a, b domain.EntityObservationSummary) bool {
+	return a.MessageID == b.MessageID &&
+		a.ObservationSeq == b.ObservationSeq &&
+		a.Change == b.Change &&
+		a.Kind == b.Kind &&
+		a.Title == b.Title &&
+		a.ReceivedAt == b.ReceivedAt &&
+		equalOptString(a.OccurredAt, b.OccurredAt) &&
+		equalOptString(a.OriginalURL, b.OriginalURL)
 }
 
 func messageEqual(a, b domain.Message) bool {
 	return a.ID == b.ID &&
+		a.EntityID == b.EntityID &&
 		a.SourceID == b.SourceID &&
 		a.ExternalID == b.ExternalID &&
+		a.ObservationSeq == b.ObservationSeq &&
+		a.Change == b.Change &&
 		a.Kind == b.Kind &&
 		a.Title == b.Title &&
 		a.Content == b.Content &&
@@ -2280,32 +3663,27 @@ func messageEqual(a, b domain.Message) bool {
 		slices.Equal(a.Labels, b.Labels)
 }
 
-func messageSlicesEqual(a, b []domain.Message) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !messageEqual(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 func conflictStateEqual(a, b *TriageConflictState) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	return a.MessageID == b.MessageID &&
+	return a.EntityID == b.EntityID &&
 		a.ConflictCount == b.ConflictCount &&
 		a.ErrorHint == b.ErrorHint &&
 		a.LocalStatus == b.LocalStatus &&
 		a.LocalSummary == b.LocalSummary &&
 		slices.Equal(a.LocalLabels, b.LocalLabels) &&
-		messageEqual(a.ServerLatest, b.ServerLatest)
+		entityEqual(a.ServerLatest, b.ServerLatest)
 }
 
 func equalOptString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func equalOptInt64(a, b *int64) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}

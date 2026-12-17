@@ -130,7 +130,7 @@ func TestMainViewRendersVersionEmptyStateAndRefreshesOnPostCommitEvent(t *testin
 		t.Fatalf("CreateMessage: %v", err)
 	}
 
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	if !tt.HasText("Go 1.27 Pure Native Desktop") {
 		t.Fatalf("expected new message title after EventBus refresh, got texts: %v", tt.Texts())
@@ -233,8 +233,8 @@ func TestMainViewCapturesEventsCommittedDuringInitialLoadWindow(t *testing.T) {
 	)
 
 	tt := mygoui.NewTester(view, 960, 640)
-	// First Frame processes any pending compensatory reload posted for Message B.
-	tt.Frame()
+	// First waitForInboxIdle processes any pending compensatory reload posted for Message B.
+	waitForInboxIdle(t, tt, nil)
 
 	if !tt.HasText("Window Message A (Post-Subscribe)") {
 		t.Fatalf("expected Message A from initial snapshot, got texts: %v", tt.Texts())

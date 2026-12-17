@@ -1,6 +1,6 @@
 # PostPerch Desktop 正式规格
 
-> **状态**：已定稿并持续随实现同步。M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）及 M6-1 官方插件目录、`postperch.github-source v1.1.0`、受控网络代理/TUN Fake-IP 与 JSON Schema 枚举 UI（`PR #25–#29`）均已交付合入 `main`；桌面端已通过 `apps/desktop/VERSION` 与 `.github/workflows/desktop-ci.yml` 解耦旧 TS 栈。
+> **状态**：已定稿并持续随实现同步。M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）、M6-1 官方插件目录与受控代理/枚举 UI（`PR #25–#29`）、阶段 A 解耦与稳定性加固（`PR-A1`/`PR-A2` #30–#31）以及阶段 B 一等事项实体模型、`github-source v1.2.0` 与异步单飞实体收件箱 UI（`PR-B1`–`PR-B3`）均已落实；桌面端通过 `apps/desktop/VERSION` 与 `.github/workflows/desktop-ci.yml` 解耦旧 TS 栈。
 > **当前版本**：`apps/desktop/VERSION` 为 `0.0.1-dev.0`（暂不创建 Tag、GitHub Release 或公开发布；M0-B 初始立项基线为 `bc2075fdc9ee9c49cc6f5e0cd9504a7344ea28b8`）。
 > **关联文档**：插件宿主与安全沙箱细则见 [moejs 全插件化底座规格](moejs-plugins.md)；产品版本治理见 [版本管理与发布说明](../release.md)；现有 TS 核心架构与开发基线见 [架构说明](../architecture.md) 与 [开发与验证指南](../development.md)。
 
@@ -329,11 +329,11 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
   │   ├── 已归档        (triage_status = archived)
   │   ├── 已忽略        (triage_status = dismissed)
   │   └── Agent 忽略    (triage_status = dismissed AND triaged_by = agent)
-  ├── 快捷来源筛选（按活跃 Source 插件实例过滤，可与「仅未读」及标签叠加）
+  ├── 快捷来源筛选（按活跃及已卸载历史来源的 `sources.display_name` 过滤，可与「仅未读」及标签叠加）
   ├── 交付记录（按条件显示：仅当已安装任意 Target 插件、存在历史交付记录或存在未决外发意图时展示；单一核心状态筛选：unknown[默认] / failed / pending / claimed / delivered / 全部）
   └── 设置与管理
-      ├── 插件管理      (导入本地单文件、静态 Manifest 权限审查、配置、凭据只写不回显、启停/暂停/立即同步、状态诊断)
-      ├── MCP 接入      (外部 Agent 开关、回环地址、高熵 Token 生成/轮换、只读+分拣边界说明、一键复制配置)
+      ├── 插件管理      (导入本地单文件、静态 Manifest 权限审查、重装恢复历史来源/新建独立来源显式选择、配置、来源 `auto_archive_on_terminal` 开关、凭据只写不回显、启停/暂停/立即同步、状态诊断)
+      ├── MCP 接入      (外部 Agent 开关、回环地址、高熵 Token 生成/轮换、5 工具最小权限白名单说明、一键复制配置)
       ├── 通用          (登录自启开关、关窗常驻菜单栏说明、应用数据目录位置)
       └── 运行诊断      (核心状态、最近插件执行记录、脱敏错误摘要)
 
@@ -365,7 +365,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
    - 响应式条件 `showDeliveriesUI := hasAnyInstalledTarget || hasAnyDeliveryHistory || hasPendingDispatches`：当无已安装 Target 插件（含未启用）、无历史交付记录且无未决外发意图时，左侧导航隐藏「交付记录」入口并收起收件箱详情底部的「外发」工具条以释放正文阅读高度；若正停留在「交付记录」页时卸载最后一个 Target 且不再满足显示条件，自动平滑回切至收件箱；
    - 每次在详情页发起外发均生成独立 `request_id` 并持久化到 `pending_dispatches`（支持同一 `(message_id, target_id)` 并存多笔独立未决意图）；重启恢复后按 `request_id` 核对交付记录，**绝不自动静默重放未决写请求**；
    - 终态 `unknown` 再次外发必须弹出二次勾选确认弹窗（明确提示下游可能已收到，本次将创建全新 `delivery_id`）；`failed` 可直接以新 `request_id` 新建发送。
-   - 收件箱事件总线刷新（`postperch://inbox`）采用原子合并去抖（`inboxReloadQueued` + `inboxReloadDirty` 跑完复检）与有界超时上下文，将突发批量入库事件合并为最少次数查询且保证最后到达状态不丢失，并在纯消息事件刷新时复用缓存的插件来源目录避免重复 `ListPlugins`。
+   - 收件箱事件总线刷新（`postperch://inbox`）采用覆盖完整生命周期的异步单飞调度（`inboxReloadInFlight` + `inboxReloadQueued`，从后台 SQLite 查询延续至 `uiCtx.Post` 在 UI 线程落盘状态完成）与单调递增 `listReqGen` / `detailReqGen` 乱序丢弃，配以有界超时上下文、失败保旧与指数退避重试，将突发批量入库事件合并为最少次数单飞查询（避免挤爆 SQLite 连接池），并在纯事件刷新时复用缓存的 `sources.display_name` 目录；详情区维护 `selectedEntityID` + `selectedMessageID` 双选中态与紧凑观测时间线（在 `900×600` 最小窗口下保持正文与分拣区零裁切、零重叠）、`BaseObservationSeq` 非破坏性软提示、历史快照精准按 `message_id` 手动外发与 `NavigateToMessage` 精确回跳。
 8. **中文双击行为、快捷键守卫与实机 IME/剪贴板点验（`F2`）**：
    - 已知特性记录：M1 实测 MyGo `v1.0.0-beta.2` 在纯中文文本上双击选中单个汉字（`rune_len = 1`），无系统分词，确认可接受且不阻塞底座交付；
    - 全局快捷键（列表上下移动、快捷分拣、`Esc` 等）必须以 **`FocusTakesText()` 守卫**，在文本输入框或中文 IME 组合输入态下严禁拦截按键；
