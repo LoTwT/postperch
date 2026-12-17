@@ -142,6 +142,7 @@ interface RssCheckpoint {
   suppressed_keys: string[];
   initial_scan_cutoff_ms?: number | null;
   initial_scan_emitted?: number;
+  initial_pending_keys?: string[];
 }
 
 interface ParsedUrl {
@@ -1788,15 +1789,41 @@ function guardTrailingBangBeforeLink(parts: string[]): void {
   }
 }
 
+function computeCodeFence(codeBody: string): string {
+  let maxTicks = 0;
+  let curTicks = 0;
+  const len = codeBody.length;
+  for (let i = 0; i < len; i++) {
+    if (codeBody.charCodeAt(i) === 0x60) {
+      curTicks += 1;
+      if (curTicks > maxTicks) {
+        maxTicks = curTicks;
+      }
+    } else {
+      curTicks = 0;
+    }
+  }
+  return "`".repeat(Math.max(3, maxTicks + 1));
+}
+
 function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boolean): string {
   if (!html) return "";
   const len = html.length;
   let pos = 0;
   const parts: string[] = [];
   let inPre = 0;
+  let preStartIdx = 0;
   let linkDepth = 0;
   let activeLinkHref = "";
   let activeLinkStartIdx = 0;
+
+  const closeActivePre = (): void => {
+    const preBody = parts.slice(preStartIdx).join("");
+    parts.length = preStartIdx;
+    const fence = computeCodeFence(preBody);
+    parts.push("\n\n" + fence + "\n" + preBody + "\n" + fence + "\n\n");
+    inPre = 0;
+  };
 
   const pushRawText = (decoded: string): void => {
     if (inPre > 0) {
@@ -1909,12 +1936,16 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
       continue;
     }
     if (tag === "pre") {
-      if (!isClosing) {
+      if (!isClosing && !selfClosing) {
+        if (inPre === 0) {
+          preStartIdx = parts.length;
+        }
         inPre += 1;
-        parts.push("\n\n```\n");
-      } else {
-        if (inPre > 0) inPre -= 1;
-        parts.push("\n```\n\n");
+      } else if (isClosing && inPre > 0) {
+        inPre -= 1;
+        if (inPre === 0) {
+          closeActivePre();
+        }
       }
       continue;
     }
@@ -1971,25 +2002,31 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
     }
   }
 
+  if (inPre > 0) {
+    closeActivePre();
+  }
+
   return normalizeMarkdownWhitespace(parts.join(""));
 }
 
-function xhtmlNodeToSafeMarkdown(
+// Single shared output buffer across recursive XHTML traversal guarantees cross-node
+// trailing '!' guards work at arbitrary inline nesting depth (e.g. !<span><b><a>img</a></b></span>).
+function appendXhtmlNodeToSafeMarkdown(
   node: XmlNode,
   baseUrl: string,
   inPre: boolean,
   inLink: boolean,
-  escapeMarkdown: boolean
-): string {
-  const parts: string[] = [];
+  escapeMarkdown: boolean,
+  outParts: string[]
+): void {
   for (let i = 0; i < node.children.length; i++) {
     const child = node.children[i];
     if (typeof child === "string") {
       if (inPre) {
-        parts.push(stripControlCharsPreserveNewlines(child));
+        outParts.push(stripControlCharsPreserveNewlines(child));
       } else {
         const collapsed = collapseInlineSpaces(child);
-        parts.push(escapeMarkdown ? escapeRawMarkdownText(collapsed) : collapsed);
+        outParts.push(escapeMarkdown ? escapeRawMarkdownText(collapsed) : collapsed);
       }
       continue;
     }
@@ -1998,66 +2035,81 @@ function xhtmlNodeToSafeMarkdown(
       continue;
     }
     if (tag === "br") {
-      parts.push("\n");
+      outParts.push("\n");
       continue;
     }
     if (tag === "hr") {
-      parts.push("\n\n---\n\n");
+      outParts.push("\n\n---\n\n");
       continue;
     }
     if (tag === "img") {
       const alt = cleanSingleLine(child.attrs["alt"] || "");
       if (alt) {
         const safeAlt = escapeMarkdown ? escapeRawMarkdownText(alt) : alt;
-        parts.push(escapeMarkdown ? " \\[" + safeAlt + "\\] " : " [" + safeAlt + "] ");
+        outParts.push(escapeMarkdown ? " \\[" + safeAlt + "\\] " : " [" + safeAlt + "] ");
       }
       continue;
     }
     if (tag === "a") {
       if (inLink) {
-        parts.push(xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, true, escapeMarkdown));
+        appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, true, escapeMarkdown, outParts);
         continue;
       }
       const safeHref = child.attrs["href"] ? resolveRelativeHttpUrl(child.attrs["href"], baseUrl) : "";
-      const linkText = cleanSingleLine(xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, true, escapeMarkdown));
+      const linkParts: string[] = [];
+      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, true, escapeMarkdown, linkParts);
+      const linkText = cleanSingleLine(linkParts.join(""));
       if (escapeMarkdown) {
-        guardTrailingBangBeforeLink(parts);
+        guardTrailingBangBeforeLink(outParts);
       }
       if (safeHref && linkText && linkText !== safeHref) {
-        parts.push(escapeMarkdown ? "[" + linkText + "](" + safeHref + ")" : linkText);
+        outParts.push(escapeMarkdown ? "[" + linkText + "](" + safeHref + ")" : linkText);
       } else if (linkText) {
-        parts.push(linkText);
+        outParts.push(linkText);
       } else if (safeHref) {
-        parts.push(safeHref);
+        outParts.push(safeHref);
       }
       continue;
     }
     if (tag === "pre") {
-      parts.push("\n\n```\n" + xhtmlNodeToSafeMarkdown(child, baseUrl, true, inLink, escapeMarkdown) + "\n```\n\n");
+      if (inPre) {
+        appendXhtmlNodeToSafeMarkdown(child, baseUrl, true, inLink, escapeMarkdown, outParts);
+      } else {
+        const preParts: string[] = [];
+        appendXhtmlNodeToSafeMarkdown(child, baseUrl, true, inLink, escapeMarkdown, preParts);
+        const preBody = preParts.join("");
+        const fence = computeCodeFence(preBody);
+        outParts.push("\n\n" + fence + "\n" + preBody + "\n" + fence + "\n\n");
+      }
       continue;
     }
     if (tag === "code") {
-      const inner = xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown);
-      parts.push(inPre ? inner : "`" + inner + "`");
+      if (inPre) {
+        appendXhtmlNodeToSafeMarkdown(child, baseUrl, true, inLink, escapeMarkdown, outParts);
+      } else {
+        outParts.push("`");
+        appendXhtmlNodeToSafeMarkdown(child, baseUrl, false, inLink, escapeMarkdown, outParts);
+        outParts.push("`");
+      }
       continue;
     }
     if (tag === "li") {
-      parts.push("\n- " + xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown).trim() + "\n");
+      const liParts: string[] = [];
+      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, liParts);
+      outParts.push("\n- " + liParts.join("").trim() + "\n");
       continue;
     }
     if (tag === "blockquote") {
-      parts.push("\n\n> " + xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown).trim() + "\n\n");
+      const bqParts: string[] = [];
+      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, bqParts);
+      outParts.push("\n\n> " + bqParts.join("").trim() + "\n\n");
       continue;
     }
     if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
       const level = Number(tag.charAt(1));
-      parts.push(
-        "\n\n" +
-          "#".repeat(Math.min(6, Math.max(1, level))) +
-          " " +
-          cleanSingleLine(xhtmlNodeToSafeMarkdown(child, baseUrl, false, inLink, escapeMarkdown)) +
-          "\n\n"
-      );
+      const hParts: string[] = [];
+      appendXhtmlNodeToSafeMarkdown(child, baseUrl, false, inLink, escapeMarkdown, hParts);
+      outParts.push("\n\n" + "#".repeat(Math.min(6, Math.max(1, level))) + " " + cleanSingleLine(hParts.join("")) + "\n\n");
       continue;
     }
     if (
@@ -2073,16 +2125,30 @@ function xhtmlNodeToSafeMarkdown(
       tag === "dt" ||
       tag === "dd"
     ) {
-      parts.push("\n\n" + xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown) + "\n\n");
+      outParts.push("\n\n");
+      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, outParts);
+      outParts.push("\n\n");
       continue;
     }
     if (tag === "td" || tag === "th") {
-      parts.push(xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown) + " ");
+      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, outParts);
+      outParts.push(" ");
       continue;
     }
-    parts.push(xhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown));
+    appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, outParts);
   }
-  return parts.join("");
+}
+
+function xhtmlNodeToSafeMarkdown(
+  node: XmlNode,
+  baseUrl: string,
+  inPre: boolean,
+  inLink: boolean,
+  escapeMarkdown: boolean
+): string {
+  const outParts: string[] = [];
+  appendXhtmlNodeToSafeMarkdown(node, baseUrl, inPre, inLink, escapeMarkdown, outParts);
+  return outParts.join("");
 }
 
 // --- Deterministic RFC 3339 / ISO 8601 & RFC 2822 / RFC 822 Date Parser ---
@@ -2760,6 +2826,18 @@ function parseCheckpoint(raw: unknown, currentFeedHash: string): {
     if (typeof rawEmitted === "number" && Number.isFinite(rawEmitted) && rawEmitted >= 0) {
       cpOut.initial_scan_emitted = Math.floor(rawEmitted);
     }
+    if (Array.isArray(obj["initial_pending_keys"])) {
+      const pendingOut: string[] = [];
+      const pSeen = newNullProtoMap<boolean>();
+      const rawPending = obj["initial_pending_keys"] as unknown[];
+      for (let i = 0; i < rawPending.length && pendingOut.length < MAX_FEED_ITEMS; i++) {
+        const k = rawPending[i];
+        if (typeof k !== "string" || !k || hasOwn(pSeen, k)) continue;
+        pSeen[k] = true;
+        pendingOut.push(k);
+      }
+      cpOut.initial_pending_keys = pendingOut;
+    }
   }
 
   return {
@@ -2815,6 +2893,8 @@ function mergeSuppressedKeysLRU(existing: string[], touchedOrAdded: string[]): s
 }
 
 function checkpointsEqual(a: RssCheckpoint, b: RssCheckpoint): boolean {
+  const aPend = a.initial_pending_keys || [];
+  const bPend = b.initial_pending_keys || [];
   if (
     a.schema_version !== b.schema_version ||
     a.feed_hash !== b.feed_hash ||
@@ -2823,9 +2903,13 @@ function checkpointsEqual(a: RssCheckpoint, b: RssCheckpoint): boolean {
     a.baseline_initialized !== b.baseline_initialized ||
     a.initial_scan_cutoff_ms !== b.initial_scan_cutoff_ms ||
     a.initial_scan_emitted !== b.initial_scan_emitted ||
+    aPend.length !== bPend.length ||
     a.suppressed_keys.length !== b.suppressed_keys.length
   ) {
     return false;
+  }
+  for (let i = 0; i < aPend.length; i++) {
+    if (aPend[i] !== bPend[i]) return false;
   }
   for (let i = 0; i < a.suppressed_keys.length; i++) {
     if (a.suppressed_keys[i] !== b.suppressed_keys[i]) return false;
@@ -3130,37 +3214,78 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       prevCP.initial_scan_emitted > 0
         ? Math.floor(prevCP.initial_scan_emitted)
         : 0;
-    const remainingNewBudget = Math.max(0, cfg.max_initial_items - priorInitialEmitted);
 
-    let selectedCount = 0;
-    let newSelectedThisRun = 0;
+    const resumingInitialScan =
+      Array.isArray(prevCP.initial_pending_keys) || priorInitialEmitted > 0;
     const selectedOrder: ParsedFeedItem[] = [];
 
-    for (let i = 0; i < sorted.length; i++) {
-      const item = sorted[i];
-      const existing = hasOwn(existingMap, item.entityKey) ? existingMap[item.entityKey] : null;
-      const withinLookback =
-        lockedInitialCutoffMs === null ||
-        item.effectiveMs === null ||
-        item.effectiveMs >= lockedInitialCutoffMs;
+    if (resumingInitialScan) {
+      // Resuming an interrupted multi-batch initial scan:
+      // 1) All originally-selected uncommitted initial_pending_keys MUST be emitted (never evicted by
+      //    newly published items or clock drift past the lookback edge).
+      // 2) Previously suppressed historical keys remain suppressed (zero backfill).
+      // 3) Genuinely new items published after the initial scan began (not in existing, pending, or
+      //    suppressed, and within the locked lookback window) are also emitted so nothing is dropped.
+      const prevPendingSet = newNullProtoMap<boolean>();
+      const prevPendArr = prevCP.initial_pending_keys || [];
+      for (let i = 0; i < prevPendArr.length; i++) {
+        prevPendingSet[prevPendArr[i]] = true;
+      }
+      const prevSuppressedSet = newNullProtoMap<boolean>();
+      for (let i = 0; i < prevCP.suppressed_keys.length; i++) {
+        prevSuppressedSet[prevCP.suppressed_keys[i]] = true;
+      }
 
-      if (existing) {
-        // Already tracked in DB (from prior partial batch or RestoreSourceKey): never suppress.
-        if (withinLookback && selectedCount < cfg.max_initial_items) {
-          selectedCount += 1;
+      for (let i = 0; i < sorted.length; i++) {
+        const item = sorted[i];
+        const existing = hasOwn(existingMap, item.entityKey) ? existingMap[item.entityKey] : null;
+        if (existing) {
+          selectedOrder.push(item);
+          continue;
         }
-        selectedOrder.push(item);
-      } else if (
-        withinLookback &&
-        selectedCount < cfg.max_initial_items &&
-        newSelectedThisRun < remainingNewBudget
-      ) {
-        selectedCount += 1;
-        newSelectedThisRun += 1;
-        selectedOrder.push(item);
-      } else {
-        touchedOrAddedSuppressed.push(item.entityKey);
-        suppressedCountThisRun += 1;
+        if (hasOwn(prevPendingSet, item.entityKey)) {
+          selectedOrder.push(item);
+          continue;
+        }
+        if (hasOwn(prevSuppressedSet, item.entityKey)) {
+          touchedOrAddedSuppressed.push(item.entityKey);
+          suppressedCountThisRun += 1;
+          continue;
+        }
+        const withinLookback =
+          lockedInitialCutoffMs === null ||
+          item.effectiveMs === null ||
+          item.effectiveMs >= lockedInitialCutoffMs;
+        if (withinLookback) {
+          selectedOrder.push(item);
+        } else {
+          touchedOrAddedSuppressed.push(item.entityKey);
+          suppressedCountThisRun += 1;
+        }
+      }
+    } else {
+      let selectedCount = 0;
+      for (let i = 0; i < sorted.length; i++) {
+        const item = sorted[i];
+        const existing = hasOwn(existingMap, item.entityKey) ? existingMap[item.entityKey] : null;
+        const withinLookback =
+          lockedInitialCutoffMs === null ||
+          item.effectiveMs === null ||
+          item.effectiveMs >= lockedInitialCutoffMs;
+
+        if (existing) {
+          // Already tracked in DB (e.g. from RestoreSourceKey): never suppress.
+          if (withinLookback && selectedCount < cfg.max_initial_items) {
+            selectedCount += 1;
+          }
+          selectedOrder.push(item);
+        } else if (withinLookback && selectedCount < cfg.max_initial_items) {
+          selectedCount += 1;
+          selectedOrder.push(item);
+        } else {
+          touchedOrAddedSuppressed.push(item.entityKey);
+          suppressedCountThisRun += 1;
+        }
       }
     }
 
@@ -3303,7 +3428,8 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       }
       // Intermediate checkpoint for non-final batches: NEVER publishes new ETag, new Last-Modified,
       // or baseline_initialized: true. During an incomplete initial baseline, persists the locked
-      // initial_scan_cutoff_ms and cumulative initial_scan_emitted for drift-proof retry recovery.
+      // initial_scan_cutoff_ms, cumulative initial_scan_emitted, remaining initial_pending_keys, and
+      // initial suppressed_keys so dynamic feed updates during retry never evict pending items.
       let cpToWrite: RssCheckpoint;
       if (isFinal) {
         cpToWrite = finalCP;
@@ -3315,11 +3441,24 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           etag: prevCP.etag,
           last_modified: prevCP.last_modified,
           baseline_initialized: prevCP.baseline_initialized,
-          suppressed_keys: prevCP.suppressed_keys.slice(),
+          suppressed_keys: prevCP.baseline_initialized
+            ? prevCP.suppressed_keys.slice()
+            : nextSuppressedKeys.slice(),
         };
         if (!prevCP.baseline_initialized) {
+          const remainingPendingKeys: string[] = [];
+          for (let remB = b + 1; remB < batches.length; remB++) {
+            const remBatch = batches[remB];
+            for (let k = 0; k < remBatch.length; k++) {
+              const remEmit = remBatch[k].emit;
+              if (remEmit && remEmit.change === "created") {
+                remainingPendingKeys.push(remBatch[k].entity_key);
+              }
+            }
+          }
           midCP.initial_scan_cutoff_ms = lockedInitialCutoffMs;
           midCP.initial_scan_emitted = nextMidEmitted;
+          midCP.initial_pending_keys = remainingPendingKeys;
         }
         cpToWrite = midCP;
       }

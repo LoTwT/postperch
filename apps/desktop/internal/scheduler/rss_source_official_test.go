@@ -163,6 +163,7 @@ type rssCheckpointView struct {
 	SuppressedKeys      []string `json:"suppressed_keys"`
 	InitialScanCutoffMS *int64   `json:"initial_scan_cutoff_ms"`
 	InitialScanEmitted  *int     `json:"initial_scan_emitted"`
+	InitialPendingKeys  []string `json:"initial_pending_keys"`
 }
 
 func readRSSCheckpoint(t *testing.T, st *store.SQLiteStore, instanceID string) (rssCheckpointView, int64, bool) {
@@ -1618,11 +1619,152 @@ func TestOfficialRSSSourceR1InitialMultiBatchLookbackDriftRecovery(t *testing.T)
 	if !found || revFinal != 2 || !cpFinal.BaselineInitialized || cpFinal.ETag == nil || *cpFinal.ETag != feedETag {
 		t.Fatalf("unexpected final checkpoint after recovery: cp=%+v rev=%d", cpFinal, revFinal)
 	}
-	if cpFinal.InitialScanCutoffMS != nil || cpFinal.InitialScanEmitted != nil {
-		t.Fatalf("final checkpoint must clear initial_scan_cutoff_ms & initial_scan_emitted, got: %+v", cpFinal)
+	if cpFinal.InitialScanCutoffMS != nil || cpFinal.InitialScanEmitted != nil || len(cpFinal.InitialPendingKeys) != 0 {
+		t.Fatalf("final checkpoint must clear initial_scan_cutoff_ms, initial_scan_emitted & initial_pending_keys, got: %+v", cpFinal)
 	}
 	if len(cpFinal.SuppressedKeys) != 0 {
 		t.Fatalf("expected 0 suppressed_keys when all 51 items committed, got %d", len(cpFinal.SuppressedKeys))
+	}
+}
+
+// R1 (Round 2): Dynamic feed prepends a brand-new newer item between Batch 1 success and Batch 2 retry
+// -> original uncommitted pending item T0 MUST NOT be evicted into suppressed_keys, BOTH T0 and New
+// MUST be committed (total 52, zero missed, zero duplicates), and older suppressed items stay suppressed.
+func TestOfficialRSSSourceR1DynamicFeedNewItemDuringInterruptedInitialScan(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	sameTS := now.Add(-10 * time.Minute).Format(time.RFC3339)
+	oldTS := now.Add(-30 * time.Minute).Format(time.RFC3339)
+	newTS := now.Add(-1 * time.Minute).Format(time.RFC3339)
+
+	var baseItems strings.Builder
+	for i := 0; i <= 50; i++ {
+		fmt.Fprintf(
+			&baseItems,
+			`<item><guid>dyn-t%d</guid><title>Item T%d</title><description>Body T%d</description><dc:date>%s</dc:date></item>`,
+			i, i, i, sameTS,
+		)
+	}
+	for i := 1; i <= 5; i++ {
+		fmt.Fprintf(
+			&baseItems,
+			`<item><guid>dyn-old-%d</guid><title>Old Suppressed %d</title><description>Old %d</description><dc:date>%s</dc:date></item>`,
+			i, i, i, oldTS,
+		)
+	}
+	xmlV1 := makeRSS2FeedXML("R1 Dynamic Feed", baseItems.String())
+	newHeadItem := fmt.Sprintf(
+		`<item><guid>dyn-new-head</guid><title>Brand New Head Item</title><description>Published during retry</description><dc:date>%s</dc:date></item>`,
+		newTS,
+	)
+	xmlV2 := makeRSS2FeedXML("R1 Dynamic Feed", newHeadItem+baseItems.String())
+
+	var (
+		mu    sync.Mutex
+		round = 1
+	)
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		r := round
+		mu.Unlock()
+		if r == 1 {
+			return makeMockRSSResp(req, 200, []byte(xmlV1), map[string]string{
+				"Content-Type": "application/rss+xml; charset=utf-8",
+				"ETag":         `"v1"`,
+			}), nil
+		}
+		// Rounds 2 & 3 both return HTTP 200 with v2 payload (new ETag each time to verify zero duplicates/backfill).
+		return makeMockRSSResp(req, 200, []byte(xmlV2), map[string]string{
+			"Content-Type": "application/rss+xml; charset=utf-8",
+			"ETag":         fmt.Sprintf(`"v%d"`, r),
+		}), nil
+	})
+
+	h := newTestHarness(t, nil)
+	obs := &observingFaultCommitter{
+		inner: NewSQLiteBatchCommitter(h.store),
+		beforeReq: func(callIndex int, req plugins.BatchCommitRequest) error {
+			if callIndex == 2 {
+				return errors.New("injected r1-dynamic batch-2 failure")
+			}
+			return nil
+		},
+	}
+
+	const instID = "rss-r1-dynamic-new"
+	sb := buildRealOfficialRSSSandbox(t, h.store, instID, map[string]any{
+		"feed_url":               "https://r1dyn.example.com/feed.xml",
+		"max_initial_items":      51,
+		"initial_lookback_hours": 1,
+	}, transport, obs, nil)
+
+	// Round 1: Batch 1 commits 50 items (T50..T1), Batch 2 (T0) fails.
+	_, err := callOfficialSyncDirect(t, h.store, sb, instID)
+	if err == nil || !strings.Contains(err.Error(), "injected r1-dynamic batch-2 failure") {
+		t.Fatalf("Round 1 expected injected batch-2 failure, got: %v", err)
+	}
+	cpMid, _, found := readRSSCheckpoint(t, h.store, instID)
+	if !found || cpMid.BaselineInitialized || cpMid.ETag != nil {
+		t.Fatalf("unexpected intermediate checkpoint: %+v", cpMid)
+	}
+	if len(cpMid.InitialPendingKeys) != 1 || len(cpMid.SuppressedKeys) != 5 {
+		t.Fatalf("expected 1 initial_pending_key (T0) & 5 suppressed_keys, got pending=%d suppressed=%d",
+			len(cpMid.InitialPendingKeys), len(cpMid.SuppressedKeys))
+	}
+
+	// Round 2: Feed now has newer 'New' prepended at head (ETag "v2"), fault cleared -> BOTH T0 and New committed!
+	obs.mu.Lock()
+	obs.beforeReq = nil
+	obs.mu.Unlock()
+	mu.Lock()
+	round = 2
+	mu.Unlock()
+
+	res2, err := callOfficialSyncDirect(t, h.store, sb, instID)
+	if err != nil {
+		t.Fatalf("Round 2 dynamic recovery failed: %v", err)
+	}
+	if int(extractNumber(res2["committed"])) != 2 {
+		t.Fatalf("Round 2 expected committed=2 (T0 + New), got: %+v", res2)
+	}
+
+	// Round 3: Another HTTP 200 with same v2 feed -> zero duplicates, zero backfill!
+	mu.Lock()
+	round = 3
+	mu.Unlock()
+	res3, err := callOfficialSyncDirect(t, h.store, sb, instID)
+	if err != nil {
+		t.Fatalf("Round 3 failed: %v", err)
+	}
+	if int(extractNumber(res3["committed"])) != 0 || int(extractNumber(res3["observed_updated"])) != 0 {
+		t.Fatalf("Round 3 HTTP 200 must produce 0 commits & 0 observed_updated, got: %+v", res3)
+	}
+
+	ents, err := h.store.EntityList(ctx, domain.EntityListInput{SourceKey: domain.Ptr(instID), Limit: domain.Ptr(100)})
+	if err != nil || len(ents.Entities) != 52 {
+		t.Fatalf("expected exact 52 entities (T0..T50 + New), got %d (err=%v)", len(ents.Entities), err)
+	}
+	titles := make(map[string]bool, len(ents.Entities))
+	for _, e := range ents.Entities {
+		titles[e.HeadTitle] = true
+		if strings.HasPrefix(e.HeadTitle, "Old Suppressed") {
+			t.Fatalf("historical suppressed item %q must NOT be imported", e.HeadTitle)
+		}
+	}
+	if !titles["Item T0"] || !titles["Brand New Head Item"] {
+		t.Fatalf("expected both 'Item T0' and 'Brand New Head Item' in committed entities; has T0=%v has New=%v",
+			titles["Item T0"], titles["Brand New Head Item"])
+	}
+
+	cpFinal, _, found := readRSSCheckpoint(t, h.store, instID)
+	if !found || !cpFinal.BaselineInitialized || cpFinal.ETag == nil || *cpFinal.ETag != `"v3"` {
+		t.Fatalf("unexpected final checkpoint: %+v", cpFinal)
+	}
+	if cpFinal.InitialScanCutoffMS != nil || cpFinal.InitialScanEmitted != nil || len(cpFinal.InitialPendingKeys) != 0 {
+		t.Fatalf("final checkpoint must clear all initial_scan_* recovery fields, got: %+v", cpFinal)
+	}
+	if len(cpFinal.SuppressedKeys) != 5 {
+		t.Fatalf("expected 5 suppressed_keys retained, got %d", len(cpFinal.SuppressedKeys))
 	}
 }
 
@@ -2084,6 +2226,189 @@ func TestOfficialRSSSourceR6EscapeRawMarkdownImageSyntax(t *testing.T) {
 			!strings.Contains(c, `[\!\[img\](https://example.com/a.png)](https://r6.example.com/item)`) ||
 			!strings.Contains(c, `\![img](https://example.com/a.png)`) {
 			t.Fatalf("Atom XHTML escaped content mismatch: %q", c)
+		}
+	})
+
+	// Helper verifying no unescaped '![' exists anywhere OUTSIDE properly fenced CommonMark code blocks.
+	assertNoUnescapedMarkdownImageOutsideFences := func(t *testing.T, label, md string) {
+		t.Helper()
+		lines := strings.Split(md, "\n")
+		fenceLen := 0
+		for _, line := range lines {
+			trimmed := strings.TrimLeft(line, " ")
+			if fenceLen == 0 {
+				if strings.HasPrefix(trimmed, "```") {
+					ticks := 0
+					for ticks < len(trimmed) && trimmed[ticks] == '`' {
+						ticks++
+					}
+					if ticks >= 3 {
+						fenceLen = ticks
+						continue
+					}
+				}
+				for idx := 0; idx < len(line)-1; idx++ {
+					if line[idx] == '!' && line[idx+1] == '[' {
+						bs := 0
+						for j := idx - 1; j >= 0 && line[j] == '\\'; j-- {
+							bs++
+						}
+						if bs%2 == 0 {
+							t.Fatalf("%s: found unescaped '![' outside fenced code block in line %q (full=%q)", label, line, md)
+						}
+					}
+				}
+			} else {
+				// CommonMark §4.5: closing fence must have at least fenceLen backticks and only optional trailing spaces.
+				ticks := 0
+				for ticks < len(trimmed) && trimmed[ticks] == '`' {
+					ticks++
+				}
+				if ticks >= fenceLen && strings.TrimSpace(trimmed[ticks:]) == "" {
+					fenceLen = 0
+				}
+			}
+		}
+		if fenceLen != 0 {
+			t.Fatalf("%s: unclosed fenced code block (len=%d) in %q", label, fenceLen, md)
+		}
+	}
+
+	t.Run("nested_xhtml_and_html_bang_before_link", func(t *testing.T) {
+		atomXML := makeAtom1FeedXML("R6 Nested XHTML Bang", fmt.Sprintf(`
+			<entry>
+				<id>urn:uuid:r6-nested-xhtml</id>
+				<title>Nested XHTML Bang</title>
+				<updated>%s</updated>
+				<content type="xhtml">
+					<div xmlns="http://www.w3.org/1999/xhtml">
+						<p>!<span><a href="https://example.com/a.png">img</a></span></p>
+						<p>!<span><b><a href="https://example.com/b.png">img2</a></b></span></p>
+					</div>
+				</content>
+			</entry>`, nowStr))
+		rssXML := makeRSS2FeedXML("R6 Nested HTML Bang", fmt.Sprintf(`
+			<item>
+				<guid>r6-nested-html</guid>
+				<title>Nested HTML Bang</title>
+				<description><![CDATA[<p>!<span><b><a href="https://example.com/c.png">img3</a></b></span></p>]]></description>
+				<dc:date>%s</dc:date>
+			</item>`, nowStr))
+
+		atomTransport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(atomXML), map[string]string{
+				"Content-Type": "application/atom+xml; charset=utf-8",
+			}), nil
+		})
+		hAtom, instAtom := installRealOfficialRSSSource(t, atomTransport, map[string]any{
+			"feed_url":               "https://r6nestedatom.example.com/atom.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-r6-nested-atom")
+		if s, err := hAtom.mgr.SyncNow(ctx, instAtom.InstanceID); err != nil || s.Committed != 1 {
+			t.Fatalf("nested XHTML sync failed: s=%+v err=%v", s, err)
+		}
+		entsA, _ := hAtom.store.EntityList(ctx, domain.EntityListInput{SourceKey: &instAtom.InstanceID})
+		dA, _ := hAtom.store.EntityGet(ctx, domain.EntityGetInput{EntityID: entsA.Entities[0].ID})
+		assertNoUnescapedMarkdownImageOutsideFences(t, "nested-xhtml", dA.HeadMessage.Content)
+		if !strings.Contains(dA.HeadMessage.Content, `\![img](https://example.com/a.png)`) ||
+			!strings.Contains(dA.HeadMessage.Content, `\![img2](https://example.com/b.png)`) {
+			t.Fatalf("nested XHTML expected escaped links, got %q", dA.HeadMessage.Content)
+		}
+
+		rssTransport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(rssXML), map[string]string{
+				"Content-Type": "application/rss+xml; charset=utf-8",
+			}), nil
+		})
+		hRSS, instRSS := installRealOfficialRSSSource(t, rssTransport, map[string]any{
+			"feed_url":               "https://r6nestedrss.example.com/rss.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-r6-nested-rss")
+		if s, err := hRSS.mgr.SyncNow(ctx, instRSS.InstanceID); err != nil || s.Committed != 1 {
+			t.Fatalf("nested HTML sync failed: s=%+v err=%v", s, err)
+		}
+		entsR, _ := hRSS.store.EntityList(ctx, domain.EntityListInput{SourceKey: &instRSS.InstanceID})
+		dR, _ := hRSS.store.EntityGet(ctx, domain.EntityGetInput{EntityID: entsR.Entities[0].ID})
+		assertNoUnescapedMarkdownImageOutsideFences(t, "nested-html", dR.HeadMessage.Content)
+		if dR.HeadMessage.Content != `\![img3](https://example.com/c.png)` {
+			t.Fatalf("nested HTML expected escaped link, got %q", dR.HeadMessage.Content)
+		}
+	})
+
+	t.Run("dynamic_pre_code_fence_blocks_backtick_breakout", func(t *testing.T) {
+		rssXML := makeRSS2FeedXML("R6 Dynamic Pre Fence HTML", fmt.Sprintf(`
+			<item>
+				<guid>r6-pre-html-3</guid>
+				<title>HTML Pre 3 Ticks</title>
+				<description><![CDATA[<pre><code>code line
+`+"```"+`
+![img](https://example.com/a.png)</code></pre>]]></description>
+				<dc:date>%s</dc:date>
+			</item>
+			<item>
+				<guid>r6-pre-html-4</guid>
+				<title>HTML Pre 4 Ticks</title>
+				<description><![CDATA[<pre>outer
+`+"````"+`
+![img](https://example.com/b.png)</pre>]]></description>
+				<dc:date>%s</dc:date>
+			</item>`, nowStr, nowStr))
+
+		atomXML := makeAtom1FeedXML("R6 Dynamic Pre Fence XHTML", fmt.Sprintf(`
+			<entry>
+				<id>urn:uuid:r6-pre-xhtml</id>
+				<title>XHTML Pre 3 Ticks</title>
+				<updated>%s</updated>
+				<content type="xhtml">
+					<div xmlns="http://www.w3.org/1999/xhtml">
+						<pre>xhtml code
+`+"```"+`
+![img](https://example.com/c.png)</pre>
+					</div>
+				</content>
+			</entry>`, nowStr))
+
+		rssTransport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(rssXML), map[string]string{
+				"Content-Type": "application/rss+xml; charset=utf-8",
+			}), nil
+		})
+		hR, instR := installRealOfficialRSSSource(t, rssTransport, map[string]any{
+			"feed_url":               "https://r6prehtml.example.com/rss.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-r6-pre-html")
+		if s, err := hR.mgr.SyncNow(ctx, instR.InstanceID); err != nil || s.Committed != 2 {
+			t.Fatalf("HTML pre fence sync failed: s=%+v err=%v", s, err)
+		}
+		entsR, _ := hR.store.EntityList(ctx, domain.EntityListInput{SourceKey: &instR.InstanceID})
+		for _, e := range entsR.Entities {
+			d, _ := hR.store.EntityGet(ctx, domain.EntityGetInput{EntityID: e.ID})
+			assertNoUnescapedMarkdownImageOutsideFences(t, d.HeadMessage.Title, d.HeadMessage.Content)
+			if d.HeadMessage.Title == "HTML Pre 3 Ticks" && !strings.HasPrefix(d.HeadMessage.Content, "````\n") {
+				t.Fatalf("expected 4-backtick dynamic fence for 3-tick body, got %q", d.HeadMessage.Content)
+			}
+			if d.HeadMessage.Title == "HTML Pre 4 Ticks" && !strings.HasPrefix(d.HeadMessage.Content, "`````\n") {
+				t.Fatalf("expected 5-backtick dynamic fence for 4-tick body, got %q", d.HeadMessage.Content)
+			}
+		}
+
+		atomTransport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(atomXML), map[string]string{
+				"Content-Type": "application/atom+xml; charset=utf-8",
+			}), nil
+		})
+		hA, instA := installRealOfficialRSSSource(t, atomTransport, map[string]any{
+			"feed_url":               "https://r6preatom.example.com/atom.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-r6-pre-atom")
+		if s, err := hA.mgr.SyncNow(ctx, instA.InstanceID); err != nil || s.Committed != 1 {
+			t.Fatalf("XHTML pre fence sync failed: s=%+v err=%v", s, err)
+		}
+		entsA, _ := hA.store.EntityList(ctx, domain.EntityListInput{SourceKey: &instA.InstanceID})
+		dA, _ := hA.store.EntityGet(ctx, domain.EntityGetInput{EntityID: entsA.Entities[0].ID})
+		assertNoUnescapedMarkdownImageOutsideFences(t, "xhtml-pre-3-ticks", dA.HeadMessage.Content)
+		if !strings.HasPrefix(dA.HeadMessage.Content, "````\n") {
+			t.Fatalf("expected 4-backtick dynamic fence for XHTML 3-tick body, got %q", dA.HeadMessage.Content)
 		}
 	})
 }
