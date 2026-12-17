@@ -1,18 +1,24 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 )
 
-var githubExternalIDEventTSPattern = regexp.MustCompile(`:u(\d+):`)
+var (
+	githubExternalIDEventTSPattern  = regexp.MustCompile(`:u(\d+):`)
+	githubExternalIDSameSecKPattern = regexp.MustCompile(`:k(\d+)(?::|$)`)
+)
 
 func extractGitHubExternalIDEventTS(externalID string) int64 {
 	m := githubExternalIDEventTSPattern.FindStringSubmatch(externalID)
@@ -24,6 +30,121 @@ func extractGitHubExternalIDEventTS(externalID string) int64 {
 		return 0
 	}
 	return v
+}
+
+func extractGitHubExternalIDSameSecK(externalID string) (int64, bool) {
+	m := githubExternalIDSameSecKPattern.FindStringSubmatch(externalID)
+	if m == nil {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseRFC3339UnixSec(raw string) int64 {
+	ts := strings.TrimSpace(raw)
+	if ts == "" {
+		return 0
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+		return parsed.Unix()
+	}
+	if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+		return parsed.Unix()
+	}
+	return 0
+}
+
+func extractMetadataEventTS(raw sql.NullString) int64 {
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return 0
+	}
+	var meta struct {
+		UpdatedAt   string `json:"updated_at"`
+		PublishedAt string `json:"published_at"`
+		CreatedAt   string `json:"created_at"`
+	}
+	if err := json.Unmarshal([]byte(raw.String), &meta); err != nil {
+		return 0
+	}
+	if ts := parseRFC3339UnixSec(meta.UpdatedAt); ts > 0 {
+		return ts
+	}
+	if ts := parseRFC3339UnixSec(meta.PublishedAt); ts > 0 {
+		return ts
+	}
+	return parseRFC3339UnixSec(meta.CreatedAt)
+}
+
+func resolveMessageEventTS(externalID string, occurredAt, metadataJSON sql.NullString, receivedAt string) int64 {
+	if ts := extractGitHubExternalIDEventTS(externalID); ts > 0 {
+		return ts
+	}
+	if occurredAt.Valid {
+		if ts := parseRFC3339UnixSec(occurredAt.String); ts > 0 {
+			return ts
+		}
+	}
+	if ts := extractMetadataEventTS(metadataJSON); ts > 0 {
+		return ts
+	}
+	return parseRFC3339UnixSec(receivedAt)
+}
+
+// isLegacyGitHubCheckpointJSON reports whether a raw github-source checkpoint JSON is still in
+// legacy pre-v2 format (schema_version != 2, or containing legacy items / baseline_epoch fields).
+func isLegacyGitHubCheckpointJSON(raw string) bool {
+	trimmed := bytes.TrimSpace([]byte(raw))
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var env struct {
+		SchemaVersion *float64                   `json:"schema_version"`
+		Repos         map[string]json.RawMessage `json:"repos"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return false
+	}
+	if env.SchemaVersion == nil || int(*env.SchemaVersion) != 2 {
+		return true
+	}
+	for _, repoRaw := range env.Repos {
+		rt := bytes.TrimSpace(repoRaw)
+		if len(rt) == 0 || rt[0] != '{' {
+			continue
+		}
+		var repoMap map[string]json.RawMessage
+		if err := json.Unmarshal(rt, &repoMap); err != nil {
+			continue
+		}
+		if _, hasEpoch := repoMap["baseline_epoch"]; hasEpoch {
+			return true
+		}
+		for _, streamName := range []string{"issues", "pulls", "releases"} {
+			stRaw, ok := repoMap[streamName]
+			if !ok {
+				continue
+			}
+			stTrim := bytes.TrimSpace(stRaw)
+			if len(stTrim) == 0 || stTrim[0] != '{' {
+				continue
+			}
+			var stMap map[string]json.RawMessage
+			if err := json.Unmarshal(stTrim, &stMap); err != nil {
+				continue
+			}
+			if _, hasItems := stMap["items"]; hasItems {
+				return true
+			}
+			if _, hasEpoch := stMap["baseline_epoch"]; hasEpoch {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type consolidationEntityRow struct {
@@ -51,20 +172,108 @@ type consolidationEntityRow struct {
 }
 
 type consolidationMessageRow struct {
-	id            string
-	entityID      string
-	externalID    string
-	metadataJSON  sql.NullString
-	receivedAt    string
-	originalURL   sql.NullString
-	change        string
-	fromCanonical bool
+	rowid              int64
+	id                 string
+	entityID           string
+	externalID         string
+	occurredAt         sql.NullString
+	metadataJSON       sql.NullString
+	receivedAt         string
+	originalURL        sql.NullString
+	change             string
+	origObservationSeq int64
+	fromCanonical      bool
+	eventTS            int64
+	sameSecK           int64
+	hasK               bool
+}
+
+func sortConsolidationMessages(msgs []consolidationMessageRow) {
+	// Precompute business timeline fields and check per-second whether all items carry :k<seq>:.
+	allHaveKBySec := make(map[int64]bool, len(msgs))
+	for i := range msgs {
+		msgs[i].eventTS = resolveMessageEventTS(msgs[i].externalID, msgs[i].occurredAt, msgs[i].metadataJSON, msgs[i].receivedAt)
+		msgs[i].sameSecK, msgs[i].hasK = extractGitHubExternalIDSameSecK(msgs[i].externalID)
+		sec := msgs[i].eventTS
+		if prev, seen := allHaveKBySec[sec]; !seen {
+			allHaveKBySec[sec] = msgs[i].hasK
+		} else {
+			allHaveKBySec[sec] = prev && msgs[i].hasK
+		}
+	}
+
+	sort.Slice(msgs, func(i, j int) bool {
+		a, b := msgs[i], msgs[j]
+		if a.eventTS != b.eventTS {
+			return a.eventTS < b.eventTS
+		}
+		if allHaveKBySec[a.eventTS] && a.sameSecK != b.sameSecK {
+			return a.sameSecK < b.sameSecK
+		}
+		if a.receivedAt != b.receivedAt {
+			return a.receivedAt < b.receivedAt
+		}
+		// Within the same received_at (e.g. same Legacy CommitSourceBatch), preserve SQLite insertion order
+		// (rowid) and canonical observation_seq relative order — never let random UUIDs invert timeline order.
+		if a.fromCanonical && b.fromCanonical && a.origObservationSeq != b.origObservationSeq {
+			return a.origObservationSeq < b.origObservationSeq
+		}
+		if a.rowid != b.rowid {
+			return a.rowid < b.rowid
+		}
+		return a.id < b.id
+	})
+}
+
+func nullStringEqualToArg(ns sql.NullString, arg any) bool {
+	if arg == nil {
+		return !ns.Valid
+	}
+	s, ok := arg.(string)
+	if !ok {
+		return false
+	}
+	return ns.Valid && ns.String == s
+}
+
+func survivorTriageFieldsChanged(
+	before consolidationEntityRow,
+	triageStatus string,
+	triagedByArg any,
+	triagedAtArg any,
+	lastHumanStatus any,
+	humanDismissProtected int,
+	labelsJSON string,
+	summaryArg any,
+) bool {
+	if triageStatus != before.triageStatus {
+		return true
+	}
+	if !nullStringEqualToArg(before.triagedBy, triagedByArg) {
+		return true
+	}
+	if !nullStringEqualToArg(before.triagedAt, triagedAtArg) {
+		return true
+	}
+	if !nullStringEqualToArg(before.lastHumanStatus, lastHumanStatus) {
+		return true
+	}
+	if humanDismissProtected != before.humanDismissProtected {
+		return true
+	}
+	if labelsJSON != normalizeLegacyLabelsJSON(before.labelsJSON) {
+		return true
+	}
+	if !nullStringEqualToArg(before.summary, summaryArg) {
+		return true
+	}
+	return false
 }
 
 // ConsolidateLegacyGitHubEntities idempotently merges any B1-era transition GitHub entities
 // (entity_key LIKE 'msg:%' whose messages carry legacy github:<repo_id>:<kind>:<num>: external IDs)
-// for sourceKey into their canonical github:<repo_id>:<kind>:<num> entities without emitting
-// domain events or advancing resource watermarks.
+// and absorbs any newer silent-close state from legacy v1 checkpoints into canonical
+// github:<repo_id>:<kind>:<num> entities without emitting domain events or advancing watermarks.
 func (s *SQLiteStore) ConsolidateLegacyGitHubEntities(ctx context.Context, sourceKey string) error {
 	trimmed := strings.TrimSpace(sourceKey)
 	if trimmed == "" {
@@ -77,37 +286,73 @@ func (s *SQLiteStore) ConsolidateLegacyGitHubEntities(ctx context.Context, sourc
 
 // consolidateAllLegacyGitHubSourcesOnOpen performs a lightweight read check when opening a v4
 // database and idempotently consolidates any postperch.github-source sources that still contain
-// B1-era legacy msg:% transition entities. Zero write transactions are opened when none exist.
+// B1-era legacy msg:% transition entities OR legacy v1 checkpoints (schema_version != 2 or items).
+// Zero write transactions are opened once all github-source checkpoints are clean schema_version=2
+// and no msg:% transition rows remain.
 func (s *SQLiteStore) consolidateAllLegacyGitHubSourcesOnOpen(ctx context.Context) error {
-	var sourceKeys []string
+	sourceSet := make(map[string]struct{})
 	if err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		rows, err := conn.QueryContext(
 			ctx,
 			`SELECT DISTINCT e.source_key
 			 FROM entities e
 			 JOIN sources s ON s.source_key = e.source_key
-			 WHERE s.plugin_id = ? AND e.entity_key LIKE 'msg:%'
-			 ORDER BY e.source_key ASC`,
+			 WHERE s.plugin_id = ? AND e.entity_key LIKE 'msg:%'`,
 			githubSourcePluginID,
 		)
 		if err != nil {
 			return fmt.Errorf("scan legacy github msg entities: %w", err)
 		}
-		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var sk string
 			if err := rows.Scan(&sk); err != nil {
+				_ = rows.Close()
 				return fmt.Errorf("scan legacy github source_key: %w", err)
 			}
-			sourceKeys = append(sourceKeys, sk)
+			sourceSet[sk] = struct{}{}
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		cpRows, err := conn.QueryContext(
+			ctx,
+			`SELECT s.source_key, sc.checkpoint_json
+			 FROM sources s
+			 JOIN source_checkpoints sc ON sc.instance_id = s.bound_instance_id
+			 WHERE s.plugin_id = ? AND s.status = 'active'
+			   AND sc.checkpoint_json IS NOT NULL AND sc.checkpoint_json != ''`,
+			githubSourcePluginID,
+		)
+		if err != nil {
+			return fmt.Errorf("scan legacy github checkpoints: %w", err)
+		}
+		defer func() { _ = cpRows.Close() }()
+		for cpRows.Next() {
+			var sk, rawCP string
+			if err := cpRows.Scan(&sk, &rawCP); err != nil {
+				return fmt.Errorf("scan legacy github checkpoint row: %w", err)
+			}
+			if isLegacyGitHubCheckpointJSON(rawCP) {
+				sourceSet[sk] = struct{}{}
+			}
+		}
+		return cpRows.Err()
 	}); err != nil {
 		return err
 	}
-	if len(sourceKeys) == 0 {
+	if len(sourceSet) == 0 {
 		return nil
 	}
+	sourceKeys := make([]string, 0, len(sourceSet))
+	for sk := range sourceSet {
+		sourceKeys = append(sourceKeys, sk)
+	}
+	sort.Strings(sourceKeys)
 	return s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		for _, sk := range sourceKeys {
 			if err := s.consolidateLegacyGitHubEntitiesTx(ctx, wtx.conn, sk); err != nil {
@@ -139,6 +384,23 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		return fmt.Errorf("load source %q for github consolidation: %w", sourceKey, err)
 	}
 
+	// Load legacy checkpoint snapshots (if the bound instance still holds a pre-v2 checkpoint).
+	cpSnapshots := make(map[entityGroupKey]githubCheckpointSnapshot)
+	if boundInstanceID.Valid && strings.TrimSpace(boundInstanceID.String) != "" {
+		var rawCP sql.NullString
+		cpErr := conn.QueryRowContext(
+			ctx,
+			`SELECT checkpoint_json FROM source_checkpoints WHERE instance_id = ?`,
+			boundInstanceID.String,
+		).Scan(&rawCP)
+		if cpErr != nil && cpErr != sql.ErrNoRows {
+			return fmt.Errorf("load checkpoint for github consolidation (%q): %w", boundInstanceID.String, cpErr)
+		}
+		if rawCP.Valid && isLegacyGitHubCheckpointJSON(rawCP.String) {
+			extractGitHubCheckpointSnapshots(sourceKey, rawCP.String, cpSnapshots)
+		}
+	}
+
 	// Load all msg:% transition entities and their messages for this source.
 	rows, err := conn.QueryContext(
 		ctx,
@@ -147,11 +409,12 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		        e.read_status, e.read_at, e.triage_status, e.triaged_by, e.triaged_at,
 		        e.last_human_status, e.human_dismiss_protected, e.triage_revision,
 		        e.labels_json, e.summary, e.created_at, e.updated_at,
-		        m.id, m.external_id, m.metadata_json, m.received_at, m.original_url, m.change
+		        m.rowid, m.id, m.external_id, m.occurred_at, m.metadata_json, m.received_at,
+		        m.original_url, m.change, m.observation_seq
 		 FROM entities e
 		 JOIN messages m ON m.entity_id = e.id
 		 WHERE e.source_key = ? AND e.entity_key LIKE 'msg:%'
-		 ORDER BY m.received_at ASC, m.id ASC`,
+		 ORDER BY m.rowid ASC`,
 		sourceKey,
 	)
 	if err != nil {
@@ -190,12 +453,15 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 			&ent.summary,
 			&ent.createdAt,
 			&ent.updatedAt,
+			&msg.rowid,
 			&msg.id,
 			&msg.externalID,
+			&msg.occurredAt,
 			&msg.metadataJSON,
 			&msg.receivedAt,
 			&msg.originalURL,
 			&msg.change,
+			&msg.origObservationSeq,
 		); err != nil {
 			return fmt.Errorf("scan legacy github entity row: %w", err)
 		}
@@ -241,26 +507,6 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		g.ents = append(g.ents, legacyEntsByID[entID])
 		g.msgs = append(g.msgs, legacyMsgsByEntID[entID]...)
 	}
-	if len(groupsByKey) == 0 {
-		return nil
-	}
-
-	// Absorb any silent-closed snapshots from the bound instance's checkpoint (if still legacy).
-	cpSnapshots := make(map[entityGroupKey]githubCheckpointSnapshot)
-	if boundInstanceID.Valid && strings.TrimSpace(boundInstanceID.String) != "" {
-		var rawCP sql.NullString
-		cpErr := conn.QueryRowContext(
-			ctx,
-			`SELECT checkpoint_json FROM source_checkpoints WHERE instance_id = ?`,
-			boundInstanceID.String,
-		).Scan(&rawCP)
-		if cpErr != nil && cpErr != sql.ErrNoRows {
-			return fmt.Errorf("load checkpoint for github consolidation (%q): %w", boundInstanceID.String, cpErr)
-		}
-		if rawCP.Valid && strings.TrimSpace(rawCP.String) != "" {
-			extractGitHubCheckpointSnapshots(sourceKey, rawCP.String, cpSnapshots)
-		}
-	}
 
 	targetKeys := make([]string, 0, len(groupsByKey))
 	for tk := range groupsByKey {
@@ -268,7 +514,9 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 	}
 	sort.Strings(targetKeys)
 
+	consolidatedKeys := make(map[string]bool, len(targetKeys))
 	for _, targetKey := range targetKeys {
+		consolidatedKeys[targetKey] = true
 		g := groupsByKey[targetKey]
 		sort.Slice(g.ents, func(i, j int) bool {
 			if g.ents[i].createdAt != g.ents[j].createdAt {
@@ -324,11 +572,15 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		allEnts := make([]consolidationEntityRow, 0, len(g.ents)+1)
 		entByID := make(map[string]consolidationEntityRow, len(g.ents)+1)
 
-		var survivorID string
-		var deleteEntityIDs []string
+		var (
+			survivorID      string
+			survivorBefore  consolidationEntityRow
+			deleteEntityIDs []string
+		)
 
 		if hasCanon {
 			survivorID = canonEnt.id
+			survivorBefore = canonEnt
 			allEnts = append(allEnts, canonEnt)
 			entByID[canonEnt.id] = canonEnt
 			for _, le := range g.ents {
@@ -339,10 +591,11 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 
 			cRows, err := conn.QueryContext(
 				ctx,
-				`SELECT id, entity_id, external_id, metadata_json, received_at, original_url, change
+				`SELECT rowid, id, entity_id, external_id, occurred_at, metadata_json,
+				        received_at, original_url, change, observation_seq
 				 FROM messages
 				 WHERE entity_id = ?
-				 ORDER BY observation_seq ASC, received_at ASC, id ASC`,
+				 ORDER BY observation_seq ASC, rowid ASC`,
 				canonEnt.id,
 			)
 			if err != nil {
@@ -351,13 +604,16 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 			for cRows.Next() {
 				var m consolidationMessageRow
 				if err := cRows.Scan(
+					&m.rowid,
 					&m.id,
 					&m.entityID,
 					&m.externalID,
+					&m.occurredAt,
 					&m.metadataJSON,
 					&m.receivedAt,
 					&m.originalURL,
 					&m.change,
+					&m.origObservationSeq,
 				); err != nil {
 					_ = cRows.Close()
 					return fmt.Errorf("scan canonical entity message: %w", err)
@@ -374,6 +630,7 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 			}
 		} else {
 			survivorID = g.ents[0].id
+			survivorBefore = g.ents[0]
 			for idx, le := range g.ents {
 				allEnts = append(allEnts, le)
 				entByID[le.id] = le
@@ -384,12 +641,7 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		}
 
 		allMsgs = append(allMsgs, g.msgs...)
-		sort.Slice(allMsgs, func(i, j int) bool {
-			if allMsgs[i].receivedAt != allMsgs[j].receivedAt {
-				return allMsgs[i].receivedAt < allMsgs[j].receivedAt
-			}
-			return allMsgs[i].id < allMsgs[j].id
-		})
+		sortConsolidationMessages(allMsgs)
 		headMsg := allMsgs[len(allMsgs)-1]
 
 		// Determine winning triage state (Human > Agent > System/Canonical/Latest) and monotonic protection.
@@ -454,31 +706,26 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		}
 
 		// Observed state & hash:
-		// - If existing canonical entity already owns the latest message and has observed state, preserve it
-		//   unless checkpoint provides a snapshot when canonical observed_state is empty.
-		// - Otherwise (new canonical entity or newer legacy msg), prefer checkpoint snapshot (captures silent
-		//   closes from tracked_close_action=ignore), else derive from headMsg metadata & external_id.
+		// Respect freshness when comparing legacy v1 checkpoint snapshot against headMsg so stale
+		// checkpoints never overwrite newer observations while newer silent closes are absorbed.
 		gk := entityGroupKey{sourceKey: sourceKey, entityKey: targetKey}
 		observedState := ""
 		observedHash := ""
-		headEventTS := extractGitHubExternalIDEventTS(headMsg.externalID)
 		snap, hasSnap := cpSnapshots[gk]
-		useSnap := hasSnap && (headEventTS == 0 || snap.eventTS >= headEventTS)
+		baseState := deriveGitHubObservedStateFromMetadata(targetKey, headMsg.metadataJSON)
+		baseHash := deriveGitHubObservedHashFromExternalID(headMsg.externalID)
 		if hasCanon && headMsg.id == canonEnt.headMessageID && canonEnt.observedState != "" {
 			observedState = canonEnt.observedState
 			observedHash = canonEnt.observedHash
-			if useSnap && snap.observedState != "" {
-				observedState = snap.observedState
-				if snap.observedHash != "" {
-					observedHash = snap.observedHash
-				}
-			}
-		} else if useSnap {
-			observedState = snap.observedState
-			observedHash = snap.observedHash
 		} else {
-			observedState = deriveGitHubObservedStateFromMetadata(targetKey, headMsg.metadataJSON)
-			observedHash = deriveGitHubObservedHashFromExternalID(headMsg.externalID)
+			observedState = baseState
+			observedHash = baseHash
+		}
+		if hasSnap && shouldApplyLegacyCheckpointSnapshot(observedState, observedHash, headMsg, snap) {
+			observedState = snap.observedState
+			if snap.observedHash != "" {
+				observedHash = snap.observedHash
+			}
 		}
 
 		labelsJSON := normalizeLegacyLabelsJSON(chosen.labelsJSON)
@@ -497,6 +744,22 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		var summaryArg any
 		if chosen.summary.Valid {
 			summaryArg = chosen.summary.String
+		}
+
+		// R1-c: If consolidation alters ANY triage field on the surviving entity row, bump
+		// triage_revision past maxRevision so all pre-consolidation CAS tokens are invalidated.
+		mergedRevision := maxRevision
+		if survivorTriageFieldsChanged(
+			survivorBefore,
+			triageStatus,
+			triagedByArg,
+			triagedAtArg,
+			lastHumanStatus,
+			humanDismissProtected,
+			labelsJSON,
+			summaryArg,
+		) {
+			mergedRevision = maxRevision + 1
 		}
 
 		createdAt := allMsgs[0].receivedAt
@@ -566,7 +829,7 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 			triagedAtArg,
 			lastHumanStatus,
 			humanDismissProtected,
-			maxRevision,
+			mergedRevision,
 			labelsJSON,
 			summaryArg,
 			createdAt,
@@ -583,13 +846,13 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 			}
 		}
 
-		// Phase 4: Assign final contiguous observation_seq = 1..N and inferred change for merged legacy messages.
+		// Phase 4: Assign final contiguous observation_seq = 1..N and timeline-consistent change values.
 		prevState := ""
 		for idx, m := range allMsgs {
 			seq := int64(idx + 1)
 			curState := deriveGitHubObservedStateFromMetadata(targetKey, m.metadataJSON)
 			changeVal := m.change
-			if !m.fromCanonical {
+			if !m.fromCanonical || m.origObservationSeq != seq {
 				if idx == 0 {
 					changeVal = string(domain.ObservationChangeCreated)
 				} else {
@@ -610,7 +873,154 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		}
 	}
 
+	// R1-b: Absorb newer silent-close (or silent metadata) state from legacy v1 checkpoint snapshots
+	// onto existing canonical entities that had ZERO msg:% transition rows during B1!
+	if len(cpSnapshots) > 0 {
+		snapKeys := make([]entityGroupKey, 0, len(cpSnapshots))
+		for gk := range cpSnapshots {
+			if !consolidatedKeys[gk.entityKey] {
+				snapKeys = append(snapKeys, gk)
+			}
+		}
+		sort.Slice(snapKeys, func(i, j int) bool {
+			return snapKeys[i].entityKey < snapKeys[j].entityKey
+		})
+
+		for _, gk := range snapKeys {
+			snap := cpSnapshots[gk]
+			if snap.observedState == "" {
+				continue
+			}
+			var (
+				entID      string
+				curState   string
+				curHash    string
+				curUpdated string
+				headMsg    consolidationMessageRow
+			)
+			err := conn.QueryRowContext(
+				ctx,
+				`SELECT e.id, e.observed_state, e.observed_hash, e.updated_at,
+				        m.rowid, m.id, m.external_id, m.occurred_at, m.metadata_json, m.received_at
+				 FROM entities e
+				 JOIN messages m ON m.id = e.head_message_id
+				 WHERE e.source_key = ? AND e.entity_key = ?`,
+				sourceKey,
+				gk.entityKey,
+			).Scan(
+				&entID,
+				&curState,
+				&curHash,
+				&curUpdated,
+				&headMsg.rowid,
+				&headMsg.id,
+				&headMsg.externalID,
+				&headMsg.occurredAt,
+				&headMsg.metadataJSON,
+				&headMsg.receivedAt,
+			)
+			if err == sql.ErrNoRows {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("load canonical entity for silent checkpoint check (%q, %q): %w", sourceKey, gk.entityKey, err)
+			}
+			headMsg.eventTS = resolveMessageEventTS(headMsg.externalID, headMsg.occurredAt, headMsg.metadataJSON, headMsg.receivedAt)
+			headMsg.sameSecK, headMsg.hasK = extractGitHubExternalIDSameSecK(headMsg.externalID)
+
+			if !shouldApplyLegacyCheckpointSnapshot(curState, curHash, headMsg, snap) {
+				continue
+			}
+			nextState := snap.observedState
+			nextHash := curHash
+			if snap.observedHash != "" {
+				nextHash = snap.observedHash
+			}
+			if nextState == curState && nextHash == curHash {
+				continue
+			}
+			nextUpdated := curUpdated
+			if snap.observedTS >= 1_000_000_000_000 {
+				snapISO := domain.FormatUTC(time.UnixMilli(snap.observedTS).UTC())
+				if snapISO > nextUpdated {
+					nextUpdated = snapISO
+				}
+			} else if snap.eventTS > 0 {
+				snapISO := domain.FormatUTC(time.Unix(snap.eventTS, 0).UTC())
+				if snapISO > nextUpdated {
+					nextUpdated = snapISO
+				}
+			}
+			if _, err := conn.ExecContext(
+				ctx,
+				`UPDATE entities
+				 SET observed_state = ?, observed_hash = ?, updated_at = ?
+				 WHERE id = ?`,
+				nextState,
+				nextHash,
+				nextUpdated,
+				entID,
+			); err != nil {
+				return fmt.Errorf("apply silent legacy checkpoint snapshot to entity %q (%q): %w", entID, gk.entityKey, err)
+			}
+		}
+	}
+
 	return nil
+}
+
+// shouldApplyLegacyCheckpointSnapshot decides whether a legacy v1 checkpoint snapshot is strictly
+// valid and at least as fresh as headMsg (preventing stale v1 checkpoints from overwriting newer
+// host observations while faithfully absorbing B1 silent-close transitions).
+func shouldApplyLegacyCheckpointSnapshot(
+	curState string,
+	curHash string,
+	headMsg consolidationMessageRow,
+	snap githubCheckpointSnapshot,
+) bool {
+	if snap.observedState == "" {
+		return false
+	}
+	if snap.observedState == curState && (snap.observedHash == "" || snap.observedHash == curHash) {
+		return false
+	}
+
+	isV12Obs := strings.HasPrefix(headMsg.externalID, domain.ReservedObservationExternalIDPrefix)
+	headTS := headMsg.eventTS
+
+	// Case 1: Both snapshot and head message carry event timestamps.
+	if snap.eventTS > 0 && headTS > 0 {
+		if snap.eventTS < headTS {
+			// Stale checkpoint snapshot — never regress a newer host observation!
+			return false
+		}
+		if snap.eventTS == headTS {
+			if isV12Obs {
+				// v1.2.0 host observation at the same second takes precedence over legacy v1 checkpoint.
+				return false
+			}
+			if headMsg.hasK && snap.seqK < headMsg.sameSecK {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Case 2: Snapshot has an event timestamp while head message has none.
+	if snap.eventTS > 0 {
+		return true
+	}
+
+	// Case 3: Timeless minimal legacy checkpoint entry (no u/t field):
+	// Never overwrite a v1.2.0 __obs__: observation; only apply on legacy entities when filling an
+	// empty state or absorbing a silent terminal transition (open/draft -> closed/merged).
+	if isV12Obs {
+		return false
+	}
+	if curState == "" {
+		return true
+	}
+	return !isGitHubTerminalState(curState) && isGitHubTerminalState(snap.observedState)
 }
 
 func chooseConsolidatedTriageEntity(

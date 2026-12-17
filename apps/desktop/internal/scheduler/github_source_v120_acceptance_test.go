@@ -2017,3 +2017,300 @@ export async function testConnection() { return { ok: true }; }
 		t.Fatalf("already-upgraded v2 checkpoint on no-op sync should remain revision=5, got %d", cpAfter2.Revision)
 	}
 }
+
+// TestOfficialGitHubSourceV120R1bSilentCloseCheckpointAbsorptionAndReopen verifies R1-b end-to-end:
+//   - Both WITH zero msg:% rows AND WITH a sibling msg:% row:
+//   - v3->v4 canonical Issue #10 (open, human-archived) receives a B1-era silent close ONLY in v1
+//     checkpoint (ls="c", zero new messages for #10)
+//   - ReauthorizePlugin upgrade to v1.2.0 (and store.Open on reopen) absorbs #10.ObservedState="closed"
+//     with ZERO events, ZERO watermark bump, and preserving human archived triage
+//   - Subsequent upstream reopen emits change="revive" (seq=2) and resurfaces #10 from archived -> untriaged!
+func TestOfficialGitHubSourceV120R1bSilentCloseCheckpointAbsorptionAndReopen(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-40 * time.Minute)
+	t2 := now.Add(-20 * time.Minute)
+	t3 := now.Add(-2 * time.Minute)
+	t1ISO := t1.Format(time.RFC3339)
+	t2ISO := t2.Format(time.RFC3339)
+	t3ISO := t3.Format(time.RFC3339)
+
+	for _, withSiblingMsg := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with_sibling_msg_%v", withSiblingMsg), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			dbPath := filepath.Join(tmpDir, "desktop-r1b.sqlite")
+			catalogRoot := filepath.Join(tmpDir, "catalog")
+			v110Dir := filepath.Join(catalogRoot, "postperch.github-source", "v110-r1b")
+			if err := os.MkdirAll(v110Dir, 0o700); err != nil {
+				t.Fatalf("mkdir v110Dir: %v", err)
+			}
+			v110Path := filepath.Join(v110Dir, "github-source.ts")
+			v110Src := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.github-source",
+  "name": "GitHub 公开仓库来源",
+  "version": "1.1.0",
+  "role": "source",
+  "entry": "github-source.ts",
+  "entry_lang": "ts",
+  "exports": ["sync", "testConnection"],
+  "permissions": {
+    "network": { "hosts": ["api.github.com"], "allow_public_redirects": false },
+    "secrets": ["github_pat"],
+    "auth_bindings": [{
+      "secret_ref": "github_pat", "repo_config_key": "repos", "repo_streams": ["issues", "pulls", "releases"],
+      "optional": true, "require_public_only": true, "scheme": "https", "host": "api.github.com", "methods": ["GET"],
+      "disallow_query_on_exact": true,
+      "allowed_query_params": ["state","sort","direction","per_page","since","page","after","before","cursor"],
+      "header_name": "Authorization", "header_template": "Bearer {{secret}}"
+    }]
+  },
+  "limits": { "run_timeout_ms": 30000, "max_response_bytes": 5242880 },
+  "config_schema": { "type": "object", "required": ["repos"], "properties": { "repos": { "type": "array", "items": { "type": "string" } } } }
+}
+*/
+export async function sync() { return { committed: 0, next_delay_ms: 300000 }; }
+export async function testConnection() { return { ok: true }; }
+`
+			if err := os.WriteFile(v110Path, []byte(v110Src), 0o600); err != nil {
+				t.Fatalf("write v110Src: %v", err)
+			}
+			v110Manifest, err := plugins.ParseEmbeddedManifest([]byte(v110Src))
+			if err != nil {
+				t.Fatalf("ParseEmbeddedManifest: %v", err)
+			}
+			v110Cfg := map[string]any{
+				"repos":                 []string{"org/r1bsilent"},
+				"include_issues":        true,
+				"include_pull_requests": false,
+				"include_releases":      false,
+				"tracked_close_action":  "ignore",
+			}
+			v110Approval, err := plugins.NewApprovalRecord(v110Manifest, []byte(v110Src), v110Cfg, t1)
+			if err != nil {
+				t.Fatalf("NewApprovalRecord: %v", err)
+			}
+			v110ManifestJSON, _ := json.Marshal(v110Manifest)
+			v110ApprovalJSON, _ := json.Marshal(v110Approval)
+			v110CfgJSON, _ := json.Marshal(v110Cfg)
+
+			const (
+				instID = "inst-gh-r1b"
+				repoID = 89501
+			)
+			h10Open := sha256Hex12(`{"k":"issue","s":"open","r":"","ti":"Silent Close #10","lb":[]}`)
+			h10Closed := sha256Hex12(`{"k":"issue","s":"closed","r":"completed","ti":"Silent Close #10","lb":[]}`)
+			h12Open := sha256Hex12(`{"k":"issue","s":"open","r":"","ti":"Sibling #12","lb":[]}`)
+
+			// 1. Seed authentic v3 DB with Issue #10 OPEN and human-archived.
+			rawDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatalf("sql.Open raw v3: %v", err)
+			}
+			for _, stmt := range []string{
+				"PRAGMA foreign_keys = ON",
+				authenticV3SchemaSQL,
+				fmt.Sprintf("PRAGMA application_id = %d", store.DesktopApplicationID),
+				"PRAGMA user_version = 3",
+			} {
+				if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+					_ = rawDB.Close()
+					t.Fatalf("init v3 schema: %v", err)
+				}
+			}
+			if _, err := rawDB.ExecContext(ctx, `
+				INSERT INTO plugin_instances (
+					instance_id, plugin_id, kind, display_name, artifact_path,
+					approved_sha256, approved_manifest_json, approval_record_json,
+					config_json, enabled, paused, status, created_at, updated_at
+				) VALUES (?, 'postperch.github-source', 'source', 'GitHub R1-b', ?, ?, ?, ?, ?, 1, 1, 'idle', ?, ?)
+			`, instID, v110Path, v110Approval.ArtifactHash, string(v110ManifestJSON), string(v110ApprovalJSON), string(v110CfgJSON), t1ISO, t1ISO); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("seed v3 instance: %v", err)
+			}
+			cpOpenV1, _ := json.Marshal(map[string]any{
+				"schema_version": 1,
+				"repos": map[string]any{
+					"org/r1bsilent": map[string]any{
+						"repo_id":   repoID,
+						"full_name": "org/r1bsilent",
+						"issues": map[string]any{
+							"watermark":     t1ISO,
+							"history_floor": now.Add(-24 * time.Hour).Format(time.RFC3339),
+							"scan_anchor":   t1ISO,
+							"items": map[string]any{
+								"10": map[string]any{"h": h10Open, "t": t1.UnixMilli(), "c": false, "ls": "o", "u": t1.Unix(), "k": 0},
+							},
+						},
+						"pulls":    map[string]any{"watermark": t1ISO, "items": map[string]any{}},
+						"releases": map[string]any{"watermark": t1ISO, "items": map[string]any{}},
+					},
+				},
+			})
+			if _, err := rawDB.ExecContext(ctx, `
+				INSERT INTO source_checkpoints (instance_id, revision, checkpoint_json, updated_at)
+				VALUES (?, 1, ?, ?)
+			`, instID, string(cpOpenV1), t1ISO); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("seed v3 checkpoint: %v", err)
+			}
+			if _, err := rawDB.ExecContext(ctx, `
+				INSERT INTO messages (
+					id, source_id, external_id, kind, title, content, content_type,
+					received_at, original_url, metadata_json,
+					read_status, triage_status, labels_json, summary, triaged_by, triaged_at, triage_revision
+				) VALUES (
+					'm-r1b-10', ?, ?, 'github.issue', 'Silent Close #10', 'body 10', 'text/markdown',
+					?, 'https://github.com/org/r1bsilent/issues/10', '{"repo_id":89501,"stream":"issues","number":10,"state":"open"}',
+					'read', 'archived', '["v3-archived"]', 'archived before silent close', 'human', ?, 1
+				)
+			`, instID, fmt.Sprintf("github:%d:issue:10:e1:u%d:k0:%s", repoID, t1.Unix(), h10Open), t1ISO, t1ISO); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("seed v3 message: %v", err)
+			}
+			if err := rawDB.Close(); err != nil {
+				t.Fatalf("close raw v3 DB: %v", err)
+			}
+
+			// 2. Open with store.Open -> real v3->v4 migration (#10 is canonical, observed_state="open", archived).
+			st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+			if err != nil {
+				t.Fatalf("store.Open(v3->v4): %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+
+			// 3. During B1, v1.1.0 sees #10 closed with tracked_close_action="ignore":
+			//    ONLY updates v1 checkpoint (ls="c" at t2), ZERO new messages for #10!
+			//    (Optionally also writes a sibling B1 msg: for #12 when withSiblingMsg==true.)
+			cpSilentClosedV1, _ := json.Marshal(map[string]any{
+				"schema_version": 1,
+				"repos": map[string]any{
+					"org/r1bsilent": map[string]any{
+						"repo_id":   repoID,
+						"full_name": "org/r1bsilent",
+						"issues": map[string]any{
+							"watermark":     t2ISO,
+							"history_floor": now.Add(-24 * time.Hour).Format(time.RFC3339),
+							"scan_anchor":   t2ISO,
+							"items": map[string]any{
+								"10": map[string]any{"h": h10Closed, "t": t2.UnixMilli(), "c": true, "ls": "c", "u": t2.Unix(), "k": 0},
+								"12": map[string]any{"h": h12Open, "t": t2.UnixMilli(), "c": false, "ls": "o", "u": t2.Unix(), "k": 0},
+							},
+						},
+						"pulls":    map[string]any{"watermark": t2ISO, "items": map[string]any{}},
+						"releases": map[string]any{"watermark": t2ISO, "items": map[string]any{}},
+					},
+				},
+			})
+			batchIn := store.CommitSourceBatchInput{
+				InstanceID:     instID,
+				CheckpointJSON: cpSilentClosedV1,
+				HasCheckpoint:  true,
+			}
+			if withSiblingMsg {
+				batchIn.Messages = []domain.MessageCreateInput{{
+					SourceID:    instID,
+					ExternalID:  fmt.Sprintf("github:%d:issue:12:e1:u%d:k0:%s", repoID, t2.Unix(), h12Open),
+					Kind:        "github.issue",
+					Title:       "Sibling #12",
+					Content:     "sibling body",
+					ContentType: domain.ContentTypeMarkdown,
+					Metadata:    json.RawMessage(`{"repo_id":89501,"stream":"issues","number":12,"state":"open"}`),
+				}}
+			}
+			if _, err := st.CommitSourceBatch(ctx, batchIn); err != nil {
+				t.Fatalf("simulate B1 silent close checkpoint update: %v", err)
+			}
+
+			evLimit := 100
+			wmBefore, _ := st.GetResourceWatermark(ctx, domain.ResourceURIInbox)
+			evBefore, _ := st.EventList(ctx, domain.EventListInput{AfterSeq: 0, Limit: &evLimit})
+
+			transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+				switch req.URL.Path {
+				case "/repos/org/r1bsilent":
+					return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":"org/r1bsilent","private":false}`, repoID), hdrs), nil
+				case "/repos/org/r1bsilent/issues":
+					// Issue #10 REOPENS at t3!
+					b, _ := json.Marshal([]map[string]any{{
+						"number": 10, "state": "open", "state_reason": "reopened",
+						"title": "Silent Close #10", "updated_at": t3ISO,
+						"html_url": "https://github.com/org/r1bsilent/issues/10",
+						"user":     map[string]any{"login": "alice", "type": "User"},
+					}})
+					return makeMockGHResp(req, 200, string(b), hdrs), nil
+				default:
+					return makeMockGHResp(req, 200, `[]`, hdrs), nil
+				}
+			})
+
+			mgr := NewManager(ManagerOptions{
+				Store:           st,
+				Secrets:         newMemSecretsStore(),
+				BaseTransport:   transport,
+				CatalogRootDir:  catalogRoot,
+				OfficialCatalog: official.OfficialCatalog(),
+			})
+			t.Cleanup(func() {
+				closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				mgr.Close(closeCtx)
+			})
+
+			// 4. Upgrade v1.1.0 -> v1.2.0 via ReauthorizePlugin -> MUST absorb #10 silent close into entities!
+			v120Path, err := mgr.MaterializeOfficialPlugin("postperch.github-source")
+			if err != nil {
+				t.Fatalf("MaterializeOfficialPlugin: %v", err)
+			}
+			v120Preview, err := mgr.PreviewArtifact(v120Path, "")
+			if err != nil {
+				t.Fatalf("PreviewArtifact: %v", err)
+			}
+			if _, err := mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+				InstanceID:             instID,
+				NewArtifactPath:        v120Path,
+				ExpectedArtifactSHA256: v120Preview.ArtifactSHA256,
+				ExpectedManifestHash:   v120Preview.ManifestHash,
+			}); err != nil {
+				t.Fatalf("ReauthorizePlugin: %v", err)
+			}
+
+			// Verify zero events / zero watermark advance during absorption.
+			wmAfterUpgrade, _ := st.GetResourceWatermark(ctx, domain.ResourceURIInbox)
+			evAfterUpgrade, _ := st.EventList(ctx, domain.EventListInput{AfterSeq: 0, Limit: &evLimit})
+			if wmAfterUpgrade != wmBefore || len(evAfterUpgrade.Events) != len(evBefore.Events) {
+				t.Fatalf("silent close absorption must emit 0 events and 0 watermark bumps: wm %d->%d ev %d->%d",
+					wmBefore, wmAfterUpgrade, len(evBefore.Events), len(evAfterUpgrade.Events))
+			}
+
+			snapAfterUpgrade, err := st.LookupEntitiesByBoundInstance(ctx, instID, []string{fmt.Sprintf("github:%d:issue:10", repoID)}, nil)
+			if err != nil || snapAfterUpgrade[fmt.Sprintf("github:%d:issue:10", repoID)].State != "closed" || snapAfterUpgrade[fmt.Sprintf("github:%d:issue:10", repoID)].Seq != 1 {
+				t.Fatalf("upgrade failed to absorb B1 silent close on #10: snap=%+v err=%v", snapAfterUpgrade, err)
+			}
+
+			// 5. Upstream reopens #10 -> v1.2.0 sync MUST emit revive (seq=2) and resurface from archived -> untriaged!
+			sReopen, err := mgr.SyncNow(ctx, instID)
+			if err != nil || sReopen.Committed != 1 {
+				t.Fatalf("reopen sync after silent-close absorption failed: s=%+v err=%v", sReopen, err)
+			}
+			entsFinal, _ := st.EntityList(ctx, domain.EntityListInput{SourceKey: strPtr(instID)})
+			var ent10 domain.EntityListItem
+			for _, e := range entsFinal.Entities {
+				if e.EntityKey == fmt.Sprintf("github:%d:issue:10", repoID) {
+					ent10 = e
+				}
+			}
+			if ent10.ObservationSeq != 2 || ent10.ObservedState != "open" || ent10.HeadChange != domain.ObservationChangeRevive {
+				t.Fatalf("expected #10 revived at seq=2 open, got %+v", ent10)
+			}
+			if ent10.TriageStatus != domain.TriageStatusUntriaged {
+				t.Fatalf("revive must resurface archived #10 to untriaged, got %q", ent10.TriageStatus)
+			}
+			if ent10.Summary == nil || *ent10.Summary != "archived before silent close" || len(ent10.Labels) != 1 || ent10.Labels[0] != "v3-archived" {
+				t.Fatalf("revive must preserve human summary & labels: summary=%v labels=%v", ent10.Summary, ent10.Labels)
+			}
+		})
+	}
+}
