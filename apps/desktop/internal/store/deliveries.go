@@ -1386,6 +1386,19 @@ func (s *SQLiteStore) DeliveryList(
 	return output, nil
 }
 
+// HasAnyDeliveryHistory reports whether any row exists in deliveries using a pure read-only
+// WAL snapshot query (never acquires writeMu, never opens BEGIN IMMEDIATE, zero write side effects).
+func (s *SQLiteStore) HasAnyDeliveryHistory(ctx context.Context) (bool, error) {
+	var exists int
+	err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM deliveries LIMIT 1)").Scan(&exists)
+	})
+	if err != nil {
+		return false, fmt.Errorf("check delivery history existence: %w", err)
+	}
+	return exists != 0, nil
+}
+
 // RecoverExpiredLeases settles all expired claimed deliveries across the database in one
 // BEGIN IMMEDIATE transaction (for startup, timer expiration, and sleep/wake recovery),
 // returning the number of settled rows and the earliest remaining unexpired lease deadline.

@@ -1612,10 +1612,10 @@ func TestMessageGetPureReadDoesNotBlockOnWriteLock(t *testing.T) {
 		t.Fatalf("timed out waiting for writer to acquire writeMu + BEGIN IMMEDIATE")
 	}
 
-	// Launch multiple concurrent MessageGet readers while writeMu + BEGIN IMMEDIATE is held;
-	// every reader must finish immediately without blocking on writeMu.
+	// Launch multiple concurrent MessageGet + HasAnyDeliveryHistory readers while writeMu +
+	// BEGIN IMMEDIATE is held; every reader must finish immediately without blocking on writeMu.
 	const readers = 6
-	readErrs := make(chan error, readers)
+	readErrs := make(chan error, readers*2)
 	for range readers {
 		go func() {
 			got, err := st.MessageGet(ctx, created.Message.ID)
@@ -1629,10 +1629,22 @@ func TestMessageGetPureReadDoesNotBlockOnWriteLock(t *testing.T) {
 			}
 			readErrs <- nil
 		}()
+		go func() {
+			hasHist, err := st.HasAnyDeliveryHistory(ctx)
+			if err != nil {
+				readErrs <- fmt.Errorf("HasAnyDeliveryHistory failed: %w", err)
+				return
+			}
+			if hasHist {
+				readErrs <- fmt.Errorf("HasAnyDeliveryHistory = true on empty deliveries table, want false")
+				return
+			}
+			readErrs <- nil
+		}()
 	}
 
 	deadline := time.After(1 * time.Second)
-	for i := range readers {
+	for i := range readers * 2 {
 		select {
 		case err := <-readErrs:
 			if err != nil {

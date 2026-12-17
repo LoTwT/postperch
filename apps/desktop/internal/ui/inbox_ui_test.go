@@ -19,6 +19,7 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/scheduler"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	s "github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
@@ -2331,6 +2332,283 @@ func TestInboxEventBusRefreshCoalescesBurstAndPreservesFinalState(t *testing.T) 
 		if !tt.HasText(want) {
 			t.Fatalf("final UI state missing %q after coalesced burst refresh", want)
 		}
+	}
+	assertReactiveHygiene(t, tt)
+}
+
+func TestR2InboxRefreshTimeoutPreservesStateRetriesAndCancelsOnClose(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("list_timeout_preserves_list_and_recovers_with_backoff", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID:    "src-r2",
+			ExternalID:  "r2-init",
+			Kind:        "article",
+			Title:       "Initial Good Message",
+			Content:     "Body initial",
+			ContentType: domain.ContentTypePlain,
+		}); err != nil {
+			t.Fatalf("CreateMessage initial: %v", err)
+		}
+
+		var failNextList atomic.Bool
+		var listFailures atomic.Int32
+		opts := MainViewOptions{
+			inboxRetryBackoff:    20 * time.Millisecond,
+			inboxMaxRetryBackoff: 80 * time.Millisecond,
+			listMessages: func(callCtx context.Context, in domain.MessageListInput) (domain.MessageListOutput, error) {
+				if failNextList.Swap(false) {
+					listFailures.Add(1)
+					return domain.MessageListOutput{}, context.DeadlineExceeded
+				}
+				return svc.ListMessages(callCtx, in)
+			},
+		}
+
+		tt := mygoui.NewTester(NewMainViewWithOptions(svc, opts), 1280, 800)
+		tt.Frame()
+		if !tt.HasText("Initial Good Message") {
+			t.Fatalf("expected initial message before timeout")
+		}
+
+		// Trigger a new message whose first background refresh hits a transient timeout.
+		failNextList.Store(true)
+		if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID:    "src-r2",
+			ExternalID:  "r2-final",
+			Kind:        "article",
+			Title:       "Final Message After Timeout",
+			Content:     "Body final",
+			ContentType: domain.ContentTypePlain,
+		}); err != nil {
+			t.Fatalf("CreateMessage final: %v", err)
+		}
+		tt.Frame()
+
+		if listFailures.Load() != 1 {
+			t.Fatalf("expected 1 injected list timeout failure, got %d", listFailures.Load())
+		}
+		// Previous good list MUST be preserved (never wiped by transient error text).
+		if !tt.HasText("Initial Good Message") {
+			t.Fatalf("R2 regression: transient timeout wiped previously loaded message list")
+		}
+		if tt.HasText("读取收件箱失败") {
+			t.Fatalf("R2 regression: transient timeout overwrote good list with error state")
+		}
+		if tt.Timers() == 0 {
+			t.Fatalf("R2 regression: expected retry backoff timer to be armed after list timeout")
+		}
+
+		// Advance past backoff delay: retry runs, succeeds, shows final message, and disarms timer.
+		tt.Advance(25 * time.Millisecond)
+		tt.Frame()
+		tt.Frame()
+
+		if !tt.HasText("Final Message After Timeout") {
+			t.Fatalf("R2 regression: final message missing after backoff retry recovery")
+		}
+		if tt.Timers() != 0 {
+			t.Fatalf("expected retry timer disarmed after successful recovery, got %d", tt.Timers())
+		}
+		assertReactiveHygiene(t, tt)
+	})
+
+	t.Run("detail_timeout_preserves_detail_and_recovers_with_backoff", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		msgOut, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID:    "src-r2-detail",
+			ExternalID:  "r2-detail-1",
+			Kind:        "article",
+			Title:       "Detail Timeout Message",
+			Content:     "Detail body preserved",
+			ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("CreateMessage: %v", err)
+		}
+
+		var failNextGet atomic.Bool
+		var getFailures atomic.Int32
+		opts := MainViewOptions{
+			inboxRetryBackoff:    20 * time.Millisecond,
+			inboxMaxRetryBackoff: 80 * time.Millisecond,
+			getMessage: func(callCtx context.Context, messageID string) (domain.MessageGetOutput, error) {
+				if failNextGet.Swap(false) {
+					getFailures.Add(1)
+					return domain.MessageGetOutput{}, context.DeadlineExceeded
+				}
+				return svc.GetMessage(callCtx, messageID)
+			},
+		}
+
+		tt := mygoui.NewTester(NewMainViewWithOptions(svc, opts), 1280, 800)
+		if err := tt.Click("msg-row-" + msgOut.Message.ID); err != nil {
+			t.Fatalf("select message: %v", err)
+		}
+		tt.Frame()
+		if !tt.HasText("标为已读") {
+			t.Fatalf("expected initial unread state button '标为已读'")
+		}
+
+		// Background read update arrives while GetMessage hits a transient timeout.
+		failNextGet.Store(true)
+		if _, err := svc.SetMessageRead(ctx, domain.MessageSetReadInput{
+			MessageID: msgOut.Message.ID,
+			Read:      true,
+		}); err != nil {
+			t.Fatalf("SetMessageRead: %v", err)
+		}
+		tt.Frame()
+
+		if getFailures.Load() != 1 {
+			t.Fatalf("expected 1 injected GetMessage timeout failure, got %d", getFailures.Load())
+		}
+		if !tt.HasText("Detail body preserved") {
+			t.Fatalf("R2 regression: detail body lost during transient GetMessage timeout")
+		}
+		if tt.Timers() == 0 {
+			t.Fatalf("R2 regression: expected retry backoff timer to be armed after detail timeout")
+		}
+
+		// Advance past backoff delay: detail retry succeeds and reflects latest read status.
+		tt.Advance(25 * time.Millisecond)
+		tt.Frame()
+		tt.Frame()
+
+		if !tt.HasText("标为未读") {
+			t.Fatalf("R2 regression: detail did not recover to latest read status '标为未读' after retry")
+		}
+		if tt.Timers() != 0 {
+			t.Fatalf("expected retry timer disarmed after detail recovery, got %d", tt.Timers())
+		}
+		assertReactiveHygiene(t, tt)
+	})
+
+	t.Run("close_cancels_pending_retry_timer_cleanly", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID:    "src-r2-close",
+			ExternalID:  "r2-close-0",
+			Kind:        "article",
+			Title:       "Close Cleanup Message",
+			Content:     "Body",
+			ContentType: domain.ContentTypePlain,
+		}); err != nil {
+			t.Fatalf("CreateMessage: %v", err)
+		}
+
+		var alwaysFail atomic.Bool
+		var postCloseCalls atomic.Int32
+		var closed atomic.Bool
+
+		mounted := mygoui.NewSignal(true)
+		opts := MainViewOptions{
+			inboxRetryBackoff:    20 * time.Millisecond,
+			inboxMaxRetryBackoff: 80 * time.Millisecond,
+			listMessages: func(callCtx context.Context, in domain.MessageListInput) (domain.MessageListOutput, error) {
+				if closed.Load() {
+					postCloseCalls.Add(1)
+				}
+				if alwaysFail.Load() {
+					return domain.MessageListOutput{}, context.DeadlineExceeded
+				}
+				return svc.ListMessages(callCtx, in)
+			},
+		}
+
+		tt := mygoui.NewTester(func() {
+			mygoui.Show(mounted.Get, NewMainViewWithOptions(svc, opts))
+		}, 1280, 800)
+		tt.Frame()
+
+		alwaysFail.Store(true)
+		if _, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID:    "src-r2-close",
+			ExternalID:  "r2-close-1",
+			Kind:        "article",
+			Title:       "Trigger Retry",
+			Content:     "Body",
+			ContentType: domain.ContentTypePlain,
+		}); err != nil {
+			t.Fatalf("CreateMessage trigger: %v", err)
+		}
+		tt.Frame()
+		if tt.Timers() == 0 {
+			t.Fatalf("expected armed retry timer before close")
+		}
+
+		// Unmount view -> triggers mygoui.OnCleanup -> inboxController.Close() -> cancels retry timer.
+		closed.Store(true)
+		mounted.Set(false)
+		tt.Frame()
+
+		if tt.Timers() != 0 {
+			t.Fatalf("R2 regression: retry timer leaked after controller close (timers=%d)", tt.Timers())
+		}
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+		if got := postCloseCalls.Load(); got != 0 {
+			t.Fatalf("R2 regression: %d listMessages retries ran after close", got)
+		}
+	})
+}
+
+func TestR3PluginInstalledDuringInitWindowShowsDisplayNameInQuickSources(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	sourceArtifact := filepath.Clean(filepath.Join("..", "..", "testdata", "canary", "canary-source.ts"))
+	preview, err := svc.PreviewPlugin(sourceArtifact, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin(canary-source.ts): %v", err)
+	}
+
+	var hookErr error
+	opts := MainViewOptions{
+		afterInitialLoad: func() {
+			// Install enabled Source plugin and commit a message from it during the init window
+			// (after initial ListPlugins read, before ready=true).
+			_, instErr := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+				InstanceID:             "my-src",
+				DisplayName:            "Astra Source",
+				ArtifactPath:           preview.ArtifactPath,
+				ExpectedArtifactSHA256: preview.ArtifactSHA256,
+				ExpectedManifestHash:   preview.ManifestHash,
+				Config:                 map[string]any{"feed_url": "http://127.0.0.1:49200/feed.json"},
+				Enabled:                domain.Ptr(true),
+			})
+			if instErr != nil {
+				hookErr = fmt.Errorf("InstallPlugin in afterInitialLoad: %w", instErr)
+				return
+			}
+			if _, msgErr := svc.CreateMessage(ctx, domain.MessageCreateInput{
+				SourceID:    "my-src",
+				ExternalID:  "r3-init-msg-1",
+				Kind:        "article",
+				Title:       "Init Window Source Message",
+				Content:     "Arrived right after initial load",
+				ContentType: domain.ContentTypePlain,
+			}); msgErr != nil {
+				hookErr = fmt.Errorf("CreateMessage in afterInitialLoad: %w", msgErr)
+			}
+		},
+	}
+
+	tt := mygoui.NewTester(NewMainViewWithOptions(svc, opts), 1280, 800)
+	if hookErr != nil {
+		t.Fatalf("afterInitialLoad hook failed: %v", hookErr)
+	}
+	tt.Frame()
+	tt.Frame()
+
+	if !tt.HasText("Init Window Source Message") {
+		t.Fatalf("expected message committed during init window to appear in inbox list")
+	}
+	if !tt.HasExactText("Astra Source") {
+		t.Fatalf("R3 regression: quick sources must display plugin DisplayName 'Astra Source', got texts: %v", tt.Texts())
+	}
+	if _, hasRawNav := tt.Find("nav-my-src"); hasRawNav {
+		t.Fatalf("R3 regression: quick sources fell back to raw instance ID 'nav-my-src' instead of 'Astra Source'")
 	}
 	assertReactiveHygiene(t, tt)
 }

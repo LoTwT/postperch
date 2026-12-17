@@ -284,10 +284,8 @@ func (d *deliveriesController) loadTargetCatalog() []targetOption {
 func (d *deliveriesController) hasAnyDeliveryHistory() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), eventBusRefreshTimeout)
 	defer cancel()
-	out, err := d.svc.ListDeliveries(ctx, domain.DeliveryListInput{
-		Limit: domain.Ptr(1),
-	})
-	return err == nil && len(out.Deliveries) > 0
+	exists, err := d.svc.HasAnyDeliveryHistory(ctx)
+	return err == nil && exists
 }
 
 // refreshDeliveriesVisibility recomputes whether delivery navigation and inbox dispatch

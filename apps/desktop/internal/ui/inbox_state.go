@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	defaultInboxPageLimit  = 50
-	eventBusRefreshTimeout = 5 * time.Second
+	defaultInboxPageLimit       = 50
+	eventBusRefreshTimeout      = 5 * time.Second
+	defaultInboxRetryBackoff    = 250 * time.Millisecond
+	defaultInboxMaxRetryBackoff = 5 * time.Second
 )
 
 // ShellSection identifies the active top-level workspace section in the left rail.
@@ -200,6 +202,10 @@ type MainViewOptions struct {
 	afterSubscribe        func()
 	afterInitialLoad      func()
 	listMessages          func(ctx context.Context, in domain.MessageListInput) (domain.MessageListOutput, error)
+	getMessage            func(ctx context.Context, messageID string) (domain.MessageGetOutput, error)
+	inboxRefreshTimeout   time.Duration
+	inboxRetryBackoff     time.Duration
+	inboxMaxRetryBackoff  time.Duration
 	beforeDeliveryCreate  func(pd domain.PendingDispatch) error
 	deletePendingDispatch func(ctx context.Context, requestID string) error
 }
@@ -361,8 +367,14 @@ type inboxController struct {
 	inboxReloadDirty      atomic.Bool
 	pendingDeliveryReload atomic.Bool
 	deliveryReloadQueued  atomic.Bool
+	pendingPluginReload   atomic.Bool
 	ready                 atomic.Bool
 	initialInboxReadyOnce atomic.Bool
+
+	inboxRetryMu       sync.Mutex
+	inboxRetryCancel   func()
+	inboxRetryAttempts int
+	inboxRetryGen      uint64
 
 	// Outbound dispatch, cross-restart pending_dispatches recovery, and Deliveries view controller
 	deliveries *deliveriesController
@@ -514,11 +526,29 @@ func (c *inboxController) init() {
 			c.mcpStatus.Set(latest)
 		})
 	})
+	unsubPluginState := c.svc.OnPluginStateChange(func() {
+		if c.closed.Load() {
+			return
+		}
+		if !c.ready.Load() {
+			c.pendingPluginReload.Store(true)
+			if !c.ready.Load() {
+				return
+			}
+			if !c.pendingPluginReload.Swap(false) {
+				return
+			}
+		}
+		if c.plugins != nil {
+			c.plugins.scheduleRefreshFromEvent()
+		}
+	})
 	mygoui.OnCleanup(func() {
-		c.closed.Store(true)
+		c.Close()
 		unsubInbox()
 		unsubDeliveryEvents()
 		unsubMCP()
+		unsubPluginState()
 	})
 
 	if c.opts.afterSubscribe != nil {
@@ -617,6 +647,9 @@ func (c *inboxController) init() {
 	c.notifyInitialInboxReady(initialList)
 	if c.pendingReload.Swap(false) {
 		c.scheduleInboxEventBusRefresh()
+	}
+	if c.pendingPluginReload.Swap(false) && c.plugins != nil {
+		c.plugins.scheduleRefreshFromEvent()
 	}
 	if c.pendingDeliveryReload.Swap(false) {
 		if c.deliveryReloadQueued.CompareAndSwap(false, true) {
@@ -890,6 +923,82 @@ func (c *inboxController) syncMessageDerivedCatalogs(msgs []domain.Message) {
 	c.knownLabels.Set(collectKnownLabels(msgs, detailMsg))
 }
 
+// Close marks the inbox controller closed and cancels any pending background retry timer.
+func (c *inboxController) Close() {
+	c.closed.Store(true)
+	c.stopInboxRetryTimer()
+}
+
+func (c *inboxController) stopInboxRetryTimer() {
+	c.inboxRetryMu.Lock()
+	cancel := c.inboxRetryCancel
+	c.inboxRetryCancel = nil
+	c.inboxRetryAttempts = 0
+	c.inboxRetryGen++
+	c.inboxRetryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *inboxController) computeInboxRetryDelay(attempt int) time.Duration {
+	base := c.opts.inboxRetryBackoff
+	if base <= 0 {
+		base = defaultInboxRetryBackoff
+	}
+	maxDelay := c.opts.inboxMaxRetryBackoff
+	if maxDelay <= 0 {
+		maxDelay = defaultInboxMaxRetryBackoff
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+	delay := base
+	for i := 1; i < attempt; i++ {
+		if delay >= maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	if delay > maxDelay {
+		return maxDelay
+	}
+	return delay
+}
+
+func (c *inboxController) scheduleInboxRetryTimer() {
+	c.inboxRetryMu.Lock()
+	prevCancel := c.inboxRetryCancel
+	c.inboxRetryCancel = nil
+	if c.closed.Load() {
+		c.inboxRetryGen++
+		c.inboxRetryMu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
+		return
+	}
+	c.inboxRetryAttempts++
+	c.inboxRetryGen++
+	gen := c.inboxRetryGen
+	delay := c.computeInboxRetryDelay(c.inboxRetryAttempts)
+	cancelFn := c.uiCtx.After(delay, func() {
+		c.inboxRetryMu.Lock()
+		if c.closed.Load() || c.inboxRetryGen != gen {
+			c.inboxRetryMu.Unlock()
+			return
+		}
+		c.inboxRetryCancel = nil
+		c.inboxRetryMu.Unlock()
+		c.scheduleInboxEventBusRefresh()
+	})
+	c.inboxRetryCancel = cancelFn
+	c.inboxRetryMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
 // scheduleInboxEventBusRefresh coalesces bursty postperch://inbox notifications onto the UI
 // thread using an atomic dirty + queued CAS handoff so bursts collapse into minimal refreshes
 // while strictly guaranteeing the last-arriving committed state is never missed.
@@ -907,26 +1016,56 @@ func (c *inboxController) drainInboxEventBusRefresh() {
 	if c.closed.Load() || !c.ready.Load() {
 		c.inboxReloadQueued.Store(false)
 		c.inboxReloadDirty.Store(false)
+		c.stopInboxRetryTimer()
 		return
 	}
 	c.inboxReloadDirty.Store(false)
-	c.refreshFromEventBus()
+	listOK, detailOK := c.refreshFromEventBus()
 
-	c.inboxReloadQueued.Store(false)
-	if !c.closed.Load() && c.inboxReloadDirty.Load() {
-		if c.inboxReloadQueued.CompareAndSwap(false, true) {
-			c.uiCtx.Post(c.drainInboxEventBusRefresh)
+	if listOK && detailOK {
+		c.stopInboxRetryTimer()
+		c.inboxReloadQueued.Store(false)
+		if !c.closed.Load() && c.inboxReloadDirty.Load() {
+			if c.inboxReloadQueued.CompareAndSwap(false, true) {
+				c.uiCtx.Post(c.drainInboxEventBusRefresh)
+			}
 		}
+		return
+	}
+
+	// Transient failure (e.g. timeout): keep dirty set and schedule bounded backoff retry
+	// without overwriting previously loaded good UI state or tight-looping uiCtx.Post.
+	c.inboxReloadDirty.Store(true)
+	c.inboxReloadQueued.Store(false)
+	if !c.closed.Load() {
+		c.scheduleInboxRetryTimer()
+	}
+}
+
+func (c *inboxController) refreshFromEventBusWithRetry() {
+	listOK, detailOK := c.refreshFromEventBus()
+	if listOK && detailOK {
+		c.stopInboxRetryTimer()
+		return
+	}
+	if !c.closed.Load() {
+		c.inboxReloadDirty.Store(true)
+		c.scheduleInboxRetryTimer()
 	}
 }
 
 // refreshFromEventBus refreshes the list and active message metadata without disturbing
-// unsaved drafts, text selection, or scroll position.
-func (c *inboxController) refreshFromEventBus() {
+// unsaved drafts, text selection, or scroll position. It reports (listOK, detailOK) so
+// transient timeouts/errors preserve prior UI state and trigger bounded backoff retries.
+func (c *inboxController) refreshFromEventBus() (listOK bool, detailOK bool) {
 	if c.closed.Load() || !c.ready.Load() {
-		return
+		return true, true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), eventBusRefreshTimeout)
+	timeout := c.opts.inboxRefreshTimeout
+	if timeout <= 0 {
+		timeout = eventBusRefreshTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	next := c.queryListPagesCtx(
@@ -937,18 +1076,37 @@ func (c *inboxController) refreshFromEventBus() {
 		c.labelFilter.Peek(),
 		c.loadedPages,
 	)
-	c.listState.Set(next)
-	c.syncMessageDerivedCatalogs(next.messages)
-	c.notifyInitialInboxReady(next)
+	if next.errMsg != "" {
+		// Preserve previously loaded good list instead of overwriting UI with a transient error.
+		if prev := c.listState.Peek(); prev.errMsg != "" {
+			c.listState.Set(next)
+		}
+		listOK = false
+	} else {
+		c.listState.Set(next)
+		c.syncMessageDerivedCatalogs(next.messages)
+		c.notifyInitialInboxReady(next)
+		listOK = true
+	}
 
 	selID := c.selectedID.Peek()
 	if selID == "" {
-		return
+		return listOK, true
 	}
-	out, err := c.svc.GetMessage(ctx, selID)
+	if ctx.Err() != nil {
+		return listOK, false
+	}
+	getFn := c.svc.GetMessage
+	if c.opts.getMessage != nil {
+		getFn = c.opts.getMessage
+	}
+	out, err := getFn(ctx, selID)
 	if err != nil {
-		// Preserve existing detail and draft if background refresh encounters an error.
-		return
+		// Preserve existing detail and draft if background refresh encounters a transient error.
+		if domain.IsErrorCode(err, domain.ErrCodeNotFound) {
+			return listOK, true
+		}
+		return listOK, false
 	}
 	fresh := out.Message.Clone()
 	c.serverLatest.Set(&fresh)
@@ -991,7 +1149,7 @@ func (c *inboxController) refreshFromEventBus() {
 				c.conflictState.Set(&updatedCS)
 			}
 		}
-		return
+		return listOK, true
 	}
 
 	if draft != nil && draft.HasInFlightLabelInput() {
@@ -1009,7 +1167,7 @@ func (c *inboxController) refreshFromEventBus() {
 			c.commitDraftDirtyState(draft)
 		}
 		c.serverUpdateNotice.Set("")
-		return
+		return listOK, true
 	}
 
 	// Clean state (no unsaved draft or in-flight label edits): safely sync detail and editor.
@@ -1023,6 +1181,7 @@ func (c *inboxController) refreshFromEventBus() {
 		c.syncEditorFromMessage(fresh)
 	}
 	c.serverUpdateNotice.Set("")
+	return listOK, true
 }
 
 // LoadMore appends the next keyset page without altering selection, drafts, or scroll position.
@@ -1256,7 +1415,7 @@ func (c *inboxController) ToggleSelectedRead() {
 		message:    merged,
 		deliveries: curDet.deliveries,
 	})
-	c.refreshFromEventBus()
+	c.refreshFromEventBusWithRetry()
 }
 
 // FocusTriageEditor expands the triage editor panel, scrolls it to the summary input,
@@ -1599,7 +1758,7 @@ func (c *inboxController) DiscardDraftAndReloadLatest() {
 		deliveries: out.Deliveries,
 	})
 	c.syncEditorFromMessage(fresh)
-	c.refreshFromEventBus()
+	c.refreshFromEventBusWithRetry()
 }
 
 // QuickTriage submits an atomic human status transition (including "退回待分拣" -> untriaged)
@@ -1737,7 +1896,7 @@ func (c *inboxController) applySuccessfulTriage(updated domain.Message, quickSta
 		c.actionFeedback.Set("已保存分拣")
 	}
 
-	c.refreshFromEventBus()
+	c.refreshFromEventBusWithRetry()
 }
 
 func (c *inboxController) openOrUpdateConflictDialog(
@@ -1822,7 +1981,7 @@ func (c *inboxController) ResolveConflictDiscard() {
 		})
 		c.syncEditorFromMessage(fresh)
 	}
-	c.refreshFromEventBus()
+	c.refreshFromEventBusWithRetry()
 }
 
 // ResolveConflictOverwrite retries the human triage mutation using CAS against the exact

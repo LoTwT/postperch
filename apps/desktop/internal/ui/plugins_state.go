@@ -76,6 +76,7 @@ type pluginsController struct {
 
 	closed       atomic.Bool
 	reloadQueued atomic.Bool
+	reloadDirty  atomic.Bool
 	opCtx        context.Context
 	opCancel     context.CancelFunc
 
@@ -209,25 +210,38 @@ func (p *pluginsController) init() {
 	p.uninstallOpen = mygoui.NewSignal(false)
 	p.uninstallTarget = mygoui.NewSignal[*domain.PluginInstance](nil)
 
-	unsub := p.svc.OnPluginStateChange(func() {
-		if p.closed.Load() {
-			return
-		}
-		if p.reloadQueued.CompareAndSwap(false, true) {
-			p.parent.uiCtx.Post(func() {
-				p.reloadQueued.Store(false)
-				if p.closed.Load() {
-					return
-				}
-				p.Refresh(false)
-			})
-		}
-	})
+	// OnPluginStateChange is subscribed early in inboxController.init() BEFORE initial reads
+	// so plugins installed/updated during startup initialization are never missed (R3).
 	mygoui.OnCleanup(func() {
 		p.closed.Store(true)
 		p.opCancel()
-		unsub()
 	})
+}
+
+func (p *pluginsController) scheduleRefreshFromEvent() {
+	if p.closed.Load() {
+		return
+	}
+	p.reloadDirty.Store(true)
+	if p.reloadQueued.CompareAndSwap(false, true) {
+		p.parent.uiCtx.Post(p.drainRefreshFromEvent)
+	}
+}
+
+func (p *pluginsController) drainRefreshFromEvent() {
+	if p.closed.Load() {
+		p.reloadQueued.Store(false)
+		p.reloadDirty.Store(false)
+		return
+	}
+	p.reloadDirty.Store(false)
+	p.Refresh(false)
+	p.reloadQueued.Store(false)
+	if !p.closed.Load() && p.reloadDirty.Load() {
+		if p.reloadQueued.CompareAndSwap(false, true) {
+			p.parent.uiCtx.Post(p.drainRefreshFromEvent)
+		}
+	}
 }
 
 func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *pluginDetailEditState {

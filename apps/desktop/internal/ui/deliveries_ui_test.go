@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/scheduler"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	mygoui "github.com/egoist/mygo/ui"
+	_ "modernc.org/sqlite"
 )
 
 func newTestAppServiceAtDir(t *testing.T, dataDir string, clk domain.Clock) *application.AppService {
@@ -2198,4 +2200,92 @@ func TestDeliveriesUIConditionalVisibilityAndScreenshots(t *testing.T) {
 		}
 		assertReactiveHygiene(t, vt)
 	})
+}
+
+// TestR1ClickMessageDoesNotBlockOnWriteLock verifies R1:
+// clicking a message in the Inbox UI (including SelectMessage -> refreshTargetCatalog ->
+// refreshDeliveriesVisibility -> HasAnyDeliveryHistory) is 100% pure-read and completes
+// immediately while another goroutine holds a real BEGIN IMMEDIATE SQLite write transaction.
+func TestR1ClickMessageDoesNotBlockOnWriteLock(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceAtDir(t, t.TempDir(), newStepClock())
+
+	msg, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r1",
+		ExternalID:  "ext-r1-click",
+		Kind:        "article",
+		Title:       "R1 非阻塞纯读消息标题",
+		Content:     "R1 正文内容：后台持有写锁期间点击消息必须立即呈现。",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	tt.Frame()
+
+	// Hold a real BEGIN IMMEDIATE write transaction on the same SQLite database file in another goroutine.
+	extDB, err := sql.Open("sqlite", svc.Paths().DBPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = extDB.Close() }()
+
+	extConn, err := extDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("extDB.Conn: %v", err)
+	}
+	defer func() { _ = extConn.Close() }()
+
+	txHeld := make(chan struct{})
+	releaseTx := make(chan struct{})
+	writerErr := make(chan error, 1)
+	go func() {
+		if _, err := extConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			writerErr <- fmt.Errorf("BEGIN IMMEDIATE: %w", err)
+			return
+		}
+		close(txHeld)
+		<-releaseTx
+		if _, err := extConn.ExecContext(ctx, "ROLLBACK"); err != nil {
+			writerErr <- fmt.Errorf("ROLLBACK: %w", err)
+			return
+		}
+		writerErr <- nil
+	}()
+
+	select {
+	case <-txHeld:
+	case err := <-writerErr:
+		t.Fatalf("writer failed before acquiring BEGIN IMMEDIATE: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for BEGIN IMMEDIATE")
+	}
+
+	start := time.Now()
+	clickErr := tt.Click("msg-row-" + msg.Message.ID)
+	tt.Frame()
+	elapsed := time.Since(start)
+
+	close(releaseTx)
+	select {
+	case wErr := <-writerErr:
+		if wErr != nil {
+			t.Fatalf("writer rollback: %v", wErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for writer goroutine")
+	}
+
+	if clickErr != nil {
+		t.Fatalf("click message during BEGIN IMMEDIATE write lock: %v", clickErr)
+	}
+	if elapsed >= 1*time.Second {
+		t.Fatalf("R1 regression: clicking message blocked on write lock for %v (want < 1s)", elapsed)
+	}
+	if !tt.HasText("R1 正文内容：后台持有写锁期间点击消息必须立即呈现。") {
+		t.Fatalf("expected clicked message detail body to render immediately")
+	}
+	assertReactiveHygiene(t, tt)
 }
