@@ -327,6 +327,11 @@ type EntityTriageInput struct {
 	BasedOnSeq       *int64               `json:"based_on_seq,omitempty"`
 	Summary          FieldPatch[string]   `json:"summary,omitzero"`
 	Labels           FieldPatch[[]string] `json:"labels,omitzero"`
+	// ExplicitStatus signals an explicit human status action (e.g. clicking "退回待分拣" or
+	// selecting a status button) even when TriageStatus equals the current status.
+	// When false and TriageStatus == current.TriageStatus, human saves never alter status
+	// ownership or human_dismiss_protected.
+	ExplicitStatus bool `json:"-"`
 }
 
 // EntityObserveEmit carries an immutable observation snapshot to append to an entity.
@@ -488,6 +493,7 @@ type MessageTriageInput struct {
 	ExpectedRevision int64                `json:"expected_revision"`
 	Summary          FieldPatch[string]   `json:"summary,omitzero"`
 	Labels           FieldPatch[[]string] `json:"labels,omitzero"`
+	ExplicitStatus   bool                 `json:"-"`
 }
 
 type EventListInput struct {

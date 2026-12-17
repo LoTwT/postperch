@@ -550,6 +550,7 @@ func (s *SQLiteStore) MessageTriage(
 			ExpectedRevision: validated.ExpectedRevision,
 			Summary:          validated.Summary,
 			Labels:           validated.Labels,
+			ExplicitStatus:   validated.ExplicitStatus,
 		}
 		if _, triageErr := s.entityTriageTx(ctx, wtx, entIn); triageErr != nil {
 			var domErr *domain.Error

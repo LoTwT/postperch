@@ -29,6 +29,7 @@ type ValidatedMessageTriageInput struct {
 	ExpectedRevision int64
 	Summary          FieldPatch[string]
 	Labels           FieldPatch[[]string]
+	ExplicitStatus   bool
 }
 
 type ValidatedEventListInput struct {
@@ -255,6 +256,7 @@ func ValidateMessageTriageInput(in MessageTriageInput) (ValidatedMessageTriageIn
 		ExpectedRevision: in.ExpectedRevision,
 		Summary:          summaryPatch,
 		Labels:           labelsPatch,
+		ExplicitStatus:   in.ExplicitStatus,
 	}, nil
 }
 
@@ -367,6 +369,7 @@ type ValidatedEntityTriageInput struct {
 	BasedOnSeq       *int64
 	Summary          FieldPatch[string]
 	Labels           FieldPatch[[]string]
+	ExplicitStatus   bool
 }
 
 func ValidateEntityTriageInput(in EntityTriageInput) (ValidatedEntityTriageInput, error) {
@@ -440,6 +443,7 @@ func ValidateEntityTriageInput(in EntityTriageInput) (ValidatedEntityTriageInput
 		BasedOnSeq:       basedOnSeq,
 		Summary:          summaryPatch,
 		Labels:           labelsPatch,
+		ExplicitStatus:   in.ExplicitStatus,
 	}, nil
 }
 

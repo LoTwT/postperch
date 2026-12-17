@@ -405,7 +405,9 @@ func renderSelectedMessageDetail(ctrl *inboxController) {
 					renderQuickTriageButton(ctrl, "已忽略", domain.TriageStatusDismissed)
 					mygoui.Show(
 						func() bool {
-							return ctrl.detail.Get().message.TriageStatus != domain.TriageStatusUntriaged
+							msg := ctrl.detail.Get().message
+							return msg.TriageStatus != domain.TriageStatusUntriaged ||
+								(msg.TriagedBy != nil && *msg.TriagedBy == domain.TriageActorSystem)
 						},
 						func() {
 							renderQuickTriageButton(ctrl, "退回待分拣", domain.TriageStatusUntriaged)

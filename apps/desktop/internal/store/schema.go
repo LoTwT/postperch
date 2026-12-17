@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -526,6 +527,15 @@ func applyDesktopSchemaV3ToV4(ctx context.Context, s *SQLiteStore, conn *sql.Con
 	); err != nil {
 		return fmt.Errorf("v3->v4 backfill used_instance_ids from messages: %w", err)
 	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO used_instance_ids (instance_id, created_at)
+		 SELECT DISTINCT plugin_instance_id, ? FROM target_configs
+		 WHERE plugin_instance_id IS NOT NULL AND TRIM(plugin_instance_id) != ''`,
+		nowISO,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill used_instance_ids from target_configs: %w", err)
+	}
 
 	if err := backfillEntitiesV3ToV4(ctx, s, conn); err != nil {
 		return err
@@ -960,8 +970,8 @@ type legacyGitHubStreamCheckpointRaw struct {
 
 type legacyGitHubItemFingerprint struct {
 	H         string  `json:"h"`
-	C         bool    `json:"c"`
-	LS        string  `json:"ls"`
+	C         *bool   `json:"c"`
+	LS        *string `json:"ls"`
 	U         float64 `json:"u"`
 	T         float64 `json:"t"`
 	K         float64 `json:"k"`
@@ -986,8 +996,12 @@ func extractGitHubCheckpointSnapshots(
 	sort.Strings(repoKeys)
 
 	for _, repoKey := range repoKeys {
+		trimmedRepo := bytes.TrimSpace(env.Repos[repoKey])
+		if len(trimmedRepo) == 0 || trimmedRepo[0] != '{' {
+			continue
+		}
 		var repo legacyGitHubRepoCheckpointRaw
-		if err := json.Unmarshal(env.Repos[repoKey], &repo); err != nil {
+		if err := json.Unmarshal(trimmedRepo, &repo); err != nil {
 			continue
 		}
 		if repo.RepoID == nil || *repo.RepoID <= 0 {
@@ -1008,11 +1022,12 @@ func extractGitHubStreamSnapshots(
 	streamRaw json.RawMessage,
 	out map[entityGroupKey]githubCheckpointSnapshot,
 ) {
-	if len(streamRaw) == 0 {
+	trimmedStream := bytes.TrimSpace(streamRaw)
+	if len(trimmedStream) == 0 || trimmedStream[0] != '{' {
 		return
 	}
 	var stream legacyGitHubStreamCheckpointRaw
-	if err := json.Unmarshal(streamRaw, &stream); err != nil || len(stream.Items) == 0 {
+	if err := json.Unmarshal(trimmedStream, &stream); err != nil || len(stream.Items) == 0 {
 		return
 	}
 	itemKeys := make([]string, 0, len(stream.Items))
@@ -1026,25 +1041,30 @@ func extractGitHubStreamSnapshots(
 		if strings.TrimSpace(itemID) == "" {
 			continue
 		}
+		trimmedItem := bytes.TrimSpace(stream.Items[itemID])
+		if len(trimmedItem) == 0 || trimmedItem[0] != '{' {
+			continue
+		}
 		var fp legacyGitHubItemFingerprint
-		if err := json.Unmarshal(stream.Items[itemID], &fp); err != nil {
+		if err := json.Unmarshal(trimmedItem, &fp); err != nil {
 			continue
 		}
 		var (
 			observedState string
 			hasValidLS    bool
+			ok            bool
 		)
 		switch kind {
 		case "issue":
-			observedState = mapGitHubIssueLS(fp.LS, fp.C)
-			hasValidLS = isValidGitHubIssueLS(fp.LS)
+			observedState, hasValidLS, ok = mapGitHubIssueLS(fp.LS, fp.C)
 		case "pr":
-			observedState = mapGitHubPRLS(fp.LS, fp.C)
-			hasValidLS = isValidGitHubPRLS(fp.LS)
+			observedState, hasValidLS, ok = mapGitHubPRLS(fp.LS, fp.C)
 		case "release":
-			observedState = mapGitHubReleaseLS(fp.LS, fp.C)
-			hasValidLS = isValidGitHubReleaseLS(fp.LS)
+			observedState, hasValidLS, ok = mapGitHubReleaseLS(fp.LS, fp.C)
 		default:
+			continue
+		}
+		if !ok {
 			continue
 		}
 		eventTS, observedTS := extractGitHubFingerprintTimestamps(fp, baselineEpoch)
@@ -1117,78 +1137,69 @@ func githubCheckpointSnapshotBetter(a, b githubCheckpointSnapshot) bool {
 	return a.observedHash < b.observedHash
 }
 
-func isValidGitHubIssueLS(ls string) bool {
-	switch ls {
-	case "o", "cn", "cd", "c":
-		return true
+func mapGitHubIssueLS(ls *string, closed *bool) (string, bool, bool) {
+	if ls != nil {
+		switch *ls {
+		case "o":
+			return "open", true, true
+		case "cn":
+			return "closed:not_planned", true, true
+		case "cd":
+			return "closed:duplicate", true, true
+		case "c":
+			return "closed", true, true
+		}
+		if strings.HasPrefix(*ls, "c:") && len(*ls) > 2 {
+			return "closed:" + strings.TrimPrefix(*ls, "c:"), true, true
+		}
 	}
-	return strings.HasPrefix(ls, "c:") && len(ls) > 2
+	if closed != nil {
+		if *closed {
+			return "closed", false, true
+		}
+		return "open", false, true
+	}
+	return "", false, false
 }
 
-func isValidGitHubPRLS(ls string) bool {
-	switch ls {
-	case "m", "c", "d", "o":
-		return true
+func mapGitHubPRLS(ls *string, closed *bool) (string, bool, bool) {
+	if ls != nil {
+		switch *ls {
+		case "m":
+			return "merged", true, true
+		case "c":
+			return "closed", true, true
+		case "d":
+			return "draft", true, true
+		case "o":
+			return "open", true, true
+		}
 	}
-	return false
+	if closed != nil {
+		if *closed {
+			return "closed", false, true
+		}
+		return "open", false, true
+	}
+	return "", false, false
 }
 
-func isValidGitHubReleaseLS(ls string) bool {
-	switch ls {
-	case "p", "s":
-		return true
+func mapGitHubReleaseLS(ls *string, closed *bool) (string, bool, bool) {
+	if ls != nil {
+		switch *ls {
+		case "p":
+			return "prerelease", true, true
+		case "s":
+			return "published", true, true
+		}
 	}
-	return false
-}
-
-func mapGitHubIssueLS(ls string, closed bool) string {
-	switch ls {
-	case "o":
-		return "open"
-	case "cn":
-		return "closed:not_planned"
-	case "cd":
-		return "closed:duplicate"
-	case "c":
-		return "closed"
+	if closed != nil {
+		if *closed {
+			return "published", false, true
+		}
+		return "prerelease", false, true
 	}
-	if strings.HasPrefix(ls, "c:") && len(ls) > 2 {
-		return "closed:" + strings.TrimPrefix(ls, "c:")
-	}
-	if closed {
-		return "closed"
-	}
-	return "open"
-}
-
-func mapGitHubPRLS(ls string, closed bool) string {
-	switch ls {
-	case "m":
-		return "merged"
-	case "c":
-		return "closed"
-	case "d":
-		return "draft"
-	case "o":
-		return "open"
-	}
-	if closed {
-		return "closed"
-	}
-	return "open"
-}
-
-func mapGitHubReleaseLS(ls string, closed bool) string {
-	switch ls {
-	case "p":
-		return "prerelease"
-	case "s":
-		return "published"
-	}
-	if closed {
-		return "published"
-	}
-	return "prerelease"
+	return "", false, false
 }
 
 func deriveGitHubObservedStateFromMetadata(entityKey string, raw sql.NullString) string {

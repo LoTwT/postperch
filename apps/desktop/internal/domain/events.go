@@ -245,12 +245,18 @@ func NewEntityObservedEvent(
 
 func NewEntityTriagedEvent(
 	entity Entity,
+	actor TriageActor,
 	reason string,
 	recordedAt string,
 ) (NewDomainEvent, error) {
 	labels := entity.Labels
 	if labels == nil {
 		labels = []string{}
+	}
+	var actorPtr *TriageActor
+	if actor != "" {
+		a := actor
+		actorPtr = &a
 	}
 	payload, err := json.Marshal(struct {
 		EntityID       string       `json:"entity_id"`
@@ -268,7 +274,7 @@ func NewEntityTriagedEvent(
 		EntityID:       entity.ID,
 		MessageID:      entity.HeadMessageID,
 		TriageStatus:   entity.TriageStatus,
-		Actor:          entity.TriagedBy,
+		Actor:          actorPtr,
 		TriagedBy:      entity.TriagedBy,
 		Labels:         labels,
 		TriagedAt:      entity.TriagedAt,

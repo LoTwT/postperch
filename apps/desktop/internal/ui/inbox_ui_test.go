@@ -2612,3 +2612,152 @@ func TestR3PluginInstalledDuringInitWindowShowsDisplayNameInQuickSources(t *test
 	}
 	assertReactiveHygiene(t, tt)
 }
+
+func TestR1UIConsecutiveSaveDraftPreservesHumanDismissProtection(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+
+	// Install a source plugin so ObserveEntity can create and revive a multi-observation entity.
+	sourceArtifact := filepath.Clean(filepath.Join("..", "..", "testdata", "canary", "canary-source.ts"))
+	preview, err := svc.PreviewPlugin(sourceArtifact, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin(canary-source.ts): %v", err)
+	}
+	if _, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+		InstanceID:             "src-r1-ui",
+		DisplayName:            "R1 UI Source",
+		ArtifactPath:           preview.ArtifactPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:49201/feed.json"},
+		Enabled:                domain.Ptr(false),
+	}); err != nil {
+		t.Fatalf("InstallPlugin: %v", err)
+	}
+
+	// 1. Create entity, human archive it (sets human_dismiss_protected=true), then system revive
+	//    resurfaces it to untriaged (keeping human_dismiss_protected=true).
+	created, err := svc.ObserveEntity(ctx, domain.EntityObserveInput{
+		SourceKey:     "src-r1-ui",
+		EntityKey:     "github:42:issue:101",
+		ObservedState: "open",
+		ObservedHash:  "h1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "gh:42:101:1",
+			Change:      domain.ObservationChangeCreated,
+			Kind:        "issue",
+			Title:       "UI Double-Save Protection Issue",
+			Content:     "Initial body",
+			ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ObserveEntity created: %v", err)
+	}
+	archived, err := svc.TriageEntity(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+	})
+	if err != nil || !archived.HumanDismissProtected {
+		t.Fatalf("human archive failed: %+v (err=%v)", archived, err)
+	}
+	revived, err := svc.ObserveEntity(ctx, domain.EntityObserveInput{
+		SourceKey:     "src-r1-ui",
+		EntityKey:     "github:42:issue:101",
+		ObservedState: "open",
+		ObservedHash:  "h2",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "gh:42:101:2",
+			Change:      domain.ObservationChangeRevive,
+			Kind:        "issue",
+			Title:       "UI Double-Save Protection Issue",
+			Content:     "Reopened body",
+			ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil || revived.Entity.TriageStatus != domain.TriageStatusUntriaged || !revived.Entity.HumanDismissProtected {
+		t.Fatalf("system revive failed: %+v (err=%v)", revived.Entity, err)
+	}
+
+	// 2. Mount real MainView via mygoui.NewTester, select the resurfaced head message,
+	//    type summary "memo", and click "保存分拣" TWICE consecutively.
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	tt.Frame()
+	if err := tt.Click("msg-row-" + revived.Message.ID); err != nil {
+		t.Fatalf("select revived message row: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("分拣摘要输入"); err != nil {
+		t.Fatalf("focus summary input: %v", err)
+	}
+	tt.Type("memo")
+	if err := tt.Click("保存分拣"); err != nil {
+		t.Fatalf("click 保存分拣 #1: %v", err)
+	}
+	tt.Frame()
+
+	afterFirst, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+	if err != nil {
+		t.Fatalf("GetEntity after 1st save: %v", err)
+	}
+	if !afterFirst.Entity.HumanDismissProtected ||
+		afterFirst.Entity.Summary == nil || *afterFirst.Entity.Summary != "memo" ||
+		afterFirst.Entity.TriageStatus != domain.TriageStatusUntriaged {
+		t.Fatalf("1st UI save must persist memo while keeping protection: %+v", afterFirst.Entity)
+	}
+
+	// Click "保存分拣" a SECOND time with empty/clean draft -> MUST NOT clear protection or bump revision!
+	if err := tt.Click("保存分拣"); err != nil {
+		t.Fatalf("click 保存分拣 #2: %v", err)
+	}
+	tt.Frame()
+
+	afterSecond, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+	if err != nil {
+		t.Fatalf("GetEntity after 2nd save: %v", err)
+	}
+	if afterSecond.Entity.TriageRevision != afterFirst.Entity.TriageRevision {
+		t.Fatalf("R1 UI regression: 2nd consecutive 保存分拣 bumped revision %d -> %d",
+			afterFirst.Entity.TriageRevision, afterSecond.Entity.TriageRevision)
+	}
+	if !afterSecond.Entity.HumanDismissProtected {
+		t.Fatalf("R1 UI regression: 2nd consecutive 保存分拣 cleared human_dismiss_protected")
+	}
+
+	// Agent attempting dismissed MUST still be blocked with human_triage_protected!
+	if _, err := svc.TriageEntity(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusDismissed,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: afterSecond.Entity.TriageRevision,
+	}); !domain.IsErrorCode(err, domain.ErrCodeHumanTriageProtected) {
+		t.Fatalf("expected Agent dismissed blocked with human_triage_protected after 2nd UI save, got %v", err)
+	}
+
+	// 3. Explicitly clicking "退回待分拣" quick button MUST clear human_dismiss_protected so Agent can dismiss.
+	if err := tt.Click("快捷分拣-退回待分拣"); err != nil {
+		t.Fatalf("click 快捷分拣-退回待分拣: %v", err)
+	}
+	tt.Frame()
+
+	afterReset, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+	if err != nil {
+		t.Fatalf("GetEntity after explicit reset: %v", err)
+	}
+	if afterReset.Entity.HumanDismissProtected || afterReset.Entity.LastHumanStatus != nil ||
+		afterReset.Entity.TriagedBy == nil || *afterReset.Entity.TriagedBy != domain.TriageActorHuman {
+		t.Fatalf("explicit 退回待分拣 must clear human_dismiss_protected: %+v", afterReset.Entity)
+	}
+	dismissed, err := svc.TriageEntity(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusDismissed,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: afterReset.Entity.TriageRevision,
+	})
+	if err != nil || dismissed.TriageStatus != domain.TriageStatusDismissed {
+		t.Fatalf("expected Agent dismissed to succeed after explicit 退回待分拣, got %+v (err=%v)", dismissed, err)
+	}
+	assertReactiveHygiene(t, tt)
+}

@@ -617,7 +617,6 @@ func (s *SQLiteStore) entityTriageTx(
 	labelsChanged := !slices.Equal(current.Labels, nextLabels)
 
 	nowISO := domain.FormatUTC(s.clock.Now())
-	hasMetadataPatch := validated.Summary.Op != domain.PatchPreserve || validated.Labels.Op != domain.PatchPreserve
 
 	nextTriagedBy := cloneActorPtr(current.TriagedBy)
 	nextTriagedAt := cloneOptionalString(current.TriagedAt)
@@ -625,9 +624,10 @@ func (s *SQLiteStore) entityTriageTx(
 	nextLastHumanStatus := cloneTriageStatusPtr(current.LastHumanStatus)
 
 	if validated.Actor == domain.TriageActorHuman {
-		if hasMetadataPatch && validated.TriageStatus == current.TriageStatus {
-			// Pure metadata edit: preserve triage_status, triaged_by, triaged_at,
-			// last_human_status, and human_dismiss_protected.
+		if validated.TriageStatus == current.TriageStatus && !validated.ExplicitStatus {
+			// Non-status-changing human operation (metadata edit or repeated save):
+			// preserve triage_status, triaged_by, triaged_at, last_human_status, and
+			// human_dismiss_protected verbatim.
 			if !summaryChanged && !labelsChanged {
 				return current, nil
 			}
@@ -736,7 +736,7 @@ func (s *SQLiteStore) entityTriageTx(
 	updated.TriageRevision = nextRevision
 	updated.UpdatedAt = nowISO
 
-	ev, err := domain.NewEntityTriagedEvent(updated, "", nowISO)
+	ev, err := domain.NewEntityTriagedEvent(updated, validated.Actor, "", nowISO)
 	if err != nil {
 		return domain.Entity{}, fmt.Errorf("build entity.triaged event: %w", err)
 	}
@@ -1216,7 +1216,7 @@ func (s *SQLiteStore) observeEntityTx(
 	}
 
 	if autoArchived {
-		triEv, err := domain.NewEntityTriagedEvent(updated, "auto_archive_on_terminal", nowISO)
+		triEv, err := domain.NewEntityTriagedEvent(updated, domain.TriageActorSystem, "auto_archive_on_terminal", nowISO)
 		if err != nil {
 			return domain.EntityObserveOutput{}, fmt.Errorf("build entity.triaged auto-archive event: %w", err)
 		}

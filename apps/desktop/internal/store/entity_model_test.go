@@ -1012,6 +1012,26 @@ func TestR1HumanMetadataEditVsExplicitStatusIntent(t *testing.T) {
 		t.Fatalf("repeat identical metadata edit must not emit events")
 	}
 
+	// Repeat saving with ExplicitStatus=false and NO metadata patch (exact UI 2nd click on "保存分拣")
+	// -> strict idempotent no-op!
+	repeatedNoPatch, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: edited.TriageRevision,
+		ExplicitStatus:   false,
+	})
+	if err != nil {
+		t.Fatalf("repeat no-patch save with ExplicitStatus=false: %v", err)
+	}
+	if repeatedNoPatch.TriageRevision != edited.TriageRevision || !repeatedNoPatch.HumanDismissProtected ||
+		repeatedNoPatch.LastHumanStatus == nil || *repeatedNoPatch.LastHumanStatus != domain.TriageStatusArchived {
+		t.Fatalf("same-status save with ExplicitStatus=false must be no-op preserving protection: before=%+v after=%+v", edited, repeatedNoPatch)
+	}
+	if mustCountRows(t, st.db, "events") != eventsBeforeRepeat {
+		t.Fatalf("same-status save with ExplicitStatus=false must not emit events")
+	}
+
 	// Agent attempting dismissed MUST still be blocked by human_triage_protected!
 	if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
 		EntityID:         created.Entity.ID,
@@ -1022,30 +1042,32 @@ func TestR1HumanMetadataEditVsExplicitStatusIntent(t *testing.T) {
 		t.Fatalf("expected human_triage_protected after repeat summary save, got %v", err)
 	}
 
-	// 2. Human explicit pure status reset to untriaged (no summary/labels patch) clears protection.
+	// 2. Human explicit status reset to untriaged (ExplicitStatus=true) clears protection.
 	reset, err := st.EntityTriage(ctx, domain.EntityTriageInput{
 		EntityID:         created.Entity.ID,
 		TriageStatus:     domain.TriageStatusUntriaged,
 		Actor:            domain.TriageActorHuman,
 		ExpectedRevision: repeated.TriageRevision,
+		ExplicitStatus:   true,
 	})
 	if err != nil || reset.HumanDismissProtected || reset.LastHumanStatus != nil ||
 		reset.TriagedBy == nil || *reset.TriagedBy != domain.TriageActorHuman {
-		t.Fatalf("explicit pure status reset to untriaged must clear protection: %+v (err=%v)", reset, err)
+		t.Fatalf("explicit status reset to untriaged must clear protection: %+v (err=%v)", reset, err)
 	}
-	// Repeating pure status reset to untriaged is idempotent.
+	// Repeating ExplicitStatus=true reset to untriaged is idempotent.
 	resetAgain, err := st.EntityTriage(ctx, domain.EntityTriageInput{
 		EntityID:         created.Entity.ID,
 		TriageStatus:     domain.TriageStatusUntriaged,
 		Actor:            domain.TriageActorHuman,
 		ExpectedRevision: reset.TriageRevision,
+		ExplicitStatus:   true,
 	})
 	if err != nil || resetAgain.TriageRevision != reset.TriageRevision {
-		t.Fatalf("repeat pure untriaged reset must be idempotent: before=%d after=%d err=%v", reset.TriageRevision, resetAgain.TriageRevision, err)
+		t.Fatalf("repeat explicit untriaged reset must be idempotent: before=%d after=%d err=%v", reset.TriageRevision, resetAgain.TriageRevision, err)
 	}
 
-	// 3. Agent archived entity -> human edits summary keeping archived -> triaged_by stays agent,
-	//    human_dismiss_protected stays false!
+	// 3. Agent archived entity -> human edits summary keeping archived (ExplicitStatus=false)
+	//    -> triaged_by stays agent, human_dismiss_protected stays false!
 	created2, err := st.EntityObserve(ctx, domain.EntityObserveInput{
 		SourceKey:     "src-r1",
 		EntityKey:     "github:10:issue:2",
@@ -1090,15 +1112,31 @@ func TestR1HumanMetadataEditVsExplicitStatusIntent(t *testing.T) {
 		t.Fatalf("human metadata edit on agent-archived entity must preserve agent ownership and protection=false: %+v", humanMetaEdit)
 	}
 
-	// 4. Human pure status archived repeated on human-archived entity is strictly idempotent.
+	// Same-status no-patch save with ExplicitStatus=false on Agent-archived entity is strict no-op.
+	noopOnAgentArchived, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created2.Entity.ID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: humanMetaEdit.TriageRevision,
+		ExplicitStatus:   false,
+	})
+	if err != nil || noopOnAgentArchived.TriageRevision != humanMetaEdit.TriageRevision ||
+		noopOnAgentArchived.HumanDismissProtected ||
+		noopOnAgentArchived.TriagedBy == nil || *noopOnAgentArchived.TriagedBy != domain.TriageActorAgent {
+		t.Fatalf("same-status ExplicitStatus=false on agent-archived entity must be no-op: %+v (err=%v)", noopOnAgentArchived, err)
+	}
+
+	// 4. Human explicit status archived (ExplicitStatus=true) takes human ownership and sets protection;
+	//    repeating ExplicitStatus=true archived is strictly idempotent.
 	humanArchived, err := st.EntityTriage(ctx, domain.EntityTriageInput{
 		EntityID:         created2.Entity.ID,
 		TriageStatus:     domain.TriageStatusArchived,
 		Actor:            domain.TriageActorHuman,
 		ExpectedRevision: humanMetaEdit.TriageRevision,
+		ExplicitStatus:   true,
 	})
 	if err != nil || !humanArchived.HumanDismissProtected || humanArchived.TriagedBy == nil || *humanArchived.TriagedBy != domain.TriageActorHuman {
-		t.Fatalf("human pure status archived failed: %+v (err=%v)", humanArchived, err)
+		t.Fatalf("human explicit status archived failed: %+v (err=%v)", humanArchived, err)
 	}
 	evBeforeArchiveRepeat := mustCountRows(t, st.db, "events")
 	humanArchivedAgain, err := st.EntityTriage(ctx, domain.EntityTriageInput{
@@ -1106,12 +1144,13 @@ func TestR1HumanMetadataEditVsExplicitStatusIntent(t *testing.T) {
 		TriageStatus:     domain.TriageStatusArchived,
 		Actor:            domain.TriageActorHuman,
 		ExpectedRevision: humanArchived.TriageRevision,
+		ExplicitStatus:   true,
 	})
 	if err != nil || humanArchivedAgain.TriageRevision != humanArchived.TriageRevision {
-		t.Fatalf("repeat pure human archived must be idempotent: before=%d after=%d err=%v", humanArchived.TriageRevision, humanArchivedAgain.TriageRevision, err)
+		t.Fatalf("repeat explicit human archived must be idempotent: before=%d after=%d err=%v", humanArchived.TriageRevision, humanArchivedAgain.TriageRevision, err)
 	}
 	if mustCountRows(t, st.db, "events") != evBeforeArchiveRepeat {
-		t.Fatalf("repeat pure human archived must not emit events")
+		t.Fatalf("repeat explicit human archived must not emit events")
 	}
 }
 
@@ -1382,4 +1421,326 @@ func TestR4GitHubCheckpointPerItemFaultToleranceAndDeterministicWinner(t *testin
 			t.Fatalf("expected fallback closed/h-fallback when ls missing, got state=%q hash=%q", ent.ObservedState, ent.ObservedHash)
 		}
 	})
+
+	// 4. R4 Round 2: null, empty {}, hash-only {"h":"h-only"}, or explicit null fields
+	//    {"h":"bad","ls":null,"c":null} MUST be rejected and fall back to head metadata
+	//    across Issue, PR (merged/closed), and Release (published) — never overwriting closed head with open!
+	t.Run("invalid_null_empty_or_missing_lifecycle_falls_back_to_head", func(t *testing.T) {
+		runAllKinds := func(t *testing.T, itemPayload string) map[string]domain.Entity {
+			t.Helper()
+			dbPath := filepath.Join(t.TempDir(), "v3-gh-null-cp.sqlite")
+			rawDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatalf("open raw sqlite: %v", err)
+			}
+			for _, stmt := range []string{
+				desktopSchemaV1SQL,
+				desktopSchemaV1ToV2SQL,
+				desktopSchemaV2ToV3SQL,
+				fmt.Sprintf("PRAGMA application_id = %d", DesktopApplicationID),
+				"PRAGMA user_version = 3",
+				`INSERT INTO plugin_instances (
+					instance_id, plugin_id, kind, display_name, artifact_path,
+					approved_sha256, approved_manifest_json, approval_record_json,
+					config_json, enabled, paused, status, created_at, updated_at
+				) VALUES (
+					'gh-inst', 'postperch.github-source', 'source', 'GitHub', '/p/gh.ts',
+					'aaa', '{"id":"postperch.github-source","role":"source"}', '{}',
+					'{}', 1, 0, 'idle', '2026-05-01T00:00:00.000Z', '2026-05-01T00:00:00.000Z'
+				)`,
+				`INSERT INTO messages (
+					id, source_id, external_id, kind, title, content, content_type,
+					metadata_json, received_at, read_status, triage_status, labels_json, triage_revision
+				) VALUES
+				('m-iss', 'gh-inst', 'github:900:issue:42:h-iss-head', 'issue', 'Issue #42', 'Closed', 'text/plain',
+				 '{"stream":"issues","repo_id":900,"number":42,"state":"closed"}',
+				 '2026-05-01T01:00:00.000Z', 'unread', 'untriaged', '[]', 0),
+				('m-pr-merged', 'gh-inst', 'github:900:pr:77:h-pr-merged', 'pr', 'PR #77', 'Merged', 'text/plain',
+				 '{"stream":"pulls","repo_id":900,"number":77,"state":"closed","merged":true}',
+				 '2026-05-01T01:01:00.000Z', 'unread', 'untriaged', '[]', 0),
+				('m-pr-closed', 'gh-inst', 'github:900:pr:78:h-pr-closed', 'pr', 'PR #78', 'Closed', 'text/plain',
+				 '{"stream":"pulls","repo_id":900,"number":78,"state":"closed","merged":false}',
+				 '2026-05-01T01:02:00.000Z', 'unread', 'untriaged', '[]', 0),
+				('m-rel', 'gh-inst', 'github:900:release:99:h-rel-head', 'release', 'v1.0', 'Published', 'text/plain',
+				 '{"stream":"releases","repo_id":900,"release_id":99,"prerelease":false}',
+				 '2026-05-01T01:03:00.000Z', 'unread', 'untriaged', '[]', 0)`,
+			} {
+				if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+					_ = rawDB.Close()
+					t.Fatalf("seed v3 db: %v", err)
+				}
+			}
+			cpJSON := fmt.Sprintf(`{
+				"repos": {
+					"org/app": {
+						"repo_id": 900,
+						"issues":   {"items": {"42": %s}},
+						"pulls":    {"items": {"77": %s, "78": %s}},
+						"releases": {"items": {"99": %s}}
+					}
+				}
+			}`, itemPayload, itemPayload, itemPayload, itemPayload)
+			if _, err := rawDB.ExecContext(ctx, `
+				INSERT INTO source_checkpoints (instance_id, checkpoint_json, updated_at)
+				VALUES ('gh-inst', ?, '2026-05-02T00:00:00.000Z')
+			`, cpJSON); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("insert checkpoint: %v", err)
+			}
+			_ = rawDB.Close()
+
+			st, err := Open(ctx, Options{DBPath: dbPath})
+			if err != nil {
+				t.Fatalf("Open v3->v4 failed: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+
+			list, err := st.EntityList(ctx, domain.EntityListInput{SourceKey: domain.Ptr("gh-inst"), Limit: domain.Ptr(20)})
+			if err != nil {
+				t.Fatalf("EntityList: %v", err)
+			}
+			out := make(map[string]domain.Entity, len(list.Entities))
+			for _, item := range list.Entities {
+				got, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: item.ID})
+				if err != nil {
+					t.Fatalf("EntityGet(%s): %v", item.ID, err)
+				}
+				out[got.Entity.EntityKey] = got.Entity
+			}
+			return out
+		}
+
+		for _, badPayload := range []string{
+			`null`,
+			`{}`,
+			`{"h":"h-only"}`,
+			`{"h":"bad","ls":null,"c":null}`,
+			`{"h":"bad","ls":"unknown_code"}`,
+		} {
+			ents := runAllKinds(t, badPayload)
+			if got := ents["github:900:issue:42"]; got.ObservedState != "closed" || got.ObservedHash != "h-iss-head" {
+				t.Fatalf("payload %s overwrote closed issue head: state=%q hash=%q", badPayload, got.ObservedState, got.ObservedHash)
+			}
+			if got := ents["github:900:pr:77"]; got.ObservedState != "merged" || got.ObservedHash != "h-pr-merged" {
+				t.Fatalf("payload %s overwrote merged PR head: state=%q hash=%q", badPayload, got.ObservedState, got.ObservedHash)
+			}
+			if got := ents["github:900:pr:78"]; got.ObservedState != "closed" || got.ObservedHash != "h-pr-closed" {
+				t.Fatalf("payload %s overwrote closed PR head: state=%q hash=%q", badPayload, got.ObservedState, got.ObservedHash)
+			}
+			if got := ents["github:900:release:99"]; got.ObservedState != "published" || got.ObservedHash != "h-rel-head" {
+				t.Fatalf("payload %s overwrote published release head: state=%q hash=%q", badPayload, got.ObservedState, got.ObservedHash)
+			}
+		}
+
+		// Valid explicit c=true fallback still applies cleanly across all 3 kinds.
+		validEnts := runAllKinds(t, `{"h":"h-fallback","c":true}`)
+		if got := validEnts["github:900:issue:42"]; got.ObservedState != "closed" || got.ObservedHash != "h-fallback" {
+			t.Fatalf("valid c=true issue fallback mismatch: state=%q hash=%q", got.ObservedState, got.ObservedHash)
+		}
+		if got := validEnts["github:900:pr:77"]; got.ObservedState != "closed" || got.ObservedHash != "h-fallback" {
+			t.Fatalf("valid c=true PR fallback mismatch: state=%q hash=%q", got.ObservedState, got.ObservedHash)
+		}
+		if got := validEnts["github:900:release:99"]; got.ObservedState != "published" || got.ObservedHash != "h-fallback" {
+			t.Fatalf("valid c=true release fallback mismatch: state=%q hash=%q", got.ObservedState, got.ObservedHash)
+		}
+	})
+}
+
+func TestR2V3ToV4MigrationBackfillsSoftDeletedTargetPluginInstanceID(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v3-soft-deleted-target.sqlite")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	for _, stmt := range []string{
+		desktopSchemaV1SQL,
+		desktopSchemaV1ToV2SQL,
+		desktopSchemaV2ToV3SQL,
+		fmt.Sprintf("PRAGMA application_id = %d", DesktopApplicationID),
+		"PRAGMA user_version = 3",
+		`INSERT INTO target_configs (
+			instance_id, target_id, plugin_instance_id, destination_meta_json,
+			idempotency, max_attempts, config_revision, deleted_at, updated_at
+		) VALUES (
+			'config-id', 'webhook-prod', 'old-target-plugin', '{}',
+			'delivery_id', 3, 2, '2026-04-01T00:00:00.000Z', '2026-04-01T00:00:00.000Z'
+		)`,
+	} {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v3 db with soft-deleted target: %v", err)
+		}
+	}
+	_ = rawDB.Close()
+
+	st, err := Open(ctx, Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open v3->v4 failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Reusing historical soft-deleted target plugin_instance_id MUST be rejected in Phase 1.
+	if _, _, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+		InstanceID:           "old-target-plugin",
+		PluginID:             "postperch.webhook-target",
+		Kind:                 domain.PluginKindTarget,
+		DisplayName:          "Reused Old Target Plugin",
+		ArtifactPath:         "/p/tgt.ts",
+		ApprovedSHA256:       "bbb",
+		ApprovedManifestJSON: json.RawMessage(`{"id":"postperch.webhook-target","role":"target"}`),
+		ApprovalRecordJSON:   json.RawMessage(`{}`),
+	}, nil); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("expected conflict reusing soft-deleted target_configs.plugin_instance_id, got %v", err)
+	}
+
+	// Verify target_configs.instance_id ('config-id') was NOT erroneously inserted into used_instance_ids.
+	var count int
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM used_instance_ids WHERE instance_id = 'config-id'").Scan(&count); err != nil {
+		t.Fatalf("query used_instance_ids: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected target_configs.instance_id 'config-id' not to be backfilled into used_instance_ids, got %d", count)
+	}
+}
+
+func TestR5EntityTriagedEventRecordsActualActor(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t, Options{})
+	if _, err := st.PluginInstanceCreate(ctx, domain.PluginInstance{
+		InstanceID:           "src-r5-ev",
+		PluginID:             "postperch.github-source",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "R5 Events Source",
+		ArtifactPath:         "/p/gh.ts",
+		ApprovedSHA256:       "aaa",
+		ApprovedManifestJSON: json.RawMessage(`{"id":"postperch.github-source","role":"source"}`),
+		ApprovalRecordJSON:   json.RawMessage(`{}`),
+		Enabled:              true,
+	}); err != nil {
+		t.Fatalf("PluginInstanceCreate: %v", err)
+	}
+
+	readLatestTriagedEvent := func(t *testing.T, entityID string) (actor string, triagedBy string) {
+		t.Helper()
+		var payloadJSON string
+		err := st.db.QueryRowContext(
+			ctx,
+			`SELECT payload_json FROM events WHERE type = ? AND entity_id = ? ORDER BY seq DESC LIMIT 1`,
+			string(domain.EventEntityTriaged),
+			entityID,
+		).Scan(&payloadJSON)
+		if err != nil {
+			t.Fatalf("query latest entity.triaged event for %s: %v", entityID, err)
+		}
+		var parsed struct {
+			Actor     string `json:"actor"`
+			TriagedBy string `json:"triaged_by"`
+		}
+		if err := json.Unmarshal([]byte(payloadJSON), &parsed); err != nil {
+			t.Fatalf("unmarshal event payload %s: %v", payloadJSON, err)
+		}
+		return parsed.Actor, parsed.TriagedBy
+	}
+
+	// 1. Entity with triaged_by="system" -> human edits summary -> event has actor="human", triaged_by="system".
+	e1, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey: "src-r5-ev", EntityKey: "github:5:issue:1", ObservedState: "open", ObservedHash: "h1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID: "r5:1:1", Change: domain.ObservationChangeCreated,
+			Kind: "issue", Title: "Issue 1", Content: "Body", ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil {
+		t.Fatalf("create e1: %v", err)
+	}
+	arch1, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID: e1.Entity.ID, TriageStatus: domain.TriageStatusArchived, Actor: domain.TriageActorHuman, ExpectedRevision: 0,
+	})
+	if err != nil {
+		t.Fatalf("archive e1: %v", err)
+	}
+	rev1, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey: "src-r5-ev", EntityKey: "github:5:issue:1", ObservedState: "open", ObservedHash: "h2",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID: "r5:1:2", Change: domain.ObservationChangeRevive,
+			Kind: "issue", Title: "Issue 1 reopened", Content: "Reopened", ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil || rev1.Entity.TriagedBy == nil || *rev1.Entity.TriagedBy != domain.TriageActorSystem {
+		t.Fatalf("revive e1 expected triaged_by=system (arch=%+v, rev=%+v, err=%v)", arch1, rev1, err)
+	}
+	if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         e1.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: rev1.Entity.TriageRevision,
+		Summary:          domain.Set("Human memo on system-resurfaced entity"),
+	}); err != nil {
+		t.Fatalf("human metadata edit on system entity: %v", err)
+	}
+	actor, triagedBy := readLatestTriagedEvent(t, e1.Entity.ID)
+	if actor != string(domain.TriageActorHuman) || triagedBy != string(domain.TriageActorSystem) {
+		t.Fatalf("expected event actor=human triaged_by=system, got actor=%q triaged_by=%q", actor, triagedBy)
+	}
+
+	// 2. Entity with triaged_by="agent" -> human edits summary -> event has actor="human", triaged_by="agent".
+	e2, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey: "src-r5-ev", EntityKey: "github:5:issue:2", ObservedState: "open", ObservedHash: "h1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID: "r5:2:1", Change: domain.ObservationChangeCreated,
+			Kind: "issue", Title: "Issue 2", Content: "Body", ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil {
+		t.Fatalf("create e2: %v", err)
+	}
+	ag2, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID: e2.Entity.ID, TriageStatus: domain.TriageStatusArchived, Actor: domain.TriageActorAgent, ExpectedRevision: 0,
+	})
+	if err != nil {
+		t.Fatalf("agent archive e2: %v", err)
+	}
+	if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         e2.Entity.ID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: ag2.TriageRevision,
+		Summary:          domain.Set("Human memo on agent-archived entity"),
+	}); err != nil {
+		t.Fatalf("human metadata edit on agent entity: %v", err)
+	}
+	actor, triagedBy = readLatestTriagedEvent(t, e2.Entity.ID)
+	if actor != string(domain.TriageActorHuman) || triagedBy != string(domain.TriageActorAgent) {
+		t.Fatalf("expected event actor=human triaged_by=agent, got actor=%q triaged_by=%q", actor, triagedBy)
+	}
+
+	// 3. System auto_archive_on_terminal -> event has actor="system", triaged_by="system".
+	if _, err := st.SetSourceAutoArchiveOnTerminal(ctx, "src-r5-ev", true); err != nil {
+		t.Fatalf("enable auto_archive_on_terminal: %v", err)
+	}
+	e3, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey: "src-r5-ev", EntityKey: "github:5:issue:3", ObservedState: "open", ObservedHash: "h1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID: "r5:3:1", Change: domain.ObservationChangeCreated,
+			Kind: "issue", Title: "Issue 3", Content: "Opened", ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil {
+		t.Fatalf("create e3: %v", err)
+	}
+	term3, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey: "src-r5-ev", EntityKey: "github:5:issue:3", ObservedState: "closed", ObservedHash: "h2",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID: "r5:3:2", Change: domain.ObservationChangeTerminal,
+			Kind: "issue", Title: "Issue 3 closed", Content: "Closed", ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil || !term3.AutoArchived {
+		t.Fatalf("expected auto-archive on terminal e3: %+v (err=%v)", term3, err)
+	}
+	actor, triagedBy = readLatestTriagedEvent(t, e3.Entity.ID)
+	if actor != string(domain.TriageActorSystem) || triagedBy != string(domain.TriageActorSystem) {
+		t.Fatalf("expected auto-archive event actor=system triaged_by=system, got actor=%q triaged_by=%q", actor, triagedBy)
+	}
 }
