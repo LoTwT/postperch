@@ -137,7 +137,7 @@ func ValidateMessageListInput(in MessageListInput) (ValidatedMessageListInput, e
 	}
 	if in.TriagedBy != nil {
 		if !in.TriagedBy.IsValid() {
-			return ValidatedMessageListInput{}, InvalidArgument(`triaged_by must be "human" or "agent"`)
+			return ValidatedMessageListInput{}, InvalidArgument(`triaged_by must be "human", "agent", or "system"`)
 		}
 		out.TriagedBy = clonePtr(in.TriagedBy)
 	}
@@ -198,7 +198,7 @@ func ValidateMessageTriageInput(in MessageTriageInput) (ValidatedMessageTriageIn
 	if !in.TriageStatus.IsValid() {
 		return ValidatedMessageTriageInput{}, InvalidArgument(`triage_status must be "untriaged", "triaged", "archived", or "dismissed"`)
 	}
-	if !in.Actor.IsValid() {
+	if !in.Actor.IsExternalActor() {
 		return ValidatedMessageTriageInput{}, InvalidArgument(`actor must be "human" or "agent"`)
 	}
 	if in.ExpectedRevision < 0 {
@@ -256,6 +256,219 @@ func ValidateMessageTriageInput(in MessageTriageInput) (ValidatedMessageTriageIn
 		Summary:          summaryPatch,
 		Labels:           labelsPatch,
 	}, nil
+}
+
+type ValidatedEntityListInput struct {
+	SourceKey    *string
+	ReadStatus   *ReadStatus
+	TriageStatus *TriageStatus
+	TriagedBy    *TriageActor
+	Label        *string
+	Limit        int
+	Cursor       *KeysetCursor
+	CursorTSUTC  string
+}
+
+func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, error) {
+	limit, err := validateLimit(in.Limit, DefaultEntityListLimit)
+	if err != nil {
+		return ValidatedEntityListInput{}, err
+	}
+	out := ValidatedEntityListInput{
+		Limit: limit,
+	}
+	if in.SourceKey != nil {
+		if err := requireNonEmptyString("source_key", *in.SourceKey); err != nil {
+			return ValidatedEntityListInput{}, err
+		}
+		out.SourceKey = clonePtr(in.SourceKey)
+	}
+	if in.ReadStatus != nil {
+		if !in.ReadStatus.IsValid() {
+			return ValidatedEntityListInput{}, InvalidArgument(`read_status must be "unread" or "read"`)
+		}
+		out.ReadStatus = clonePtr(in.ReadStatus)
+	}
+	if in.TriageStatus != nil {
+		if !in.TriageStatus.IsValid() {
+			return ValidatedEntityListInput{}, InvalidArgument(`triage_status must be "untriaged", "triaged", "archived", or "dismissed"`)
+		}
+		out.TriageStatus = clonePtr(in.TriageStatus)
+	}
+	if in.TriagedBy != nil {
+		if !in.TriagedBy.IsValid() {
+			return ValidatedEntityListInput{}, InvalidArgument(`triaged_by must be "human", "agent", or "system"`)
+		}
+		out.TriagedBy = clonePtr(in.TriagedBy)
+	}
+	if in.Label != nil {
+		if err := requireNonEmptyString("label", *in.Label); err != nil {
+			return ValidatedEntityListInput{}, err
+		}
+		out.Label = clonePtr(in.Label)
+	}
+	if in.Cursor != nil {
+		cursor, err := DecodeKeysetCursor(CursorKindEntity, *in.Cursor)
+		if err != nil {
+			return ValidatedEntityListInput{}, err
+		}
+		cursorTSUTC, err := FormatUpperBoundUTC(cursor.TS)
+		if err != nil {
+			return ValidatedEntityListInput{}, InvalidArgument("cursor is malformed")
+		}
+		out.Cursor = &cursor
+		out.CursorTSUTC = cursorTSUTC
+	}
+	return out, nil
+}
+
+type ValidatedEntityGetInput struct {
+	EntityID             string
+	ObservationsLimit    int
+	BeforeObservationSeq *int64
+}
+
+func ValidateEntityGetInput(in EntityGetInput) (ValidatedEntityGetInput, error) {
+	if err := requireNonEmptyString("entity_id", in.EntityID); err != nil {
+		return ValidatedEntityGetInput{}, err
+	}
+	limit := DefaultEntityObservationLimit
+	if in.ObservationsLimit != nil {
+		if *in.ObservationsLimit < MinListLimit || *in.ObservationsLimit > MaxEntityObservationLimit {
+			return ValidatedEntityGetInput{}, InvalidArgument(
+				fmt.Sprintf("observations_limit must be an integer between %d and %d", MinListLimit, MaxEntityObservationLimit),
+			)
+		}
+		limit = *in.ObservationsLimit
+	}
+	var beforeSeq *int64
+	if in.BeforeObservationSeq != nil {
+		if *in.BeforeObservationSeq < 1 {
+			return ValidatedEntityGetInput{}, InvalidArgument("before_observation_seq must be a positive integer (>= 1)")
+		}
+		beforeSeq = clonePtr(in.BeforeObservationSeq)
+	}
+	return ValidatedEntityGetInput{
+		EntityID:             in.EntityID,
+		ObservationsLimit:    limit,
+		BeforeObservationSeq: beforeSeq,
+	}, nil
+}
+
+func ValidateEntitySetReadInput(in EntitySetReadInput) error {
+	return requireNonEmptyString("entity_id", in.EntityID)
+}
+
+type ValidatedEntityTriageInput struct {
+	EntityID         string
+	TriageStatus     TriageStatus
+	Actor            TriageActor
+	ExpectedRevision int64
+	BasedOnSeq       *int64
+	Summary          FieldPatch[string]
+	Labels           FieldPatch[[]string]
+}
+
+func ValidateEntityTriageInput(in EntityTriageInput) (ValidatedEntityTriageInput, error) {
+	if err := requireNonEmptyString("entity_id", in.EntityID); err != nil {
+		return ValidatedEntityTriageInput{}, err
+	}
+	if !in.TriageStatus.IsValid() {
+		return ValidatedEntityTriageInput{}, InvalidArgument(`triage_status must be "untriaged", "triaged", "archived", or "dismissed"`)
+	}
+	if !in.Actor.IsExternalActor() {
+		return ValidatedEntityTriageInput{}, InvalidArgument(`actor must be "human" or "agent"`)
+	}
+	if in.ExpectedRevision < 0 {
+		return ValidatedEntityTriageInput{}, InvalidArgument("expected_revision must be a non-negative integer")
+	}
+	var basedOnSeq *int64
+	if in.BasedOnSeq != nil {
+		if *in.BasedOnSeq < 1 {
+			return ValidatedEntityTriageInput{}, InvalidArgument("based_on_seq must be a positive integer (>= 1)")
+		}
+		basedOnSeq = clonePtr(in.BasedOnSeq)
+	}
+
+	var summaryPatch FieldPatch[string]
+	switch in.Summary.Op {
+	case PatchPreserve:
+		summaryPatch = Preserve[string]()
+	case PatchClear:
+		summaryPatch = Clear[string]()
+	case PatchSet:
+		if strings.TrimSpace(in.Summary.Value) == "" {
+			return ValidatedEntityTriageInput{}, InvalidArgument("summary must be a non-empty string; use explicit Clear/null to clear")
+		}
+		summaryPatch = Set(in.Summary.Value)
+	default:
+		return ValidatedEntityTriageInput{}, InvalidArgument("invalid summary patch operation")
+	}
+
+	var labelsPatch FieldPatch[[]string]
+	switch in.Labels.Op {
+	case PatchPreserve:
+		labelsPatch = Preserve[[]string]()
+	case PatchClear:
+		labelsPatch = Clear[[]string]()
+	case PatchSet:
+		if len(in.Labels.Value) == 0 {
+			labelsPatch = Clear[[]string]()
+		} else {
+			deduped := make([]string, 0, len(in.Labels.Value))
+			seen := make(map[string]struct{}, len(in.Labels.Value))
+			for _, label := range in.Labels.Value {
+				if strings.TrimSpace(label) == "" {
+					return ValidatedEntityTriageInput{}, InvalidArgument("each label must be a non-empty string")
+				}
+				if _, exists := seen[label]; !exists {
+					seen[label] = struct{}{}
+					deduped = append(deduped, label)
+				}
+			}
+			labelsPatch = Set(deduped)
+		}
+	default:
+		return ValidatedEntityTriageInput{}, InvalidArgument("invalid labels patch operation")
+	}
+
+	return ValidatedEntityTriageInput{
+		EntityID:         in.EntityID,
+		TriageStatus:     in.TriageStatus,
+		Actor:            in.Actor,
+		ExpectedRevision: in.ExpectedRevision,
+		BasedOnSeq:       basedOnSeq,
+		Summary:          summaryPatch,
+		Labels:           labelsPatch,
+	}, nil
+}
+
+func ValidateEntityObserveInput(in EntityObserveInput) error {
+	if err := requireNonEmptyString("source_key", in.SourceKey); err != nil {
+		return err
+	}
+	if err := requireNonEmptyString("entity_key", in.EntityKey); err != nil {
+		return err
+	}
+	if in.Emit != nil {
+		if !in.Emit.Change.IsValid() {
+			return InvalidArgument(`change must be one of "created", "terminal", "revive", "lifecycle_other", or "update"`)
+		}
+		if err := ValidateMessageCreateInput(MessageCreateInput{
+			SourceID:    in.SourceKey,
+			ExternalID:  in.Emit.ExternalID,
+			Kind:        in.Emit.Kind,
+			Title:       in.Emit.Title,
+			Content:     in.Emit.Content,
+			ContentType: in.Emit.ContentType,
+			OccurredAt:  in.Emit.OccurredAt,
+			OriginalURL: in.Emit.OriginalURL,
+			Metadata:    in.Emit.Metadata,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ValidateEventListInput(in EventListInput) (ValidatedEventListInput, error) {

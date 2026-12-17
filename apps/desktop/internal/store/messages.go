@@ -6,26 +6,28 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 )
 
-const messageSelectColumns = `
-	id, source_id, external_id, kind, title, content, content_type,
-	received_at, occurred_at, original_url, metadata_json,
-	read_status, read_at, triage_status, labels_json,
-	summary, triaged_by, triaged_at, triage_revision
+const projectedMessageSelectColumns = `
+	m.id, m.entity_id, m.source_id, m.external_id, m.observation_seq, m.change,
+	m.kind, m.title, m.content, m.content_type,
+	m.received_at, m.occurred_at, m.original_url, m.metadata_json,
+	e.read_status, e.read_at, e.triage_status, e.labels_json,
+	e.summary, e.triaged_by, e.triaged_at, e.triage_revision
 `
 
 type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanMessage(scanner rowScanner) (domain.Message, error) {
+func scanProjectedMessage(scanner rowScanner) (domain.Message, error) {
 	var (
 		msg          domain.Message
+		entityID     sql.NullString
+		change       string
 		contentType  string
 		occurredAt   sql.NullString
 		originalURL  sql.NullString
@@ -41,8 +43,11 @@ func scanMessage(scanner rowScanner) (domain.Message, error) {
 
 	err := scanner.Scan(
 		&msg.ID,
+		&entityID,
 		&msg.SourceID,
 		&msg.ExternalID,
+		&msg.ObservationSeq,
+		&change,
 		&msg.Kind,
 		&msg.Title,
 		&msg.Content,
@@ -64,6 +69,10 @@ func scanMessage(scanner rowScanner) (domain.Message, error) {
 		return domain.Message{}, err
 	}
 
+	if entityID.Valid {
+		msg.EntityID = entityID.String
+	}
+	msg.Change = domain.ObservationChange(change)
 	msg.ContentType = domain.ContentType(contentType)
 	msg.ReadStatus = domain.ReadStatus(readStatus)
 	msg.TriageStatus = domain.TriageStatus(triageStatus)
@@ -93,8 +102,9 @@ func scanMessage(scanner rowScanner) (domain.Message, error) {
 	return msg, nil
 }
 
-// MessageCreate inserts a new message or deduplicates directly on (source_id, external_id)
-// without comparing payload content, emitting message.received only on first insert.
+// MessageCreate inserts a new message (ensuring its source row and 1:1 entity row in the same
+// BEGIN IMMEDIATE transaction) or deduplicates directly on (source_id, external_id) without
+// comparing payload content, emitting message.received only on first insert.
 func (s *SQLiteStore) MessageCreate(
 	ctx context.Context,
 	input domain.MessageCreateInput,
@@ -114,10 +124,11 @@ func (s *SQLiteStore) MessageCreate(
 
 	var output domain.MessageCreateOutput
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		existing, err := scanMessage(
+		existing, err := scanProjectedMessage(
 			wtx.conn.QueryRowContext(
 				ctx,
-				"SELECT "+messageSelectColumns+" FROM messages WHERE source_id = ? AND external_id = ?",
+				"SELECT "+projectedMessageSelectColumns+
+					" FROM messages m JOIN entities e ON e.id = m.entity_id WHERE m.source_id = ? AND m.external_id = ?",
 				input.SourceID,
 				input.ExternalID,
 			),
@@ -133,8 +144,13 @@ func (s *SQLiteStore) MessageCreate(
 			return fmt.Errorf("lookup message by source_id and external_id: %w", err)
 		}
 
-		id := s.idGen.NextID()
+		msgID := s.idGen.NextID()
+		entityID := s.idGen.NextID()
 		receivedAt := domain.FormatUTC(s.clock.Now())
+
+		if err := ensureOrphanTombstoneSourceTx(ctx, wtx.conn, input.SourceID, receivedAt); err != nil {
+			return err
+		}
 
 		var occurredAt any
 		if normalizedOccurredAt != nil {
@@ -154,12 +170,13 @@ func (s *SQLiteStore) MessageCreate(
 		_, err = wtx.conn.ExecContext(
 			ctx,
 			`INSERT INTO messages (
-				id, source_id, external_id, kind, title, content, content_type,
+				id, entity_id, source_id, external_id, observation_seq, change,
+				kind, title, content, content_type,
 				received_at, occurred_at, original_url, metadata_json,
 				read_status, read_at, triage_status, labels_json,
 				summary, triaged_by, triaged_at, triage_revision
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', NULL, 'untriaged', '[]', NULL, NULL, NULL, 0)`,
-			id,
+			) VALUES (?, NULL, ?, ?, 1, 'created', ?, ?, ?, ?, ?, ?, ?, ?, 'unread', NULL, 'untriaged', '[]', NULL, NULL, NULL, 0)`,
+			msgID,
 			input.SourceID,
 			input.ExternalID,
 			input.Kind,
@@ -175,10 +192,43 @@ func (s *SQLiteStore) MessageCreate(
 			return fmt.Errorf("insert message: %w", err)
 		}
 
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			`INSERT INTO entities (
+				id, source_key, entity_key, observed_state, observed_hash,
+				observation_seq, head_message_id, original_url, last_activity_at,
+				read_status, read_at, triage_status, triaged_by, triaged_at,
+				last_human_status, human_dismiss_protected, triage_revision,
+				labels_json, summary, created_at, updated_at
+			) VALUES (?, ?, ?, '', '', 1, ?, ?, ?, 'unread', NULL, 'untriaged', NULL, NULL, NULL, 0, 0, '[]', NULL, ?, ?)`,
+			entityID,
+			input.SourceID,
+			"msg:"+msgID,
+			msgID,
+			originalURL,
+			receivedAt,
+			receivedAt,
+			receivedAt,
+		); err != nil {
+			return fmt.Errorf("insert 1:1 entity for message %q: %w", msgID, err)
+		}
+
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			"UPDATE messages SET entity_id = ? WHERE id = ?",
+			entityID,
+			msgID,
+		); err != nil {
+			return fmt.Errorf("link message %q to entity %q: %w", msgID, entityID, err)
+		}
+
 		msg := domain.Message{
-			ID:             id,
+			ID:             msgID,
+			EntityID:       entityID,
 			SourceID:       input.SourceID,
 			ExternalID:     input.ExternalID,
+			ObservationSeq: 1,
+			Change:         domain.ObservationChangeCreated,
 			Kind:           input.Kind,
 			Title:          input.Title,
 			Content:        input.Content,
@@ -219,21 +269,43 @@ func (s *SQLiteStore) MessageCreate(
 	return output, nil
 }
 
-// MessageGet fetches a single message directly by primary key ID together with its associated
-// deliveries (ordered by created_at ASC, id ASC) on a pure read-only WAL snapshot path without
-// acquiring writeMu or opening BEGIN IMMEDIATE. Expired delivery lease settlement is owned
-// exclusively by RecoverExpiredLeases / service.NextDeadlineTimer.
+// MessageGet fetches a single immutable message snapshot projected with live entity state
+// together with its associated deliveries (ordered by created_at ASC, id ASC) on a pure
+// read-only WAL snapshot path without acquiring writeMu or opening BEGIN IMMEDIATE.
 func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.MessageGetOutput, error) {
+	return s.messageGetWithDeliveryLimit(ctx, messageID, 0)
+}
+
+// MessageGetBoundedDeliveries fetches a single immutable message snapshot projected with live
+// entity state together with at most maxDeliveries delivery records plus has_more indicator,
+// strictly on a pure read-only WAL snapshot path with zero side effects.
+func (s *SQLiteStore) MessageGetBoundedDeliveries(
+	ctx context.Context,
+	messageID string,
+	maxDeliveries int,
+) (domain.MessageGetOutput, error) {
+	if maxDeliveries < 1 {
+		return domain.MessageGetOutput{}, domain.InvalidArgument("max_deliveries must be a positive integer")
+	}
+	return s.messageGetWithDeliveryLimit(ctx, messageID, maxDeliveries)
+}
+
+func (s *SQLiteStore) messageGetWithDeliveryLimit(
+	ctx context.Context,
+	messageID string,
+	maxDeliveries int,
+) (domain.MessageGetOutput, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return domain.MessageGetOutput{}, domain.InvalidArgument("message_id must be a non-empty string")
 	}
 
 	var output domain.MessageGetOutput
 	err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
-		found, err := scanMessage(
+		found, err := scanProjectedMessage(
 			conn.QueryRowContext(
 				ctx,
-				"SELECT "+messageSelectColumns+" FROM messages WHERE id = ?",
+				"SELECT "+projectedMessageSelectColumns+
+					" FROM messages m JOIN entities e ON e.id = m.entity_id WHERE m.id = ?",
 				messageID,
 			),
 		)
@@ -244,11 +316,14 @@ func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.
 			return fmt.Errorf("query message %q: %w", messageID, err)
 		}
 
-		rows, err := conn.QueryContext(
-			ctx,
-			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE message_id = ? ORDER BY created_at ASC, id ASC",
-			messageID,
-		)
+		delQuery := "SELECT " + deliverySelectColumns + " FROM deliveries WHERE message_id = ? ORDER BY created_at ASC, id ASC"
+		delArgs := []any{messageID}
+		if maxDeliveries > 0 {
+			delQuery += " LIMIT ?"
+			delArgs = append(delArgs, maxDeliveries+1)
+		}
+
+		rows, err := conn.QueryContext(ctx, delQuery, delArgs...)
 		if err != nil {
 			return fmt.Errorf("query deliveries for message %q: %w", messageID, err)
 		}
@@ -257,10 +332,15 @@ func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.
 		}()
 
 		deliveries := []domain.Delivery{}
+		hasMore := false
 		for rows.Next() {
 			del, err := scanDelivery(rows)
 			if err != nil {
 				return fmt.Errorf("scan delivery for message %q: %w", messageID, err)
+			}
+			if maxDeliveries > 0 && len(deliveries) == maxDeliveries {
+				hasMore = true
+				break
 			}
 			deliveries = append(deliveries, del)
 		}
@@ -269,8 +349,9 @@ func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.
 		}
 
 		output = domain.MessageGetOutput{
-			Message:    found,
-			Deliveries: deliveries,
+			Message:           found,
+			Deliveries:        deliveries,
+			DeliveriesHasMore: hasMore,
 		}
 		return nil
 	})
@@ -280,7 +361,9 @@ func (s *SQLiteStore) MessageGet(ctx context.Context, messageID string) (domain.
 	return output, nil
 }
 
-// MessageList queries messages with filters and stable (received_at DESC, id DESC) keyset pagination.
+// MessageList queries head messages projected with live entity triage/read state and stable
+// (received_at DESC, id DESC) keyset pagination. Only head messages (m.id = e.head_message_id)
+// are returned so multi-observation entities never stack duplicates in transitional legacy views.
 func (s *SQLiteStore) MessageList(
 	ctx context.Context,
 	input domain.MessageListInput,
@@ -290,55 +373,54 @@ func (s *SQLiteStore) MessageList(
 		return domain.MessageListOutput{}, err
 	}
 
-	var conditions []string
+	conditions := []string{"m.id = e.head_message_id"}
 	var args []any
 
 	if validated.SourceID != nil {
-		conditions = append(conditions, "source_id = ?")
+		conditions = append(conditions, "m.source_id = ?")
 		args = append(args, *validated.SourceID)
 	}
 	if validated.Kind != nil {
-		conditions = append(conditions, "kind = ?")
+		conditions = append(conditions, "m.kind = ?")
 		args = append(args, *validated.Kind)
 	}
 	if validated.ReadStatus != nil {
-		conditions = append(conditions, "read_status = ?")
+		conditions = append(conditions, "e.read_status = ?")
 		args = append(args, string(*validated.ReadStatus))
 	}
 	if validated.TriageStatus != nil {
-		conditions = append(conditions, "triage_status = ?")
+		conditions = append(conditions, "e.triage_status = ?")
 		args = append(args, string(*validated.TriageStatus))
 	}
 	if validated.TriagedBy != nil {
-		conditions = append(conditions, "triaged_by = ?")
+		conditions = append(conditions, "e.triaged_by = ?")
 		args = append(args, string(*validated.TriagedBy))
 	}
 	if validated.Label != nil {
 		conditions = append(
 			conditions,
-			"EXISTS (SELECT 1 FROM json_each(messages.labels_json) WHERE json_each.value = ?)",
+			"EXISTS (SELECT 1 FROM json_each(e.labels_json) WHERE json_each.value = ?)",
 		)
 		args = append(args, *validated.Label)
 	}
 	if validated.ReceivedAfterUTC != nil {
-		conditions = append(conditions, "received_at >= ?")
+		conditions = append(conditions, "m.received_at >= ?")
 		args = append(args, *validated.ReceivedAfterUTC)
 	}
 	if validated.ReceivedBeforeUTC != nil {
-		conditions = append(conditions, "received_at <= ?")
+		conditions = append(conditions, "m.received_at <= ?")
 		args = append(args, *validated.ReceivedBeforeUTC)
 	}
 	if validated.Cursor != nil {
-		conditions = append(conditions, "(received_at < ? OR (received_at = ? AND id < ?))")
+		conditions = append(conditions, "(m.received_at < ? OR (m.received_at = ? AND m.id < ?))")
 		args = append(args, validated.CursorTSUTC, validated.CursorTSUTC, validated.Cursor.ID)
 	}
 
-	whereClause := ""
-	if len(conditions) > 0 {
-		whereClause = " WHERE " + strings.Join(conditions, " AND ")
-	}
-	query := "SELECT " + messageSelectColumns + " FROM messages" + whereClause +
-		" ORDER BY received_at DESC, id DESC LIMIT ?"
+	whereClause := " WHERE " + strings.Join(conditions, " AND ")
+	query := "SELECT " + projectedMessageSelectColumns +
+		" FROM messages m JOIN entities e ON e.id = m.entity_id" +
+		whereClause +
+		" ORDER BY m.received_at DESC, m.id DESC LIMIT ?"
 	args = append(args, validated.Limit+1)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -352,7 +434,7 @@ func (s *SQLiteStore) MessageList(
 	messages := make([]domain.Message, 0, validated.Limit)
 	hasMore := false
 	for rows.Next() {
-		msg, err := scanMessage(rows)
+		msg, err := scanProjectedMessage(rows)
 		if err != nil {
 			return domain.MessageListOutput{}, fmt.Errorf("scan message row: %w", err)
 		}
@@ -379,7 +461,8 @@ func (s *SQLiteStore) MessageList(
 	}, nil
 }
 
-// MessageSetRead toggles read/unread status, remaining a zero-event no-op when status is unchanged.
+// MessageSetRead delegates directly to EntitySetRead via messages.entity_id and NEVER writes
+// deprecated read columns on messages.
 func (s *SQLiteStore) MessageSetRead(
 	ctx context.Context,
 	input domain.MessageSetReadInput,
@@ -390,61 +473,38 @@ func (s *SQLiteStore) MessageSetRead(
 
 	var result domain.Message
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		current, err := scanMessage(
-			wtx.conn.QueryRowContext(
-				ctx,
-				"SELECT "+messageSelectColumns+" FROM messages WHERE id = ?",
-				input.MessageID,
-			),
-		)
+		var entityID sql.NullString
+		err := wtx.conn.QueryRowContext(
+			ctx,
+			"SELECT entity_id FROM messages WHERE id = ?",
+			input.MessageID,
+		).Scan(&entityID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.NotFound(fmt.Sprintf("message %q not found", input.MessageID))
 		}
 		if err != nil {
-			return fmt.Errorf("query message %q: %w", input.MessageID, err)
+			return fmt.Errorf("lookup entity_id for message %q: %w", input.MessageID, err)
+		}
+		if !entityID.Valid || entityID.String == "" {
+			return fmt.Errorf("message %q missing entity_id", input.MessageID)
 		}
 
-		targetStatus := domain.ReadStatusUnread
-		if input.Read {
-			targetStatus = domain.ReadStatusRead
-		}
-		if current.ReadStatus == targetStatus {
-			result = current
-			return nil
-		}
-
-		nowISO := domain.FormatUTC(s.clock.Now())
-		var nextReadAt any
-		var readAtPtr *string
-		if targetStatus == domain.ReadStatusRead {
-			nextReadAt = nowISO
-			ts := nowISO
-			readAtPtr = &ts
-		}
-
-		if _, err := wtx.conn.ExecContext(
-			ctx,
-			"UPDATE messages SET read_status = ?, read_at = ? WHERE id = ?",
-			string(targetStatus),
-			nextReadAt,
-			current.ID,
-		); err != nil {
-			return fmt.Errorf("update message read status: %w", err)
-		}
-
-		updated := current.Clone()
-		updated.ReadStatus = targetStatus
-		updated.ReadAt = readAtPtr
-
-		ev, err := domain.NewMessageReadChangedEvent(updated, nowISO)
-		if err != nil {
-			return fmt.Errorf("build message.read_changed event: %w", err)
-		}
-		if _, err := wtx.appendEvent(ctx, ev); err != nil {
+		if _, err := s.entitySetReadTx(ctx, wtx, entityID.String, input.Read); err != nil {
 			return err
 		}
 
-		result = updated
+		projected, err := scanProjectedMessage(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+projectedMessageSelectColumns+
+					" FROM messages m JOIN entities e ON e.id = m.entity_id WHERE m.id = ?",
+				input.MessageID,
+			),
+		)
+		if err != nil {
+			return fmt.Errorf("reload projected message %q: %w", input.MessageID, err)
+		}
+		result = projected
 		return nil
 	})
 	if err != nil {
@@ -453,11 +513,9 @@ func (s *SQLiteStore) MessageSetRead(
 	return result, nil
 }
 
-// MessageTriage atomically enforces:
-//  1. Human triage protection (before revision CAS)
-//  2. Optimistic concurrency control on triage_revision (returning latest Message on conflict)
-//  3. Tri-state FieldPatch updates for summary and lossless labels
-//  4. Zero-event idempotent no-op when effective state is unchanged
+// MessageTriage delegates directly to EntityTriage via messages.entity_id and NEVER writes
+// deprecated triage columns on messages. On conflict/human protection, both CurrentEntity and
+// projected Current message snapshots are populated for transitional callers.
 func (s *SQLiteStore) MessageTriage(
 	ctx context.Context,
 	input domain.MessageTriageInput,
@@ -469,144 +527,61 @@ func (s *SQLiteStore) MessageTriage(
 
 	var result domain.Message
 	err = s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		current, err := scanMessage(
-			wtx.conn.QueryRowContext(
-				ctx,
-				"SELECT "+messageSelectColumns+" FROM messages WHERE id = ?",
-				validated.MessageID,
-			),
-		)
+		var entityID sql.NullString
+		err := wtx.conn.QueryRowContext(
+			ctx,
+			"SELECT entity_id FROM messages WHERE id = ?",
+			validated.MessageID,
+		).Scan(&entityID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.NotFound(fmt.Sprintf("message %q not found", validated.MessageID))
 		}
 		if err != nil {
-			return fmt.Errorf("query message %q: %w", validated.MessageID, err)
+			return fmt.Errorf("lookup entity_id for message %q: %w", validated.MessageID, err)
+		}
+		if !entityID.Valid || entityID.String == "" {
+			return fmt.Errorf("message %q missing entity_id", validated.MessageID)
 		}
 
-		// 1. Human triage protection runs BEFORE revision CAS.
-		if current.TriagedBy != nil &&
-			*current.TriagedBy == domain.TriageActorHuman &&
-			current.TriageStatus != domain.TriageStatusUntriaged &&
-			validated.Actor == domain.TriageActorAgent {
-			return domain.HumanTriageProtected(
-				fmt.Sprintf("message %q was already triaged by human", current.ID),
-				&current,
-			)
+		entIn := domain.ValidatedEntityTriageInput{
+			EntityID:         entityID.String,
+			TriageStatus:     validated.TriageStatus,
+			Actor:            validated.Actor,
+			ExpectedRevision: validated.ExpectedRevision,
+			Summary:          validated.Summary,
+			Labels:           validated.Labels,
 		}
-
-		// 2. Optimistic lock CAS on triage_revision.
-		if validated.ExpectedRevision != current.TriageRevision {
-			return domain.TriageConflict(
-				fmt.Sprintf(
-					"message %q triage_revision mismatch: expected %d, actual %d",
-					current.ID,
-					validated.ExpectedRevision,
-					current.TriageRevision,
-				),
-				current,
-			)
-		}
-
-		// 3. Apply tri-state FieldPatch updates.
-		var nextSummary *string
-		switch validated.Summary.Op {
-		case domain.PatchPreserve:
-			if current.Summary != nil {
-				v := *current.Summary
-				nextSummary = &v
+		if _, triageErr := s.entityTriageTx(ctx, wtx, entIn); triageErr != nil {
+			var domErr *domain.Error
+			if errors.As(triageErr, &domErr) && domErr.CurrentEntity != nil {
+				projected, projErr := scanProjectedMessage(
+					wtx.conn.QueryRowContext(
+						ctx,
+						"SELECT "+projectedMessageSelectColumns+
+							" FROM messages m JOIN entities e ON e.id = m.entity_id WHERE m.id = ?",
+						validated.MessageID,
+					),
+				)
+				if projErr == nil {
+					snap := projected.Clone()
+					domErr.Current = &snap
+				}
 			}
-		case domain.PatchClear:
-			nextSummary = nil
-		case domain.PatchSet:
-			v := validated.Summary.Value
-			nextSummary = &v
+			return triageErr
 		}
 
-		var nextLabels []string
-		switch validated.Labels.Op {
-		case domain.PatchPreserve:
-			nextLabels = append([]string{}, current.Labels...)
-		case domain.PatchClear:
-			nextLabels = []string{}
-		case domain.PatchSet:
-			nextLabels = append([]string{}, validated.Labels.Value...)
-		}
-
-		// 4. Idempotent no-op: do not bump triage_revision, refresh triaged_at, or emit events.
-		if current.TriageStatus == validated.TriageStatus &&
-			current.TriagedBy != nil &&
-			*current.TriagedBy == validated.Actor &&
-			equalStringPtr(current.Summary, nextSummary) &&
-			slices.Equal(current.Labels, nextLabels) {
-			result = current
-			return nil
-		}
-
-		labelsJSON, err := json.Marshal(nextLabels)
-		if err != nil {
-			return fmt.Errorf("marshal triage labels: %w", err)
-		}
-
-		nowISO := domain.FormatUTC(s.clock.Now())
-		nextRevision := current.TriageRevision + 1
-
-		var summaryArg any
-		if nextSummary != nil {
-			summaryArg = *nextSummary
-		}
-
-		res, err := wtx.conn.ExecContext(
-			ctx,
-			`UPDATE messages
-			 SET triage_status = ?,
-			     labels_json = ?,
-			     summary = ?,
-			     triaged_by = ?,
-			     triaged_at = ?,
-			     triage_revision = ?
-			 WHERE id = ? AND triage_revision = ?`,
-			string(validated.TriageStatus),
-			string(labelsJSON),
-			summaryArg,
-			string(validated.Actor),
-			nowISO,
-			nextRevision,
-			current.ID,
-			current.TriageRevision,
+		projected, err := scanProjectedMessage(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+projectedMessageSelectColumns+
+					" FROM messages m JOIN entities e ON e.id = m.entity_id WHERE m.id = ?",
+				validated.MessageID,
+			),
 		)
 		if err != nil {
-			return fmt.Errorf("update message triage: %w", err)
+			return fmt.Errorf("reload projected message %q: %w", validated.MessageID, err)
 		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("check triage update rows affected: %w", err)
-		}
-		if affected != 1 {
-			return domain.TriageConflict(
-				fmt.Sprintf("message %q triage_revision changed concurrently", current.ID),
-				current,
-			)
-		}
-
-		updated := current.Clone()
-		updated.TriageStatus = validated.TriageStatus
-		updated.Labels = nextLabels
-		updated.Summary = nextSummary
-		actor := validated.Actor
-		updated.TriagedBy = &actor
-		triagedAt := nowISO
-		updated.TriagedAt = &triagedAt
-		updated.TriageRevision = nextRevision
-
-		ev, err := domain.NewMessageTriagedEvent(updated, nowISO)
-		if err != nil {
-			return fmt.Errorf("build message.triaged event: %w", err)
-		}
-		if _, err := wtx.appendEvent(ctx, ev); err != nil {
-			return err
-		}
-
-		result = updated
+		result = projected
 		return nil
 	})
 	if err != nil {

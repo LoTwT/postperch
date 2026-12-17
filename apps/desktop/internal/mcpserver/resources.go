@@ -59,7 +59,7 @@ func registerWhitelistedResources(server *mcp.Server, st *store.SQLiteStore) {
 	server.AddResource(&mcp.Resource{
 		URI:         domain.ResourceURIInbox,
 		Name:        "inbox",
-		Description: "Message inbox event watermark (message.*).",
+		Description: "Inbox event watermark (message.* and entity.*).",
 		MIMEType:    "application/json",
 	}, readWatermark)
 }

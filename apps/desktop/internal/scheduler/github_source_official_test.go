@@ -153,6 +153,27 @@ func buildRealOfficialGitHubSandbox(
 	if err != nil {
 		t.Fatalf("NewApprovalRecord: %v", err)
 	}
+	if st != nil {
+		if _, getErr := st.PluginInstanceGet(context.Background(), instanceID); domain.IsErrorCode(getErr, domain.ErrCodeNotFound) {
+			manifestJSON, _ := json.Marshal(item.Manifest)
+			approvalJSON, _ := json.Marshal(approval)
+			cfgJSON, _ := json.Marshal(cfg)
+			if _, createErr := st.PluginInstanceCreate(context.Background(), domain.PluginInstance{
+				InstanceID:           instanceID,
+				PluginID:             item.Manifest.ID,
+				Kind:                 domain.PluginKindSource,
+				DisplayName:          item.Manifest.Name,
+				ArtifactPath:         "/test/" + item.Manifest.Entry,
+				ApprovedSHA256:       approval.ArtifactHash,
+				ApprovedManifestJSON: manifestJSON,
+				ApprovalRecordJSON:   approvalJSON,
+				ConfigJSON:           cfgJSON,
+				Enabled:              true,
+			}); createErr != nil {
+				t.Fatalf("PluginInstanceCreate(%s): %v", instanceID, createErr)
+			}
+		}
+	}
 	var secProv plugins.SecretProvider = plugins.MapSecretProvider{}
 	if len(secMap) > 0 {
 		secProv = plugins.MapSecretProvider(secMap)

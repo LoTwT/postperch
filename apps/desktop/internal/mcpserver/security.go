@@ -299,6 +299,7 @@ func verifyBearerToken(authHeaders []string, expected string) bool {
 func decodeStrictJSONObject(
 	raw json.RawMessage,
 	allowedKeys map[string]struct{},
+	nullableKeys map[string]struct{},
 	dst any,
 	allowEmpty bool,
 ) error {
@@ -352,6 +353,11 @@ func decodeStrictJSONObject(
 		var rawVal json.RawMessage
 		if err := scanDec.Decode(&rawVal); err != nil {
 			return domain.InvalidArgument(fmt.Sprintf("invalid value for field %q: %v", key, err))
+		}
+		if bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
+			if _, nullable := nullableKeys[key]; !nullable {
+				return domain.InvalidArgument(fmt.Sprintf("field %q must not be null", key))
+			}
 		}
 	}
 

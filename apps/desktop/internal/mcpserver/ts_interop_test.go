@@ -296,7 +296,9 @@ func TestRealTypeScriptMCPClientInterop(t *testing.T) {
 		"MCP_TOKEN="+token1,
 		"CONTROL_URL="+controlSrv.URL,
 		"AGENT_MSG_ID="+agentMsg.Message.ID,
+		"AGENT_ENTITY_ID="+agentMsg.Message.EntityID,
 		"HUMAN_MSG_ID="+humanMsg.Message.ID,
+		"HUMAN_ENTITY_ID="+humanMsg.Message.EntityID,
 		"EXPECTED_VERSION="+desktopVersion,
 	)
 	output, err := cmd.CombinedOutput()
@@ -319,7 +321,9 @@ const endpoint = process.env.MCP_ENDPOINT
 const token1 = process.env.MCP_TOKEN
 const controlUrl = process.env.CONTROL_URL
 const agentMsgId = process.env.AGENT_MSG_ID
+const agentEntityId = process.env.AGENT_ENTITY_ID
 const humanMsgId = process.env.HUMAN_MSG_ID
+const humanEntityId = process.env.HUMAN_ENTITY_ID
 const expectedVersion = process.env.EXPECTED_VERSION
 
 const { Client } = await import(pathToFileURL(path.join(sdkBase, "client/index.js")).href)
@@ -387,52 +391,61 @@ assert.equal(serverInfo?.version, expectedVersion)
 const oldSessionId = transport1.sessionId
 assert.ok(oldSessionId && oldSessionId.length > 0, "expected Mcp-Session-Id from initialize")
 
-// 2. Exact 4 whitelisted tools
+// 2. Exact 5 whitelisted tools
 const toolsResp = await client1.listTools()
 const toolNames = toolsResp.tools.map((t) => t.name).sort()
-assert.deepEqual(toolNames, ["event_list", "message_get", "message_list", "message_triage"])
+assert.deepEqual(toolNames, ["entity_get", "entity_list", "entity_triage", "event_list", "message_get"])
 
 // 3. Exact 2 whitelisted resources
 const resourcesResp = await client1.listResources()
 const resourceUris = resourcesResp.resources.map((r) => r.uri).sort()
 assert.deepEqual(resourceUris, ["postperch://events", "postperch://inbox"])
 
-// 4. message_list
-const listRes = await client1.callTool({ name: "message_list", arguments: { limit: 10 } })
+// 4. entity_list + entity_get
+const listRes = await client1.callTool({ name: "entity_list", arguments: { limit: 10 } })
 assert.ok(!listRes.isError)
 const listData = parseToolText(listRes)
-assert.equal(listData.messages.length, 2)
+assert.equal(listData.entities.length, 2)
 
-// 5. message_get (direct PK lookup + delivery summary)
+const entGetRes = await client1.callTool({ name: "entity_get", arguments: { entity_id: agentEntityId, observations_limit: 10 } })
+assert.ok(!entGetRes.isError)
+const entGetData = parseToolText(entGetRes)
+assert.equal(entGetData.entity.id, agentEntityId)
+assert.equal(entGetData.head_message.id, agentMsgId)
+assert.equal(entGetData.observations.length, 1)
+
+// 5. message_get (direct PK lookup + bounded delivery summary)
 const getRes = await client1.callTool({ name: "message_get", arguments: { message_id: agentMsgId } })
 assert.ok(!getRes.isError)
 const getData = parseToolText(getRes)
 assert.equal(getData.message.id, agentMsgId)
 assert.equal(getData.deliveries.length, 1)
 assert.equal(getData.deliveries[0].target_id, "webhook-1")
+assert.equal(getData.has_more, false)
 
-// 6. message_triage: normal agent triage + tri-state patch
+// 6. entity_triage: normal agent triage + tri-state patch
 const triage1Res = await client1.callTool({
-  name: "message_triage",
+  name: "entity_triage",
   arguments: {
-    message_id: agentMsgId,
+    entity_id: agentEntityId,
     triage_status: "triaged",
     expected_revision: 0,
+    based_on_seq: 1,
     summary: "triaged from TS SDK",
     labels: ["ts-sdk", "a, b"],
   },
 })
 assert.ok(!triage1Res.isError)
 const triage1 = parseToolText(triage1Res)
-assert.equal(triage1.message.triaged_by, "agent")
-assert.equal(triage1.message.triage_revision, 1)
-assert.equal(triage1.message.summary, "triaged from TS SDK")
-assert.deepEqual(triage1.message.labels, ["ts-sdk", "a, b"])
+assert.equal(triage1.entity.triaged_by, "agent")
+assert.equal(triage1.entity.triage_revision, 1)
+assert.equal(triage1.entity.summary, "triaged from TS SDK")
+assert.deepEqual(triage1.entity.labels, ["ts-sdk", "a, b"])
 
 const triage2Res = await client1.callTool({
-  name: "message_triage",
+  name: "entity_triage",
   arguments: {
-    message_id: agentMsgId,
+    entity_id: agentEntityId,
     triage_status: "triaged",
     expected_revision: 1,
     summary: null,
@@ -440,15 +453,15 @@ const triage2Res = await client1.callTool({
 })
 assert.ok(!triage2Res.isError)
 const triage2 = parseToolText(triage2Res)
-assert.equal(triage2.message.triage_revision, 2)
-assert.equal(triage2.message.summary, undefined)
-assert.deepEqual(triage2.message.labels, ["ts-sdk", "a, b"])
+assert.equal(triage2.entity.triage_revision, 2)
+assert.equal(triage2.entity.summary, undefined)
+assert.deepEqual(triage2.entity.labels, ["ts-sdk", "a, b"])
 
-// 7. message_triage: reject overwriting human triage + reject override_human
+// 7. entity_triage: reject overwriting human triage + reject override_human
 const protectedRes = await client1.callTool({
-  name: "message_triage",
+  name: "entity_triage",
   arguments: {
-    message_id: humanMsgId,
+    entity_id: humanEntityId,
     triage_status: "dismissed",
     expected_revision: 1,
   },
@@ -456,12 +469,12 @@ const protectedRes = await client1.callTool({
 assert.equal(protectedRes.isError, true)
 const protectedErr = parseToolText(protectedRes)
 assert.equal(protectedErr.error.code, "human_triage_protected")
-assert.equal(protectedErr.error.current.triage_status, "archived")
+assert.equal(protectedErr.error.current_entity.triage_status, "archived")
 
 const overrideRes = await client1.callTool({
-  name: "message_triage",
+  name: "entity_triage",
   arguments: {
-    message_id: humanMsgId,
+    entity_id: humanEntityId,
     triage_status: "dismissed",
     expected_revision: 1,
     override_human: true,
@@ -570,7 +583,7 @@ const client2 = new Client({ name: "postperch-ts-interop-2", version: "1.0.0" })
 await client2.connect(transport2)
 assert.ok(transport2.sessionId && transport2.sessionId !== oldSessionId)
 const toolsAfterRotate = await client2.listTools()
-assert.equal(toolsAfterRotate.tools.length, 4)
+assert.equal(toolsAfterRotate.tools.length, 5)
 await transport2.terminateSession()
 await client2.close()
 

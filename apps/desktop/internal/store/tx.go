@@ -188,7 +188,7 @@ func (wtx *writeTx) appendEvent(
 	if err := wtx.advanceWatermark(ctx, domain.ResourceURIEvents, seq, ev.RecordedAt); err != nil {
 		return domain.DomainEvent{}, err
 	}
-	if domain.IsMessageEvent(ev.Type) {
+	if domain.IsInboxEvent(ev.Type) {
 		if err := wtx.advanceWatermark(ctx, domain.ResourceURIInbox, seq, ev.RecordedAt); err != nil {
 			return domain.DomainEvent{}, err
 		}

@@ -242,6 +242,21 @@ func TestCommitSourceBatchAtomicRollbackCASAndSourceIsolation(t *testing.T) {
 	clk := newStepClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
 	st := openTestStore(t, Options{Clock: clk, IDGenerator: newSeqIDGen("msg")})
 
+	// Register active source plugin instance so src-a has a bound active sources row.
+	if _, err := st.PluginInstanceCreate(ctx, domain.PluginInstance{
+		InstanceID:           "src-a",
+		PluginID:             "postperch.test-source",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Test Source A",
+		ArtifactPath:         "/tmp/test-source.ts",
+		ApprovedSHA256:       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ApprovedManifestJSON: json.RawMessage(`{"id":"postperch.test-source","role":"source"}`),
+		ApprovalRecordJSON:   json.RawMessage(`{"artifact_hash":"aaa"}`),
+		Enabled:              true,
+	}); err != nil {
+		t.Fatalf("PluginInstanceCreate(src-a): %v", err)
+	}
+
 	var hookEvents []domain.DomainEvent
 	unsub := st.RegisterCommitHook(func(events []domain.DomainEvent) {
 		hookEvents = append(hookEvents, events...)

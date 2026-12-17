@@ -77,6 +77,7 @@ type AppService struct {
 	paths          DataPaths
 	idGen          domain.IDGenerator
 	store          *store.SQLiteStore
+	entityService  *service.EntityService
 	eventBus       *service.ResourceEventBus
 	leaseTimer     *service.NextDeadlineTimer
 	pluginManager  *scheduler.Manager
@@ -303,6 +304,7 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 		paths:              paths,
 		idGen:              idGen,
 		store:              st,
+		entityService:      service.NewEntityService(st),
 		eventBus:           bus,
 		leaseTimer:         leaseTimer,
 		pluginManager:      pluginMgr,
@@ -337,6 +339,7 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 func (a *AppService) BuildInfo() buildinfo.Info              { return a.buildInfo }
 func (a *AppService) Paths() DataPaths                       { return a.paths }
 func (a *AppService) Store() *store.SQLiteStore              { return a.store }
+func (a *AppService) Entities() *service.EntityService       { return a.entityService }
 func (a *AppService) EventBus() *service.ResourceEventBus    { return a.eventBus }
 func (a *AppService) LeaseTimer() *service.NextDeadlineTimer { return a.leaseTimer }
 func (a *AppService) Plugins() *scheduler.Manager            { return a.pluginManager }
@@ -641,6 +644,51 @@ func (a *AppService) SetMessageRead(ctx context.Context, in domain.MessageSetRea
 // TriageMessage executes an atomic triage update with human protection and CAS.
 func (a *AppService) TriageMessage(ctx context.Context, in domain.MessageTriageInput) (domain.Message, error) {
 	return a.store.MessageTriage(ctx, in)
+}
+
+// GetSource retrieves a source identity record by source_key.
+func (a *AppService) GetSource(ctx context.Context, sourceKey string) (domain.Source, error) {
+	return a.entityService.GetSource(ctx, sourceKey)
+}
+
+// ListSources lists active and/or tombstoned logical sources.
+func (a *AppService) ListSources(ctx context.Context, in domain.SourceListInput) ([]domain.Source, error) {
+	return a.entityService.ListSources(ctx, in)
+}
+
+// ListTombstonedSources lists restorable tombstoned sources (excluding unknown plugin_id="" orphans).
+func (a *AppService) ListTombstonedSources(ctx context.Context, pluginID string) ([]domain.Source, error) {
+	return a.entityService.ListTombstonedSources(ctx, pluginID)
+}
+
+// SetSourceAutoArchiveOnTerminal toggles the opt-in terminal auto-archive setting for a source.
+func (a *AppService) SetSourceAutoArchiveOnTerminal(ctx context.Context, sourceKey string, enabled bool) (domain.Source, error) {
+	return a.entityService.SetSourceAutoArchiveOnTerminal(ctx, sourceKey, enabled)
+}
+
+// ListEntities queries inbox entities with filters and stable (last_activity_at DESC, id DESC) keyset pagination.
+func (a *AppService) ListEntities(ctx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
+	return a.entityService.ListEntities(ctx, in)
+}
+
+// GetEntity retrieves an entity, its head snapshot, and bounded recent observation summaries.
+func (a *AppService) GetEntity(ctx context.Context, in domain.EntityGetInput) (domain.EntityGetOutput, error) {
+	return a.entityService.GetEntity(ctx, in)
+}
+
+// SetEntityRead marks an entity read or unread.
+func (a *AppService) SetEntityRead(ctx context.Context, in domain.EntitySetReadInput) (domain.Entity, error) {
+	return a.entityService.SetEntityRead(ctx, in)
+}
+
+// TriageEntity executes an atomic entity triage update with human protection, CAS, and optional based_on_seq.
+func (a *AppService) TriageEntity(ctx context.Context, in domain.EntityTriageInput) (domain.Entity, error) {
+	return a.entityService.TriageEntity(ctx, in)
+}
+
+// ObserveEntity applies either a silent observed update or appends a new observation with 7x4 triage linkage.
+func (a *AppService) ObserveEntity(ctx context.Context, in domain.EntityObserveInput) (domain.EntityObserveOutput, error) {
+	return a.entityService.ObserveEntity(ctx, in)
 }
 
 // ListEvents reads durable domain events inside a single read-only snapshot transaction.
