@@ -142,7 +142,7 @@ func (s *SQLiteStore) CommitSourceBatch(
 		}
 
 		// 1.5 Resolve active source_key bound to input.InstanceID (refuse unbound/tombstoned instances).
-		sourceKey, err := resolveActiveSourceKeyTx(ctx, wtx.conn, input.InstanceID)
+		sourceKey, sourcePluginID, err := resolveActiveSourceMetaTx(ctx, wtx.conn, input.InstanceID)
 		if err != nil {
 			return err
 		}
@@ -213,6 +213,7 @@ func (s *SQLiteStore) CommitSourceBatch(
 		insertedCount := 0
 		dedupCount := 0
 		observedUpdatedCount := 0
+		var observedEntityKeys []string
 
 		for idx, item := range items {
 			if item.EntityEntry != nil {
@@ -232,12 +233,14 @@ func (s *SQLiteStore) CommitSourceBatch(
 					},
 					entry.Expect,
 					true,
+					false,
 				)
 				if err != nil {
 					return fmt.Errorf("messages[%d]: %w", idx, err)
 				}
 				if entry.Emit == nil {
 					observedUpdatedCount++
+					observedEntityKeys = append(observedEntityKeys, entry.EntityKey)
 				} else if obsOut.Deduplicated {
 					dedupCount++
 					if obsOut.Message != nil {
@@ -245,6 +248,7 @@ func (s *SQLiteStore) CommitSourceBatch(
 					}
 				} else {
 					insertedCount++
+					observedEntityKeys = append(observedEntityKeys, entry.EntityKey)
 					if obsOut.Message != nil {
 						outMessages = append(outMessages, *obsOut.Message)
 					}
@@ -442,6 +446,48 @@ func (s *SQLiteStore) CommitSourceBatch(
 			} else {
 				if err := s.upsertPluginKVTx(ctx, wtx.conn, input.InstanceID, input.CheckpointKVKey, string(nextCP), nowISO); err != nil {
 					return err
+				}
+			}
+		}
+
+		// 7. Maintain legacy GitHub checkpoint observation guard ONLY while a legacy v1 checkpoint exists,
+		//    and automatically delete it as soon as a clean schema_version=2 (or empty) checkpoint is persisted.
+		if sourcePluginID == githubSourcePluginID {
+			wasLegacyCP := currentCPNull.Valid && isLegacyGitHubCheckpointJSON(currentCPNull.String)
+			nextIsLegacyCP := len(nextCP) > 0 && isLegacyGitHubCheckpointJSON(string(nextCP))
+			if wasLegacyCP && !nextIsLegacyCP {
+				if err := deleteLegacyGitHubObsGuardTx(ctx, wtx.conn, sourceKey); err != nil {
+					return err
+				}
+			} else if nextIsLegacyCP {
+				guard, err := loadLegacyGitHubObsGuardTx(ctx, wtx.conn, sourceKey, input.InstanceID)
+				if err != nil {
+					return err
+				}
+				changed := false
+				if !input.HasCheckpoint {
+					// Checkpoint payload is unchanged while revision advanced currentRev -> nextRev;
+					// carry forward already-guarded entities so unrelated silent batches never unguard them.
+					for k, v := range guard.Entities {
+						if v >= currentRev && v < nextRev {
+							guard.Entities[k] = nextRev
+							changed = true
+						}
+					}
+				}
+				for _, ek := range observedEntityKeys {
+					if ek == "" {
+						continue
+					}
+					if prev, ok := guard.Entities[ek]; !ok || prev < nextRev {
+						guard.Entities[ek] = nextRev
+						changed = true
+					}
+				}
+				if changed {
+					if err := saveLegacyGitHubObsGuardTx(ctx, wtx.conn, sourceKey, guard, nowISO); err != nil {
+						return err
+					}
 				}
 			}
 		}

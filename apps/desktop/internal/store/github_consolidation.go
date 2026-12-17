@@ -29,7 +29,7 @@ func extractGitHubExternalIDEventTS(externalID string) int64 {
 	if err != nil || v <= 0 {
 		return 0
 	}
-	return v
+	return normalizeUnixSeconds(v)
 }
 
 func extractGitHubExternalIDSameSecK(externalID string) (int64, bool) {
@@ -363,6 +363,145 @@ func (s *SQLiteStore) consolidateAllLegacyGitHubSourcesOnOpen(ctx context.Contex
 	})
 }
 
+const legacyGitHubObsGuardKeyPrefix = "legacy_github_obs_guard:"
+
+type legacyGitHubObsGuard struct {
+	InstanceID string           `json:"instance_id"`
+	Entities   map[string]int64 `json:"entities"`
+}
+
+func legacyGitHubObsGuardKey(sourceKey string) string {
+	return legacyGitHubObsGuardKeyPrefix + sourceKey
+}
+
+func loadLegacyGitHubObsGuardTx(
+	ctx context.Context,
+	conn *sql.Conn,
+	sourceKey string,
+	boundInstanceID string,
+) (legacyGitHubObsGuard, error) {
+	guard := legacyGitHubObsGuard{
+		InstanceID: boundInstanceID,
+		Entities:   make(map[string]int64),
+	}
+	var raw string
+	err := conn.QueryRowContext(
+		ctx,
+		`SELECT value FROM app_settings WHERE key = ?`,
+		legacyGitHubObsGuardKey(sourceKey),
+	).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return guard, nil
+	}
+	if err != nil {
+		return guard, fmt.Errorf("load legacy github observation guard (%q): %w", sourceKey, err)
+	}
+	var parsed legacyGitHubObsGuard
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return guard, nil
+	}
+	if parsed.InstanceID != boundInstanceID {
+		return guard, nil
+	}
+	if parsed.Entities != nil {
+		guard.Entities = parsed.Entities
+	}
+	return guard, nil
+}
+
+func saveLegacyGitHubObsGuardTx(
+	ctx context.Context,
+	conn *sql.Conn,
+	sourceKey string,
+	guard legacyGitHubObsGuard,
+	nowISO string,
+) error {
+	if len(guard.Entities) == 0 {
+		return deleteLegacyGitHubObsGuardTx(ctx, conn, sourceKey)
+	}
+	encoded, err := json.Marshal(guard)
+	if err != nil {
+		return fmt.Errorf("marshal legacy github observation guard (%q): %w", sourceKey, err)
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT INTO app_settings (key, value, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET
+		   value = excluded.value,
+		   updated_at = excluded.updated_at`,
+		legacyGitHubObsGuardKey(sourceKey),
+		string(encoded),
+		nowISO,
+	); err != nil {
+		return fmt.Errorf("save legacy github observation guard (%q): %w", sourceKey, err)
+	}
+	return nil
+}
+
+func deleteLegacyGitHubObsGuardTx(
+	ctx context.Context,
+	conn *sql.Conn,
+	sourceKey string,
+) error {
+	if _, err := conn.ExecContext(
+		ctx,
+		`DELETE FROM app_settings WHERE key = ?`,
+		legacyGitHubObsGuardKey(sourceKey),
+	); err != nil {
+		return fmt.Errorf("delete legacy github observation guard (%q): %w", sourceKey, err)
+	}
+	return nil
+}
+
+func recordLegacyGitHubObsGuardIfLegacyTx(
+	ctx context.Context,
+	conn *sql.Conn,
+	sourceKey string,
+	boundInstanceID string,
+	entityKeys []string,
+	nowISO string,
+) error {
+	trimmedInst := strings.TrimSpace(boundInstanceID)
+	if trimmedInst == "" || len(entityKeys) == 0 {
+		return nil
+	}
+	var (
+		cpRev int64
+		rawCP sql.NullString
+	)
+	err := conn.QueryRowContext(
+		ctx,
+		`SELECT revision, checkpoint_json FROM source_checkpoints WHERE instance_id = ?`,
+		trimmedInst,
+	).Scan(&cpRev, &rawCP)
+	if err == sql.ErrNoRows || !rawCP.Valid || !isLegacyGitHubCheckpointJSON(rawCP.String) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check legacy github checkpoint for observation guard (%q): %w", trimmedInst, err)
+	}
+
+	guard, err := loadLegacyGitHubObsGuardTx(ctx, conn, sourceKey, trimmedInst)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for _, ek := range entityKeys {
+		if ek == "" {
+			continue
+		}
+		if prev, ok := guard.Entities[ek]; !ok || prev < cpRev {
+			guard.Entities[ek] = cpRev
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return saveLegacyGitHubObsGuardTx(ctx, conn, sourceKey, guard, nowISO)
+}
+
 func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 	ctx context.Context,
 	conn *sql.Conn,
@@ -386,19 +525,38 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 
 	// Load legacy checkpoint snapshots (if the bound instance still holds a pre-v2 checkpoint).
 	cpSnapshots := make(map[entityGroupKey]githubCheckpointSnapshot)
+	var (
+		cpRev       int64
+		hasLegacyCP bool
+		boundInstID string
+	)
 	if boundInstanceID.Valid && strings.TrimSpace(boundInstanceID.String) != "" {
+		boundInstID = strings.TrimSpace(boundInstanceID.String)
 		var rawCP sql.NullString
 		cpErr := conn.QueryRowContext(
 			ctx,
-			`SELECT checkpoint_json FROM source_checkpoints WHERE instance_id = ?`,
-			boundInstanceID.String,
-		).Scan(&rawCP)
+			`SELECT revision, checkpoint_json FROM source_checkpoints WHERE instance_id = ?`,
+			boundInstID,
+		).Scan(&cpRev, &rawCP)
 		if cpErr != nil && cpErr != sql.ErrNoRows {
-			return fmt.Errorf("load checkpoint for github consolidation (%q): %w", boundInstanceID.String, cpErr)
+			return fmt.Errorf("load checkpoint for github consolidation (%q): %w", boundInstID, cpErr)
 		}
 		if rawCP.Valid && isLegacyGitHubCheckpointJSON(rawCP.String) {
+			hasLegacyCP = true
 			extractGitHubCheckpointSnapshots(sourceKey, rawCP.String, cpSnapshots)
 		}
+	}
+
+	var (
+		obsGuard   legacyGitHubObsGuard
+		guardDirty bool
+	)
+	if hasLegacyCP && len(cpSnapshots) > 0 {
+		loadedGuard, err := loadLegacyGitHubObsGuardTx(ctx, conn, sourceKey, boundInstID)
+		if err != nil {
+			return err
+		}
+		obsGuard = loadedGuard
 	}
 
 	// Load all msg:% transition entities and their messages for this source.
@@ -721,10 +879,15 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 			observedState = baseState
 			observedHash = baseHash
 		}
-		if hasSnap && shouldApplyLegacyCheckpointSnapshot(observedState, observedHash, headMsg, snap) {
+		guardedRev, guarded := obsGuard.Entities[targetKey]
+		if hasSnap && (!guarded || guardedRev < cpRev) && shouldApplyLegacyCheckpointSnapshot(observedState, observedHash, headMsg, snap) {
 			observedState = snap.observedState
 			if snap.observedHash != "" {
 				observedHash = snap.observedHash
+			}
+			if hasLegacyCP {
+				obsGuard.Entities[targetKey] = cpRev
+				guardDirty = true
 			}
 		}
 
@@ -887,6 +1050,9 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		})
 
 		for _, gk := range snapKeys {
+			if guardedRev, guarded := obsGuard.Entities[gk.entityKey]; guarded && guardedRev >= cpRev {
+				continue
+			}
 			snap := cpSnapshots[gk]
 			if snap.observedState == "" {
 				continue
@@ -940,8 +1106,8 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 				continue
 			}
 			nextUpdated := curUpdated
-			if snap.observedTS >= 1_000_000_000_000 {
-				snapISO := domain.FormatUTC(time.UnixMilli(snap.observedTS).UTC())
+			if snap.observedTS > 0 {
+				snapISO := domain.FormatUTC(time.Unix(snap.observedTS, 0).UTC())
 				if snapISO > nextUpdated {
 					nextUpdated = snapISO
 				}
@@ -963,6 +1129,16 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 			); err != nil {
 				return fmt.Errorf("apply silent legacy checkpoint snapshot to entity %q (%q): %w", entID, gk.entityKey, err)
 			}
+			if hasLegacyCP {
+				obsGuard.Entities[gk.entityKey] = cpRev
+				guardDirty = true
+			}
+		}
+	}
+
+	if guardDirty {
+		if err := saveLegacyGitHubObsGuardTx(ctx, conn, sourceKey, obsGuard, domain.FormatUTC(s.clock.Now())); err != nil {
+			return err
 		}
 	}
 
@@ -986,15 +1162,26 @@ func shouldApplyLegacyCheckpointSnapshot(
 	}
 
 	isV12Obs := strings.HasPrefix(headMsg.externalID, domain.ReservedObservationExternalIDPrefix)
-	headTS := headMsg.eventTS
+	headTS := normalizeUnixSeconds(headMsg.eventTS)
+	snapTS := normalizeUnixSeconds(snap.eventTS)
 
-	// Case 1: Both snapshot and head message carry event timestamps.
-	if snap.eventTS > 0 && headTS > 0 {
-		if snap.eventTS < headTS {
+	// Case 1: Snapshot lacks an explicit business event timestamp (u/ts/e/updated_at missing or <= 0).
+	// Conservatively refuse to overwrite any populated entity whose head message has a valid timestamp,
+	// and never overwrite a v1.2.0 __obs__: observation.
+	if snapTS <= 0 {
+		if isV12Obs {
+			return false
+		}
+		return curState == "" || headTS <= 0
+	}
+
+	// Case 2: Both snapshot and head message carry normalized Unix-second business timestamps.
+	if headTS > 0 {
+		if snapTS < headTS {
 			// Stale checkpoint snapshot — never regress a newer host observation!
 			return false
 		}
-		if snap.eventTS == headTS {
+		if snapTS == headTS {
 			if isV12Obs {
 				// v1.2.0 host observation at the same second takes precedence over legacy v1 checkpoint.
 				return false
@@ -1006,21 +1193,8 @@ func shouldApplyLegacyCheckpointSnapshot(
 		return true
 	}
 
-	// Case 2: Snapshot has an event timestamp while head message has none.
-	if snap.eventTS > 0 {
-		return true
-	}
-
-	// Case 3: Timeless minimal legacy checkpoint entry (no u/t field):
-	// Never overwrite a v1.2.0 __obs__: observation; only apply on legacy entities when filling an
-	// empty state or absorbing a silent terminal transition (open/draft -> closed/merged).
-	if isV12Obs {
-		return false
-	}
-	if curState == "" {
-		return true
-	}
-	return !isGitHubTerminalState(curState) && isGitHubTerminalState(snap.observedState)
+	// Case 3: Snapshot carries a valid business timestamp while head message has none.
+	return true
 }
 
 func chooseConsolidatedTriageEntity(

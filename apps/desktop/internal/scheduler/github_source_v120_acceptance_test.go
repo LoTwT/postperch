@@ -2314,3 +2314,220 @@ export async function testConnection() { return { ok: true }; }
 		})
 	}
 }
+
+// TestOfficialGitHubSourceV120R1b1SilentObservedProtectedAcrossReopenAndUnchangedSync verifies the
+// full R1-b-1 end-to-end probe:
+//   - t1 canonical entity #10 (open) -> t2 legacy v1 checkpoint closed snapshot -> t3 CommitSourceBatch
+//     (omitting checkpoint) silent observed update to {open, freshHash}
+//   - Repeating consolidation + store.Open reopen MUST preserve {open, freshHash}
+//   - Subsequent official v1.2.0 sync with unchanged upstream MUST produce Committed=0, ObservedUpdated=0
+//     (never emitting a spurious revive!) and auto-clean legacy_github_obs_guard:<source_key>.
+func TestOfficialGitHubSourceV120R1b1SilentObservedProtectedAcrossReopenAndUnchangedSync(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-30 * time.Minute)
+	t2 := now.Add(-15 * time.Minute)
+	t3 := now.Add(-5 * time.Minute)
+	t1ISO := t1.Format(time.RFC3339)
+	t2ISO := t2.Format(time.RFC3339)
+	t3ISO := t3.Format(time.RFC3339)
+
+	const (
+		instID = "inst-gh-r1b1-e2e"
+		repoID = 89601
+	)
+	entityKey10 := fmt.Sprintf("github:%d:issue:10", repoID)
+	h10Fresh := sha256Hex12(`{"k":"issue","s":"open","r":"","ti":"Fresh Meta #10","lb":[]}`)
+	h10Closed := sha256Hex12(`{"k":"issue","s":"closed","r":"completed","ti":"Old #10","lb":[]}`)
+
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "desktop-r1b1-e2e.sqlite")
+	catalogRoot := filepath.Join(tmpDir, "catalog")
+
+	st, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4900"}
+		switch req.URL.Path {
+		case "/repos/org/r1b1e2e":
+			return makeMockGHResp(req, 200, fmt.Sprintf(`{"id":%d,"full_name":"org/r1b1e2e","private":false}`, repoID), hdrs), nil
+		case "/repos/org/r1b1e2e/issues":
+			b, _ := json.Marshal([]map[string]any{{
+				"number": 10, "state": "open", "state_reason": nil,
+				"title": "Fresh Meta #10", "updated_at": t3ISO,
+				"html_url": "https://github.com/org/r1b1e2e/issues/10",
+				"user":     map[string]any{"login": "alice", "type": "User"},
+			}})
+			return makeMockGHResp(req, 200, string(b), hdrs), nil
+		default:
+			return makeMockGHResp(req, 200, `[]`, hdrs), nil
+		}
+	})
+
+	mgr1 := NewManager(ManagerOptions{
+		Store:           st,
+		Secrets:         newMemSecretsStore(),
+		BaseTransport:   transport,
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: official.OfficialCatalog(),
+	})
+	v120Path, err := mgr1.MaterializeOfficialPlugin("postperch.github-source")
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("MaterializeOfficialPlugin: %v", err)
+	}
+	v120Preview, err := mgr1.PreviewArtifact(v120Path, "")
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	if _, err := mgr1.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             instID,
+		DisplayName:            "GitHub R1-b-1 E2E",
+		ArtifactPath:           v120Path,
+		ExpectedArtifactSHA256: v120Preview.ArtifactSHA256,
+		ExpectedManifestHash:   v120Preview.ManifestHash,
+		Config: map[string]any{
+			"repos":                 []string{"org/r1b1e2e"},
+			"include_issues":        true,
+			"include_pull_requests": false,
+			"include_releases":      false,
+		},
+		Paused: true,
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("InstallPlugin: %v", err)
+	}
+	closeCtx1, cancel1 := context.WithTimeout(context.Background(), 3*time.Second)
+	mgr1.Close(closeCtx1)
+	cancel1()
+
+	// 1. t1: Seed canonical #10 open.
+	created, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     instID,
+		EntityKey:     entityKey10,
+		ObservedState: "open",
+		ObservedHash:  "old-hash-t1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  fmt.Sprintf("github:%d:issue:10:e1:u%d:k0:old-hash-t1", repoID, t1.Unix()),
+			Change:      domain.ObservationChangeCreated,
+			Kind:        "github.issue",
+			Title:       "Old #10",
+			Content:     "open at t1",
+			ContentType: domain.ContentTypeMarkdown,
+			OccurredAt:  strPtr(t1ISO),
+			Metadata:    json.RawMessage(`{"repo_id":89601,"stream":"issues","number":10,"state":"open"}`),
+		},
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("seed canonical #10: %v", err)
+	}
+
+	// 2. t2: Save legacy v1 checkpoint with closed snapshot for #10.
+	cpV1, _ := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"repos": map[string]any{
+			"org/r1b1e2e": map[string]any{
+				"repo_id":   repoID,
+				"full_name": "org/r1b1e2e",
+				"issues": map[string]any{
+					"watermark":     t2ISO,
+					"history_floor": now.Add(-24 * time.Hour).Format(time.RFC3339),
+					"scan_anchor":   t2ISO,
+					"items": map[string]any{
+						"10": map[string]any{"h": h10Closed, "t": t2.UnixMilli(), "c": true, "ls": "c", "u": t2.Unix(), "k": 0},
+					},
+				},
+				"pulls":    map[string]any{"watermark": t2ISO, "items": map[string]any{}},
+				"releases": map[string]any{"watermark": t2ISO, "items": map[string]any{}},
+			},
+		},
+	})
+	cpOut, err := st.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
+		InstanceID:     instID,
+		CheckpointJSON: cpV1,
+		HasCheckpoint:  true,
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("seed v1 checkpoint: %v", err)
+	}
+
+	// 3. t3: Commit silent observed update {open, h10Fresh} OMITTING checkpoint.
+	expRev := cpOut.Revision
+	if _, err := st.CommitSourceBatch(ctx, store.CommitSourceBatchInput{
+		InstanceID:       instID,
+		ExpectedRevision: &expRev,
+		HasCheckpoint:    false,
+		Items: []domain.SourceBatchItem{{
+			EntityEntry: &domain.EntityBatchEntry{
+				EntityKey:     entityKey10,
+				ObservedState: "open",
+				ObservedHash:  h10Fresh,
+			},
+		}},
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("silent CommitSourceBatch: %v", err)
+	}
+
+	// 4. Repeat consolidation + reopen DB via store.Open -> MUST preserve {open, h10Fresh}.
+	if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+		_ = st.Close()
+		t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	st2, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("reopen store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+
+	gotAfterReopen, err := st2.EntityGet(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+	if err != nil {
+		t.Fatalf("EntityGet after reopen: %v", err)
+	}
+	if gotAfterReopen.Entity.ObservedState != "open" || gotAfterReopen.Entity.ObservedHash != h10Fresh {
+		t.Fatalf("reopen overwrote silent observed update: %+v", gotAfterReopen.Entity)
+	}
+
+	// 5. Run official v1.2.0 sync with unchanged upstream -> MUST produce Committed=0, ObservedUpdated=0 (zero spurious revive!)
+	//    AND auto-clean legacy_github_obs_guard:<source_key> once schema_version=2 checkpoint is persisted!
+	mgr2 := NewManager(ManagerOptions{
+		Store:           st2,
+		Secrets:         newMemSecretsStore(),
+		BaseTransport:   transport,
+		CatalogRootDir:  catalogRoot,
+		OfficialCatalog: official.OfficialCatalog(),
+	})
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		mgr2.Close(closeCtx)
+	})
+	syncRes, err := mgr2.SyncNow(ctx, instID)
+	if err != nil {
+		t.Fatalf("SyncNow after reopen: %v", err)
+	}
+	if syncRes.Committed != 0 || syncRes.ObservedUpdated != 0 {
+		t.Fatalf("expected unchanged sync Committed=0 ObservedUpdated=0 (zero spurious revive), got %+v", syncRes)
+	}
+
+	// Verify checkpoint upgraded to v2 and app_settings guard key auto-cleaned!
+	rawCheckDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open check DB: %v", err)
+	}
+	defer func() { _ = rawCheckDB.Close() }()
+	var guardVal string
+	err = rawCheckDB.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, "legacy_github_obs_guard:"+instID).Scan(&guardVal)
+	if err != sql.ErrNoRows {
+		t.Fatalf("expected legacy_github_obs_guard key to be auto-cleaned after v2 checkpoint persist, got val=%q err=%v", guardVal, err)
+	}
+}

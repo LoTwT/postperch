@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -695,3 +696,466 @@ type mutableClock struct {
 func (c *mutableClock) Now() time.Time { return c.now }
 
 func ptrString(s string) *string { return &s }
+
+func TestConsolidateLegacyGitHubEntitiesR1b1SilentObservedGuardAndAutoCleanup(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-30 * time.Minute)
+	t2 := now.Add(-15 * time.Minute)
+	t3 := now.Add(-5 * time.Minute)
+	const (
+		instID = "inst-r1b1"
+		repoID = 90401
+	)
+	entityKey10 := fmt.Sprintf("github:%d:issue:10", repoID)
+	guardSettingKey := legacyGitHubObsGuardKey(instID)
+
+	assertGuardRow := func(t *testing.T, st *SQLiteStore, wantExists bool) {
+		t.Helper()
+		var val string
+		err := st.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, guardSettingKey).Scan(&val)
+		if wantExists {
+			if err != nil {
+				t.Fatalf("expected app_settings guard %q to exist, got err=%v", guardSettingKey, err)
+			}
+		} else {
+			if !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("expected app_settings guard %q to be deleted (sql.ErrNoRows), got val=%q err=%v", guardSettingKey, val, err)
+			}
+		}
+	}
+
+	makeV1ClosedCP := func(ts time.Time, hash string) json.RawMessage {
+		b, _ := json.Marshal(map[string]any{
+			"schema_version": 1,
+			"repos": map[string]any{
+				"org/r1": map[string]any{
+					"repo_id":   repoID,
+					"full_name": "org/r1",
+					"issues": map[string]any{
+						"watermark": ts.Format(time.RFC3339),
+						"items": map[string]any{
+							"10": map[string]any{"h": hash, "t": ts.UnixMilli(), "c": true, "ls": "c", "u": ts.Unix(), "k": 0},
+						},
+					},
+					"pulls":    map[string]any{"items": map[string]any{}},
+					"releases": map[string]any{"items": map[string]any{}},
+				},
+			},
+		})
+		return b
+	}
+
+	t.Run("silent_observed_batch_omitting_checkpoint_not_overwritten_and_cleaned_on_v2", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "r1b1-silent-batch.sqlite")
+		st, err := Open(ctx, Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		seedActiveGitHubSourceInstance(t, st, instID)
+
+		// t1: Canonical entity #10 created as open.
+		created, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+			SourceKey:     instID,
+			EntityKey:     entityKey10,
+			ObservedState: "open",
+			ObservedHash:  "hash-open-t1",
+			Emit: &domain.EntityObserveEmit{
+				ExternalID:  fmt.Sprintf("github:%d:issue:10:e1:u%d:k0:hash-open-t1", repoID, t1.Unix()),
+				Change:      domain.ObservationChangeCreated,
+				Kind:        "github.issue",
+				Title:       "Issue #10",
+				Content:     "open at t1",
+				ContentType: domain.ContentTypeMarkdown,
+				OccurredAt:  ptrString(t1.Format(time.RFC3339)),
+				Metadata:    json.RawMessage(`{"repo_id":90401,"stream":"issues","number":10,"state":"open"}`),
+			},
+		})
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("seed #10: %v", err)
+		}
+
+		// t2: Save legacy v1 checkpoint closing snapshot (ls="c", u=t2).
+		cpOut, err := st.CommitSourceBatch(ctx, CommitSourceBatchInput{
+			InstanceID:     instID,
+			CheckpointJSON: makeV1ClosedCP(t2, "hash-closed-t2"),
+			HasCheckpoint:  true,
+		})
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("seed v1 checkpoint: %v", err)
+		}
+
+		// t3: Submit silent observed update via CommitSourceBatch OMITTING checkpoint (HasCheckpoint=false).
+		expRev := cpOut.Revision
+		silentOut, err := st.CommitSourceBatch(ctx, CommitSourceBatchInput{
+			InstanceID:       instID,
+			ExpectedRevision: &expRev,
+			HasCheckpoint:    false,
+			Items: []domain.SourceBatchItem{
+				{
+					EntityEntry: &domain.EntityBatchEntry{
+						EntityKey:     entityKey10,
+						ObservedState: "open",
+						ObservedHash:  "fresh-meta-t3",
+					},
+				},
+			},
+		})
+		if err != nil || silentOut.ObservedUpdatedCount != 1 {
+			_ = st.Close()
+			t.Fatalf("silent CommitSourceBatch failed: out=%+v err=%v", silentOut, err)
+		}
+		assertGuardRow(t, st, true)
+
+		// Repeating consolidation MUST NOT overwrite {open, fresh-meta-t3}.
+		if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+			_ = st.Close()
+			t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
+		}
+		got, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("EntityGet after consolidate: %v", err)
+		}
+		if got.Entity.ObservedState != "open" || got.Entity.ObservedHash != "fresh-meta-t3" || got.Entity.ObservationSeq != 1 {
+			_ = st.Close()
+			t.Fatalf("legacy v1 checkpoint overwrote newer silent observed update: %+v", got.Entity)
+		}
+
+		// Reopening via store.Open MUST also preserve {open, fresh-meta-t3}.
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		stReopen, err := Open(ctx, Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("reopen store.Open: %v", err)
+		}
+		defer func() { _ = stReopen.Close() }()
+
+		gotReopen, err := stReopen.EntityGet(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+		if err != nil {
+			t.Fatalf("EntityGet after reopen: %v", err)
+		}
+		if gotReopen.Entity.ObservedState != "open" || gotReopen.Entity.ObservedHash != "fresh-meta-t3" {
+			t.Fatalf("store.Open overwrote newer silent observed update: %+v", gotReopen.Entity)
+		}
+		assertGuardRow(t, stReopen, true)
+
+		// Persisting a clean schema_version=2 checkpoint MUST automatically delete the guard key!
+		cleanV2CP, _ := json.Marshal(map[string]any{
+			"schema_version": 2,
+			"repos": map[string]any{
+				"org/r1": map[string]any{
+					"repo_id":   repoID,
+					"full_name": "org/r1",
+					"issues":    map[string]any{"watermark": t3.Format(time.RFC3339)},
+					"pulls":     map[string]any{},
+					"releases":  map[string]any{},
+				},
+			},
+		})
+		expRev2 := silentOut.Revision
+		if _, err := stReopen.CommitSourceBatch(ctx, CommitSourceBatchInput{
+			InstanceID:       instID,
+			ExpectedRevision: &expRev2,
+			CheckpointJSON:   cleanV2CP,
+			HasCheckpoint:    true,
+		}); err != nil {
+			t.Fatalf("persist clean v2 checkpoint: %v", err)
+		}
+		assertGuardRow(t, stReopen, false)
+	})
+
+	t.Run("absorb_old_v1_then_silent_revert_never_replays_on_reopen", func(t *testing.T) {
+		for _, viaDirectEntityObserve := range []bool{false, true} {
+			t.Run(fmt.Sprintf("direct_entity_observe_%v", viaDirectEntityObserve), func(t *testing.T) {
+				dbPath := filepath.Join(t.TempDir(), "r1b1-replay.sqlite")
+				st, err := Open(ctx, Options{DBPath: dbPath})
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				seedActiveGitHubSourceInstance(t, st, instID)
+
+				created, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+					SourceKey:     instID,
+					EntityKey:     entityKey10,
+					ObservedState: "open",
+					ObservedHash:  "hash-open-t1",
+					Emit: &domain.EntityObserveEmit{
+						ExternalID:  fmt.Sprintf("github:%d:issue:10:e1:u%d:k0:hash-open-t1", repoID, t1.Unix()),
+						Change:      domain.ObservationChangeCreated,
+						Kind:        "github.issue",
+						Title:       "Issue #10",
+						Content:     "open at t1",
+						ContentType: domain.ContentTypeMarkdown,
+						OccurredAt:  ptrString(t1.Format(time.RFC3339)),
+						Metadata:    json.RawMessage(`{"repo_id":90401,"stream":"issues","number":10,"state":"open"}`),
+					},
+				})
+				if err != nil {
+					_ = st.Close()
+					t.Fatalf("seed #10: %v", err)
+				}
+
+				cpOut, err := st.CommitSourceBatch(ctx, CommitSourceBatchInput{
+					InstanceID:     instID,
+					CheckpointJSON: makeV1ClosedCP(t2, "hash-closed-t2"),
+					HasCheckpoint:  true,
+				})
+				if err != nil {
+					_ = st.Close()
+					t.Fatalf("seed v1 checkpoint: %v", err)
+				}
+
+				// Step 1: Absorb legacy v1 checkpoint -> entity becomes closed and records guard at cpRev.
+				if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+					_ = st.Close()
+					t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
+				}
+				afterAbsorb, _ := st.EntityGet(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+				if afterAbsorb.Entity.ObservedState != "closed" {
+					_ = st.Close()
+					t.Fatalf("expected #10 absorbed to closed, got %+v", afterAbsorb.Entity)
+				}
+				assertGuardRow(t, st, true)
+
+				// Step 2: Subsequent silent observed update reverts #10 back to open while legacy v1 checkpoint remains.
+				if viaDirectEntityObserve {
+					if _, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+						SourceKey:     instID,
+						EntityKey:     entityKey10,
+						ObservedState: "open",
+						ObservedHash:  "reverted-open-t3",
+					}); err != nil {
+						_ = st.Close()
+						t.Fatalf("direct silent EntityObserve: %v", err)
+					}
+				} else {
+					expRev := cpOut.Revision
+					if _, err := st.CommitSourceBatch(ctx, CommitSourceBatchInput{
+						InstanceID:       instID,
+						ExpectedRevision: &expRev,
+						HasCheckpoint:    false,
+						Items: []domain.SourceBatchItem{{
+							EntityEntry: &domain.EntityBatchEntry{
+								EntityKey:     entityKey10,
+								ObservedState: "open",
+								ObservedHash:  "reverted-open-t3",
+							},
+						}},
+					}); err != nil {
+						_ = st.Close()
+						t.Fatalf("batch silent observed revert: %v", err)
+					}
+				}
+
+				// Step 3: Reopen DB via store.Open -> legacy v1 checkpoint MUST NOT replay closed!
+				if err := st.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				stReopen, err := Open(ctx, Options{DBPath: dbPath})
+				if err != nil {
+					t.Fatalf("reopen store.Open: %v", err)
+				}
+				defer func() { _ = stReopen.Close() }()
+
+				got, err := stReopen.EntityGet(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+				if err != nil {
+					t.Fatalf("EntityGet after reopen: %v", err)
+				}
+				if got.Entity.ObservedState != "open" || got.Entity.ObservedHash != "reverted-open-t3" {
+					t.Fatalf("old v1 checkpoint replayed after silent revert: %+v", got.Entity)
+				}
+			})
+		}
+	})
+
+	t.Run("human_triage_does_not_block_b1_silent_close_absorption", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "r1b1-human-triage.sqlite")
+		st, err := Open(ctx, Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		seedActiveGitHubSourceInstance(t, st, instID)
+
+		created, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+			SourceKey:     instID,
+			EntityKey:     entityKey10,
+			ObservedState: "open",
+			ObservedHash:  "hash-open-t1",
+			Emit: &domain.EntityObserveEmit{
+				ExternalID:  fmt.Sprintf("github:%d:issue:10:e1:u%d:k0:hash-open-t1", repoID, t1.Unix()),
+				Change:      domain.ObservationChangeCreated,
+				Kind:        "github.issue",
+				Title:       "Issue #10",
+				Content:     "open at t1",
+				ContentType: domain.ContentTypeMarkdown,
+				OccurredAt:  ptrString(t1.Format(time.RFC3339)),
+				Metadata:    json.RawMessage(`{"repo_id":90401,"stream":"issues","number":10,"state":"open"}`),
+			},
+		})
+		if err != nil {
+			t.Fatalf("seed #10: %v", err)
+		}
+
+		// B1 silent close saved into legacy v1 checkpoint.
+		if _, err := st.CommitSourceBatch(ctx, CommitSourceBatchInput{
+			InstanceID:     instID,
+			CheckpointJSON: makeV1ClosedCP(t2, "hash-closed-t2"),
+			HasCheckpoint:  true,
+		}); err != nil {
+			t.Fatalf("seed v1 checkpoint: %v", err)
+		}
+
+		// Human edits summary via EntityTriage AFTER B1 silent close — MUST NOT write observation guard!
+		if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+			EntityID:         created.Entity.ID,
+			TriageStatus:     domain.TriageStatusArchived,
+			Actor:            domain.TriageActorHuman,
+			ExpectedRevision: 0,
+			Summary:          domain.Set("human note edited after B1 silent close"),
+		}); err != nil {
+			t.Fatalf("EntityTriage: %v", err)
+		}
+		assertGuardRow(t, st, false)
+
+		// Upgrade consolidation MUST still absorb B1 silent close while keeping human summary & triage!
+		if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+			t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
+		}
+		got, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+		if err != nil {
+			t.Fatalf("EntityGet: %v", err)
+		}
+		if got.Entity.ObservedState != "closed" || got.Entity.ObservedHash != "hash-closed-t2" {
+			t.Fatalf("human triage wrongly blocked B1 silent close absorption: %+v", got.Entity)
+		}
+		if got.Entity.TriageStatus != domain.TriageStatusArchived || got.Entity.Summary == nil || *got.Entity.Summary != "human note edited after B1 silent close" {
+			t.Fatalf("human triage metadata lost during absorption: %+v", got.Entity)
+		}
+	})
+}
+
+func TestConsolidateLegacyGitHubEntitiesR1b2TimestampUnitSeparationAndConservativeGuard(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	t2 := now.Add(-20 * time.Minute)
+	t3 := t2.Add(10 * time.Minute)
+	const (
+		instID = "inst-r1b2"
+		repoID = 90501
+	)
+	entityKey10 := fmt.Sprintf("github:%d:issue:10", repoID)
+
+	cases := []struct {
+		name string
+		item map[string]any
+	}{
+		{
+			name: "explicit_u_unix_seconds",
+			item: map[string]any{"h": "stale-closed-u", "t": t2.UnixMilli(), "c": true, "ls": "c", "u": t2.Unix(), "k": 0},
+		},
+		{
+			name: "missing_u_with_ms_t_only",
+			item: map[string]any{"h": "stale-closed-no-u", "t": t2.UnixMilli(), "c": true, "ls": "c"},
+		},
+		{
+			name: "zero_u_with_ms_t",
+			item: map[string]any{"h": "stale-closed-zero-u", "t": t2.UnixMilli(), "c": true, "ls": "c", "u": 0},
+		},
+		{
+			name: "millisecond_u_normalized_to_seconds",
+			item: map[string]any{"h": "stale-closed-ms-u", "t": t2.UnixMilli(), "c": true, "ls": "c", "u": t2.UnixMilli()},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), tc.name+".sqlite")
+			clk := &mutableClock{now: t2}
+			st, err := Open(ctx, Options{DBPath: dbPath, Clock: clk})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			seedActiveGitHubSourceInstance(t, st, instID)
+
+			// Seed stale legacy v1 checkpoint at t2.
+			cpV1, _ := json.Marshal(map[string]any{
+				"schema_version": 1,
+				"repos": map[string]any{
+					"org/r1": map[string]any{
+						"repo_id":   repoID,
+						"full_name": "org/r1",
+						"issues": map[string]any{
+							"watermark": t2.Format(time.RFC3339),
+							"items": map[string]any{
+								"10": tc.item,
+							},
+						},
+						"pulls":    map[string]any{"items": map[string]any{}},
+						"releases": map[string]any{"items": map[string]any{}},
+					},
+				},
+			})
+			if _, err := st.CommitSourceBatch(ctx, CommitSourceBatchInput{
+				InstanceID:     instID,
+				CheckpointJSON: cpV1,
+				HasCheckpoint:  true,
+			}); err != nil {
+				_ = st.Close()
+				t.Fatalf("seed stale v1 checkpoint: %v", err)
+			}
+
+			// Advance clock 10 minutes to t3 and create a newer host observation (legacy-style external_id
+			// AND clear any obs_guard row so this test specifically exercises R1-b-2 timestamp comparison!).
+			clk.now = t3
+			created, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+				SourceKey:     instID,
+				EntityKey:     entityKey10,
+				ObservedState: "open",
+				ObservedHash:  "newer-open-t3",
+				Emit: &domain.EntityObserveEmit{
+					ExternalID:  fmt.Sprintf("github:%d:issue:10:e1:u%d:k0:newer-open-t3", repoID, t3.Unix()),
+					Change:      domain.ObservationChangeCreated,
+					Kind:        "github.issue",
+					Title:       "Newer Issue #10 at t3",
+					Content:     "open at t3",
+					ContentType: domain.ContentTypeMarkdown,
+					OccurredAt:  ptrString(t3.Format(time.RFC3339)),
+					Metadata:    json.RawMessage(`{"repo_id":90501,"stream":"issues","number":10,"state":"open"}`),
+				},
+			})
+			if err != nil {
+				_ = st.Close()
+				t.Fatalf("seed newer #10 at t3: %v", err)
+			}
+
+			// Deliberately remove the R1-b-1 guard key so reopen exercises R1-b-2 timestamp separation directly!
+			if _, err := st.db.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?`, legacyGitHubObsGuardKey(instID)); err != nil {
+				_ = st.Close()
+				t.Fatalf("clear obs guard: %v", err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// Reopen DB via store.Open -> MUST preserve newer open (t3) and NEVER regress to stale closed (t2)!
+			stReopen, err := Open(ctx, Options{DBPath: dbPath})
+			if err != nil {
+				t.Fatalf("reopen store.Open: %v", err)
+			}
+			defer func() { _ = stReopen.Close() }()
+
+			got, err := stReopen.EntityGet(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})
+			if err != nil {
+				t.Fatalf("EntityGet after reopen: %v", err)
+			}
+			if got.Entity.ObservedState != "open" || got.Entity.ObservedHash != "newer-open-t3" || got.Entity.ObservationSeq != 1 {
+				t.Fatalf("R1-b-2 failed (%s): stale closed v1 checkpoint overwrote 10m-newer open entity: %+v", tc.name, got.Entity)
+			}
+		})
+	}
+}

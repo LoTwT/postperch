@@ -62,19 +62,27 @@ func ensureOrphanTombstoneSourceTx(ctx context.Context, conn *sql.Conn, sourceKe
 
 // resolveActiveSourceKeyTx resolves the active source_key bound to a source plugin instance.
 func resolveActiveSourceKeyTx(ctx context.Context, conn *sql.Conn, instanceID string) (string, error) {
-	var sourceKey string
+	sourceKey, _, err := resolveActiveSourceMetaTx(ctx, conn, instanceID)
+	return sourceKey, err
+}
+
+func resolveActiveSourceMetaTx(ctx context.Context, conn *sql.Conn, instanceID string) (string, string, error) {
+	var (
+		sourceKey string
+		pluginID  string
+	)
 	err := conn.QueryRowContext(
 		ctx,
-		`SELECT source_key FROM sources WHERE bound_instance_id = ? AND status = 'active'`,
+		`SELECT source_key, plugin_id FROM sources WHERE bound_instance_id = ? AND status = 'active'`,
 		instanceID,
-	).Scan(&sourceKey)
+	).Scan(&sourceKey, &pluginID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", domain.Conflict(fmt.Sprintf("source plugin instance %q has no active bound source", instanceID))
+		return "", "", domain.Conflict(fmt.Sprintf("source plugin instance %q has no active bound source", instanceID))
 	}
 	if err != nil {
-		return "", fmt.Errorf("resolve active source for instance %q: %w", instanceID, err)
+		return "", "", fmt.Errorf("resolve active source for instance %q: %w", instanceID, err)
 	}
-	return sourceKey, nil
+	return sourceKey, pluginID, nil
 }
 
 // SourceGet fetches a single source by source_key.

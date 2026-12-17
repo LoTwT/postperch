@@ -842,7 +842,7 @@ func (s *SQLiteStore) EntityObserve(
 
 	var output domain.EntityObserveOutput
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		out, err := s.observeEntityTx(ctx, wtx, input, nil, false)
+		out, err := s.observeEntityTx(ctx, wtx, input, nil, false, true)
 		if err != nil {
 			return err
 		}
@@ -861,6 +861,7 @@ func (s *SQLiteStore) observeEntityTx(
 	input domain.EntityObserveInput,
 	expect *domain.EntityBatchExpect,
 	allowGeneratedExternalID bool,
+	recordObsGuard bool,
 ) (domain.EntityObserveOutput, error) {
 	src, err := scanSource(
 		wtx.conn.QueryRowContext(
@@ -915,6 +916,11 @@ func (s *SQLiteStore) observeEntityTx(
 			existing.ID,
 		); err != nil {
 			return domain.EntityObserveOutput{}, fmt.Errorf("silent update entity (%q, %q): %w", input.SourceKey, input.EntityKey, err)
+		}
+		if recordObsGuard && src.PluginID == githubSourcePluginID && src.BoundInstanceID != nil {
+			if err := recordLegacyGitHubObsGuardIfLegacyTx(ctx, wtx.conn, input.SourceKey, *src.BoundInstanceID, []string{input.EntityKey}, nowISO); err != nil {
+				return domain.EntityObserveOutput{}, err
+			}
 		}
 		updated := existing.Clone()
 		updated.ObservedState = input.ObservedState
@@ -1110,6 +1116,11 @@ func (s *SQLiteStore) observeEntityTx(
 		}
 		if _, err := wtx.appendEvent(ctx, ev); err != nil {
 			return domain.EntityObserveOutput{}, err
+		}
+		if recordObsGuard && src.PluginID == githubSourcePluginID && src.BoundInstanceID != nil {
+			if err := recordLegacyGitHubObsGuardIfLegacyTx(ctx, wtx.conn, input.SourceKey, *src.BoundInstanceID, []string{input.EntityKey}, nowISO); err != nil {
+				return domain.EntityObserveOutput{}, err
+			}
 		}
 
 		return domain.EntityObserveOutput{
@@ -1329,6 +1340,11 @@ func (s *SQLiteStore) observeEntityTx(
 			return domain.EntityObserveOutput{}, fmt.Errorf("build entity.triaged auto-archive event: %w", err)
 		}
 		if _, err := wtx.appendEvent(ctx, triEv); err != nil {
+			return domain.EntityObserveOutput{}, err
+		}
+	}
+	if recordObsGuard && src.PluginID == githubSourcePluginID && src.BoundInstanceID != nil {
+		if err := recordLegacyGitHubObsGuardIfLegacyTx(ctx, wtx.conn, input.SourceKey, *src.BoundInstanceID, []string{input.EntityKey}, nowISO); err != nil {
 			return domain.EntityObserveOutput{}, err
 		}
 	}
