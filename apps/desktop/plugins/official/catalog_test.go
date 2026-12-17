@@ -49,7 +49,7 @@ func TestDefaultProductionOfficialCatalogContainsGitHubSource(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected postperch.github-source in OfficialCatalog()")
 	}
-	if item.Name != "GitHub 公开仓库来源" || item.Version != "1.1.0" || item.Role != plugins.RoleSource || item.EntryFilename != "github-source.ts" {
+	if item.Name != "GitHub 公开仓库来源" || item.Version != "1.2.0" || item.Role != plugins.RoleSource || item.EntryFilename != "github-source.ts" {
 		t.Fatalf("unexpected github-source metadata: %+v", item)
 	}
 	if err := ValidateSHA256Hex(item.ArtifactSHA256); err != nil {

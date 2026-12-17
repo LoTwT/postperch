@@ -29,6 +29,7 @@ type SandboxOptions struct {
 	Config              map[string]any
 	KVStore             KVStore
 	BatchCommitter      BatchCommitter
+	EntityLookup        EntityLookupStore
 	SecretProvider      SecretProvider
 	Redactor            *Redactor
 	Resolver            IPResolver
@@ -62,6 +63,7 @@ type Sandbox struct {
 	config           map[string]any
 	kv               KVStore
 	committer        BatchCommitter
+	entityLookup     EntityLookupStore
 	secrets          SecretProvider
 	redactor         *Redactor
 	netGuard         *NetworkGuard
@@ -218,6 +220,7 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 		config:           cfgCopy,
 		kv:               opts.KVStore,
 		committer:        opts.BatchCommitter,
+		entityLookup:     opts.EntityLookup,
 		secrets:          opts.SecretProvider,
 		redactor:         redactor,
 		netGuard:         netGuard,

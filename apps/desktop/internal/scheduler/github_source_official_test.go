@@ -186,6 +186,7 @@ func buildRealOfficialGitHubSandbox(
 		Config:         cfg,
 		KVStore:        NewSQLiteKVStore(st),
 		BatchCommitter: committer,
+		EntityLookup:   NewSQLiteEntityLookupStore(st),
 		SecretProvider: secProv,
 		BaseTransport:  transport,
 	})
@@ -224,6 +225,14 @@ func callOfficialSyncDirect(
 	}
 	m, _ := raw.(map[string]any)
 	return m, nil
+}
+
+func githubEntityKeyFromMessage(m domain.Message) string {
+	ext := strings.TrimPrefix(m.ExternalID, domain.ReservedObservationExternalIDPrefix)
+	if idx := strings.LastIndex(ext, "#"); idx > 0 {
+		return ext[:idx]
+	}
+	return ext
 }
 
 func listAllSourceMessages(t *testing.T, st *store.SQLiteStore, sourceID string) []domain.Message {
@@ -536,12 +545,8 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 	if strings.Contains(relMsg.Title, "v0.9.0 — v0.9.0") || !strings.Contains(relMsg.Title, "v0.9.0") {
 		t.Fatalf("release title duplicated or lost tag_name: %q", relMsg.Title)
 	}
-	t1Sec := now.Add(-2 * time.Hour).Unix()
-	t4Sec := now.Add(-30 * time.Minute).Unix()
-	t5Sec := now.Add(-15 * time.Minute).Unix()
-	wantRel9002Prefix := fmt.Sprintf("github:10001:release:9002:e1:u%d:k0:", t1Sec)
-	if !strings.HasPrefix(relMsg.ExternalID, wantRel9002Prefix) {
-		t.Fatalf("release external_id not bound to numeric release.id + u<ts>:k0: got %q want prefix %q", relMsg.ExternalID, wantRel9002Prefix)
+	if githubEntityKeyFromMessage(*relMsg) != "github:10001:release:9002" || relMsg.ExternalID != "__obs__:github:10001:release:9002#1" || relMsg.ObservationSeq != 1 {
+		t.Fatalf("release entity/external_id mismatch: entity_key=%q external_id=%q seq=%d", githubEntityKeyFromMessage(*relMsg), relMsg.ExternalID, relMsg.ObservationSeq)
 	}
 
 	cp, found, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
@@ -608,25 +613,39 @@ func TestOfficialGitHubSourceThreeStreamsAndFormatting(t *testing.T) {
 	}
 
 	allMsgs := listAllSourceMessages(t, h.store, inst.InstanceID)
-	if len(allMsgs) != 8 {
-		t.Fatalf("expected 8 total messages across 4 rounds, got %d", len(allMsgs))
+	// MessageList returns head messages (1 per entity): 4 entities across 8 total observations (Issue #10 x3, PR #20 x2, Release 9002 x1, Release 9003 x2).
+	if len(allMsgs) != 4 {
+		t.Fatalf("expected 4 head messages (1 per entity) across 4 rounds, got %d", len(allMsgs))
 	}
-	wantReopenPrefix := fmt.Sprintf("github:10001:issue:10:e1:u%d:k0:", t4Sec)
-	wantPromotePrefix := fmt.Sprintf("github:10001:release:9003:e1:u%d:k1:", t5Sec)
+	var totalObs int
+	for _, m := range allMsgs {
+		eg, egErr := h.store.EntityGet(ctx, domain.EntityGetInput{EntityID: m.EntityID})
+		if egErr != nil {
+			t.Fatalf("EntityGet(%s): %v", m.EntityID, egErr)
+		}
+		totalObs += len(eg.Observations)
+	}
+	if totalObs != 8 {
+		t.Fatalf("expected 8 total observations across 4 entities, got %d", totalObs)
+	}
+	const (
+		wantReopenExtID  = "__obs__:github:10001:issue:10#3"
+		wantPromoteExtID = "__obs__:github:10001:release:9003#2"
+	)
 	var foundReopened, foundPromoted bool
 	for _, m := range allMsgs {
-		if strings.HasPrefix(m.ExternalID, wantReopenPrefix) {
+		if m.ExternalID == wantReopenExtID && m.ObservationSeq == 3 {
 			foundReopened = true
 		}
-		if strings.HasPrefix(m.ExternalID, wantPromotePrefix) && strings.Contains(m.Content, "预发布转为正式版") {
+		if m.ExternalID == wantPromoteExtID && m.ObservationSeq == 2 && strings.Contains(m.Content, "预发布转为正式版") {
 			foundPromoted = true
 		}
 	}
 	if !foundReopened {
-		t.Fatalf("missing A->B->A reopened issue message with prefix %q", wantReopenPrefix)
+		t.Fatalf("missing A->B->A reopened issue message with external_id %q", wantReopenExtID)
 	}
 	if !foundPromoted {
-		t.Fatalf("missing promoted release message bound to release.id=9003 with prefix %q", wantPromotePrefix)
+		t.Fatalf("missing promoted release message bound to release.id=9003 with external_id %q", wantPromoteExtID)
 	}
 	mu.Lock()
 	if metaHits != 4 {
@@ -1574,7 +1593,7 @@ func TestOfficialGitHubSourceR1MidPageSplitFailureNoDataLoss(t *testing.T) {
 	}
 	found149 := false
 	for _, m := range allMsgs {
-		if strings.Contains(m.ExternalID, ":pr:149:") {
+		if githubEntityKeyFromMessage(m) == "github:7101:pr:149" {
 			found149 = true
 			break
 		}
@@ -1792,12 +1811,12 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 		var doc3 map[string]any
 		_ = json.Unmarshal(cp3.CheckpointJSON, &doc3)
 		pulls3 := doc3["repos"].(map[string]any)["org/natevict"].(map[string]any)["pulls"].(map[string]any)
-		items3 := pulls3["items"].(map[string]any)
-		if len(items3) != 300 {
-			t.Fatalf("expected exactly 300 items after cap enforcement, got %d", len(items3))
+		if _, hasItems := pulls3["items"]; hasItems {
+			t.Fatalf("v1.2.0 checkpoint must NOT retain legacy items cache, got %+v", pulls3["items"])
 		}
-		if _, stillThere := items3["1"]; stillThere {
-			t.Fatalf("closed PR #1 should have been naturally evicted by 300 open PRs")
+		snap1, err := h.store.LookupEntitiesByBoundInstance(ctx, inst.InstanceID, []string{"github:7301:pr:1"}, nil)
+		if err != nil || snap1["github:7301:pr:1"].State != "closed" || snap1["github:7301:pr:1"].Seq != 2 {
+			t.Fatalf("PR #1 must remain durably tracked in host entities without 300-item eviction, got snap=%+v err=%v", snap1, err)
 		}
 
 		// Round 4: Unchanged rescan of evicted closed PR #1 -> 0 new messages!
@@ -1956,19 +1975,17 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 		var doc map[string]any
 		_ = json.Unmarshal(cp.CheckpointJSON, &doc)
 		reposMap := doc["repos"].(map[string]any)
-		totalKept := 0
 		for _, r := range repos {
 			rm := reposMap[r].(map[string]any)
 			for _, sn := range []string{"issues", "pulls", "releases"} {
-				totalKept += len(rm[sn].(map[string]any)["items"].(map[string]any))
+				if _, hasItems := rm[sn].(map[string]any)["items"]; hasItems {
+					t.Fatalf("v1.2.0 checkpoint %s.%s must NOT store items map", r, sn)
+				}
 			}
 		}
-		if totalKept > 3000 {
-			t.Fatalf("global checkpoint items exceeded 3000 cap: got %d", totalKept)
-		}
-		g1IssuesItems := reposMap["org/g1"].(map[string]any)["issues"].(map[string]any)["items"].(map[string]any)
-		if len(g1IssuesItems) >= 260 {
-			t.Fatalf("expected closed org/g1 issues to be evicted under global 3000 cap, kept=%d", len(g1IssuesItems))
+		snapG1, err := h.store.LookupEntitiesByBoundInstance(ctx, inst.InstanceID, []string{"github:7400:issue:1"}, nil)
+		if err != nil || snapG1["github:7400:issue:1"].State != "closed" || snapG1["github:7400:issue:1"].Seq != 1 {
+			t.Fatalf("org/g1 issue #1 must remain durably tracked past 3,000 entities without eviction, got snap=%+v err=%v", snapG1, err)
 		}
 
 		// Unchanged rescan of all 3120 items (120 of which were evicted!) -> MUST commit 0 duplicates!

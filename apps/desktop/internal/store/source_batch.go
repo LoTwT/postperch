@@ -14,9 +14,12 @@ import (
 
 // CommitSourceBatchInput defines an atomic source ingestion batch with optional revision and
 // checkpoint value CAS, forced source_id binding, and write-point runGen verification (R4 / R1-b).
+// Callers may populate either legacy Messages or ordered Items (legacy messages and/or entity entries),
+// but not both. Whenever Items contains any EntityEntry, ExpectedRevision is mandatory.
 type CommitSourceBatchInput struct {
 	InstanceID         string
 	Messages           []domain.MessageCreateInput
+	Items              []domain.SourceBatchItem
 	CheckpointJSON     json.RawMessage
 	HasCheckpoint      bool
 	ExpectedRevision   *int64
@@ -27,10 +30,11 @@ type CommitSourceBatchInput struct {
 
 // CommitSourceBatchOutput reports the outcome of CommitSourceBatch.
 type CommitSourceBatchOutput struct {
-	InsertedCount     int
-	DeduplicatedCount int
-	Revision          int64
-	Messages          []domain.Message
+	InsertedCount        int
+	DeduplicatedCount    int
+	ObservedUpdatedCount int
+	Revision             int64
+	Messages             []domain.Message
 }
 
 // SourceCheckpointGet reads the current persisted source checkpoint for instanceID.
@@ -81,6 +85,51 @@ func (s *SQLiteStore) CommitSourceBatch(
 	}
 	if input.ExpectedCheckpoint != nil && len(bytes.TrimSpace(*input.ExpectedCheckpoint)) > 0 && !json.Valid(*input.ExpectedCheckpoint) {
 		return CommitSourceBatchOutput{}, domain.InvalidArgument("expected_checkpoint must be valid JSON")
+	}
+	if len(input.Messages) > 0 && len(input.Items) > 0 {
+		return CommitSourceBatchOutput{}, domain.InvalidArgument("cannot specify both Messages and Items in CommitSourceBatchInput")
+	}
+
+	items := input.Items
+	if len(items) == 0 && len(input.Messages) > 0 {
+		items = make([]domain.SourceBatchItem, len(input.Messages))
+		for i := range input.Messages {
+			msgCopy := input.Messages[i]
+			items[i] = domain.SourceBatchItem{LegacyMessage: &msgCopy}
+		}
+	}
+
+	if len(items) > domain.MaxBatchEntryCount {
+		return CommitSourceBatchOutput{}, domain.InvalidArgument(
+			fmt.Sprintf("batch contains %d entries, exceeding limit of %d", len(items), domain.MaxBatchEntryCount),
+		)
+	}
+	hasEntityEntry := false
+	emitCount := 0
+	for i, item := range items {
+		hasLegacy := item.LegacyMessage != nil
+		hasEntity := item.EntityEntry != nil
+		if hasLegacy == hasEntity {
+			return CommitSourceBatchOutput{}, domain.InvalidArgument(
+				fmt.Sprintf("messages[%d]: item must contain exactly one of legacy message or entity entry", i),
+			)
+		}
+		if hasEntity {
+			hasEntityEntry = true
+			if item.EntityEntry.Emit != nil {
+				emitCount++
+			}
+		} else {
+			emitCount++
+		}
+	}
+	if emitCount > domain.MaxBatchEmitCount {
+		return CommitSourceBatchOutput{}, domain.InvalidArgument(
+			fmt.Sprintf("batch emits %d messages, exceeding limit of %d", emitCount, domain.MaxBatchEmitCount),
+		)
+	}
+	if hasEntityEntry && input.ExpectedRevision == nil {
+		return CommitSourceBatchOutput{}, domain.InvalidArgument("expected_revision is required when committing entity entries")
 	}
 
 	var output CommitSourceBatchOutput
@@ -157,14 +206,53 @@ func (s *SQLiteStore) CommitSourceBatch(
 			}
 		}
 
-		// 5. Insert/deduplicate all messages with source_id hard-bound to resolved active source_key.
+		// 5. Apply all legacy messages and entity entries sequentially with source_id hard-bound
+		//    to resolved active source_key so plugins can never forge another source.
 		nowISO := domain.FormatUTC(s.clock.Now())
-		outMessages := make([]domain.Message, 0, len(input.Messages))
+		outMessages := make([]domain.Message, 0, emitCount)
 		insertedCount := 0
 		dedupCount := 0
+		observedUpdatedCount := 0
 
-		for idx, rawMsg := range input.Messages {
-			msgInput := rawMsg
+		for idx, item := range items {
+			if item.EntityEntry != nil {
+				entry := *item.EntityEntry
+				if err := domain.ValidateEntityBatchEntry(sourceKey, entry); err != nil {
+					return fmt.Errorf("messages[%d]: %w", idx, err)
+				}
+				obsOut, err := s.observeEntityTx(
+					ctx,
+					wtx,
+					domain.EntityObserveInput{
+						SourceKey:     sourceKey,
+						EntityKey:     entry.EntityKey,
+						ObservedState: entry.ObservedState,
+						ObservedHash:  entry.ObservedHash,
+						Emit:          entry.Emit,
+					},
+					entry.Expect,
+					true,
+				)
+				if err != nil {
+					return fmt.Errorf("messages[%d]: %w", idx, err)
+				}
+				if entry.Emit == nil {
+					observedUpdatedCount++
+				} else if obsOut.Deduplicated {
+					dedupCount++
+					if obsOut.Message != nil {
+						outMessages = append(outMessages, *obsOut.Message)
+					}
+				} else {
+					insertedCount++
+					if obsOut.Message != nil {
+						outMessages = append(outMessages, *obsOut.Message)
+					}
+				}
+				continue
+			}
+
+			msgInput := *item.LegacyMessage
 			// Hard-bind source_id = resolved active source_key so plugins can never forge another source.
 			msgInput.SourceID = sourceKey
 			if err := domain.ValidateMessageCreateInput(msgInput); err != nil {
@@ -359,10 +447,11 @@ func (s *SQLiteStore) CommitSourceBatch(
 		}
 
 		output = CommitSourceBatchOutput{
-			InsertedCount:     insertedCount,
-			DeduplicatedCount: dedupCount,
-			Revision:          nextRev,
-			Messages:          outMessages,
+			InsertedCount:        insertedCount,
+			DeduplicatedCount:    dedupCount,
+			ObservedUpdatedCount: observedUpdatedCount,
+			Revision:             nextRev,
+			Messages:             outMessages,
 		}
 		return nil
 	})

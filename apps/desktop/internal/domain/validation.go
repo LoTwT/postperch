@@ -64,6 +64,13 @@ func ValidateMessageCreateInput(in MessageCreateInput) error {
 	if err := requireNonEmptyString("external_id", in.ExternalID); err != nil {
 		return err
 	}
+	if strings.HasPrefix(in.ExternalID, ReservedObservationExternalIDPrefix) {
+		return InvalidArgument(fmt.Sprintf("external_id must not use reserved prefix %q", ReservedObservationExternalIDPrefix))
+	}
+	return validateMessagePayloadFields(in)
+}
+
+func validateMessagePayloadFields(in MessageCreateInput) error {
 	if err := requireNonEmptyString("kind", in.Kind); err != nil {
 		return err
 	}
@@ -447,11 +454,95 @@ func ValidateEntityTriageInput(in EntityTriageInput) (ValidatedEntityTriageInput
 	}, nil
 }
 
+func ValidateEntityKey(key string) error {
+	if err := requireNonEmptyString("entity_key", key); err != nil {
+		return err
+	}
+	if len(key) > MaxEntityKeyBytes {
+		return InvalidArgument(fmt.Sprintf("entity_key exceeds maximum length of %d bytes", MaxEntityKeyBytes))
+	}
+	return nil
+}
+
+func ValidateEntityLookupKeys(keys []string) error {
+	if len(keys) > MaxEntityLookupKeys {
+		return InvalidArgument(fmt.Sprintf("entities.lookup accepts at most %d keys", MaxEntityLookupKeys))
+	}
+	totalBytes := 0
+	for i, key := range keys {
+		if err := ValidateEntityKey(key); err != nil {
+			return InvalidArgument(fmt.Sprintf("keys[%d]: %v", i, err))
+		}
+		totalBytes += len(key)
+		if totalBytes > MaxEntityLookupInputBytes {
+			return InvalidArgument(fmt.Sprintf("entities.lookup total input exceeds %d bytes", MaxEntityLookupInputBytes))
+		}
+	}
+	return nil
+}
+
+func ValidateEntityBatchExpect(expect *EntityBatchExpect) error {
+	if expect == nil {
+		return nil
+	}
+	if expect.Exists == nil && expect.State == nil && expect.Hash == nil && expect.Seq == nil {
+		return InvalidArgument("expect must specify at least one condition (exists, state, hash, or seq)")
+	}
+	if expect.Exists != nil && !*expect.Exists {
+		if expect.State != nil || expect.Hash != nil || expect.Seq != nil {
+			return InvalidArgument("expect cannot combine exists=false with state, hash, or seq")
+		}
+	}
+	if expect.Seq != nil && *expect.Seq < 0 {
+		return InvalidArgument("expect.seq must be a non-negative integer")
+	}
+	return nil
+}
+
+func ValidateEntityBatchEntry(sourceKey string, entry EntityBatchEntry) error {
+	if err := requireNonEmptyString("source_key", sourceKey); err != nil {
+		return err
+	}
+	if err := ValidateEntityKey(entry.EntityKey); err != nil {
+		return err
+	}
+	if err := ValidateEntityBatchExpect(entry.Expect); err != nil {
+		return err
+	}
+	if entry.Emit != nil {
+		if !entry.Emit.Change.IsValid() {
+			return InvalidArgument(`change must be one of "created", "terminal", "revive", "lifecycle_other", or "update"`)
+		}
+		if entry.Emit.ExternalID != "" {
+			if strings.TrimSpace(entry.Emit.ExternalID) == "" {
+				return InvalidArgument("emit.external_id must not be whitespace-only")
+			}
+			if strings.HasPrefix(entry.Emit.ExternalID, ReservedObservationExternalIDPrefix) {
+				return InvalidArgument(fmt.Sprintf("emit.external_id must not use reserved prefix %q", ReservedObservationExternalIDPrefix))
+			}
+		}
+		if err := validateMessagePayloadFields(MessageCreateInput{
+			SourceID:    sourceKey,
+			ExternalID:  entry.Emit.ExternalID,
+			Kind:        entry.Emit.Kind,
+			Title:       entry.Emit.Title,
+			Content:     entry.Emit.Content,
+			ContentType: entry.Emit.ContentType,
+			OccurredAt:  entry.Emit.OccurredAt,
+			OriginalURL: entry.Emit.OriginalURL,
+			Metadata:    entry.Emit.Metadata,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func ValidateEntityObserveInput(in EntityObserveInput) error {
 	if err := requireNonEmptyString("source_key", in.SourceKey); err != nil {
 		return err
 	}
-	if err := requireNonEmptyString("entity_key", in.EntityKey); err != nil {
+	if err := ValidateEntityKey(in.EntityKey); err != nil {
 		return err
 	}
 	if in.Emit != nil {

@@ -167,6 +167,7 @@ type Manager struct {
 	secProvider     *SecretsStoreProvider
 	kvStore         *SQLiteKVStore
 	committer       *SQLiteBatchCommitter
+	entityLookup    *SQLiteEntityLookupStore
 	clock           domain.Clock
 	idGen           domain.IDGenerator
 	resolver        plugins.IPResolver
@@ -253,6 +254,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		secProvider:     NewSecretsStoreProvider(opts.Secrets),
 		kvStore:         NewSQLiteKVStore(opts.Store),
 		committer:       NewSQLiteBatchCommitter(opts.Store),
+		entityLookup:    NewSQLiteEntityLookupStore(opts.Store),
 		clock:           clock,
 		idGen:           idGen,
 		resolver:        opts.Resolver,
@@ -1873,6 +1875,7 @@ func (m *Manager) buildSandbox(
 		Config:              cfgCopy,
 		KVStore:             m.kvStore,
 		BatchCommitter:      m.committer,
+		EntityLookup:        m.entityLookup,
 		SecretProvider:      secProvider,
 		Redactor:            redactor,
 		Resolver:            m.resolver,

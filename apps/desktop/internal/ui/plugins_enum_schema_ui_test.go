@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/LoTwT/postperch/apps/desktop/internal/scheduler"
 	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 	mygoui "github.com/egoist/mygo/ui"
 )
@@ -226,8 +227,8 @@ func TestPluginSchemaEnumLabelsInvalidValueAndMalformedXOrderTolerance(t *testin
 		"max_content_bytes":      float64(8192),
 	}
 	strVals, boolVals := configValuesToDraft(v110Specs, legacyV100Cfg)
-	if strVals["issue_state"] != "open" || strVals["pr_state"] != "open" || strVals["tracked_close_action"] != "notify" {
-		t.Fatalf("v1.0.0->v1.1.0 enum defaults mismatch: issue_state=%q pr_state=%q tracked_close_action=%q",
+	if strVals["issue_state"] != "open" || strVals["pr_state"] != "open" || strVals["tracked_close_action"] != "update_entity" {
+		t.Fatalf("v1.0.0->v1.2.0 enum defaults mismatch: issue_state=%q pr_state=%q tracked_close_action=%q",
 			strVals["issue_state"], strVals["pr_state"], strVals["tracked_close_action"])
 	}
 	if boolVals["include_draft_prs"] != false || boolVals["notify_on_metadata_changes"] != false || boolVals["ignore_bots"] != true {
@@ -316,8 +317,8 @@ func TestPluginEnumSegmentedSelectorInstallDetailUpgradeAndViewportFit(t *testin
 		t.Fatalf("click cfg-field-issue_state-open: %v", err)
 	}
 	scrollAreaDown(t, tt, "plugin-detail-scroll", 220)
-	if err := tt.Click("cfg-field-tracked_close_action-notify"); err != nil {
-		t.Fatalf("click cfg-field-tracked_close_action-notify: %v", err)
+	if err := tt.Click("cfg-field-tracked_close_action-update_entity"); err != nil {
+		t.Fatalf("click cfg-field-tracked_close_action-update_entity: %v", err)
 	}
 	scrollAreaDown(t, tt, "plugin-detail-scroll", 180)
 	if err := tt.Focus("cfg-field-include_labels"); err != nil {
@@ -349,7 +350,7 @@ func TestPluginEnumSegmentedSelectorInstallDetailUpgradeAndViewportFit(t *testin
 		t.Fatalf("GetPlugin after save: %v", err)
 	}
 	cfgUpdated := decodePluginConfigMap(updatedInst.ConfigJSON)
-	if cfgUpdated["issue_state"] != "open" || cfgUpdated["tracked_close_action"] != "notify" {
+	if cfgUpdated["issue_state"] != "open" || cfgUpdated["tracked_close_action"] != "update_entity" {
 		t.Fatalf("updated enum values mismatch: %+v", cfgUpdated)
 	}
 	incRaw, _ := cfgUpdated["include_labels"].([]any)
@@ -426,19 +427,19 @@ func TestPluginEnumSegmentedSelectorInstallDetailUpgradeAndViewportFit(t *testin
 	}
 	ttNew.Frame()
 	upgradeModalTexts := strings.Join(ttNew.Texts(), "\n")
-	if !strings.Contains(upgradeModalTexts, "v1.0.0 → v1.1.0") {
-		t.Fatalf("upgrade modal missing v1.0.0 → v1.1.0, texts:\n%s", upgradeModalTexts)
+	if !strings.Contains(upgradeModalTexts, "v1.0.0 → v1.2.0") {
+		t.Fatalf("upgrade modal missing v1.0.0 → v1.2.0, texts:\n%s", upgradeModalTexts)
 	}
 	if err := ttNew.Click("确认升级并授权"); err != nil {
 		t.Fatalf("click 确认升级并授权: %v", err)
 	}
 	ttNew.Frame()
 
-	// After upgrade, detail form MUST display v1.1.0 enum labels & saving without editing persists schema defaults.
+	// After upgrade, detail form MUST display v1.2.0 enum labels & saving without editing persists schema defaults.
 	detailTexts := strings.Join(ttNew.Texts(), "\n")
-	for _, want := range []string{"v1.1.0", "仅开放 (open)", "全部状态 (all)", "推送关闭/合并更新", "静默忽略关闭", "忽略机器人账号（Bot）", "首次扫描每流最多条数"} {
+	for _, want := range []string{"v1.2.0", "仅开放 (open)", "全部状态 (all)", "更新实体状态（推送时间线）", "静默忽略关闭", "忽略机器人账号（Bot）", "首次扫描每流最多条数"} {
 		if !strings.Contains(detailTexts, want) {
-			t.Fatalf("upgraded v1.1.0 detail form missing %q; texts:\n%s", want, detailTexts)
+			t.Fatalf("upgraded v1.2.0 detail form missing %q; texts:\n%s", want, detailTexts)
 		}
 	}
 	scrollAreaDown(t, ttNew, "plugin-detail-scroll", 1200)
@@ -452,10 +453,10 @@ func TestPluginEnumSegmentedSelectorInstallDetailUpgradeAndViewportFit(t *testin
 		t.Fatalf("ListPlugins after upgrade save: len=%d err=%v", len(afterList), err)
 	}
 	afterCfg := decodePluginConfigMap(afterList[0].ConfigJSON)
-	if afterCfg["issue_state"] != "open" || afterCfg["pr_state"] != "open" || afterCfg["tracked_close_action"] != "notify" ||
+	if afterCfg["issue_state"] != "open" || afterCfg["pr_state"] != "open" || afterCfg["tracked_close_action"] != "update_entity" ||
 		afterCfg["ignore_bots"] != true || afterCfg["include_draft_prs"] != false || afterCfg["notify_on_metadata_changes"] != false ||
 		afterCfg["max_initial_items_per_stream"] != float64(20) {
-		t.Fatalf("upgraded v1.1.0 default config values not persisted cleanly: %+v", afterCfg)
+		t.Fatalf("upgraded v1.2.0 default config values not persisted cleanly: %+v", afterCfg)
 	}
 	assertNoForbiddenInternalCopy(t, ttNew)
 	assertReactiveHygiene(t, ttNew)
@@ -556,5 +557,142 @@ func TestPluginSchemaEnumNullAndEmptyOptionWhitelistR5(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPluginSchemaXEnumAliasesGenericAndGitHubNotifyNormalization(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Generic plugin-agnostic x-enum-aliases parsing, normalization, and malformed tolerance.
+	genericSchema := json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"delivery_mode": {
+				"type": "string",
+				"title": "投递策略",
+				"enum": ["canonical_push", "silent_drop"],
+				"default": "legacy_push",
+				"x-enum-labels": {
+					"canonical_push": "规范推送",
+					"silent_drop": "静默丢弃"
+				},
+				"x-enum-aliases": {
+					"legacy_push": "canonical_push",
+					"old_drop": "silent_drop",
+					"dangling_target": "not_in_enum",
+					"bad_target_type": 12345,
+					"canonical_push": "silent_drop",
+					"": "canonical_push"
+				}
+			},
+			"broken_aliases_type": {
+				"type": "string",
+				"title": "畸形别名表",
+				"enum": ["alpha", "beta"],
+				"default": "alpha",
+				"x-enum-aliases": ["not", "an", "object"]
+			}
+		}
+	}`)
+	specs := parseConfigSchema(genericSchema, nil)
+	if len(specs) != 2 {
+		t.Fatalf("expected 2 specs, got %d", len(specs))
+	}
+	byKey := map[string]configFieldSpec{}
+	for _, sp := range specs {
+		byKey[sp.Key] = sp
+	}
+	dm := byKey["delivery_mode"]
+	if defVal, ok := schemaEnumDefaultValue(dm); !ok || defVal != "canonical_push" {
+		t.Fatalf("aliased default must normalize to canonical_push, got ok=%v val=%q", ok, defVal)
+	}
+	if dm.EnumAliases["legacy_push"] != "canonical_push" || dm.EnumAliases["old_drop"] != "silent_drop" {
+		t.Fatalf("valid x-enum-aliases missing: %+v", dm.EnumAliases)
+	}
+	if _, hasDangling := dm.EnumAliases["dangling_target"]; hasDangling {
+		t.Fatalf("alias targeting non-enum value must be ignored: %+v", dm.EnumAliases)
+	}
+	if _, hasBadType := dm.EnumAliases["bad_target_type"]; hasBadType {
+		t.Fatalf("non-string alias target must be ignored: %+v", dm.EnumAliases)
+	}
+	if _, hasCollision := dm.EnumAliases["canonical_push"]; hasCollision {
+		t.Fatalf("alias colliding with canonical enum value must be ignored: %+v", dm.EnumAliases)
+	}
+	if dm.EnumOptionLabel("legacy_push") != "规范推送" {
+		t.Fatalf("EnumOptionLabel should resolve alias to canonical label, got %q", dm.EnumOptionLabel("legacy_push"))
+	}
+	if len(byKey["broken_aliases_type"].EnumAliases) != 0 {
+		t.Fatalf("malformed non-object x-enum-aliases should be tolerated as empty map, got %+v", byKey["broken_aliases_type"].EnumAliases)
+	}
+
+	// Backfill normalizes legacy stored alias into canonical enum value.
+	strVals, _ := configValuesToDraft(specs, map[string]any{"delivery_mode": "old_drop"})
+	if strVals["delivery_mode"] != "silent_drop" {
+		t.Fatalf("configValuesToDraft expected old_drop -> silent_drop, got %q", strVals["delivery_mode"])
+	}
+	// Save validation also normalizes alias into canonical enum value, while still rejecting unknown values.
+	cfgNorm, err := parseDraftToConfigMap(specs, map[string]string{"delivery_mode": "legacy_push"}, nil, nil)
+	if err != nil {
+		t.Fatalf("parseDraftToConfigMap alias normalization failed: %v", err)
+	}
+	if cfgNorm["delivery_mode"] != "canonical_push" {
+		t.Fatalf("parseDraftToConfigMap expected legacy_push -> canonical_push, got %#v", cfgNorm["delivery_mode"])
+	}
+	if _, err := parseDraftToConfigMap(specs, map[string]string{"delivery_mode": "dangling_target"}, nil, nil); err == nil {
+		t.Fatalf("dangling alias target not in enum must still be rejected")
+	}
+
+	// 2. Real UI detail form E2E: legacy github-source instance storing tracked_close_action="notify"
+	//    opens cleanly as "更新实体状态（推送时间线）" and saves normalized "update_entity"!
+	dataDir := t.TempDir()
+	svc := newCatalogUITestAppService(t, dataDir, nil, nil)
+	defer func() { _ = svc.Close() }()
+
+	artPath, err := svc.MaterializeOfficialPlugin("postperch.github-source")
+	if err != nil {
+		t.Fatalf("MaterializeOfficialPlugin: %v", err)
+	}
+	preview, err := svc.PreviewPlugin(artPath, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin: %v", err)
+	}
+	inst, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+		DisplayName:            "Legacy Notify GitHub",
+		ArtifactPath:           artPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config: map[string]any{
+			"repos":                []string{"LoTwT/PostPerch"},
+			"tracked_close_action": "notify",
+		},
+		Paused: true,
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin with legacy notify config: %v", err)
+	}
+
+	tt := mygoui.NewTester(NewMainView(svc), 1280, 800)
+	if err := tt.Click("nav-插件管理"); err != nil {
+		t.Fatalf("click nav-插件管理: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("更新实体状态（推送时间线）") {
+		t.Fatalf("expected canonical label for normalized notify alias in detail view, texts=%v", tt.Texts())
+	}
+
+	// Save without modifying the field -> MUST persist canonical "update_entity" instead of "notify"!
+	scrollAreaDown(t, tt, "plugin-detail-scroll", 1200)
+	if err := tt.Click("plugin-save-config"); err != nil {
+		t.Fatalf("click plugin-save-config: %v", err)
+	}
+	tt.Frame()
+
+	saved, err := svc.GetPlugin(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("GetPlugin after save: %v", err)
+	}
+	savedCfg := decodePluginConfigMap(saved.ConfigJSON)
+	if savedCfg["tracked_close_action"] != "update_entity" {
+		t.Fatalf("expected UI save to normalize tracked_close_action notify -> update_entity, got %#v", savedCfg["tracked_close_action"])
 	}
 }
