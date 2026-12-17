@@ -122,6 +122,9 @@ func TestDefaultProductionOfficialCatalogContainsOfficialPlugins(t *testing.T) {
 	if !slices.Equal(whItem.Manifest.Permissions.Secrets, []string{"auth_secret", "hmac_secret"}) {
 		t.Fatalf("unexpected webhook-target secrets: %v", whItem.Manifest.Permissions.Secrets)
 	}
+	if !slices.Equal(whItem.Manifest.Permissions.OptionalSecrets, []string{"auth_secret", "hmac_secret"}) {
+		t.Fatalf("unexpected webhook-target optional_secrets: %v", whItem.Manifest.Permissions.OptionalSecrets)
+	}
 	if !slices.Equal(whItem.Manifest.Permissions.CryptoHMACSecrets, []string{"hmac_secret"}) {
 		t.Fatalf("unexpected webhook-target crypto_hmac_secrets: %v", whItem.Manifest.Permissions.CryptoHMACSecrets)
 	}

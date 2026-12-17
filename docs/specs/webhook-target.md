@@ -20,11 +20,12 @@
   - `derive_hosts_from_config: ["webhook_url"]`（动态域名严格派生自用户授权的 `webhook_url`）；
   - `allow_public_redirects: false`（Target 角色强制禁止 `3xx` 重定向）；
   - `allow_loopback_config: false`（严禁内网、本机回环与元数据地址）。
-- **凭据权限与五元组绑定（均可选，可留空）**：
+- **凭据权限与五元组绑定（均显式声明可选，可留空）**：
   - `permissions.secrets: ["auth_secret", "hmac_secret"]`；
+  - `permissions.optional_secrets: ["auth_secret", "hmac_secret"]`（通用显式可选凭据声明，由 Manifest 校验确保均已声明于 `permissions.secrets`、无空串且去重）；
   - `permissions.auth_bindings`：单条派生五元组 `{ secret_ref: "auth_secret", optional: true, from_config_key: "webhook_url", methods: ["POST", "HEAD"], header_name: "Authorization", header_template: "Bearer {{secret}}" }`——配置 `auth_secret` 时由 Go 宿主在匹配目标的 `POST`/`HEAD` 请求自动注入 `Authorization: Bearer <secret>`，留空则跳过注入；
   - `permissions.crypto_hmac_secrets: ["hmac_secret"]`——发送前通过只读宿主 API **`host.crypto.hasHmacSecret("hmac_secret")`** 检查是否已配置有效密钥；缺失或空字符串返回 `false`（跳过签名），存在则返回 `true` 并调用 `host.crypto.hmacSha256("hmac_secret", bodyStr)`；**Keychain 锁定或底层存储故障时强制抛错阻断发送，绝不静默降级为无签名发送**；
-  - 插件详情与安装审查弹窗对 `auth_secret` 与 `hmac_secret` 槽位显示「可选」标识，提示用户两者均可按需留空。
+  - 插件详情与安装审查弹窗依据 Manifest 显式声明（`optional_secrets` 与 `auth_bindings[].optional`）对 `auth_secret` 与 `hmac_secret` 槽位显示「可选」标识，提示用户两者均可按需留空。
 
 ---
 
@@ -100,14 +101,14 @@ PostPerch Desktop 详情页支持查看并向目标外发某事项实体的**历
 - **正文**：优先取 `message.content`（为空时依次回退 `summary` / `title`），按 **`4000` UTF-8 字节**执行码点边界安全截断（超长附加 `...`，绝不劈裂中文或 emoji 多字节 UTF-8 序列）；
 - **`Title` 头**：清洗控制字符（`\r\n\t` 转空格，移除其余 `0x00..0x1f`/`0x7f`）并按 **`256` UTF-8 字节**安全截断；纯可打印 ASCII（且不含 `=?`）直出，非 ASCII 按 **RFC 2047 UTF-8 Base64**（`=?UTF-8?B?...?=`，每段载荷 `<= 45` UTF-8 字节以遵守单编码词 `<= 75` 字符限制）分段编码；
 - **`Tags` 头**：取 `message.labels`，逐项移除控制字符与逗号 `,`、去重并按单个 `<= 64B` / 最多 20 项 / 总长 `<= 512B` 逗号拼接，空结果省略该头；
-- **`Click` 头**：仅当 `message.original_url` 严格为无控制字符、无空白且长度 `<= 2048B` 的 `http://` 或 `https://` URL 时附加，否则省略；
+- **`Click` 头**：仅当 `message.original_url` 严格为无控制字符、无空白、无 userinfo（`@`）、长度 `<= 2048B` 且具备合法非空主机（域名/IPv4/方括号 IPv6）与可选有效端口（纯数字 `1..65535`）的 `http://` 或 `https://` URL 时附加，否则省略；
 - **`Priority` 头**：仅当 `ntfy_priority != "default"` 时附加（`min` / `low` / `high` / `urgent`）。
 
 ### 4.4 统一幂等头、HMAC 签名与 512B 脱敏回执
 
 - **幂等头**：两种格式均携带 `X-PostPerch-Delivery-Id: <delivery.delivery_id>`；
 - **统一原始字节 HMAC 签名**：当 `host.crypto.hasHmacSecret("hmac_secret")` 返回 `true` 时，对**最终发送的原始 UTF-8 正文字节**（`envelope` 为序列化 JSON 字符串，`ntfy` 为截断后的最终纯文本正文）计算 `host.crypto.hmacSha256("hmac_secret", bodyStr)` 并附加 `X-PostPerch-Signature-256: sha256=<hex>`；
-- **512B UTF-8 安全脱敏回执**：上游返回 `2xx` 时，响应体已先经宿主 `NetworkGuard` 完成全出口密钥脱敏（包含 `auth_secret` 与 `hmac_secret` 及其编码变体），再由插件构造结构化回执 `{ status, format, delivery_id, body_preview? }` 并按 UTF-8 码点边界截断使整体回执 JSON 严格 `<= 512` 字节，落库前再经 `TargetRunner` 二次脱敏。
+- **512B UTF-8 安全脱敏回执**：上游返回 `2xx` 时，响应体已先经宿主 `NetworkGuard` 完成全出口密钥脱敏（包含 `auth_secret` 与 `hmac_secret` 及其编码变体），再由插件按与 Go `encoding/json` 一致的转义字节成本（含 `U+2028`、`U+2029`、`<`、`>`、`&` 及控制字符的 `\uXXXX` 6 字节转义膨胀）构造结构化回执 `{ status, format, delivery_id, body_preview? }` 并按 Unicode 码点边界截断，严格保证最终落库 `deliveries.receipt_json` `<= 512` UTF-8 字节且零劈裂多字节字符，落库前再经 `TargetRunner` 二次脱敏。
 
 ---
 
@@ -135,5 +136,5 @@ PostPerch Desktop 详情页支持查看并向目标外发某事项实体的**历
 | 发送前 `ssrf_blocked` / `domain_denied` / `tls_error` / `!may_have_sent` 的 `redirect_blocked` | `failed` | `failed` | 确定未发送应用层请求 |
 | 超时 / 连接中断 / 未知网络异常 | `unknown` | `abandon` | 可能已送达；非幂等目标绝不自动重试 |
 | `response_too_large` / `unsupported_encoding` | `unknown` | `unknown` | 上游已收包但回包被宿主阻断（0 字节暴露 JS） |
-| 已发 `POST` 后收到禁止跳转（`redirect_blocked` 且 `may_have_sent == true`） | `unknown` | `unknown` | `POST` 已到达第一跳上游（绝不跟随 `Location`，重定向目标实收 0 请求），宿主与插件统一按 `unknown` 结算 |
+| 已发 `POST` 后收到禁止跳转（含带 `If-None-Match` 收到 `304`，`redirect_blocked` 且 `may_have_sent == true`） | `unknown` | `unknown` | `POST` 已到达第一跳上游（`304` 仅对 `GET`/`HEAD` 放行，绝不跟随 `Location`，重定向目标实收 0 请求），宿主与插件统一按 `unknown` 结算 |
 | 在途期间修改 `webhook_url` 或删除 Target | 按 `R5-a`/`R5-b` 结算 | 按 `R5-a`/`R5-b` 结算 | 宿主保证旧交付绝不改投新目标（`destBHits == 0`） |

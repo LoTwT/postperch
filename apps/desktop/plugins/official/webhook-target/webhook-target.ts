@@ -15,6 +15,7 @@
       "allow_loopback_config": false
     },
     "secrets": ["auth_secret", "hmac_secret"],
+    "optional_secrets": ["auth_secret", "hmac_secret"],
     "auth_bindings": [
       {
         "secret_ref": "auth_secret",
@@ -133,7 +134,9 @@ const RFC2047_MAX_CHUNK_BYTES = 45;
 
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
-const HTTP_URL_RE = /^https?:\/\/[^\s/?#]+(?:[/?#][^\s]*)?$/i;
+const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const DIGITS_ONLY_RE = /^\d+$/;
+const HEX_GROUP_RE = /^[0-9A-Fa-f]{1,4}$/;
 
 const RESERVED_HEADERS: Record<string, boolean> = {
   authorization: true,
@@ -303,6 +306,95 @@ function hasControlChar(raw: string): boolean {
   return /[\x00-\x1f\x7f]/.test(raw);
 }
 
+function isValidIPv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) {
+    return false;
+  }
+  for (let i = 0; i < 4; i++) {
+    const p = parts[i];
+    if (!p || p.length > 3 || !DIGITS_ONLY_RE.test(p)) {
+      return false;
+    }
+    if (p.length > 1 && p[0] === "0") {
+      return false;
+    }
+    const n = Number(p);
+    if (!Number.isFinite(n) || n < 0 || n > 255) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidIPv6(addr: string): boolean {
+  if (!addr || addr.indexOf(":") < 0) {
+    return false;
+  }
+  const doubleColonIdx = addr.indexOf("::");
+  if (doubleColonIdx >= 0 && addr.indexOf("::", doubleColonIdx + 2) >= 0) {
+    return false;
+  }
+  const hasCompression = doubleColonIdx >= 0;
+  const halves = hasCompression ? [addr.slice(0, doubleColonIdx), addr.slice(doubleColonIdx + 2)] : [addr];
+  let groups = 0;
+
+  for (let h = 0; h < halves.length; h++) {
+    const half = halves[h];
+    if (half === "") {
+      continue;
+    }
+    const parts = half.split(":");
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part) {
+        return false;
+      }
+      const isLast = h === halves.length - 1 && i === parts.length - 1;
+      if (part.indexOf(".") >= 0) {
+        if (!isLast || !isValidIPv4(part)) {
+          return false;
+        }
+        groups += 2;
+      } else {
+        if (!HEX_GROUP_RE.test(part)) {
+          return false;
+        }
+        groups += 1;
+      }
+    }
+  }
+  return hasCompression ? groups < 8 : groups === 8;
+}
+
+function isValidHostname(host: string): boolean {
+  if (!host || host.length > 253) {
+    return false;
+  }
+  const normalized = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (!normalized) {
+    return false;
+  }
+  if (/^\d+(?:\.\d+)*$/.test(normalized)) {
+    return isValidIPv4(normalized);
+  }
+  const labels = normalized.split(".");
+  for (let i = 0; i < labels.length; i++) {
+    if (!HOST_LABEL_RE.test(labels[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidPort(portStr: string): boolean {
+  if (!portStr || portStr.length > 5 || !DIGITS_ONLY_RE.test(portStr)) {
+    return false;
+  }
+  const port = Number(portStr);
+  return Number.isFinite(port) && port >= 1 && port <= 65535;
+}
+
 function isValidHTTPURL(raw: string, maxBytes: number): boolean {
   if (!raw || hasControlChar(raw) || /\s/.test(raw)) {
     return false;
@@ -310,7 +402,62 @@ function isValidHTTPURL(raw: string, maxBytes: number): boolean {
   if (utf8ByteLength(raw) > maxBytes) {
     return false;
   }
-  return HTTP_URL_RE.test(raw);
+  const lower = raw.toLowerCase();
+  let schemeLen = 0;
+  if (lower.startsWith("https://")) {
+    schemeLen = 8;
+  } else if (lower.startsWith("http://")) {
+    schemeLen = 7;
+  } else {
+    return false;
+  }
+
+  const rest = raw.slice(schemeLen);
+  let authEnd = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i];
+    if (ch === "/" || ch === "?" || ch === "#") {
+      authEnd = i;
+      break;
+    }
+  }
+  const authority = rest.slice(0, authEnd);
+  if (!authority || authority.indexOf("@") >= 0 || authority.indexOf("\\") >= 0) {
+    return false;
+  }
+
+  if (authority.startsWith("[")) {
+    const closeIdx = authority.indexOf("]");
+    if (closeIdx <= 1) {
+      return false;
+    }
+    const ipv6 = authority.slice(1, closeIdx);
+    if (!isValidIPv6(ipv6)) {
+      return false;
+    }
+    const tail = authority.slice(closeIdx + 1);
+    if (tail === "") {
+      return true;
+    }
+    if (!tail.startsWith(":")) {
+      return false;
+    }
+    return isValidPort(tail.slice(1));
+  }
+
+  if (authority.indexOf("[") >= 0 || authority.indexOf("]") >= 0) {
+    return false;
+  }
+  const colonIdx = authority.indexOf(":");
+  if (colonIdx >= 0) {
+    if (authority.indexOf(":", colonIdx + 1) >= 0) {
+      return false;
+    }
+    const host = authority.slice(0, colonIdx);
+    const portStr = authority.slice(colonIdx + 1);
+    return isValidHostname(host) && isValidPort(portStr);
+  }
+  return isValidHostname(authority);
 }
 
 function parseAndValidateConfig(): ParsedConfig {
@@ -514,6 +661,76 @@ function buildNtfyBody(message: MessagePayload): string {
   return truncateUTF8Bytes(raw, MAX_NTFY_BODY_BYTES, "...");
 }
 
+// Exact byte length contributed by one Unicode code point inside a Go encoding/json string
+// (with default EscapeHTML=true: <, >, &, U+2028, U+2029, and control chars other than \n/\r/\t
+// are escaped as 6-byte \uXXXX sequences).
+function goJSONCodePointBytes(cp: number): number {
+  if (cp >= 0xd800 && cp <= 0xdfff) {
+    return 6;
+  }
+  if (
+    cp === 0x22 || // "
+    cp === 0x5c || // \
+    cp === 0x0a || // \n
+    cp === 0x0d || // \r
+    cp === 0x09 // \t
+  ) {
+    return 2;
+  }
+  if (
+    cp < 0x20 ||
+    cp === 0x3c || // <
+    cp === 0x3e || // >
+    cp === 0x26 || // &
+    cp === 0x2028 || // Line Separator
+    cp === 0x2029 // Paragraph Separator
+  ) {
+    return 6;
+  }
+  return codePointUTF8Len(cp);
+}
+
+function goJSONStringInnerBytes(str: string): number {
+  let total = 0;
+  for (let i = 0; i < str.length; ) {
+    const cp = str.codePointAt(i) as number;
+    const step = cp > 0xffff ? 2 : 1;
+    total += goJSONCodePointBytes(cp);
+    i += step;
+  }
+  return total;
+}
+
+function truncateByGoJSONBytes(
+  str: string,
+  maxBytes: number,
+  ellipsis: string
+): string {
+  if (maxBytes <= 0) {
+    return "";
+  }
+  if (goJSONStringInnerBytes(str) <= maxBytes) {
+    return str;
+  }
+  const ellBytes = goJSONStringInnerBytes(ellipsis);
+  const useEllipsis = ellBytes > 0 && maxBytes > ellBytes;
+  const budget = useEllipsis ? maxBytes - ellBytes : maxBytes;
+  let used = 0;
+  let endIdx = 0;
+  for (let i = 0; i < str.length; ) {
+    const cp = str.codePointAt(i) as number;
+    const step = cp > 0xffff ? 2 : 1;
+    const cBytes = goJSONCodePointBytes(cp);
+    if (used + cBytes > budget) {
+      break;
+    }
+    used += cBytes;
+    endIdx = i + step;
+    i += step;
+  }
+  return str.slice(0, endIdx) + (useEllipsis ? ellipsis : "");
+}
+
 function buildBoundedReceipt(
   status: number,
   format: string,
@@ -530,36 +747,29 @@ function buildBoundedReceipt(
     return base;
   }
 
-  const overhead = utf8ByteLength(
-    JSON.stringify({
-      status,
-      format,
-      delivery_id: deliveryId,
-      body_preview: "",
-    })
+  const fixedTemplateBytes = utf8ByteLength(
+    '{"body_preview":"","delivery_id":"","format":"","status":}'
   );
-  let budget = MAX_RECEIPT_BYTES - overhead;
+  const overhead =
+    fixedTemplateBytes +
+    goJSONStringInnerBytes(deliveryId) +
+    goJSONStringInnerBytes(format) +
+    String(status).length;
+  const budget = MAX_RECEIPT_BYTES - overhead;
   if (budget <= 0) {
     return base;
   }
 
-  while (budget > 0) {
-    const preview = truncateUTF8Bytes(trimmed, budget, "...");
-    const candidate: Record<string, unknown> = {
-      status,
-      format,
-      delivery_id: deliveryId,
-      body_preview: preview,
-    };
-    const encodedLen = utf8ByteLength(JSON.stringify(candidate));
-    if (encodedLen <= MAX_RECEIPT_BYTES) {
-      return candidate;
-    }
-    const excess = encodedLen - MAX_RECEIPT_BYTES;
-    const step = excess > 2 ? Math.ceil(excess / 2) : 1;
-    budget -= step;
+  const preview = truncateByGoJSONBytes(trimmed, budget, "...");
+  if (!preview) {
+    return base;
   }
-  return base;
+  return {
+    status,
+    format,
+    delivery_id: deliveryId,
+    body_preview: preview,
+  };
 }
 
 function parseRetryAfterMs(raw: unknown): number {

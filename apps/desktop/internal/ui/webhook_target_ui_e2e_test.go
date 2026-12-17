@@ -17,8 +17,10 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
 	"github.com/LoTwT/postperch/apps/desktop/internal/scheduler"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
+	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 )
 
 func TestOfficialWebhookTargetDesktopUIEndToEnd(t *testing.T) {
@@ -325,4 +327,68 @@ func TestOfficialWebhookTargetDesktopUIEndToEnd(t *testing.T) {
 	waitUntilUI(2*time.Second, func() bool {
 		return tt.HasText("历史快照标题 #1") || tt.HasText(fmt.Sprintf("%s", persisted.TargetID))
 	}, "expected delivered record visible in 交付记录 view")
+}
+
+func TestIsSecretSlotOptionalMatrix(t *testing.T) {
+	// 1. Pure HMAC secret WITHOUT optional_secrets -> conservatively false.
+	pureHMACRequired := &plugins.Manifest{
+		Permissions: plugins.ManifestPermissions{
+			Secrets:           []string{"hmac_secret"},
+			CryptoHMACSecrets: []string{"hmac_secret"},
+		},
+	}
+	if isSecretSlotOptional(pureHMACRequired, "hmac_secret") {
+		t.Fatalf("pure HMAC secret without optional_secrets must default to false")
+	}
+
+	// 2. Pure HMAC secret WITH explicit optional_secrets -> true.
+	pureHMACOptional := &plugins.Manifest{
+		Permissions: plugins.ManifestPermissions{
+			Secrets:           []string{"hmac_secret"},
+			OptionalSecrets:   []string{"hmac_secret"},
+			CryptoHMACSecrets: []string{"hmac_secret"},
+		},
+	}
+	if !isSecretSlotOptional(pureHMACOptional, "hmac_secret") {
+		t.Fatalf("pure HMAC secret listed in optional_secrets must return true")
+	}
+
+	// 3. Required auth_binding (optional=false) ALWAYS takes precedence over optional_secrets -> false.
+	requiredBindingConflict := &plugins.Manifest{
+		Permissions: plugins.ManifestPermissions{
+			Secrets:         []string{"api_token"},
+			OptionalSecrets: []string{"api_token"},
+			AuthBindings: []plugins.AuthBinding{
+				{SecretRef: "api_token", Optional: false},
+			},
+		},
+	}
+	if isSecretSlotOptional(requiredBindingConflict, "api_token") {
+		t.Fatalf("required auth_binding (optional=false) must override optional_secrets and return false")
+	}
+
+	// 4. Optional auth_binding (optional=true) without optional_secrets -> true.
+	optionalBindingOnly := &plugins.Manifest{
+		Permissions: plugins.ManifestPermissions{
+			Secrets: []string{"github_pat"},
+			AuthBindings: []plugins.AuthBinding{
+				{SecretRef: "github_pat", Optional: true},
+			},
+		},
+	}
+	if !isSecretSlotOptional(optionalBindingOnly, "github_pat") {
+		t.Fatalf("all-optional auth_binding must return true")
+	}
+
+	// 5. Official postperch.webhook-target manifest -> both auth_secret and hmac_secret are true.
+	whItem, ok := official.OfficialCatalog().Get("postperch.webhook-target")
+	if !ok {
+		t.Fatalf("postperch.webhook-target missing from OfficialCatalog")
+	}
+	if !isSecretSlotOptional(&whItem.Manifest, "auth_secret") {
+		t.Fatalf("webhook-target auth_secret must be optional")
+	}
+	if !isSecretSlotOptional(&whItem.Manifest, "hmac_secret") {
+		t.Fatalf("webhook-target hmac_secret must be optional")
+	}
 }

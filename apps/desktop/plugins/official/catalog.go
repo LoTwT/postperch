@@ -368,6 +368,7 @@ func cloneManifest(m plugins.Manifest) plugins.Manifest {
 	cp.Permissions.Network.Hosts = slices.Clone(m.Permissions.Network.Hosts)
 	cp.Permissions.Network.DeriveHostsFromConfig = slices.Clone(m.Permissions.Network.DeriveHostsFromConfig)
 	cp.Permissions.Secrets = slices.Clone(m.Permissions.Secrets)
+	cp.Permissions.OptionalSecrets = slices.Clone(m.Permissions.OptionalSecrets)
 	cp.Permissions.CryptoHMACSecrets = slices.Clone(m.Permissions.CryptoHMACSecrets)
 	if len(m.Permissions.AuthBindings) > 0 {
 		cp.Permissions.AuthBindings = make([]plugins.AuthBinding, len(m.Permissions.AuthBindings))

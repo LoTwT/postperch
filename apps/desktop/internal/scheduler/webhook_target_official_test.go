@@ -612,7 +612,7 @@ func TestOfficialWebhookTargetNtfyFormatRFC2047TruncationAndHMAC(t *testing.T) {
 		t.Fatalf("non-http Click URL must be omitted, got %q", got)
 	}
 
-	// 3. Direct sandbox check: control-char Click URL ("https://example.com/ok\r\nX-Evil: 1") is also stripped/omitted.
+	// 3. Direct sandbox check: strict Click URL validation (reject control chars, missing host, bad/out-of-range port, userinfo; accept valid host/IPv6/port URLs).
 	item, _ := official.OfficialCatalog().Get("postperch.webhook-target")
 	cfg := map[string]any{"webhook_url": ntfyURL, "format": "ntfy"}
 	approval, err := plugins.NewApprovalRecord(&item.Manifest, item.SourceBytes, cfg, time.Now().UTC())
@@ -636,35 +636,54 @@ func TestOfficialWebhookTargetNtfyFormatRFC2047TruncationAndHMAC(t *testing.T) {
 		t.Fatalf("NewSandbox: %v", err)
 	}
 	defer sbClick.Close()
-	if _, err := sbClick.Call(ctx, "deliver",
-		map[string]any{
-			"delivery_id":        "dlv-click-ctl",
-			"message_id":         "msg-click-ctl",
-			"target_id":          "tgt-ntfy-default",
-			"target_instance_id": "wh-ntfy-click-ctl",
-			"config_revision":    1,
-			"target_idempotency": "unknown",
-			"request_id":         "req-click-ctl",
-			"attempt_count":      1,
-			"max_attempts":       1,
-			"created_at":         "2026-12-17T08:00:00.000Z",
-		},
-		map[string]any{
-			"id":           "msg-click-ctl",
-			"source_id":    "src-ntfy",
-			"external_id":  "ext-ctl",
-			"kind":         "alert",
-			"title":        "Ctl Click",
-			"content":      "body",
-			"content_type": "text/plain",
-			"received_at":  "2026-12-17T08:00:00.000Z",
-			"original_url": "https://example.com/ok\r\nX-Evil: 1",
-		},
-	); err != nil {
-		t.Fatalf("deliver with control-char Click failed: %v", err)
+
+	clickCases := []struct {
+		name      string
+		origURL   string
+		wantClick string
+	}{
+		{"control_chars", "https://example.com/ok\r\nX-Evil: 1", ""},
+		{"empty_host_with_port", "https://:443/path", ""},
+		{"non_numeric_port", "https://example.com:abc/path", ""},
+		{"port_out_of_range", "https://example.com:99999/path", ""},
+		{"port_zero", "https://example.com:0/path", ""},
+		{"empty_port", "https://example.com:/path", ""},
+		{"userinfo_rejected", "https://user:pass@example.com/path", ""},
+		{"valid_domain_with_port", "https://example.com:8443/path?a=1#frag", "https://example.com:8443/path?a=1#frag"},
+		{"valid_ipv6_with_port", "https://[2001:db8::1]:443/item", "https://[2001:db8::1]:443/item"},
 	}
-	if lastClick != "" {
-		t.Fatalf("control-char Click URL must be omitted, got %q", lastClick)
+	for i, tc := range clickCases {
+		lastClick = "UNSET"
+		if _, err := sbClick.Call(ctx, "deliver",
+			map[string]any{
+				"delivery_id":        fmt.Sprintf("dlv-click-%d", i),
+				"message_id":         fmt.Sprintf("msg-click-%d", i),
+				"target_id":          "tgt-ntfy-default",
+				"target_instance_id": "wh-ntfy-click-ctl",
+				"config_revision":    1,
+				"target_idempotency": "unknown",
+				"request_id":         fmt.Sprintf("req-click-%d", i),
+				"attempt_count":      1,
+				"max_attempts":       1,
+				"created_at":         "2026-12-17T08:00:00.000Z",
+			},
+			map[string]any{
+				"id":           fmt.Sprintf("msg-click-%d", i),
+				"source_id":    "src-ntfy",
+				"external_id":  fmt.Sprintf("ext-click-%d", i),
+				"kind":         "alert",
+				"title":        "Click Validation",
+				"content":      "body",
+				"content_type": "text/plain",
+				"received_at":  "2026-12-17T08:00:00.000Z",
+				"original_url": tc.origURL,
+			},
+		); err != nil {
+			t.Fatalf("deliver Click case %s (%q) failed: %v", tc.name, tc.origURL, err)
+		}
+		if lastClick != tc.wantClick {
+			t.Fatalf("Click case %s (%q): got %q, want %q", tc.name, tc.origURL, lastClick, tc.wantClick)
+		}
 	}
 }
 
@@ -675,12 +694,17 @@ func TestOfficialWebhookTargetCustomHeadersBlockingAndReceiptRedaction(t *testin
 		webhookURL = "https://hooks.example.com/hook"
 	)
 
-	var hits atomic.Int32
+	var (
+		hits        atomic.Int32
+		respBodyMu  sync.Mutex
+		respBodyStr = fmt.Sprintf(`{"echo_auth":"%s","echo_hmac":"%s","msg":"%s"}`, authSecret, hmacSecret, strings.Repeat("中文回执内容🔥", 120))
+	)
 	transport := whRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		hits.Add(1)
-		// Echo both secrets inside a huge multi-byte Chinese response body to test redaction BEFORE UTF-8 truncation <= 512B!
-		echoBody := fmt.Sprintf(`{"echo_auth":"%s","echo_hmac":"%s","msg":"%s"}`, authSecret, hmacSecret, strings.Repeat("中文回执内容🔥", 120))
-		return makeWHResp(req, http.StatusOK, echoBody, map[string]string{
+		respBodyMu.Lock()
+		body := respBodyStr
+		respBodyMu.Unlock()
+		return makeWHResp(req, http.StatusOK, body, map[string]string{
 			"Content-Type": "application/json",
 		}), nil
 	})
@@ -817,6 +841,50 @@ func TestOfficialWebhookTargetCustomHeadersBlockingAndReceiptRedaction(t *testin
 		}
 		if parsed["delivery_id"] != delOut.Delivery.ID {
 			t.Fatalf("receipt delivery_id mismatch: %#v", parsed)
+		}
+
+		// R2 regression: U+2028 / U+2029 / < > & Go JSON escape expansion + Chinese + emoji + dual secret echo MUST stay <= 512 bytes persisted!
+		escapePayloads := []struct {
+			reqID string
+			body  string
+		}{
+			{
+				reqID: "req-rcpt-u2028",
+				body:  strings.Repeat("\u2028a", 200),
+			},
+			{
+				reqID: "req-rcpt-html-u2029-secrets",
+				body:  fmt.Sprintf("%s %s <script>&\"\\\u2029\u2028中文🔥%s", authSecret, hmacSecret, strings.Repeat("<>&&\u2028\u2029中文🔥", 40)),
+			},
+		}
+		for _, ep := range escapePayloads {
+			respBodyMu.Lock()
+			respBodyStr = ep.body
+			respBodyMu.Unlock()
+
+			dEsc, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+				MessageID: msgOut.Message.ID,
+				TargetID:  "tgt-rcpt",
+				RequestID: ep.reqID,
+			})
+			if err != nil {
+				t.Fatalf("DeliveryCreate(%s): %v", ep.reqID, err)
+			}
+			doneEsc := waitForDeliveryStatus(t, st, dEsc.Delivery.ID, domain.DeliveryStatusDelivered)
+			gotBytes := []byte(doneEsc.ReceiptJSON)
+			if len(gotBytes) > 512 {
+				t.Fatalf("R2 violation (%s): persisted receipt_json len=%d > 512: %s", ep.reqID, len(gotBytes), string(gotBytes))
+			}
+			if !utf8.Valid(gotBytes) {
+				t.Fatalf("R2 violation (%s): persisted receipt_json is invalid UTF-8", ep.reqID)
+			}
+			if strings.Contains(string(gotBytes), authSecret) || strings.Contains(string(gotBytes), hmacSecret) {
+				t.Fatalf("R2 violation (%s): receipt leaked secret: %s", ep.reqID, string(gotBytes))
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(gotBytes, &obj); err != nil {
+				t.Fatalf("R2 violation (%s): receipt invalid JSON: %v", ep.reqID, err)
+			}
 		}
 	})
 }
@@ -999,6 +1067,8 @@ func TestOfficialWebhookTargetFullDecisionMatrixAndTargetRunnerAlignment(t *test
 			return makeWHResp(req, http.StatusFound, "", map[string]string{
 				"Location": "https://hooks.example.com/redirected-dest",
 			}), nil
+		case "post_304":
+			return makeWHResp(req, http.StatusNotModified, "", nil), nil
 		default:
 			return makeWHResp(req, http.StatusOK, `{"ok":true}`, nil), nil
 		}
@@ -1096,6 +1166,35 @@ func TestOfficialWebhookTargetFullDecisionMatrixAndTargetRunnerAlignment(t *test
 	if redirectHits.Load() != 0 {
 		t.Fatalf("redirect destination must receive 0 hits, got %d", redirectHits.Load())
 	}
+
+	// R1 regression: POST with custom_headers ["If-None-Match: *"] receiving HTTP 304 MUST NOT bypass redirect_blocked;
+	// it must settle as unknown (redirect_blocked, may_have_sent=true) under BOTH idempotency strategies!
+	mustPreviewAndInstall(t, mgr, InstallPluginInput{
+		InstanceID:   "wh-inm-idem",
+		ArtifactPath: artPath,
+		Config: map[string]any{
+			"webhook_url":    webhookURL,
+			"format":         "envelope",
+			"custom_headers": []string{"If-None-Match: *"},
+		},
+		TargetID:          "tgt-inm-idem",
+		TargetIdempotency: domain.TargetIdempotencyDeliveryID,
+		TargetMaxAttempts: 2,
+	})
+	mustPreviewAndInstall(t, mgr, InstallPluginInput{
+		InstanceID:   "wh-inm-unk",
+		ArtifactPath: artPath,
+		Config: map[string]any{
+			"webhook_url":    webhookURL,
+			"format":         "envelope",
+			"custom_headers": []string{"If-None-Match: *"},
+		},
+		TargetID:          "tgt-inm-unk",
+		TargetIdempotency: domain.TargetIdempotencyUnknown,
+		TargetMaxAttempts: 1,
+	})
+	runCase("m-post-304-idem", "tgt-inm-idem", "post_304", domain.DeliveryStatusUnknown, "redirect_blocked", 1)
+	runCase("m-post-304-unk", "tgt-inm-unk", "post_304", domain.DeliveryStatusUnknown, "redirect_blocked", 1)
 
 	// Also verify TargetRunner.handleDeliverError directly when a target plugin does NOT catch the error!
 	uncaughtPluginPath := filepath.Join(t.TempDir(), "uncaught-target.ts")

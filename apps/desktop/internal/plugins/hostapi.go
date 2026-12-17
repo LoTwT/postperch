@@ -274,18 +274,24 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
-		refStr, err := r.ToString(engine.Arg(args, 0))
-		if err != nil {
-			return engine.Undefined(), err
+		if len(args) != 2 {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.crypto.hmacSha256 requires exactly 2 arguments (secret_ref, payload)"))
 		}
-		payload, err := extractBytesArg(r, engine.Arg(args, 1), s.maxDecodeBytes)
+		refVal := args[0]
+		if !refVal.IsString() {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.crypto.hmacSha256: secret_ref must be a string"))
+		}
+		secretRef := strings.TrimSpace(refVal.AsString().String())
+		if secretRef == "" {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.crypto.hmacSha256: secret_ref must be a non-empty string"))
+		}
+		payload, err := extractStrictBytesArg(args[1], s.maxDecodeBytes, "host.crypto.hmacSha256: payload")
 		if err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
 		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
-		secretRef := strings.TrimSpace(refStr.String())
 		if !slices.Contains(s.manifest.Permissions.CryptoHMACSecrets, secretRef) {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %q is not authorized in crypto_hmac_secrets", ErrSecretNotAuthorized, secretRef))
 		}
@@ -293,6 +299,9 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: secret provider unavailable", ErrSecretNotAuthorized))
 		}
 		secretVal, err := s.secrets.GetSecret(rs.ctx, s.instanceID, secretRef)
+		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
+			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
+		}
 		if err != nil {
 			if errors.Is(err, ErrSecretNotFound) || errors.Is(err, secrets.ErrSecretNotFound) {
 				return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %w: secret %q not configured", ErrSecretNotAuthorized, ErrSecretNotFound, secretRef))
@@ -940,6 +949,27 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("observed_updated"), engine.IntValue(res.ObservedUpdated))
 	_ = outObj.CreateDataPropertyOrThrow(r, engine.InternKey("revision"), engine.Int64Value(res.Revision))
 	return engine.ObjectValue(outObj), nil
+}
+
+func extractStrictBytesArg(v engine.Value, maxBytes int, label string) ([]byte, error) {
+	if v.IsString() {
+		str := v.AsString().String()
+		if maxBytes > 0 && len(str) > maxBytes {
+			return nil, fmt.Errorf("%w: string input %d bytes exceeds limit %d", ErrInputTooLarge, len(str), maxBytes)
+		}
+		return []byte(str), nil
+	}
+	if v.IsObject() {
+		if data, ok := v.AsObject().BufferData(); ok {
+			if maxBytes > 0 && len(data) > maxBytes {
+				return nil, fmt.Errorf("%w: binary input %d bytes exceeds limit %d", ErrInputTooLarge, len(data), maxBytes)
+			}
+			copied := make([]byte, len(data))
+			copy(copied, data)
+			return copied, nil
+		}
+	}
+	return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
 }
 
 func extractBytesArg(r *engine.Realm, v engine.Value, maxBytes int) ([]byte, error) {

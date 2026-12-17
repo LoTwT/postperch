@@ -944,7 +944,7 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	hasCredentials := hasExplicitAuthHeader(outReq.Header)
-	isConditional := isConditionalRequest(outReq.Header)
+	isConditional := isConditionalRequest(outReq)
 	metaMatch, hasMetaMatch := g.matchPublicRepoMetadataRequest(req)
 
 	// Never inject credentials on redirect hops (req.Response != nil).
@@ -1815,11 +1815,14 @@ func hasExplicitAuthHeader(h http.Header) bool {
 	return h.Get("Authorization") != "" || h.Get("Proxy-Authorization") != ""
 }
 
-func isConditionalRequest(h http.Header) bool {
-	if h == nil {
+func isConditionalRequest(req *http.Request) bool {
+	if req == nil || req.Header == nil {
 		return false
 	}
-	return h.Get("If-None-Match") != "" || h.Get("If-Modified-Since") != ""
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return false
+	}
+	return req.Header.Get("If-None-Match") != "" || req.Header.Get("If-Modified-Since") != ""
 }
 
 func isFollowableRedirectStatus(code int) bool {

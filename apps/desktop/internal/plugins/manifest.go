@@ -77,6 +77,7 @@ type Manifest struct {
 type ManifestPermissions struct {
 	Network           NetworkPermissions `json:"network"`
 	Secrets           []string           `json:"secrets,omitempty"`
+	OptionalSecrets   []string           `json:"optional_secrets,omitempty"`
 	AuthBindings      []AuthBinding      `json:"auth_bindings,omitempty"`
 	CryptoHMACSecrets []string           `json:"crypto_hmac_secrets,omitempty"`
 }
@@ -199,6 +200,11 @@ func ParseManifestJSON(data []byte) (*Manifest, error) {
 		m.Permissions.Secrets = wire.SecretSlots
 	}
 
+	for _, rawOpt := range m.Permissions.OptionalSecrets {
+		if strings.TrimSpace(rawOpt) == "" {
+			return nil, fmt.Errorf("%w: optional_secrets entry cannot be empty", ErrManifestInvalid)
+		}
+	}
 	m.normalize()
 	if err := m.Validate(); err != nil {
 		return nil, err
@@ -301,6 +307,7 @@ func (m *Manifest) normalize() {
 	m.Permissions.Network.Hosts = normalizeHostList(m.Permissions.Network.Hosts)
 	m.Permissions.Network.DeriveHostsFromConfig = normalizeStringList(m.Permissions.Network.DeriveHostsFromConfig, false)
 	m.Permissions.Secrets = normalizeStringList(m.Permissions.Secrets, false)
+	m.Permissions.OptionalSecrets = normalizeStringList(m.Permissions.OptionalSecrets, false)
 	m.Permissions.CryptoHMACSecrets = normalizeStringList(m.Permissions.CryptoHMACSecrets, false)
 
 	for i := range m.Permissions.AuthBindings {
@@ -396,6 +403,20 @@ func (m *Manifest) Validate() error {
 			return fmt.Errorf("%w: secret name cannot be empty", ErrManifestInvalid)
 		}
 		secretSet[s] = struct{}{}
+	}
+	optionalSeen := make(map[string]struct{}, len(m.Permissions.OptionalSecrets))
+	for _, optRef := range m.Permissions.OptionalSecrets {
+		trimmed := strings.TrimSpace(optRef)
+		if trimmed == "" {
+			return fmt.Errorf("%w: optional_secrets entry cannot be empty", ErrManifestInvalid)
+		}
+		if _, dup := optionalSeen[trimmed]; dup {
+			return fmt.Errorf("%w: optional_secrets contains duplicate entry %q", ErrManifestInvalid, trimmed)
+		}
+		optionalSeen[trimmed] = struct{}{}
+		if _, ok := secretSet[trimmed]; !ok {
+			return fmt.Errorf("%w: optional_secrets entry %q must be declared in permissions.secrets", ErrManifestInvalid, trimmed)
+		}
 	}
 	for _, hmacRef := range m.Permissions.CryptoHMACSecrets {
 		if _, ok := secretSet[hmacRef]; !ok {
@@ -1019,6 +1040,7 @@ func UpdateApprovalDerivedTargets(
 	approvedPerms.Network.Hosts = normalizeHostList(approvedPerms.Network.Hosts)
 	approvedPerms.Network.DeriveHostsFromConfig = normalizeStringList(approvedPerms.Network.DeriveHostsFromConfig, false)
 	approvedPerms.Secrets = normalizeStringList(approvedPerms.Secrets, false)
+	approvedPerms.OptionalSecrets = normalizeStringList(approvedPerms.OptionalSecrets, false)
 	approvedPerms.CryptoHMACSecrets = normalizeStringList(approvedPerms.CryptoHMACSecrets, false)
 	for i := range approvedPerms.AuthBindings {
 		approvedPerms.AuthBindings[i] = normalizeAuthBinding(approvedPerms.AuthBindings[i])
@@ -1078,6 +1100,7 @@ func VerifyApproval(m *Manifest, artifactBytes []byte, config map[string]any, ap
 	approvedPerms.Network.Hosts = normalizeHostList(approvedPerms.Network.Hosts)
 	approvedPerms.Network.DeriveHostsFromConfig = normalizeStringList(approvedPerms.Network.DeriveHostsFromConfig, false)
 	approvedPerms.Secrets = normalizeStringList(approvedPerms.Secrets, false)
+	approvedPerms.OptionalSecrets = normalizeStringList(approvedPerms.OptionalSecrets, false)
 	approvedPerms.CryptoHMACSecrets = normalizeStringList(approvedPerms.CryptoHMACSecrets, false)
 	for i := range approvedPerms.AuthBindings {
 		approvedPerms.AuthBindings[i] = normalizeAuthBinding(approvedPerms.AuthBindings[i])
@@ -1224,6 +1247,7 @@ func cloneManifestPermissions(p ManifestPermissions) ManifestPermissions {
 			AllowLoopbackConfig:   p.Network.AllowLoopbackConfig,
 		},
 		Secrets:           slices.Clone(p.Secrets),
+		OptionalSecrets:   slices.Clone(p.OptionalSecrets),
 		CryptoHMACSecrets: slices.Clone(p.CryptoHMACSecrets),
 		AuthBindings:      make([]AuthBinding, len(p.AuthBindings)),
 	}

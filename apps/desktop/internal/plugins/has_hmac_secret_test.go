@@ -2,10 +2,14 @@ package plugins
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -266,5 +270,172 @@ export function postUncaught() {
 	}
 	if redirectTargetHits.Load() != 0 {
 		t.Fatalf("redirect target must receive 0 requests, got %d", redirectTargetHits.Load())
+	}
+}
+
+func TestHostCryptoHmacSha256StrictArgValidation(t *testing.T) {
+	const hmacSecret = "hmac_strict_validation_key_9988"
+
+	src := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.hmac-strict-args",
+  "name": "HMAC Strict Args",
+  "version": "1.0.0",
+  "role": "target",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {},
+    "secrets": ["hmac_secret"],
+    "optional_secrets": ["hmac_secret"],
+    "crypto_hmac_secrets": ["hmac_secret"]
+  }
+}
+*/
+export function signString(ref, payload) {
+  return host.crypto.hmacSha256(ref, payload);
+}
+export function signBytes(ref, arr) {
+  return host.crypto.hmacSha256(ref, new Uint8Array(arr));
+}
+export function signArrayRef() {
+  return host.crypto.hmacSha256(["hmac_secret"], "test");
+}
+export function signObjRef() {
+  return host.crypto.hmacSha256({ toString() { return "hmac_secret"; } }, "test");
+}
+export function signOneArg() {
+  return host.crypto.hmacSha256("hmac_secret");
+}
+export function signThreeArgs() {
+  return host.crypto.hmacSha256("hmac_secret", "test", "extra");
+}
+`
+	sb := buildApprovedSandbox(t, src, nil, func(o *SandboxOptions) {
+		o.SecretProvider = MapSecretProvider{"hmac_secret": hmacSecret}
+	})
+
+	// Valid string payload.
+	gotStr, err := sb.Call(context.Background(), "signString", "hmac_secret", "hello-world")
+	if err != nil {
+		t.Fatalf("signString valid failed: %v", err)
+	}
+	mac := hmac.New(sha256.New, []byte(hmacSecret))
+	_, _ = mac.Write([]byte("hello-world"))
+	wantStr := hex.EncodeToString(mac.Sum(nil))
+	if gotStr != wantStr {
+		t.Fatalf("signString = %v, want %s", gotStr, wantStr)
+	}
+
+	// Valid Uint8Array payload.
+	gotU8, err := sb.Call(context.Background(), "signBytes", "hmac_secret", []int{1, 2, 3})
+	if err != nil {
+		t.Fatalf("signBytes valid failed: %v", err)
+	}
+	mac2 := hmac.New(sha256.New, []byte(hmacSecret))
+	_, _ = mac2.Write([]byte{1, 2, 3})
+	wantU8 := hex.EncodeToString(mac2.Sum(nil))
+	if gotU8 != wantU8 {
+		t.Fatalf("signBytes = %v, want %s", gotU8, wantU8)
+	}
+
+	// Strict rejection of coerced/invalid secret_ref, wrong arg counts, and invalid payload types.
+	if _, err := sb.Call(context.Background(), "signArrayRef"); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("signArrayRef expected invalid_argument, got %v", err)
+	}
+	if _, err := sb.Call(context.Background(), "signObjRef"); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("signObjRef expected invalid_argument, got %v", err)
+	}
+	if _, err := sb.Call(context.Background(), "signOneArg"); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("signOneArg expected invalid_argument, got %v", err)
+	}
+	if _, err := sb.Call(context.Background(), "signThreeArgs"); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+		t.Fatalf("signThreeArgs expected invalid_argument, got %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		ref  any
+		body any
+	}{
+		{"num_ref", 123, "test"},
+		{"null_ref", nil, "test"},
+		{"empty_ref", "", "test"},
+		{"space_ref", "   ", "test"},
+		{"num_payload", "hmac_secret", 456},
+		{"null_payload", "hmac_secret", nil},
+		{"array_payload", "hmac_secret", []string{"a"}},
+	} {
+		if _, err := sb.Call(context.Background(), "signString", tc.ref, tc.body); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+			t.Fatalf("%s expected invalid_argument, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestManifestOptionalSecretsValidation(t *testing.T) {
+	validJSON := []byte(`{
+		"schema_version": 1,
+		"id": "postperch.opt-sec-valid",
+		"name": "OptSec",
+		"version": "1.0.0",
+		"role": "target",
+		"entry_lang": "ts",
+		"permissions": {
+			"network": {},
+			"secrets": ["hmac_secret", "auth_secret"],
+			"optional_secrets": ["hmac_secret", "hmac_secret"],
+			"crypto_hmac_secrets": ["hmac_secret"]
+		}
+	}`)
+	m, err := ParseManifestJSON(validJSON)
+	if err != nil {
+		t.Fatalf("ParseManifestJSON valid optional_secrets failed: %v", err)
+	}
+	if !slices.Equal(m.Permissions.OptionalSecrets, []string{"hmac_secret"}) {
+		t.Fatalf("expected deduplicated optional_secrets [hmac_secret], got %v", m.Permissions.OptionalSecrets)
+	}
+
+	// Undeclared entry in optional_secrets must fail.
+	undeclaredJSON := []byte(`{
+		"schema_version": 1,
+		"id": "postperch.opt-sec-bad",
+		"name": "OptSec",
+		"version": "1.0.0",
+		"role": "target",
+		"entry_lang": "ts",
+		"permissions": {
+			"network": {},
+			"secrets": ["hmac_secret"],
+			"optional_secrets": ["unknown_secret"]
+		}
+	}`)
+	if _, err := ParseManifestJSON(undeclaredJSON); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("expected ErrManifestInvalid for undeclared optional_secrets, got %v", err)
+	}
+
+	// Empty or whitespace entry in optional_secrets must fail.
+	for _, rawVal := range []string{`""`, `"   "`} {
+		emptyJSON := []byte(fmt.Sprintf(`{
+			"schema_version": 1,
+			"id": "postperch.opt-sec-empty",
+			"name": "OptSec",
+			"version": "1.0.0",
+			"role": "target",
+			"entry_lang": "ts",
+			"permissions": {
+				"network": {},
+				"secrets": ["hmac_secret"],
+				"optional_secrets": [%s]
+			}
+		}`, rawVal))
+		if _, err := ParseManifestJSON(emptyJSON); !errors.Is(err, ErrManifestInvalid) {
+			t.Fatalf("expected ErrManifestInvalid for empty optional_secrets %s, got %v", rawVal, err)
+		}
+	}
+
+	// Direct Manifest.Validate() rejects duplicate entries and empty entries.
+	dupM := *m
+	dupM.Permissions.OptionalSecrets = []string{"hmac_secret", "hmac_secret"}
+	if err := dupM.Validate(); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("expected ErrManifestInvalid for duplicate optional_secrets in Validate(), got %v", err)
 	}
 }
