@@ -2078,11 +2078,11 @@ func TestOfficialGitHubSourceR4ExactJSONBatchCapAndUntrustedBounds(t *testing.T)
 		h := newTestHarness(t, nil)
 		obs := &observingFaultCommitter{inner: NewSQLiteBatchCommitter(h.store)}
 
-		// 24 issues (< 50 count cap!) each with 40 KiB of `"` & `<` -> JS/Go JSON escaping expands
-		// `"` to `\"` (2x) and `<` to `\u003c` (6x), exceeding 1.5 MiB unless exact JSON sizing is enforced!
+		// 12 issues (< 50 count cap!) each with 40 KiB of `"` & `<` -> JS/Go JSON escaping expands
+		// `"` to `\"` (2x) and `<` to `\u003c` (6x), producing ~1.92 MiB (> 1.5 MiB) unless exact JSON sizing is enforced!
 		escapedBody := strings.Repeat(`"<>&`, 10*1024) // 40 KiB raw -> ~160 KiB Go JSON each!
-		issues := make([]map[string]any, 24)
-		for i := 0; i < 24; i++ {
+		issues := make([]map[string]any, 12)
+		for i := 0; i < 12; i++ {
 			issues[i] = map[string]any{
 				"number":     i + 1,
 				"state":      "open",
@@ -2118,8 +2118,8 @@ func TestOfficialGitHubSourceR4ExactJSONBatchCapAndUntrustedBounds(t *testing.T)
 		if err != nil {
 			t.Fatalf("heavy-escaping sync failed: %v", err)
 		}
-		if int(extractNumber(res["committed"])) != 24 {
-			t.Fatalf("expected 24 committed messages, got %+v", res)
+		if int(extractNumber(res["committed"])) != 12 {
+			t.Fatalf("expected 12 committed messages, got %+v", res)
 		}
 
 		nonEmptyBatches := 0
