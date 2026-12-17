@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -893,4 +894,492 @@ func TestSourcesCheckConstraintsPartialUniqueIndexAndV2ToV4Upgrade(t *testing.T)
 	if err != nil || len(ents.Entities) != 1 || ents.Entities[0].EntityKey != "msg:m-v2-1" || ents.Entities[0].SourceKey != "orphan-v2" {
 		t.Fatalf("unexpected v2->v4 entity backfill: %+v (err=%v)", ents, err)
 	}
+
+	// R2: orphan source_id from v2->v4 migration must be recorded in used_instance_ids and blocked from reuse.
+	if _, _, err := upgraded.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+		InstanceID:           "orphan-v2",
+		PluginID:             "postperch.test-source",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Reuse Orphan ID",
+		ArtifactPath:         "/p/s.ts",
+		ApprovedSHA256:       "aaa",
+		ApprovedManifestJSON: json.RawMessage(`{"id":"postperch.test-source","role":"source"}`),
+		ApprovalRecordJSON:   json.RawMessage(`{}`),
+	}, nil); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("expected conflict reusing migrated orphan source_id in Phase 1, got %v", err)
+	}
+}
+
+func TestR1HumanMetadataEditVsExplicitStatusIntent(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t, Options{})
+	if _, err := st.PluginInstanceCreate(ctx, domain.PluginInstance{
+		InstanceID:           "src-r1",
+		PluginID:             "postperch.github-source",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "R1 Source",
+		ArtifactPath:         "/p/gh.ts",
+		ApprovedSHA256:       "aaa",
+		ApprovedManifestJSON: json.RawMessage(`{"id":"postperch.github-source","role":"source"}`),
+		ApprovalRecordJSON:   json.RawMessage(`{}`),
+		Enabled:              true,
+	}); err != nil {
+		t.Fatalf("PluginInstanceCreate: %v", err)
+	}
+
+	// 1. Human archives -> system revive resurfaces to untriaged (human_dismiss_protected=true)
+	//    -> human edits summary keeping untriaged -> saves identical summary again
+	//    -> protection stays true, revision does not increment, Agent dismissed still blocked.
+	created, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     "src-r1",
+		EntityKey:     "github:10:issue:1",
+		ObservedState: "open",
+		ObservedHash:  "h1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "github:10:issue:1:h1",
+			Kind:        "issue",
+			Title:       "Issue #1",
+			Content:     "Opened",
+			ContentType: domain.ContentTypePlain,
+			Change:      domain.ObservationChangeCreated,
+		},
+	})
+	if err != nil {
+		t.Fatalf("observe created: %v", err)
+	}
+
+	archived, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+	})
+	if err != nil || !archived.HumanDismissProtected || archived.TriageRevision != 1 {
+		t.Fatalf("human archive failed: %+v (err=%v)", archived, err)
+	}
+
+	revived, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     "src-r1",
+		EntityKey:     "github:10:issue:1",
+		ObservedState: "open",
+		ObservedHash:  "h2",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "github:10:issue:1:h2",
+			Kind:        "issue",
+			Title:       "Issue #1 reopened",
+			Content:     "Reopened",
+			ContentType: domain.ContentTypePlain,
+			Change:      domain.ObservationChangeRevive,
+		},
+	})
+	if err != nil || revived.Entity.TriageStatus != domain.TriageStatusUntriaged || !revived.Entity.HumanDismissProtected {
+		t.Fatalf("expected system revive to resurface while preserving protection: %+v (err=%v)", revived.Entity, err)
+	}
+
+	edited, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: revived.Entity.TriageRevision,
+		Summary:          domain.Set("Needs manual follow-up"),
+	})
+	if err != nil {
+		t.Fatalf("human summary edit while untriaged: %v", err)
+	}
+	if !edited.HumanDismissProtected || edited.TriageStatus != domain.TriageStatusUntriaged ||
+		edited.TriagedBy == nil || *edited.TriagedBy != domain.TriageActorSystem ||
+		edited.LastHumanStatus == nil || *edited.LastHumanStatus != domain.TriageStatusArchived {
+		t.Fatalf("pure metadata edit must preserve status/actor/protection: %+v", edited)
+	}
+	eventsBeforeRepeat := mustCountRows(t, st.db, "events")
+
+	// Repeat saving the EXACT same summary with latest revision -> strict idempotent no-op!
+	repeated, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: edited.TriageRevision,
+		Summary:          domain.Set("Needs manual follow-up"),
+	})
+	if err != nil {
+		t.Fatalf("repeat identical summary save: %v", err)
+	}
+	if repeated.TriageRevision != edited.TriageRevision || !repeated.HumanDismissProtected ||
+		repeated.LastHumanStatus == nil || *repeated.LastHumanStatus != domain.TriageStatusArchived {
+		t.Fatalf("repeat identical metadata edit must be no-op preserving protection: before=%+v after=%+v", edited, repeated)
+	}
+	if mustCountRows(t, st.db, "events") != eventsBeforeRepeat {
+		t.Fatalf("repeat identical metadata edit must not emit events")
+	}
+
+	// Agent attempting dismissed MUST still be blocked by human_triage_protected!
+	if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusDismissed,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: repeated.TriageRevision,
+	}); !domain.IsErrorCode(err, domain.ErrCodeHumanTriageProtected) {
+		t.Fatalf("expected human_triage_protected after repeat summary save, got %v", err)
+	}
+
+	// 2. Human explicit pure status reset to untriaged (no summary/labels patch) clears protection.
+	reset, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: repeated.TriageRevision,
+	})
+	if err != nil || reset.HumanDismissProtected || reset.LastHumanStatus != nil ||
+		reset.TriagedBy == nil || *reset.TriagedBy != domain.TriageActorHuman {
+		t.Fatalf("explicit pure status reset to untriaged must clear protection: %+v (err=%v)", reset, err)
+	}
+	// Repeating pure status reset to untriaged is idempotent.
+	resetAgain, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: reset.TriageRevision,
+	})
+	if err != nil || resetAgain.TriageRevision != reset.TriageRevision {
+		t.Fatalf("repeat pure untriaged reset must be idempotent: before=%d after=%d err=%v", reset.TriageRevision, resetAgain.TriageRevision, err)
+	}
+
+	// 3. Agent archived entity -> human edits summary keeping archived -> triaged_by stays agent,
+	//    human_dismiss_protected stays false!
+	created2, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     "src-r1",
+		EntityKey:     "github:10:issue:2",
+		ObservedState: "open",
+		ObservedHash:  "h1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "github:10:issue:2:h1",
+			Kind:        "issue",
+			Title:       "Issue #2",
+			Content:     "Body",
+			ContentType: domain.ContentTypePlain,
+			Change:      domain.ObservationChangeCreated,
+		},
+	})
+	if err != nil {
+		t.Fatalf("observe #2: %v", err)
+	}
+	agentArchived, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created2.Entity.ID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: 0,
+	})
+	if err != nil || agentArchived.HumanDismissProtected || agentArchived.TriagedBy == nil || *agentArchived.TriagedBy != domain.TriageActorAgent {
+		t.Fatalf("agent archive failed: %+v (err=%v)", agentArchived, err)
+	}
+	humanMetaEdit, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created2.Entity.ID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: agentArchived.TriageRevision,
+		Summary:          domain.Set("Human clarified note"),
+	})
+	if err != nil {
+		t.Fatalf("human metadata edit on agent-archived entity: %v", err)
+	}
+	if humanMetaEdit.HumanDismissProtected ||
+		humanMetaEdit.LastHumanStatus != nil ||
+		humanMetaEdit.TriagedBy == nil || *humanMetaEdit.TriagedBy != domain.TriageActorAgent ||
+		humanMetaEdit.Summary == nil || *humanMetaEdit.Summary != "Human clarified note" ||
+		humanMetaEdit.TriageRevision != agentArchived.TriageRevision+1 {
+		t.Fatalf("human metadata edit on agent-archived entity must preserve agent ownership and protection=false: %+v", humanMetaEdit)
+	}
+
+	// 4. Human pure status archived repeated on human-archived entity is strictly idempotent.
+	humanArchived, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created2.Entity.ID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: humanMetaEdit.TriageRevision,
+	})
+	if err != nil || !humanArchived.HumanDismissProtected || humanArchived.TriagedBy == nil || *humanArchived.TriagedBy != domain.TriageActorHuman {
+		t.Fatalf("human pure status archived failed: %+v (err=%v)", humanArchived, err)
+	}
+	evBeforeArchiveRepeat := mustCountRows(t, st.db, "events")
+	humanArchivedAgain, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         created2.Entity.ID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: humanArchived.TriageRevision,
+	})
+	if err != nil || humanArchivedAgain.TriageRevision != humanArchived.TriageRevision {
+		t.Fatalf("repeat pure human archived must be idempotent: before=%d after=%d err=%v", humanArchived.TriageRevision, humanArchivedAgain.TriageRevision, err)
+	}
+	if mustCountRows(t, st.db, "events") != evBeforeArchiveRepeat {
+		t.Fatalf("repeat pure human archived must not emit events")
+	}
+}
+
+func TestR3V3ToV4MigrationNormalizesCorruptLabelsJSON(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v3-corrupt-labels.sqlite")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	for _, stmt := range []string{
+		desktopSchemaV1SQL,
+		desktopSchemaV1ToV2SQL,
+		desktopSchemaV2ToV3SQL,
+		fmt.Sprintf("PRAGMA application_id = %d", DesktopApplicationID),
+		"PRAGMA user_version = 3",
+	} {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v3 schema: %v", err)
+		}
+	}
+
+	cases := []struct {
+		id         string
+		rawLabels  string
+		wantLabels []string
+	}{
+		{id: "m-bad-bracket", rawLabels: "[", wantLabels: []string{}},
+		{id: "m-bad-obj", rawLabels: "{invalid}", wantLabels: []string{}},
+		{id: "m-bad-str", rawLabels: `"not-array"`, wantLabels: []string{}},
+		{id: "m-bad-null", rawLabels: "null", wantLabels: []string{}},
+		{id: "m-bad-intarr", rawLabels: "[123]", wantLabels: []string{}},
+		{id: "m-bad-nullarr", rawLabels: "[null]", wantLabels: []string{}},
+		{id: "m-valid", rawLabels: `["alpha", "beta"]`, wantLabels: []string{"alpha", "beta"}},
+	}
+	for i, tc := range cases {
+		if _, err := rawDB.ExecContext(ctx, `
+			INSERT INTO messages (
+				id, source_id, external_id, kind, title, content, content_type,
+				received_at, read_status, triage_status, labels_json, triage_revision
+			) VALUES (?, 'src-labels', ?, 'note', ?, 'body', 'text/plain', ?, 'unread', 'untriaged', ?, 0)
+		`, tc.id, "ext-"+tc.id, "Title "+tc.id, fmt.Sprintf("2026-05-01T00:00:%02d.000Z", i+1), tc.rawLabels); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("insert message %s: %v", tc.id, err)
+		}
+	}
+	_ = rawDB.Close()
+
+	st, err := Open(ctx, Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open v3->v4 with corrupt labels_json failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// EntityList and MessageList must succeed cleanly without JSON unmarshal errors.
+	entList, err := st.EntityList(ctx, domain.EntityListInput{Limit: domain.Ptr(50)})
+	if err != nil || len(entList.Entities) != len(cases) {
+		t.Fatalf("EntityList failed: len=%d err=%v", len(entList.Entities), err)
+	}
+	msgList, err := st.MessageList(ctx, domain.MessageListInput{Limit: domain.Ptr(50)})
+	if err != nil || len(msgList.Messages) != len(cases) {
+		t.Fatalf("MessageList failed: len=%d err=%v", len(msgList.Messages), err)
+	}
+
+	for _, tc := range cases {
+		gotMsg, err := st.MessageGet(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("MessageGet(%s) failed: %v", tc.id, err)
+		}
+		if !slices.Equal(gotMsg.Message.Labels, tc.wantLabels) {
+			t.Fatalf("MessageGet(%s) labels = %v, want %v", tc.id, gotMsg.Message.Labels, tc.wantLabels)
+		}
+		gotEnt, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: gotMsg.Message.EntityID})
+		if err != nil {
+			t.Fatalf("EntityGet(%s) failed: %v", tc.id, err)
+		}
+		if !slices.Equal(gotEnt.Entity.Labels, tc.wantLabels) {
+			t.Fatalf("EntityGet(%s) labels = %v, want %v", tc.id, gotEnt.Entity.Labels, tc.wantLabels)
+		}
+
+		// Raw legacy messages.labels_json MUST remain unmodified.
+		var rawStored string
+		if err := st.db.QueryRowContext(ctx, "SELECT labels_json FROM messages WHERE id = ?", tc.id).Scan(&rawStored); err != nil {
+			t.Fatalf("read raw messages.labels_json(%s): %v", tc.id, err)
+		}
+		if rawStored != tc.rawLabels {
+			t.Fatalf("raw messages.labels_json(%s) was mutated: got %q want %q", tc.id, rawStored, tc.rawLabels)
+		}
+	}
+}
+
+func TestR4GitHubCheckpointPerItemFaultToleranceAndDeterministicWinner(t *testing.T) {
+	ctx := context.Background()
+
+	runMigrationWithCheckpoint := func(t *testing.T, checkpointJSON string) *SQLiteStore {
+		t.Helper()
+		dbPath := filepath.Join(t.TempDir(), "v3-gh-cp.sqlite")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open raw sqlite: %v", err)
+		}
+		for _, stmt := range []string{
+			desktopSchemaV1SQL,
+			desktopSchemaV1ToV2SQL,
+			desktopSchemaV2ToV3SQL,
+			fmt.Sprintf("PRAGMA application_id = %d", DesktopApplicationID),
+			"PRAGMA user_version = 3",
+			`INSERT INTO plugin_instances (
+				instance_id, plugin_id, kind, display_name, artifact_path,
+				approved_sha256, approved_manifest_json, approval_record_json,
+				config_json, enabled, paused, status, created_at, updated_at
+			) VALUES (
+				'gh-inst', 'postperch.github-source', 'source', 'GitHub', '/p/gh.ts',
+				'aaa', '{"id":"postperch.github-source","role":"source"}', '{}',
+				'{}', 1, 0, 'idle', '2026-05-01T00:00:00.000Z', '2026-05-01T00:00:00.000Z'
+			)`,
+			`INSERT INTO messages (
+				id, source_id, external_id, kind, title, content, content_type,
+				metadata_json, received_at, read_status, triage_status, labels_json, triage_revision
+			) VALUES (
+				'm-42', 'gh-inst', 'github:900:issue:42:h-open', 'issue', 'Issue #42', 'Opened', 'text/plain',
+				'{"stream":"issues","repo_id":900,"number":42,"state":"open"}',
+				'2026-05-01T01:00:00.000Z', 'unread', 'untriaged', '[]', 0
+			)`,
+		} {
+			if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("seed v3 db: %v", err)
+			}
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+			INSERT INTO source_checkpoints (instance_id, checkpoint_json, updated_at)
+			VALUES ('gh-inst', ?, '2026-05-02T00:00:00.000Z')
+		`, checkpointJSON); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("insert checkpoint: %v", err)
+		}
+		_ = rawDB.Close()
+
+		st, err := Open(ctx, Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("Open v3->v4 failed: %v", err)
+		}
+		return st
+	}
+
+	getIssue42 := func(t *testing.T, st *SQLiteStore) domain.Entity {
+		t.Helper()
+		list, err := st.EntityList(ctx, domain.EntityListInput{SourceKey: domain.Ptr("gh-inst")})
+		if err != nil || len(list.Entities) != 1 {
+			t.Fatalf("EntityList gh-inst: len=%d err=%v", len(list.Entities), err)
+		}
+		got, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: list.Entities[0].ID})
+		if err != nil {
+			t.Fatalf("EntityGet #42: %v", err)
+		}
+		return got.Entity
+	}
+
+	// 1. Corrupt sibling item ("43": {"c":"bad"}) and corrupt sibling repo must NOT discard valid #42.
+	t.Run("corrupt_sibling_does_not_drop_valid_item", func(t *testing.T) {
+		cp := `{
+			"repos": {
+				"broken/repo": "not-an-object",
+				"org/app": {
+					"repo_id": 900,
+					"issues": {
+						"items": {
+							"43": {"c": "bad"},
+							"42": {"h": "h-closed-42", "c": true, "ls": "cn", "u": 1700000042}
+						}
+					}
+				}
+			}
+		}`
+		st := runMigrationWithCheckpoint(t, cp)
+		defer func() { _ = st.Close() }()
+
+		ent := getIssue42(t, st)
+		if ent.ObservedState != "closed:not_planned" || ent.ObservedHash != "h-closed-42" {
+			t.Fatalf("expected #42 absorbed as closed:not_planned/h-closed-42, got state=%q hash=%q", ent.ObservedState, ent.ObservedHash)
+		}
+	})
+
+	// 2. Duplicate repo_id across renamed repos (old/name older open vs new/name newer closed)
+	//    must pick newer snapshot 100% deterministically across 30 consecutive migrations.
+	t.Run("duplicate_repo_id_deterministic_newer_wins", func(t *testing.T) {
+		cp := `{
+			"repos": {
+				"old/name": {
+					"repo_id": 900,
+					"issues": {
+						"items": {
+							"42": {"h": "h-old-open", "c": false, "ls": "o", "u": 1700000100}
+						}
+					}
+				},
+				"new/name": {
+					"repo_id": 900,
+					"issues": {
+						"items": {
+							"42": {"h": "h-new-closed", "c": true, "ls": "c", "u": 1700000200}
+						}
+					}
+				}
+			}
+		}`
+		for i := 0; i < 30; i++ {
+			st := runMigrationWithCheckpoint(t, cp)
+			ent := getIssue42(t, st)
+			_ = st.Close()
+			if ent.ObservedState != "closed" || ent.ObservedHash != "h-new-closed" {
+				t.Fatalf("iter %d expected newer closed/h-new-closed, got state=%q hash=%q", i, ent.ObservedState, ent.ObservedHash)
+			}
+		}
+	})
+
+	// 3. Equal/missing timestamps: valid explicit ls beats missing ls deterministically;
+	//    and single item without ls cleanly falls back via c boolean.
+	t.Run("missing_ls_vs_valid_ls_deterministic", func(t *testing.T) {
+		cpCoexist := `{
+			"repos": {
+				"aaa/legacy": {
+					"repo_id": 900,
+					"issues": {
+						"items": {
+							"42": {"h": "h-no-ls", "c": true}
+						}
+					}
+				},
+				"zzz/explicit": {
+					"repo_id": 900,
+					"issues": {
+						"items": {
+							"42": {"h": "h-with-ls", "c": true, "ls": "cn"}
+						}
+					}
+				}
+			}
+		}`
+		for i := 0; i < 30; i++ {
+			st := runMigrationWithCheckpoint(t, cpCoexist)
+			ent := getIssue42(t, st)
+			_ = st.Close()
+			if ent.ObservedState != "closed:not_planned" || ent.ObservedHash != "h-with-ls" {
+				t.Fatalf("iter %d expected valid ls closed:not_planned/h-with-ls to beat missing ls, got state=%q hash=%q", i, ent.ObservedState, ent.ObservedHash)
+			}
+		}
+
+		cpFallbackOnly := `{
+			"repos": {
+				"org/only": {
+					"repo_id": 900,
+					"issues": {
+						"items": {
+							"42": {"h": "h-fallback", "c": true}
+						}
+					}
+				}
+			}
+		}`
+		st := runMigrationWithCheckpoint(t, cpFallbackOnly)
+		defer func() { _ = st.Close() }()
+		ent := getIssue42(t, st)
+		if ent.ObservedState != "closed" || ent.ObservedHash != "h-fallback" {
+			t.Fatalf("expected fallback closed/h-fallback when ls missing, got state=%q hash=%q", ent.ObservedState, ent.ObservedHash)
+		}
+	})
 }

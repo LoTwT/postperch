@@ -616,27 +616,44 @@ func (s *SQLiteStore) entityTriageTx(
 	summaryChanged := !equalStringPtr(current.Summary, nextSummary)
 	labelsChanged := !slices.Equal(current.Labels, nextLabels)
 
+	nowISO := domain.FormatUTC(s.clock.Now())
+	hasMetadataPatch := validated.Summary.Op != domain.PatchPreserve || validated.Labels.Op != domain.PatchPreserve
+
+	nextTriagedBy := cloneActorPtr(current.TriagedBy)
+	nextTriagedAt := cloneOptionalString(current.TriagedAt)
 	nextHumanDismissProtected := current.HumanDismissProtected
 	nextLastHumanStatus := cloneTriageStatusPtr(current.LastHumanStatus)
+
 	if validated.Actor == domain.TriageActorHuman {
-		if validated.TriageStatus != domain.TriageStatusUntriaged {
-			st := validated.TriageStatus
-			nextLastHumanStatus = &st
-			nextHumanDismissProtected = true
+		if hasMetadataPatch && validated.TriageStatus == current.TriageStatus {
+			// Pure metadata edit: preserve triage_status, triaged_by, triaged_at,
+			// last_human_status, and human_dismiss_protected.
+			if !summaryChanged && !labelsChanged {
+				return current, nil
+			}
 		} else {
-			// Human explicitly resetting status to untriaged clears protection;
-			// editing only summary/labels while status stays untriaged preserves it.
-			statusChanged := current.TriageStatus != domain.TriageStatusUntriaged
-			if statusChanged || (!summaryChanged && !labelsChanged) {
+			actor := domain.TriageActorHuman
+			nextTriagedBy = &actor
+			triagedAt := nowISO
+			nextTriagedAt = &triagedAt
+			if validated.TriageStatus == domain.TriageStatusUntriaged {
 				nextHumanDismissProtected = false
 				nextLastHumanStatus = nil
+			} else {
+				st := validated.TriageStatus
+				nextLastHumanStatus = &st
+				nextHumanDismissProtected = true
 			}
 		}
+	} else {
+		actor := validated.Actor
+		nextTriagedBy = &actor
+		triagedAt := nowISO
+		nextTriagedAt = &triagedAt
 	}
 
 	if current.TriageStatus == validated.TriageStatus &&
-		current.TriagedBy != nil &&
-		*current.TriagedBy == validated.Actor &&
+		equalTriageActorPtr(current.TriagedBy, nextTriagedBy) &&
 		!summaryChanged &&
 		!labelsChanged &&
 		current.HumanDismissProtected == nextHumanDismissProtected &&
@@ -650,12 +667,19 @@ func (s *SQLiteStore) entityTriageTx(
 		return domain.Entity{}, fmt.Errorf("marshal entity triage labels: %w", err)
 	}
 
-	nowISO := domain.FormatUTC(s.clock.Now())
 	nextRevision := current.TriageRevision + 1
 
 	var summaryArg any
 	if nextSummary != nil {
 		summaryArg = *nextSummary
+	}
+	var triagedByArg any
+	if nextTriagedBy != nil {
+		triagedByArg = string(*nextTriagedBy)
+	}
+	var triagedAtArg any
+	if nextTriagedAt != nil {
+		triagedAtArg = *nextTriagedAt
 	}
 	var lastHumanStatusArg any
 	if nextLastHumanStatus != nil {
@@ -678,8 +702,8 @@ func (s *SQLiteStore) entityTriageTx(
 		string(validated.TriageStatus),
 		string(labelsJSON),
 		summaryArg,
-		string(validated.Actor),
-		nowISO,
+		triagedByArg,
+		triagedAtArg,
 		lastHumanStatusArg,
 		boolToInt(nextHumanDismissProtected),
 		nextRevision,
@@ -705,10 +729,8 @@ func (s *SQLiteStore) entityTriageTx(
 	updated.TriageStatus = validated.TriageStatus
 	updated.Labels = nextLabels
 	updated.Summary = nextSummary
-	actor := validated.Actor
-	updated.TriagedBy = &actor
-	triagedAt := nowISO
-	updated.TriagedAt = &triagedAt
+	updated.TriagedBy = nextTriagedBy
+	updated.TriagedAt = nextTriagedAt
 	updated.LastHumanStatus = nextLastHumanStatus
 	updated.HumanDismissProtected = nextHumanDismissProtected
 	updated.TriageRevision = nextRevision
@@ -1238,6 +1260,13 @@ func cloneTriageStatusPtr(p *domain.TriageStatus) *domain.TriageStatus {
 }
 
 func equalTriageStatusPtr(a, b *domain.TriageStatus) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func equalTriageActorPtr(a, b *domain.TriageActor) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}

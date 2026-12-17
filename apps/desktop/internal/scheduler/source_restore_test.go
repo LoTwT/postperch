@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -13,23 +14,32 @@ import (
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
+	"github.com/LoTwT/postperch/apps/desktop/internal/service"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
 )
 
 type toggleFailSecretsStore struct {
-	base    secrets.SecretsStore
-	failSet atomic.Bool
+	base       secrets.SecretsStore
+	failSet    atomic.Bool
+	failDelete atomic.Bool
+	setCalls   atomic.Int32
 }
 
 func (s *toggleFailSecretsStore) Get(key string) ([]byte, error) { return s.base.Get(key) }
 func (s *toggleFailSecretsStore) Set(key string, value []byte) error {
+	s.setCalls.Add(1)
 	if s.failSet.Load() {
 		return errors.New("keychain locked")
 	}
 	return s.base.Set(key, value)
 }
-func (s *toggleFailSecretsStore) Delete(key string) error { return s.base.Delete(key) }
-func (s *toggleFailSecretsStore) Mode() secrets.Mode      { return s.base.Mode() }
+func (s *toggleFailSecretsStore) Delete(key string) error {
+	if s.failDelete.Load() {
+		return errors.New("keychain delete failed")
+	}
+	return s.base.Delete(key)
+}
+func (s *toggleFailSecretsStore) Mode() secrets.Mode { return s.base.Mode() }
 
 func TestSourceLifecycleTombstoneAndConcurrentAtomicRestore(t *testing.T) {
 	ctx := context.Background()
@@ -226,19 +236,84 @@ func TestSourceLifecycleTombstoneAndConcurrentAtomicRestore(t *testing.T) {
 	}
 }
 
+func newSecretTestManager(t *testing.T, sec secrets.SecretsStore) (*store.SQLiteStore, *Manager) {
+	t.Helper()
+	st, err := store.Open(context.Background(), store.Options{DBPath: filepath.Join(t.TempDir(), "desktop.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	mgr := NewManager(ManagerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  sec,
+	})
+	if err := mgr.Start(context.Background()); err != nil {
+		detach()
+		_ = st.Close()
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		mgr.Close(context.Background())
+		detach()
+		_ = st.Close()
+	})
+	return st, mgr
+}
+
+func writeTestSecretSourceArtifact(t *testing.T) string {
+	t.Helper()
+	sourcePath := filepath.Join(t.TempDir(), "secret-source.ts")
+	sourceCode := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.test-secret-source",
+  "name": "Secret Test Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry": "secret-source.ts",
+  "entry_lang": "ts",
+  "exports": ["sync"],
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["feed_url"],
+      "allow_public_redirects": false,
+      "allow_loopback_config": true
+    },
+    "secrets": ["feed_token"]
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": { "feed_url": { "type": "string" } }
+  },
+  "limits": {
+    "run_timeout_ms": 5000,
+    "memory_limit_bytes": 16777216,
+    "max_response_bytes": 1048576,
+    "max_return_bytes": 1048576
+  }
+}
+*/
+export function sync() { return { items: [] }; }
+`
+	if err := os.WriteFile(sourcePath, []byte(sourceCode), 0o600); err != nil {
+		t.Fatalf("write temp secret source: %v", err)
+	}
+	return sourcePath
+}
+
 func TestPhase1SecretFailureLeavesTombstoneUntouched(t *testing.T) {
 	ctx := context.Background()
 	failSec := &toggleFailSecretsStore{base: newMemSecretsStore()}
-	h := newTestHarness(t, func(mo *ManagerOptions, _ *store.Options) {
-		mo.Secrets = failSec
-	})
+	st, mgr := newSecretTestManager(t, failSec)
 
-	sourcePath := filepath.Clean(filepath.Join("..", "..", "testdata", "canary", "canary-source.ts"))
-	preview, err := h.mgr.PreviewArtifact(sourcePath, "")
+	sourcePath := writeTestSecretSourceArtifact(t)
+	preview, err := mgr.PreviewArtifact(sourcePath, "")
 	if err != nil {
 		t.Fatalf("PreviewArtifact: %v", err)
 	}
-	if _, err := h.mgr.InstallPlugin(ctx, InstallPluginInput{
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
 		InstanceID:             "src-keep-tomb",
 		DisplayName:            "Keep Tombstone",
 		ArtifactPath:           sourcePath,
@@ -249,13 +324,13 @@ func TestPhase1SecretFailureLeavesTombstoneUntouched(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("install initial: %v", err)
 	}
-	if err := h.mgr.UninstallPlugin(ctx, "src-keep-tomb"); err != nil {
+	if err := mgr.UninstallPlugin(ctx, "src-keep-tomb"); err != nil {
 		t.Fatalf("uninstall initial: %v", err)
 	}
 
 	// Inject secret storage failure so install aborts between Phase 1 and Phase 2.
 	failSec.failSet.Store(true)
-	_, err = h.mgr.InstallPlugin(ctx, InstallPluginInput{
+	_, err = mgr.InstallPlugin(ctx, InstallPluginInput{
 		InstanceID:             "src-failed-restore",
 		DisplayName:            "Should Rollback",
 		ArtifactPath:           sourcePath,
@@ -271,11 +346,198 @@ func TestPhase1SecretFailureLeavesTombstoneUntouched(t *testing.T) {
 	}
 
 	// Tombstone MUST remain intact and untouched!
-	tomb, err := h.store.SourceGet(ctx, "src-keep-tomb")
+	tomb, err := st.SourceGet(ctx, "src-keep-tomb")
 	if err != nil || tomb.Status != domain.SourceStatusTombstoned || tomb.BoundInstanceID != nil || tomb.DisplayName != "Keep Tombstone" {
 		t.Fatalf("Phase 1 failure must leave tombstone untouched, got %+v (err=%v)", tomb, err)
 	}
-	if _, err := h.store.PluginInstanceGet(ctx, "src-failed-restore"); !domain.IsErrorCode(err, domain.ErrCodeNotFound) {
+	if _, err := st.PluginInstanceGet(ctx, "src-failed-restore"); !domain.IsErrorCode(err, domain.ErrCodeNotFound) {
 		t.Fatalf("failed reserved placeholder was not rolled back: %v", err)
+	}
+}
+
+func TestR2RetiredInstanceIDCannotBeReusedAcrossUninstallAndRestore(t *testing.T) {
+	ctx := context.Background()
+	failSec := &toggleFailSecretsStore{base: newMemSecretsStore()}
+	st, mgr := newSecretTestManager(t, failSec)
+
+	sourcePath := writeTestSecretSourceArtifact(t)
+	preview, err := mgr.PreviewArtifact(sourcePath, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact(source): %v", err)
+	}
+
+	// 1. Install inst-v1, uninstall it, then attempt to reuse inst-v1 both WITHOUT and WITH
+	//    RestoreSourceKey="inst-v1" -> BOTH rejected in Phase 1 with ZERO secret writes.
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "inst-v1",
+		DisplayName:            "Original V1",
+		ArtifactPath:           sourcePath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:9/feed"},
+		Secrets:                map[string]string{"feed_token": "tok-v1"},
+		Enabled:                domain.Ptr(false),
+	}); err != nil {
+		t.Fatalf("install inst-v1: %v", err)
+	}
+	if err := mgr.UninstallPlugin(ctx, "inst-v1"); err != nil {
+		t.Fatalf("uninstall inst-v1: %v", err)
+	}
+
+	failSec.setCalls.Store(0)
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "inst-v1",
+		DisplayName:            "Reuse Without Restore",
+		ArtifactPath:           sourcePath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:9/feed"},
+		Secrets:                map[string]string{"feed_token": "tok-reuse-1"},
+		Enabled:                domain.Ptr(false),
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("expected conflict when reusing uninstalled inst-v1 without restore, got %v", err)
+	}
+	if got := failSec.setCalls.Load(); got != 0 {
+		t.Fatalf("Phase 1 rejection must not touch secret writes, got %d Set calls", got)
+	}
+
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "inst-v1",
+		DisplayName:            "Reuse With Restore",
+		ArtifactPath:           sourcePath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:9/feed"},
+		Secrets:                map[string]string{"feed_token": "tok-reuse-2"},
+		RestoreSourceKey:       "inst-v1",
+		Enabled:                domain.Ptr(false),
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("expected conflict when reusing uninstalled inst-v1 with restore, got %v", err)
+	}
+	if got := failSec.setCalls.Load(); got != 0 {
+		t.Fatalf("Phase 1 rejection with RestoreSourceKey must not touch secret writes, got %d Set calls", got)
+	}
+
+	// 2. Multi-step chain: inst-v1 -> restore as inst-v2 -> uninstall inst-v2
+	//    -> attempting to reuse inst-v1 OR inst-v2 is rejected; fresh inst-v3 succeeds!
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "inst-v2",
+		DisplayName:            "Restored V2",
+		ArtifactPath:           sourcePath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:9/feed"},
+		Secrets:                map[string]string{"feed_token": "tok-v2"},
+		RestoreSourceKey:       "inst-v1",
+		Enabled:                domain.Ptr(false),
+	}); err != nil {
+		t.Fatalf("restore as inst-v2: %v", err)
+	}
+	if err := mgr.UninstallPlugin(ctx, "inst-v2"); err != nil {
+		t.Fatalf("uninstall inst-v2: %v", err)
+	}
+
+	failSec.setCalls.Store(0)
+	for _, retiredID := range []string{"inst-v1", "inst-v2"} {
+		if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID:             retiredID,
+			DisplayName:            "Attempt Reuse " + retiredID,
+			ArtifactPath:           sourcePath,
+			ExpectedArtifactSHA256: preview.ArtifactSHA256,
+			ExpectedManifestHash:   preview.ManifestHash,
+			Config:                 map[string]any{"feed_url": "http://127.0.0.1:9/feed"},
+			Secrets:                map[string]string{"feed_token": "tok-bad"},
+			RestoreSourceKey:       "inst-v1",
+			Enabled:                domain.Ptr(false),
+		}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+			t.Fatalf("expected conflict reusing retired %q after chain uninstall, got %v", retiredID, err)
+		}
+	}
+	if got := failSec.setCalls.Load(); got != 0 {
+		t.Fatalf("retired ID rejections must not touch secret writes, got %d Set calls", got)
+	}
+
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "inst-v3",
+		DisplayName:            "Restored V3",
+		ArtifactPath:           sourcePath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:9/feed"},
+		Secrets:                map[string]string{"feed_token": "tok-v3"},
+		RestoreSourceKey:       "inst-v1",
+		Enabled:                domain.Ptr(false),
+	}); err != nil {
+		t.Fatalf("restore with fresh inst-v3 failed: %v", err)
+	}
+	srcV3, err := st.SourceGet(ctx, "inst-v1")
+	if err != nil || srcV3.Status != domain.SourceStatusActive || srcV3.BoundInstanceID == nil || *srcV3.BoundInstanceID != "inst-v3" {
+		t.Fatalf("expected source inst-v1 bound to inst-v3, got %+v (err=%v)", srcV3, err)
+	}
+
+	// 3. Simulated DeleteSecret failure on uninstall: old secret lingers under inst-sec-v1,
+	//    reusing inst-sec-v1 is STILL blocked, and restoring with inst-sec-v2 uses its own
+	//    isolated secret namespace without ever reading the leftover old secret.
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "inst-sec-v1",
+		DisplayName:            "Secret Isolation V1",
+		ArtifactPath:           sourcePath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:9/feed"},
+		Secrets:                map[string]string{"feed_token": "secret-from-v1"},
+		Enabled:                domain.Ptr(false),
+	}); err != nil {
+		t.Fatalf("install inst-sec-v1: %v", err)
+	}
+
+	failSec.failDelete.Store(true)
+	if err := mgr.UninstallPlugin(ctx, "inst-sec-v1"); err != nil {
+		failSec.failDelete.Store(false)
+		t.Fatalf("uninstall inst-sec-v1: %v", err)
+	}
+	failSec.failDelete.Store(false)
+
+	// Verify old secret still lingers under inst-sec-v1 namespace because DeleteSecret failed.
+	prov := NewSecretsStoreProvider(failSec)
+	if leaked, err := prov.GetSecret(ctx, "inst-sec-v1", "feed_token"); err != nil || leaked != "secret-from-v1" {
+		t.Fatalf("expected leftover secret under inst-sec-v1 after failed DeleteSecret, got (%q, %v)", leaked, err)
+	}
+
+	// Reusing inst-sec-v1 MUST still be rejected in Phase 1 (zero secret writes).
+	failSec.setCalls.Store(0)
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "inst-sec-v1",
+		DisplayName:            "Reuse After Delete Fail",
+		ArtifactPath:           sourcePath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:9/feed"},
+		Secrets:                map[string]string{"feed_token": "should-never-write"},
+		RestoreSourceKey:       "inst-sec-v1",
+		Enabled:                domain.Ptr(false),
+	}); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("expected conflict reusing inst-sec-v1 after failed DeleteSecret, got %v", err)
+	}
+	if got := failSec.setCalls.Load(); got != 0 {
+		t.Fatalf("expected zero secret writes on rejected inst-sec-v1 reuse, got %d", got)
+	}
+
+	// Restoring tombstone inst-sec-v1 with fresh inst-sec-v2 without setting feed_token
+	// must NOT read inst-sec-v1's leftover secret!
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		InstanceID:             "inst-sec-v2",
+		DisplayName:            "Restored Isolated V2",
+		ArtifactPath:           sourcePath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"feed_url": "http://127.0.0.1:9/feed"},
+		RestoreSourceKey:       "inst-sec-v1",
+		Enabled:                domain.Ptr(false),
+	}); err != nil {
+		t.Fatalf("restore inst-sec-v1 with fresh inst-sec-v2 failed: %v", err)
+	}
+	if got, err := prov.GetSecret(ctx, "inst-sec-v2", "feed_token"); err == nil || got != "" {
+		t.Fatalf("fresh inst-sec-v2 must not read leftover secret from inst-sec-v1 namespace, got (%q, %v)", got, err)
 	}
 }

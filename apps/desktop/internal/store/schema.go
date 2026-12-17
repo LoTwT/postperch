@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 )
@@ -246,6 +248,11 @@ CREATE INDEX idx_entities_original_url
 ALTER TABLE messages ADD COLUMN entity_id TEXT REFERENCES entities(id);
 ALTER TABLE messages ADD COLUMN change TEXT NOT NULL DEFAULT 'created';
 ALTER TABLE messages ADD COLUMN observation_seq INTEGER NOT NULL DEFAULT 1;
+
+CREATE TABLE used_instance_ids (
+  instance_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
 `
 
 const desktopSchemaV4PostBackfillSQL = `
@@ -495,6 +502,31 @@ func applyDesktopSchemaV3ToV4(ctx context.Context, s *SQLiteStore, conn *sql.Con
 		return fmt.Errorf("v3->v4 backfill orphan tombstoned sources: %w", err)
 	}
 
+	// Step 3: Permanently record all previously-seen instance_ids and source keys so uninstalled
+	// instance_ids can never be reused for new installs (preventing secret namespace collisions).
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO used_instance_ids (instance_id, created_at)
+		 SELECT instance_id, created_at FROM plugin_instances`,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill used_instance_ids from plugin_instances: %w", err)
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO used_instance_ids (instance_id, created_at)
+		 SELECT source_key, created_at FROM sources`,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill used_instance_ids from sources: %w", err)
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO used_instance_ids (instance_id, created_at)
+		 SELECT DISTINCT source_id, ? FROM messages`,
+		nowISO,
+	); err != nil {
+		return fmt.Errorf("v3->v4 backfill used_instance_ids from messages: %w", err)
+	}
+
 	if err := backfillEntitiesV3ToV4(ctx, s, conn); err != nil {
 		return err
 	}
@@ -531,6 +563,11 @@ type legacyV3MessageRow struct {
 type githubCheckpointSnapshot struct {
 	observedState string
 	observedHash  string
+	eventTS       int64
+	observedTS    int64
+	seqK          int64
+	hasValidLS    bool
+	repoKey       string
 }
 
 type entityGroupKey struct {
@@ -703,11 +740,9 @@ func backfillEntitiesV3ToV4(ctx context.Context, s *SQLiteStore, conn *sql.Conn)
 			observedHash = deriveGitHubObservedHashFromExternalID(head.externalID)
 		}
 
-		// Labels fallback to [] if empty/invalid.
-		labelsJSON := chosen.labelsJSON
-		if strings.TrimSpace(labelsJSON) == "" {
-			labelsJSON = "[]"
-		}
+		// Validate and normalize legacy labels_json into a valid JSON string array
+		// without mutating immutable legacy messages.labels_json rows.
+		labelsJSON := normalizeLegacyLabelsJSON(chosen.labelsJSON)
 
 		triageStatus := chosen.triageStatus
 		if !domain.TriageStatus(triageStatus).IsValid() {
@@ -880,21 +915,59 @@ func chooseInheritedTriageMessage(msgs []legacyV3MessageRow) legacyV3MessageRow 
 	return msgs[len(msgs)-1]
 }
 
-type legacyGitHubCheckpoint struct {
-	Repos map[string]struct {
-		RepoID   *int64 `json:"repo_id"`
-		Issues   legacyGitHubStreamCheckpoint
-		Pulls    legacyGitHubStreamCheckpoint
-		Releases legacyGitHubStreamCheckpoint
-	} `json:"repos"`
+func normalizeLegacyLabelsJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "[]"
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawItems); err != nil || rawItems == nil {
+		return "[]"
+	}
+	labels := make([]string, 0, len(rawItems))
+	for _, item := range rawItems {
+		if strings.TrimSpace(string(item)) == "null" {
+			return "[]"
+		}
+		var s string
+		if err := json.Unmarshal(item, &s); err != nil {
+			return "[]"
+		}
+		labels = append(labels, s)
+	}
+	encoded, err := json.Marshal(labels)
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
 }
 
-type legacyGitHubStreamCheckpoint struct {
-	Items map[string]struct {
-		H  string `json:"h"`
-		C  bool   `json:"c"`
-		LS string `json:"ls"`
-	} `json:"items"`
+type legacyGitHubCheckpointEnvelope struct {
+	Repos map[string]json.RawMessage `json:"repos"`
+}
+
+type legacyGitHubRepoCheckpointRaw struct {
+	RepoID   *int64          `json:"repo_id"`
+	Issues   json.RawMessage `json:"issues"`
+	Pulls    json.RawMessage `json:"pulls"`
+	Releases json.RawMessage `json:"releases"`
+}
+
+type legacyGitHubStreamCheckpointRaw struct {
+	BaselineEpoch float64                    `json:"baseline_epoch"`
+	Items         map[string]json.RawMessage `json:"items"`
+}
+
+type legacyGitHubItemFingerprint struct {
+	H         string  `json:"h"`
+	C         bool    `json:"c"`
+	LS        string  `json:"ls"`
+	U         float64 `json:"u"`
+	T         float64 `json:"t"`
+	K         float64 `json:"k"`
+	TS        float64 `json:"ts"`
+	E         float64 `json:"e"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 func extractGitHubCheckpointSnapshots(
@@ -902,46 +975,170 @@ func extractGitHubCheckpointSnapshots(
 	rawJSON string,
 	out map[entityGroupKey]githubCheckpointSnapshot,
 ) {
-	var cp legacyGitHubCheckpoint
-	if err := json.Unmarshal([]byte(rawJSON), &cp); err != nil {
+	var env legacyGitHubCheckpointEnvelope
+	if err := json.Unmarshal([]byte(rawJSON), &env); err != nil || len(env.Repos) == 0 {
 		return
 	}
-	for _, repo := range cp.Repos {
+	repoKeys := make([]string, 0, len(env.Repos))
+	for rk := range env.Repos {
+		repoKeys = append(repoKeys, rk)
+	}
+	sort.Strings(repoKeys)
+
+	for _, repoKey := range repoKeys {
+		var repo legacyGitHubRepoCheckpointRaw
+		if err := json.Unmarshal(env.Repos[repoKey], &repo); err != nil {
+			continue
+		}
 		if repo.RepoID == nil || *repo.RepoID <= 0 {
 			continue
 		}
 		repoID := *repo.RepoID
-		for num, fp := range repo.Issues.Items {
-			gk := entityGroupKey{
-				sourceKey: sourceKey,
-				entityKey: fmt.Sprintf("github:%d:issue:%s", repoID, num),
-			}
-			out[gk] = githubCheckpointSnapshot{
-				observedState: mapGitHubIssueLS(fp.LS, fp.C),
-				observedHash:  fp.H,
-			}
+		extractGitHubStreamSnapshots(sourceKey, repoKey, repoID, "issue", repo.Issues, out)
+		extractGitHubStreamSnapshots(sourceKey, repoKey, repoID, "pr", repo.Pulls, out)
+		extractGitHubStreamSnapshots(sourceKey, repoKey, repoID, "release", repo.Releases, out)
+	}
+}
+
+func extractGitHubStreamSnapshots(
+	sourceKey string,
+	repoKey string,
+	repoID int64,
+	kind string,
+	streamRaw json.RawMessage,
+	out map[entityGroupKey]githubCheckpointSnapshot,
+) {
+	if len(streamRaw) == 0 {
+		return
+	}
+	var stream legacyGitHubStreamCheckpointRaw
+	if err := json.Unmarshal(streamRaw, &stream); err != nil || len(stream.Items) == 0 {
+		return
+	}
+	itemKeys := make([]string, 0, len(stream.Items))
+	for itemID := range stream.Items {
+		itemKeys = append(itemKeys, itemID)
+	}
+	sort.Strings(itemKeys)
+
+	baselineEpoch := int64(stream.BaselineEpoch)
+	for _, itemID := range itemKeys {
+		if strings.TrimSpace(itemID) == "" {
+			continue
 		}
-		for num, fp := range repo.Pulls.Items {
-			gk := entityGroupKey{
-				sourceKey: sourceKey,
-				entityKey: fmt.Sprintf("github:%d:pr:%s", repoID, num),
-			}
-			out[gk] = githubCheckpointSnapshot{
-				observedState: mapGitHubPRLS(fp.LS, fp.C),
-				observedHash:  fp.H,
-			}
+		var fp legacyGitHubItemFingerprint
+		if err := json.Unmarshal(stream.Items[itemID], &fp); err != nil {
+			continue
 		}
-		for relID, fp := range repo.Releases.Items {
-			gk := entityGroupKey{
-				sourceKey: sourceKey,
-				entityKey: fmt.Sprintf("github:%d:release:%s", repoID, relID),
-			}
-			out[gk] = githubCheckpointSnapshot{
-				observedState: mapGitHubReleaseLS(fp.LS, fp.C),
-				observedHash:  fp.H,
-			}
+		var (
+			observedState string
+			hasValidLS    bool
+		)
+		switch kind {
+		case "issue":
+			observedState = mapGitHubIssueLS(fp.LS, fp.C)
+			hasValidLS = isValidGitHubIssueLS(fp.LS)
+		case "pr":
+			observedState = mapGitHubPRLS(fp.LS, fp.C)
+			hasValidLS = isValidGitHubPRLS(fp.LS)
+		case "release":
+			observedState = mapGitHubReleaseLS(fp.LS, fp.C)
+			hasValidLS = isValidGitHubReleaseLS(fp.LS)
+		default:
+			continue
+		}
+		eventTS, observedTS := extractGitHubFingerprintTimestamps(fp, baselineEpoch)
+		cand := githubCheckpointSnapshot{
+			observedState: observedState,
+			observedHash:  fp.H,
+			eventTS:       eventTS,
+			observedTS:    observedTS,
+			seqK:          int64(fp.K),
+			hasValidLS:    hasValidLS,
+			repoKey:       repoKey,
+		}
+		gk := entityGroupKey{
+			sourceKey: sourceKey,
+			entityKey: fmt.Sprintf("github:%d:%s:%s", repoID, kind, itemID),
+		}
+		if existing, exists := out[gk]; !exists || githubCheckpointSnapshotBetter(cand, existing) {
+			out[gk] = cand
 		}
 	}
+}
+
+func extractGitHubFingerprintTimestamps(fp legacyGitHubItemFingerprint, baselineEpoch int64) (int64, int64) {
+	observedTS := int64(fp.T)
+	if observedTS <= 0 && baselineEpoch > 0 {
+		observedTS = baselineEpoch
+	}
+	if fp.U > 0 {
+		return int64(fp.U), observedTS
+	}
+	if fp.TS > 0 {
+		return int64(fp.TS), observedTS
+	}
+	if fp.E > 0 {
+		return int64(fp.E), observedTS
+	}
+	if ts := strings.TrimSpace(fp.UpdatedAt); ts != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+			return parsed.Unix(), observedTS
+		}
+		if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+			return parsed.Unix(), observedTS
+		}
+	}
+	if observedTS > 0 {
+		return observedTS, observedTS
+	}
+	return 0, 0
+}
+
+func githubCheckpointSnapshotBetter(a, b githubCheckpointSnapshot) bool {
+	if a.eventTS != b.eventTS {
+		return a.eventTS > b.eventTS
+	}
+	if a.observedTS != b.observedTS {
+		return a.observedTS > b.observedTS
+	}
+	if a.seqK != b.seqK {
+		return a.seqK > b.seqK
+	}
+	if a.hasValidLS != b.hasValidLS {
+		return a.hasValidLS
+	}
+	if a.repoKey != b.repoKey {
+		return a.repoKey < b.repoKey
+	}
+	if a.observedState != b.observedState {
+		return a.observedState < b.observedState
+	}
+	return a.observedHash < b.observedHash
+}
+
+func isValidGitHubIssueLS(ls string) bool {
+	switch ls {
+	case "o", "cn", "cd", "c":
+		return true
+	}
+	return strings.HasPrefix(ls, "c:") && len(ls) > 2
+}
+
+func isValidGitHubPRLS(ls string) bool {
+	switch ls {
+	case "m", "c", "d", "o":
+		return true
+	}
+	return false
+}
+
+func isValidGitHubReleaseLS(ls string) bool {
+	switch ls {
+	case "p", "s":
+		return true
+	}
+	return false
 }
 
 func mapGitHubIssueLS(ls string, closed bool) string {
@@ -1109,7 +1306,10 @@ func verifyDesktopSchemaV4(ctx context.Context, conn *sql.Conn) error {
 	if err := verifyDesktopSchemaV3(ctx, conn); err != nil {
 		return err
 	}
-	if err := verifyRequiredTables(ctx, conn, []string{"sources", "entities"}); err != nil {
+	if err := verifyRequiredTables(ctx, conn, []string{"sources", "entities", "used_instance_ids"}); err != nil {
+		return err
+	}
+	if err := verifyTableHasColumns(ctx, conn, "used_instance_ids", []string{"instance_id", "created_at"}); err != nil {
 		return err
 	}
 	if err := verifyTableHasColumns(ctx, conn, "messages", []string{"entity_id", "change", "observation_seq"}); err != nil {

@@ -108,17 +108,9 @@ func (s *SQLiteStore) PluginInstanceReserveInstall(
 	reservationToken := s.idGen.NextID()
 	var reserved domain.PluginInstance
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		var existingID string
-		err := wtx.conn.QueryRowContext(
-			ctx,
-			"SELECT instance_id FROM plugin_instances WHERE instance_id = ?",
-			placeholder.InstanceID,
-		).Scan(&existingID)
-		if err == nil {
-			return domain.Conflict(fmt.Sprintf("plugin instance %q already exists", placeholder.InstanceID))
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("check existing plugin instance %q: %w", placeholder.InstanceID, err)
+		nowISO := domain.FormatUTC(s.clock.Now())
+		if err := checkAndReserveInstanceIDTx(ctx, wtx.conn, placeholder.InstanceID, nowISO); err != nil {
+			return err
 		}
 		if validatedTarget != nil {
 			if existing, found, err := queryActiveTargetConfigTx(ctx, wtx.conn, validatedTarget.TargetID); err != nil {
@@ -128,8 +120,7 @@ func (s *SQLiteStore) PluginInstanceReserveInstall(
 			}
 		}
 
-		nowISO := domain.FormatUTC(s.clock.Now())
-		_, err = wtx.conn.ExecContext(
+		_, err := wtx.conn.ExecContext(
 			ctx,
 			`INSERT INTO plugin_instances (
 				instance_id, plugin_id, kind, display_name, artifact_path,
@@ -411,6 +402,55 @@ func (s *SQLiteStore) PluginInstanceRollbackReserved(
 	})
 }
 
+func checkAndReserveInstanceIDTx(ctx context.Context, conn *sql.Conn, instanceID, nowISO string) error {
+	var existingID string
+	err := conn.QueryRowContext(
+		ctx,
+		"SELECT instance_id FROM plugin_instances WHERE instance_id = ?",
+		instanceID,
+	).Scan(&existingID)
+	if err == nil {
+		return domain.Conflict(fmt.Sprintf("plugin instance %q already exists", instanceID))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check existing plugin instance %q: %w", instanceID, err)
+	}
+
+	err = conn.QueryRowContext(
+		ctx,
+		"SELECT instance_id FROM used_instance_ids WHERE instance_id = ?",
+		instanceID,
+	).Scan(&existingID)
+	if err == nil {
+		return domain.Conflict(fmt.Sprintf("plugin instance_id %q was previously used and cannot be reused", instanceID))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check used_instance_ids for %q: %w", instanceID, err)
+	}
+
+	err = conn.QueryRowContext(
+		ctx,
+		"SELECT source_key FROM sources WHERE source_key = ?",
+		instanceID,
+	).Scan(&existingID)
+	if err == nil {
+		return domain.Conflict(fmt.Sprintf("plugin instance_id %q conflicts with existing source_key and cannot be reused", instanceID))
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check sources.source_key for %q: %w", instanceID, err)
+	}
+
+	if _, err := conn.ExecContext(
+		ctx,
+		"INSERT INTO used_instance_ids (instance_id, created_at) VALUES (?, ?)",
+		instanceID,
+		nowISO,
+	); err != nil {
+		return fmt.Errorf("record used_instance_id %q: %w", instanceID, err)
+	}
+	return nil
+}
+
 func verifyInstallReservationTokenTx(ctx context.Context, conn *sql.Conn, instanceID, reservationToken string) error {
 	var storedToken string
 	err := conn.QueryRowContext(
@@ -476,24 +516,15 @@ func (s *SQLiteStore) PluginInstanceCreateWithTarget(
 		createdTarget *domain.TargetConfig
 	)
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		var existingID string
-		err := wtx.conn.QueryRowContext(
-			ctx,
-			"SELECT instance_id FROM plugin_instances WHERE instance_id = ?",
-			inst.InstanceID,
-		).Scan(&existingID)
-		if err == nil {
-			return domain.Conflict(fmt.Sprintf("plugin instance %q already exists", inst.InstanceID))
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("check existing plugin instance %q: %w", inst.InstanceID, err)
+		nowISO := domain.FormatUTC(s.clock.Now())
+		if err := checkAndReserveInstanceIDTx(ctx, wtx.conn, inst.InstanceID, nowISO); err != nil {
+			return err
 		}
 
-		nowISO := domain.FormatUTC(s.clock.Now())
 		enabledInt := boolToInt(inst.Enabled)
 		pausedInt := boolToInt(inst.Paused)
 
-		_, err = wtx.conn.ExecContext(
+		_, err := wtx.conn.ExecContext(
 			ctx,
 			`INSERT INTO plugin_instances (
 				instance_id, plugin_id, kind, display_name, artifact_path,
