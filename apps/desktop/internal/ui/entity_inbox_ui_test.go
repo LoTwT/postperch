@@ -2141,3 +2141,255 @@ func TestPRB3R6RestoreSwitchBackToNewAndCancelCleanup(t *testing.T) {
 			pc.reviewDisplayName.Peek(), pc.reviewNewDisplayName)
 	}
 }
+
+func TestPRB3R7DetailRefreshPendingCatchUpAcrossSuccessErrorAndCancel(t *testing.T) {
+	seed12 := func(t *testing.T, svc *application.AppService, sourceKey, entityKey string) (entityID, msg10ID, msg12ID string) {
+		t.Helper()
+		for seq := 1; seq <= 12; seq++ {
+			ch := domain.ObservationChangeUpdate
+			if seq == 1 {
+				ch = domain.ObservationChangeCreated
+			}
+			out := observeTestEntity(t, svc, sourceKey, entityKey, "open",
+				fmt.Sprintf("r7-%s-%d", entityKey, seq),
+				fmt.Sprintf("r7:%s:%d", entityKey, seq),
+				ch,
+				fmt.Sprintf("R7 Obs #%d", seq),
+				fmt.Sprintf("R7_OBS_%d_BODY", seq),
+				nil,
+			)
+			entityID = out.Entity.ID
+			if seq == 10 {
+				msg10ID = out.Message.ID
+			}
+			if seq == 12 {
+				msg12ID = out.Message.ID
+			}
+		}
+		return entityID, msg10ID, msg12ID
+	}
+
+	waitForEventBusPassToSkipDetail := func(t *testing.T, tt *mygoui.Tester, ctrl *inboxController) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			tt.Frame()
+			if ctrl.detailRefreshPending.Load() && !ctrl.inboxReloadInFlight.Load() {
+				return
+			}
+			select {
+			case <-ctrl.asyncWakeCh:
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		t.Fatalf("timed out waiting for EventBus refresh to finish list pass with detailRefreshPending=true (pending=%v inFlight=%v)",
+			ctrl.detailRefreshPending.Load(), ctrl.inboxReloadInFlight.Load())
+	}
+
+	t.Run("success_preserves_historical_10_draft_and_catches_up_to_13", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		entityID, msg10ID, _ := seed12(t, svc, "src-r7-ok", "ent-r7-ok")
+
+		var gate10 atomic.Bool
+		entered10 := make(chan struct{}, 4)
+		release10 := make(chan struct{})
+
+		tt, view := mountObservableMainView(t, svc, MainViewOptions{
+			getMessage: func(c context.Context, id string) (domain.MessageGetOutput, error) {
+				if gate10.CompareAndSwap(true, false) && id == msg10ID {
+					entered10 <- struct{}{}
+					<-release10
+				}
+				return svc.GetMessage(c, id)
+			},
+		}, 1280, 800)
+		ctrl := view.controller()
+
+		if err := tt.Click("entity-row-" + entityID); err != nil {
+			t.Fatalf("click entity: %v", err)
+		}
+		waitForInboxIdle(t, tt, view)
+
+		// User types unsaved local summary draft while viewing #12.
+		ctrl.editorSummary.Set("基于12号的本地未保存草稿")
+		ctrl.OnSummaryInputChanged()
+		tt.Frame()
+
+		// Pause #10 query and click historical observation #10.
+		gate10.Store(true)
+		if err := tt.Click("obs-row-" + msg10ID); err != nil {
+			t.Fatalf("click obs #10: %v", err)
+		}
+		<-entered10
+
+		// While #10 navigation is in flight, server writes #13 -> triggers real EventBus refresh.
+		obs13 := observeTestEntity(t, svc, "src-r7-ok", "ent-r7-ok", "closed", "r7-ok-13", "r7:ok:13",
+			domain.ObservationChangeTerminal, "R7 Obs #13", "R7_OBS_13_BODY", nil)
+		waitForEventBusPassToSkipDetail(t, tt, ctrl)
+
+		// Release #10 query and wait until catch-up refresh completes cleanly.
+		close(release10)
+		waitForInboxIdle(t, tt, view)
+
+		// Verify list updated to #13.
+		listItems := ctrl.listState.Peek().entities
+		if len(listItems) != 1 || listItems[0].ObservationSeq != 13 {
+			t.Fatalf("expected list updated to #13, got %+v", listItems)
+		}
+		// Verify detail entity updated to #13 while viewing snapshot remains #10 and draft stays based on #12!
+		det := ctrl.detail.Peek()
+		if !det.loaded || det.entity.ObservationSeq != 13 || det.entity.HeadMessageID != obs13.Message.ID {
+			t.Fatalf("expected detail entity caught up to #13 (%s), got seq=%d head=%s",
+				obs13.Message.ID, det.entity.ObservationSeq, det.entity.HeadMessageID)
+		}
+		if det.viewingMessage.ID != msg10ID || ctrl.selectedMessageID.Peek() != msg10ID {
+			t.Fatalf("expected viewing snapshot preserved on #10 (%s), got viewing=%s selected=%s",
+				msg10ID, det.viewingMessage.ID, ctrl.selectedMessageID.Peek())
+		}
+		if !tt.HasText("R7_OBS_10_BODY") {
+			t.Fatalf("expected body still displaying R7_OBS_10_BODY")
+		}
+		d := ctrl.drafts[entityID]
+		if d == nil || d.BaseObservationSeq != 12 || d.SummaryText != "基于12号的本地未保存草稿" {
+			t.Fatalf("expected local draft preserved with BaseObservationSeq=12, got %+v", d)
+		}
+		notice := ctrl.staleObservationNotice.Peek()
+		if !strings.Contains(notice, "#13") || !strings.Contains(notice, "#12") {
+			t.Fatalf("expected stale observation soft notice mentioning #13 and #12, got %q", notice)
+		}
+		if _, ok := tt.Find("stale-observation-banner"); !ok {
+			t.Fatalf("expected stale-observation-banner visible")
+		}
+
+		// Click "返回最新观测" -> must jump precisely to #13 (NOT #12)!
+		if err := tt.Click("返回最新观测"); err != nil {
+			t.Fatalf("click 返回最新观测: %v", err)
+		}
+		waitForInboxIdle(t, tt, view)
+		detAfterReturn := ctrl.detail.Peek()
+		if detAfterReturn.viewingMessage.ID != obs13.Message.ID || ctrl.selectedMessageID.Peek() != obs13.Message.ID {
+			t.Fatalf("expected 返回最新观测 to jump to #13 (%s), got viewing=%s selected=%s",
+				obs13.Message.ID, detAfterReturn.viewingMessage.ID, ctrl.selectedMessageID.Peek())
+		}
+		if !tt.HasText("R7_OBS_13_BODY") {
+			t.Fatalf("expected R7_OBS_13_BODY after 返回最新观测")
+		}
+	})
+
+	t.Run("error_path_still_flushes_pending_refresh_to_13", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		entityID, msg10ID, msg12ID := seed12(t, svc, "src-r7-err", "ent-r7-err")
+
+		var gate10Err atomic.Bool
+		entered10 := make(chan struct{}, 4)
+		release10 := make(chan struct{})
+
+		tt, view := mountObservableMainView(t, svc, MainViewOptions{
+			getMessage: func(c context.Context, id string) (domain.MessageGetOutput, error) {
+				if gate10Err.CompareAndSwap(true, false) && id == msg10ID {
+					entered10 <- struct{}{}
+					<-release10
+					return domain.MessageGetOutput{}, errors.New("simulated obs10 timeout")
+				}
+				return svc.GetMessage(c, id)
+			},
+		}, 1280, 800)
+		ctrl := view.controller()
+
+		if err := tt.Click("entity-row-" + entityID); err != nil {
+			t.Fatalf("click entity: %v", err)
+		}
+		waitForInboxIdle(t, tt, view)
+
+		ctrl.editorSummary.Set("失败路径保留草稿")
+		ctrl.OnSummaryInputChanged()
+		tt.Frame()
+
+		gate10Err.Store(true)
+		if err := tt.Click("obs-row-" + msg10ID); err != nil {
+			t.Fatalf("click obs #10: %v", err)
+		}
+		<-entered10
+
+		obs13 := observeTestEntity(t, svc, "src-r7-err", "ent-r7-err", "closed", "r7-err-13", "r7:err:13",
+			domain.ObservationChangeTerminal, "R7 Err Obs #13", "R7_ERR_OBS_13_BODY", nil)
+		waitForEventBusPassToSkipDetail(t, tt, ctrl)
+
+		close(release10)
+		waitForInboxIdle(t, tt, view)
+
+		det := ctrl.detail.Peek()
+		if !det.loaded || det.entity.ObservationSeq != 13 || det.entity.HeadMessageID != obs13.Message.ID {
+			t.Fatalf("expected detail entity caught up to #13 after failed obs #10 switch, got seq=%d head=%s",
+				det.entity.ObservationSeq, det.entity.HeadMessageID)
+		}
+		if det.viewingMessage.ID != msg12ID || ctrl.selectedMessageID.Peek() != msg12ID {
+			t.Fatalf("expected viewing snapshot restored to #12 after #10 error, got viewing=%s selected=%s",
+				det.viewingMessage.ID, ctrl.selectedMessageID.Peek())
+		}
+		if !strings.Contains(ctrl.actionError.Peek(), "加载历史观测快照失败") {
+			t.Fatalf("expected actionError to surface #10 failure, got %q", ctrl.actionError.Peek())
+		}
+		if !strings.Contains(ctrl.staleObservationNotice.Peek(), "#13") {
+			t.Fatalf("expected staleObservationNotice mentioning #13 after error catch-up, got %q", ctrl.staleObservationNotice.Peek())
+		}
+	})
+
+	t.Run("cancel_path_12_to_10_to_12_flushes_pending_refresh_to_13", func(t *testing.T) {
+		svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+		entityID, msg10ID, msg12ID := seed12(t, svc, "src-r7-cancel", "ent-r7-cancel")
+
+		var gate10 atomic.Bool
+		entered10 := make(chan struct{}, 4)
+		release10 := make(chan struct{})
+
+		tt, view := mountObservableMainView(t, svc, MainViewOptions{
+			getMessage: func(c context.Context, id string) (domain.MessageGetOutput, error) {
+				if gate10.CompareAndSwap(true, false) && id == msg10ID {
+					entered10 <- struct{}{}
+					<-release10
+				}
+				return svc.GetMessage(c, id)
+			},
+		}, 1280, 800)
+		ctrl := view.controller()
+
+		if err := tt.Click("entity-row-" + entityID); err != nil {
+			t.Fatalf("click entity: %v", err)
+		}
+		waitForInboxIdle(t, tt, view)
+
+		ctrl.editorSummary.Set("取消路径保留草稿")
+		ctrl.OnSummaryInputChanged()
+		tt.Frame()
+
+		gate10.Store(true)
+		ctrl.SelectObservation(msg10ID)
+		<-entered10
+
+		obs13 := observeTestEntity(t, svc, "src-r7-cancel", "ent-r7-cancel", "closed", "r7-cancel-13", "r7:cancel:13",
+			domain.ObservationChangeTerminal, "R7 Cancel Obs #13", "R7_CANCEL_OBS_13_BODY", nil)
+		waitForEventBusPassToSkipDetail(t, tt, ctrl)
+
+		// Cancel in-flight #10 by clicking back to already-rendered #12 -> must flush pending catch-up to #13!
+		ctrl.SelectObservation(msg12ID)
+		close(release10)
+		waitForInboxIdle(t, tt, view)
+
+		det := ctrl.detail.Peek()
+		if !det.loaded || det.entity.ObservationSeq != 13 || det.entity.HeadMessageID != obs13.Message.ID {
+			t.Fatalf("expected detail entity caught up to #13 after cancel #12->#10->#12, got seq=%d head=%s",
+				det.entity.ObservationSeq, det.entity.HeadMessageID)
+		}
+		if det.viewingMessage.ID != msg12ID || ctrl.selectedMessageID.Peek() != msg12ID {
+			t.Fatalf("expected viewing snapshot to remain #12 (not late #10), got viewing=%s selected=%s",
+				det.viewingMessage.ID, ctrl.selectedMessageID.Peek())
+		}
+		if !strings.Contains(ctrl.staleObservationNotice.Peek(), "#13") {
+			t.Fatalf("expected staleObservationNotice mentioning #13 after cancel catch-up, got %q", ctrl.staleObservationNotice.Peek())
+		}
+		if d := ctrl.drafts[entityID]; d == nil || d.BaseObservationSeq != 12 || d.SummaryText != "取消路径保留草稿" {
+			t.Fatalf("expected draft preserved on cancel catch-up, got %+v", d)
+		}
+	})
+}

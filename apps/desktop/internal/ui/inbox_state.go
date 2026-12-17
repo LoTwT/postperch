@@ -484,16 +484,17 @@ type inboxController struct {
 	// Monotonic generation counters (UI-thread owned) to discard out-of-order async responses.
 	// detailReqGen tracks user-initiated entity/observation navigation; bgDetailReqGen tracks
 	// passive background refreshes so background refreshes never cancel or supersede user navigation.
-	listReqGen          uint64
-	listResetGen        uint64
-	listResetInFlight   bool
-	activeFilterKey     inboxFilterKey
-	detailReqGen        uint64
-	activeUserDetailGen uint64
-	userDetailInFlight  bool
-	bgDetailReqGen      uint64
-	listCancel          context.CancelFunc
-	detailCancel        context.CancelFunc
+	listReqGen           uint64
+	listResetGen         uint64
+	listResetInFlight    bool
+	activeFilterKey      inboxFilterKey
+	detailReqGen         uint64
+	activeUserDetailGen  uint64
+	userDetailInFlight   bool
+	detailRefreshPending atomic.Bool
+	bgDetailReqGen       uint64
+	listCancel           context.CancelFunc
+	detailCancel         context.CancelFunc
 
 	inboxRetryMu       sync.Mutex
 	inboxRetryCancel   func()
@@ -620,7 +621,23 @@ func (c *inboxController) isIdle() bool {
 	}
 	return !c.inboxReloadInFlight.Load() &&
 		!c.inboxReloadQueued.Load() &&
+		!c.detailRefreshPending.Load() &&
 		c.asyncInFlight.Load() == 0
+}
+
+// flushPendingDetailRefresh coalesces any skipped/superseded background detail refresh
+// once user-initiated detail navigation finishes (success, error, or cancellation).
+func (c *inboxController) flushPendingDetailRefresh() {
+	if c.closed.Load() || !c.ready.Load() || c.userDetailInFlight {
+		return
+	}
+	if !c.detailRefreshPending.Swap(false) {
+		return
+	}
+	if c.selectedEntityID.Peek() == "" {
+		return
+	}
+	c.scheduleInboxEventBusRefresh()
 }
 
 func (c *inboxController) refreshTimeout() time.Duration {
@@ -1249,6 +1266,7 @@ func (c *inboxController) Close() {
 	c.stopInboxRetryTimer()
 	c.inboxReloadQueued.Store(false)
 	c.inboxReloadInFlight.Store(false)
+	c.detailRefreshPending.Store(false)
 	c.notifyAsyncWake()
 }
 
@@ -1485,7 +1503,12 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 	}
 
 	// Never bump detailReqGen or hijack an in-flight user-initiated entity/observation navigation.
+	// If user navigation is in flight, record detailRefreshPending so a coalesced catch-up runs
+	// once userDetailInFlight settles without spinning during navigation (R7).
 	shouldFetchDetail := selEntityID != "" && !c.userDetailInFlight
+	if selEntityID != "" && c.userDetailInFlight {
+		c.detailRefreshPending.Store(true)
+	}
 	var snapDetailGen uint64
 	var bgDetailGen uint64
 	if shouldFetchDetail {
@@ -1577,12 +1600,20 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 			}
 
 			detailOK := true
-			if detRes != nil &&
-				bgDetailGen == c.bgDetailReqGen &&
-				snapDetailGen == c.detailReqGen &&
-				!c.userDetailInFlight &&
-				c.selectedEntityID.Peek() == detRes.entityID {
-				detailOK = c.applyBackgroundDetailResult(*detRes, selEntityID, selMsgID, followLatest)
+			if detRes != nil {
+				if bgDetailGen == c.bgDetailReqGen &&
+					snapDetailGen == c.detailReqGen &&
+					!c.userDetailInFlight &&
+					c.selectedEntityID.Peek() == detRes.entityID {
+					detailOK = c.applyBackgroundDetailResult(*detRes, selEntityID, selMsgID, followLatest)
+				} else if c.selectedEntityID.Peek() != "" && (c.userDetailInFlight || snapDetailGen != c.detailReqGen) {
+					if c.userDetailInFlight {
+						c.detailRefreshPending.Store(true)
+					} else if c.selectedEntityID.Peek() == detRes.entityID {
+						c.detailRefreshPending.Store(true)
+						c.flushPendingDetailRefresh()
+					}
+				}
 			}
 
 			if listOK && detailOK {
@@ -2029,6 +2060,7 @@ func (c *inboxController) SelectEntityObservation(entityID, targetMessageID stri
 			defer c.finishAsyncOp()
 			if gen == c.activeUserDetailGen {
 				c.userDetailInFlight = false
+				defer c.flushPendingDetailRefresh()
 			}
 			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
 				return
@@ -2154,10 +2186,12 @@ func (c *inboxController) SelectObservation(messageID string) {
 	c.selectedMessageID.Set(messageID)
 
 	// If the requested snapshot is already rendered (e.g. fast click #12 -> #10 -> #12 while #10 is in flight),
-	// bumping detailReqGen & cancelling detailCancel guarantees the superseded request is discarded cleanly.
+	// bumping detailReqGen & cancelling detailCancel guarantees the superseded request is discarded cleanly,
+	// and any skipped background detail refresh is flushed immediately (R7).
 	if det.viewingMessage.ID == messageID && det.viewingMessage.EntityID == entityID {
 		c.userDetailInFlight = false
 		c.activeUserDetailGen = gen
+		c.flushPendingDetailRefresh()
 		return
 	}
 
@@ -2180,6 +2214,7 @@ func (c *inboxController) SelectObservation(messageID string) {
 			defer c.finishAsyncOp()
 			if gen == c.activeUserDetailGen {
 				c.userDetailInFlight = false
+				defer c.flushPendingDetailRefresh()
 			}
 			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID || c.selectedMessageID.Peek() != messageID {
 				return
@@ -2269,6 +2304,7 @@ func (c *inboxController) AdoptLatestObservationForDraft() {
 			defer c.finishAsyncOp()
 			if gen == c.activeUserDetailGen {
 				c.userDetailInFlight = false
+				defer c.flushPendingDetailRefresh()
 			}
 			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
 				return
@@ -2796,6 +2832,7 @@ func (c *inboxController) DiscardDraftAndReloadLatest() {
 	}
 	c.bumpDetailReqGen()
 	c.userDetailInFlight = false
+	c.detailRefreshPending.Store(false)
 
 	ctx := context.Background()
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
@@ -3111,6 +3148,7 @@ func (c *inboxController) ResolveConflictDiscard() {
 	}
 	c.bumpDetailReqGen()
 	c.userDetailInFlight = false
+	c.detailRefreshPending.Store(false)
 
 	ctx := context.Background()
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
