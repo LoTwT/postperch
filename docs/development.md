@@ -51,7 +51,11 @@ pnpm check
 
 ### 2.2 构建可签名本地 macOS `.app`（`CGO_ENABLED=0`）
 
-[`apps/desktop/scripts/build-macos.sh`](../apps/desktop/scripts/build-macos.sh) 以纯 POSIX / macOS `/bin/bash 3.2` 直接从 [`apps/desktop/VERSION`](../apps/desktop/VERSION) 读取并校验产品版本（当前 `0.0.1-dev.0`，不依赖根 `package.json`、`node` 或 `python3`；[`apps/desktop/mygo.json`](../apps/desktop/mygo.json) 禁止自带 `version` 字段），经 `-ldflags` 注入 `buildinfo.ProductVersion` 与 `buildinfo.CommitSHA`，将 [`apps/desktop/THIRD_PARTY_NOTICES`](../apps/desktop/THIRD_PARTY_NOTICES) 复制进 `PostPerch.app/Contents/Resources/THIRD_PARTY_NOTICES` 后执行签名，并自动核验 `Info.plist`（`CFBundleShortVersionString` / `CFBundleVersion` / `CFBundleGetInfoString`）、`codesign --verify --strict`、二进制 `CGO_ENABLED=0`、禁用 `postperch_dev` tag、`--version` 精确匹配及 `THIRD_PARTY_NOTICES` 逐字节一致：
+[`apps/desktop/scripts/build-macos.sh`](../apps/desktop/scripts/build-macos.sh) 以纯 POSIX / macOS `/bin/bash 3.2` 直接从 [`apps/desktop/VERSION`](../apps/desktop/VERSION) 读取并校验产品版本（当前 `0.0.1-dev.0`，不依赖根 `package.json`、`node` 或 `python3`；[`apps/desktop/mygo.json`](../apps/desktop/mygo.json) 禁止自带 `version` 字段），经 `-ldflags` 注入 `buildinfo.ProductVersion` 与 `buildinfo.CommitSHA`，将 [`apps/desktop/THIRD_PARTY_NOTICES`](../apps/desktop/THIRD_PARTY_NOTICES) 复制进 `PostPerch.app/Contents/Resources/THIRD_PARTY_NOTICES` 后执行签名，并自动核验 `Info.plist`（`CFBundleShortVersionString` / `CFBundleVersion` / `CFBundleGetInfoString`）、`codesign --verify --strict` 与 `THIRD_PARTY_NOTICES` 逐字节一致。对二进制产物的核验严格区分三条路径：
+
+- **正常构建（宿主架构）**：检查 `CGO_ENABLED=0`、不含 `postperch_dev` 标签、二进制内 `buildinfo.ProductVersion` 注入标记（stamp），以及 `--version` 精确匹配完整版本与 Commit SHA；
+- **独立 `--verify-binary`（宿主架构）**：检查 `CGO_ENABLED=0`、不含 `postperch_dev` 标签以及 `--version` 版本前缀匹配（不强制 stamp 或精确 Commit SHA）；
+- **跨架构核验**：不执行目标二进制，静态检查 `CGO_ENABLED=0`、不含 `postperch_dev` 标签与二进制内 `buildinfo.ProductVersion` 注入标记（stamp）。
 
 ```bash
 # 仅打印从 apps/desktop/VERSION 派生的版本（纯 bash 3.2，无需 node/python3）
@@ -113,8 +117,14 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/scheduler -run 'Te
 # 运行真实 Desktop UI 官方目录导入 -> 实时派生五元组 -> 授权同步 -> 收件箱阅读详情 E2E
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficialGitHubSourceDesktopUIEndToEnd|TestOfficialCatalogUIImportLiveDerivedPreviewAndUpgradeFlow'
 
-# 运行 M5 全链路端到端验收（空库导入 Canary Source -> SyncNow -> 外部 MCP + 真实 TS SDK ->
-# UI 令牌轮换断旧 SSE 与 401 -> 导入 Canary Target -> 详情页外发 F19/HMAC/Bearer -> 交付视图 -> 重启零静默重放）
+# 运行 M5 完整端到端验收（需 Node.js >= 26 与 @modelcontextprotocol/sdk，经根目录 pnpm install --frozen-lockfile、
+# apps/desktop/testdata/ts-interop/node_modules 或 POSTPERCH_MCP_SDK_DIR 提供；强制不静默跳过）：
+# 覆盖空库导入 Canary Source -> SyncNow -> 外部 MCP + 真实 TS SDK -> UI 令牌轮换断旧 SSE 与 401 ->
+# 导入 Canary Target -> 详情页外发 F19/HMAC/Bearer -> 交付视图 -> 跨重启零静默重放
+POSTPERCH_REQUIRE_TS_INTEROP=1 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestM5FullBaseEndToEndAcceptance|TestM5StartupMilestonesF15'
+
+# 纯 Go M5 验收（无需 Node / SDK；完整执行 Canary Source/Target、MCP UI 开关与轮换、外发 F19/HMAC/Bearer、
+# 跨重启零静默重放与 F15 启动里程碑，仅跳过 ExternalTypeScriptMCPClientInterop 子测）
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestM5FullBaseEndToEndAcceptance|TestM5StartupMilestonesF15'
 
 # 运行 200 轮 moejs + SQLite 压测（F6/F14/F18），可选导出每轮 JSONL 采样序列

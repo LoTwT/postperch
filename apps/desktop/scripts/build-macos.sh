@@ -197,7 +197,8 @@ verify_built_binary() {
 }
 
 PRODUCT_VERSION="$(read_desktop_version)"
-SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+PREREL_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-'"${PREREL_ID}"'(\.'"${PREREL_ID}"')*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 if ! [[ "${PRODUCT_VERSION}" =~ ${SEMVER_RE} ]]; then
   echo "error: ${VERSION_FILE} version '${PRODUCT_VERSION}' is not valid SemVer 2.0.0" >&2
   exit 1

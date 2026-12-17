@@ -33,8 +33,9 @@ var (
 	BuildTime      = ""
 )
 
-// semverRe follows SemVer 2.0.0 strictly.
-var semverRe = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$`)
+// semverRe follows SemVer 2.0.0 strictly, including forbidding leading zeros on numeric
+// prerelease identifiers while allowing them in alphanumeric prerelease and build identifiers.
+var semverRe = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$`)
 
 // SemVer holds parsed SemVer 2.0.0 components.
 type SemVer struct {

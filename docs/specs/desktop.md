@@ -31,7 +31,7 @@ PostPerch Desktop 是面向 macOS 的纯 Go 单二进制原生桌面应用，集
 | **本地数据库** | `modernc.org/sqlite@v1.64.0` | 纯 Go SQLite 驱动，连接 DSN 强制启用 WAL/FULL/FK/busy_timeout |
 | **外部 MCP 服务端** | `github.com/modelcontextprotocol/go-sdk@v1.9.1` | 仅本地回环 Streamable HTTP，默认关闭 |
 | **非 UTF-8 字符集解码** | `golang.org/x/text@v0.45.0` | 供宿主 `host.text.decode` 支持 GBK / GB18030 / Shift_JIS / ISO-8859-1 等 |
-| **受控代理与 `NO_PROXY` 解析** | `golang.org/x/net@v0.59.0` | 供 `internal/plugins/system_proxy.go` 解析 `httpproxy` 规则与 SOCKS5 代理拨号 |
+| **环境变量代理与 `NO_PROXY` 解析** | `golang.org/x/net@v0.59.0` | 供 `internal/plugins/system_proxy.go` 经 `golang.org/x/net/http/httpproxy` 解析环境变量代理与 `NO_PROXY` 规则及 `idna` 域名规范化；HTTP/HTTPS/SOCKS5 代理传输由 Go 标准库 `net/http.Transport` 配合 `http.ProxyURL` 实现 |
 
 ### 1.2 能力与行为对照表（零假功能红线）
 
@@ -381,7 +381,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | `modernc.org/sqlite` | `v1.64.0` | BSD-3-Clause | 纯 Go SQLite 驱动；**编译产物携带上游 `LICENSE-3RD-PARTY.md` 第 1 节**（见下表 C） |
 | `github.com/modelcontextprotocol/go-sdk` | `v1.9.1` | MIT / Apache-2.0（许可证过渡双条款） | 官方 Go MCP SDK |
 | `golang.org/x/text` | `v0.45.0` | BSD-3-Clause | 字符集解码 |
-| `golang.org/x/net` | `v0.59.0` | BSD-3-Clause | `http/httpproxy` / `proxy` 受控代理与 `NO_PROXY` 解析 |
+| `golang.org/x/net` | `v0.59.0` | BSD-3-Clause | `golang.org/x/net/http/httpproxy` 环境变量代理、`NO_PROXY` 规则解析与 `idna` 域名规范化（HTTP/HTTPS/SOCKS5 代理传输由 Go 标准库 `net/http.Transport` 配合 `http.ProxyURL` 实现） |
 
 #### B. 实际编译入二进制的间接 Go 模块与 Go 运行时（19 个间接模块 + Go 运行时）
 

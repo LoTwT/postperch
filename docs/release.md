@@ -37,7 +37,10 @@
    - **TS MCP SDK 互操作门禁（`desktop-mcp-ts-interop`）**：在 `POSTPERCH_REQUIRE_TS_INTEROP=1` 下实跑 `./internal/mcpserver` 与 `./internal/ui` 真实 `@modelcontextprotocol/sdk` 互操作测试，缺失依赖时硬失败绝不假绿。
 2. **代码签名与产物核验（`build-macos.sh`）**：
    - 本地开发/验收默认 ad-hoc 签名（`--sign "-"`）；面向外部用户的正式发布须使用合规 Apple Developer ID Application 证书（`--sign "<Developer ID>"`，脚本自动启用 `--options runtime --timestamp`）并完成 Apple Notarization（未获批准前不执行正式发布）；
-   - 构建结束前强制执行 `codesign --verify --strict`、`Info.plist` 三版本字段比对与 `--verify-binary`（核验 `go version -m` 含 `CGO_ENABLED=0`、不含 `postperch_dev`、`buildinfo.ProductVersion` 注入标记与 `--version` 精确输出）。
+   - 构建结束前强制执行 `codesign --verify --strict` 与 `Info.plist` 三版本字段比对；二进制核验按实际执行路径严格区分保证边界：
+     - **正常构建（宿主架构）**：检查 `go version -m` 含 `CGO_ENABLED=0`、不含 `postperch_dev` 标签、二进制内 `buildinfo.ProductVersion` 注入标记（stamp），以及执行 `--version` 精确比对完整版本与 Commit SHA；
+     - **独立 `--verify-binary`（宿主架构）**：检查 `CGO_ENABLED=0`、不含 `postperch_dev` 标签以及执行 `--version` 版本前缀匹配（不强制 stamp 或精确 Commit SHA）；
+     - **跨架构核验**：不执行目标二进制，静态检查 `CGO_ENABLED=0`、不含 `postperch_dev` 标签与二进制内 `buildinfo.ProductVersion` 注入标记（stamp）。
 3. **`THIRD_PARTY_NOTICES` 随包交付**：
    - [`apps/desktop/THIRD_PARTY_NOTICES`](../apps/desktop/THIRD_PARTY_NOTICES) 须覆盖 `go list -deps ./cmd/postperch` 全部非标准库链接模块及上游数据/移植代码声明（由 `TestThirdPartyNoticesCoversAllLinkedModules` 自动校验）；
    - `build-macos.sh` 在 `codesign` 之前将其复制至 `PostPerch.app/Contents/Resources/THIRD_PARTY_NOTICES`（纳入代码签名封存）并在签名后通过 `cmp -s` 逐字节校验一致。

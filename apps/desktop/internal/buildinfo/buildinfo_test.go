@@ -29,10 +29,15 @@ func TestParseSemVerAndShortBundleVersion(t *testing.T) {
 		{raw: "0.0.1-dev.0", wantShort: "0.0.1", wantPrerel: "dev.0"},
 		{raw: "0.0.1", wantShort: "0.0.1"},
 		{raw: "1.2.3-rc.1+build.42", wantShort: "1.2.3", wantPrerel: "rc.1"},
+		{raw: "1.2.3-0a", wantShort: "1.2.3", wantPrerel: "0a"},
+		{raw: "1.2.3-alpha.0", wantShort: "1.2.3", wantPrerel: "alpha.0"},
+		{raw: "1.2.3+01", wantShort: "1.2.3"},
 		{raw: "", wantErr: true},
 		{raw: "v0.0.1", wantErr: true},
 		{raw: "01.0.0", wantErr: true},
 		{raw: "0.1", wantErr: true},
+		{raw: "1.2.3-01", wantErr: true},
+		{raw: "1.2.3-rc.01", wantErr: true},
 	}
 
 	for _, tc := range cases {
@@ -143,6 +148,83 @@ func TestReadDesktopVersionValidation(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("ReadDesktopVersion(%q) = %q, want %q", tc.content, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSemVerPrereleaseParityBetweenGoAndBuildScript(t *testing.T) {
+	t.Parallel()
+
+	desktopDir := desktopDirPath(t)
+	scriptBytes, err := os.ReadFile(filepath.Join(desktopDir, "scripts", "build-macos.sh"))
+	if err != nil {
+		t.Fatalf("read build-macos.sh: %v", err)
+	}
+	noticesBytes, err := os.ReadFile(filepath.Join(desktopDir, "THIRD_PARTY_NOTICES"))
+	if err != nil {
+		t.Fatalf("read THIRD_PARTY_NOTICES: %v", err)
+	}
+
+	cases := []struct {
+		version   string
+		wantShort string
+		wantValid bool
+	}{
+		{version: "0.0.1-dev.0", wantShort: "0.0.1", wantValid: true},
+		{version: "1.2.3-0a", wantShort: "1.2.3", wantValid: true},
+		{version: "1.2.3-alpha.0", wantShort: "1.2.3", wantValid: true},
+		{version: "1.2.3+01", wantShort: "1.2.3", wantValid: true},
+		{version: "1.2.3-01", wantValid: false},
+		{version: "1.2.3-rc.01", wantValid: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.version, func(t *testing.T) {
+			t.Parallel()
+
+			isolatedDesktop := filepath.Join(t.TempDir(), "desktop")
+			if err := os.MkdirAll(filepath.Join(isolatedDesktop, "scripts"), 0o755); err != nil {
+				t.Fatalf("mkdir scripts: %v", err)
+			}
+			isolatedScript := filepath.Join(isolatedDesktop, "scripts", "build-macos.sh")
+			if err := os.WriteFile(isolatedScript, scriptBytes, 0o755); err != nil {
+				t.Fatalf("write build-macos.sh: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(isolatedDesktop, "THIRD_PARTY_NOTICES"), noticesBytes, 0o600); err != nil {
+				t.Fatalf("write THIRD_PARTY_NOTICES: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(isolatedDesktop, "VERSION"), []byte(tc.version+"\n"), 0o600); err != nil {
+				t.Fatalf("write VERSION: %v", err)
+			}
+
+			goGot, goErr := ReadDesktopVersion(isolatedDesktop)
+			cmd := exec.Command("/bin/bash", isolatedScript, "--print-version")
+			cmd.Env = []string{"PATH=/usr/bin:/bin"}
+			shOut, shErr := cmd.CombinedOutput()
+
+			if !tc.wantValid {
+				if goErr == nil {
+					t.Errorf("ReadDesktopVersion(%q) = %q, want SemVer error", tc.version, goGot)
+				}
+				if shErr == nil {
+					t.Errorf("build-macos.sh --print-version accepted invalid SemVer %q:\n%s", tc.version, shOut)
+				}
+				return
+			}
+
+			if goErr != nil {
+				t.Fatalf("ReadDesktopVersion(%q) unexpected error: %v", tc.version, goErr)
+			}
+			if goGot != tc.version {
+				t.Fatalf("ReadDesktopVersion(%q) = %q, want %q", tc.version, goGot, tc.version)
+			}
+			if shErr != nil {
+				t.Fatalf("build-macos.sh --print-version rejected valid SemVer %q: %v\n%s", tc.version, shErr, shOut)
+			}
+			wantOut := "PRODUCT_VERSION=" + tc.version + "\nSHORT_VERSION=" + tc.wantShort
+			if gotOut := strings.TrimSpace(string(shOut)); gotOut != wantOut {
+				t.Fatalf("build-macos.sh --print-version(%q) = %q, want %q", tc.version, gotOut, wantOut)
 			}
 		})
 	}
