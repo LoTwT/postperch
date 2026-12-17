@@ -3,11 +3,13 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,25 +17,154 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 )
 
+func requireTSInterop(getenv func(string) string) bool {
+	return strings.TrimSpace(getenv("POSTPERCH_REQUIRE_TS_INTEROP")) == "1"
+}
+
+func isValidMCPSDKESMDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	for _, rel := range []string{
+		filepath.Join("client", "streamableHttp.js"),
+		filepath.Join("client", "index.js"),
+		"types.js",
+	} {
+		if _, err := os.Stat(filepath.Join(dir, rel)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveTSInteropDeps(
+	desktopDir string,
+	getenv func(string) string,
+	lookPath func(string) (string, error),
+) (nodeBin, sdkBase string, checked []string, err error) {
+	nodeBin, err = lookPath("node")
+	if err != nil {
+		return "", "", nil, fmt.Errorf("node binary not found in PATH: %w", err)
+	}
+
+	var candidates []string
+	if envDir := strings.TrimSpace(getenv("POSTPERCH_MCP_SDK_DIR")); envDir != "" {
+		cleanEnv := filepath.Clean(envDir)
+		candidates = append(candidates,
+			filepath.Join(cleanEnv, "dist", "esm"),
+			cleanEnv,
+			filepath.Join(cleanEnv, "@modelcontextprotocol", "sdk", "dist", "esm"),
+		)
+	}
+	candidates = append(candidates,
+		filepath.Join(desktopDir, "testdata", "ts-interop", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm"),
+		filepath.Join(desktopDir, "..", "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm"),
+	)
+
+	for _, cand := range candidates {
+		clean := filepath.Clean(cand)
+		checked = append(checked, clean)
+		if isValidMCPSDKESMDir(clean) {
+			return nodeBin, clean, checked, nil
+		}
+	}
+	return "", "", checked, fmt.Errorf("@modelcontextprotocol/sdk ESM entrypoint not found (checked: %s)", strings.Join(checked, ", "))
+}
+
+func TestResolveTSInteropDepsPriorityAndGating(t *testing.T) {
+	t.Parallel()
+
+	mkSDK := func(t *testing.T, esmDir string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(esmDir, "client"), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", esmDir, err)
+		}
+		for _, rel := range []string{
+			filepath.Join("client", "streamableHttp.js"),
+			filepath.Join("client", "index.js"),
+			"types.js",
+		} {
+			if err := os.WriteFile(filepath.Join(esmDir, rel), []byte("export {}\n"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+	}
+
+	repoDir := t.TempDir()
+	desktopDir := filepath.Join(repoDir, "apps", "desktop")
+	if err := os.MkdirAll(desktopDir, 0o755); err != nil {
+		t.Fatalf("mkdir desktopDir: %v", err)
+	}
+
+	fakeLookPath := func(name string) (string, error) { return "/usr/local/bin/" + name, nil }
+	missingNode := func(string) (string, error) { return "", exec.ErrNotFound }
+
+	// 1. Missing node fails resolution.
+	if _, _, _, err := resolveTSInteropDeps(desktopDir, func(string) string { return "" }, missingNode); err == nil {
+		t.Fatalf("expected error when node is missing")
+	}
+
+	// 2. Missing SDK in all 3 locations fails resolution.
+	if _, _, _, err := resolveTSInteropDeps(desktopDir, func(string) string { return "" }, fakeLookPath); err == nil {
+		t.Fatalf("expected error when SDK is absent")
+	}
+
+	// 3. Fallback to repo root node_modules.
+	rootESM := filepath.Join(repoDir, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm")
+	mkSDK(t, rootESM)
+	_, got, _, err := resolveTSInteropDeps(desktopDir, func(string) string { return "" }, fakeLookPath)
+	if err != nil || got != rootESM {
+		t.Fatalf("root fallback: got (%q, %v), want (%q, nil)", got, err, rootESM)
+	}
+
+	// 4. apps/desktop/testdata/ts-interop/node_modules overrides repo root.
+	testdataESM := filepath.Join(desktopDir, "testdata", "ts-interop", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm")
+	mkSDK(t, testdataESM)
+	_, got, _, err = resolveTSInteropDeps(desktopDir, func(string) string { return "" }, fakeLookPath)
+	if err != nil || got != testdataESM {
+		t.Fatalf("testdata priority: got (%q, %v), want (%q, nil)", got, err, testdataESM)
+	}
+
+	// 5. POSTPERCH_MCP_SDK_DIR overrides both testdata and repo root.
+	envPkgDir := filepath.Join(t.TempDir(), "custom-sdk")
+	envESM := filepath.Join(envPkgDir, "dist", "esm")
+	mkSDK(t, envESM)
+	_, got, _, err = resolveTSInteropDeps(desktopDir, func(k string) string {
+		if k == "POSTPERCH_MCP_SDK_DIR" {
+			return envPkgDir
+		}
+		return ""
+	}, fakeLookPath)
+	if err != nil || got != envESM {
+		t.Fatalf("env priority: got (%q, %v), want (%q, nil)", got, err, envESM)
+	}
+
+	// 6. Explicit gating toggle checks.
+	if !requireTSInterop(func(k string) string { return "1" }) {
+		t.Fatalf("expected POSTPERCH_REQUIRE_TS_INTEROP=1 to enable strict requirement")
+	}
+	if requireTSInterop(func(k string) string { return "" }) || requireTSInterop(func(k string) string { return "0" }) {
+		t.Fatalf("expected unset/0 POSTPERCH_REQUIRE_TS_INTEROP not to require interop")
+	}
+}
+
 func TestRealTypeScriptMCPClientInterop(t *testing.T) {
-	nodeBin, err := exec.LookPath("node")
+	desktopDir := filepath.Clean(filepath.Join("..", ".."))
+	nodeBin, sdkBase, _, err := resolveTSInteropDeps(desktopDir, os.Getenv, exec.LookPath)
 	if err != nil {
-		t.Fatalf("node binary is required for TS MCP Client interop test: %v", err)
+		if requireTSInterop(os.Getenv) {
+			t.Fatalf("POSTPERCH_REQUIRE_TS_INTEROP=1: %v (run pnpm install --frozen-lockfile or set POSTPERCH_MCP_SDK_DIR)", err)
+		}
+		t.Skipf("skipping TS MCP Client interop test: %v (set POSTPERCH_MCP_SDK_DIR, install under apps/desktop/testdata/ts-interop/node_modules, or run pnpm install --frozen-lockfile at repo root; set POSTPERCH_REQUIRE_TS_INTEROP=1 to fail instead of skip)", err)
 	}
 
-	repoRoot := filepath.Clean(filepath.Join("..", "..", "..", ".."))
-	sdkBase := filepath.Join(repoRoot, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm")
-	if _, err := os.Stat(filepath.Join(sdkBase, "client", "streamableHttp.js")); err != nil {
-		t.Fatalf("expected root node_modules @modelcontextprotocol/sdk at %s (run pnpm install --frozen-lockfile): %v", sdkBase, err)
-	}
-
-	rootVersion, err := buildinfo.ReadRootPackageVersion(repoRoot)
+	desktopVersion, err := buildinfo.ReadDesktopVersion(desktopDir)
 	if err != nil {
-		t.Fatalf("ReadRootPackageVersion: %v", err)
+		t.Fatalf("ReadDesktopVersion: %v", err)
 	}
 
 	h := newTestHarness(t)
-	h.ctrl.serverVersion = rootVersion
+	h.ctrl.serverVersion = desktopVersion
 
 	ctx := context.Background()
 	if _, err := h.store.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
@@ -166,7 +297,7 @@ func TestRealTypeScriptMCPClientInterop(t *testing.T) {
 		"CONTROL_URL="+controlSrv.URL,
 		"AGENT_MSG_ID="+agentMsg.Message.ID,
 		"HUMAN_MSG_ID="+humanMsg.Message.ID,
-		"EXPECTED_VERSION="+rootVersion,
+		"EXPECTED_VERSION="+desktopVersion,
 	)
 	output, err := cmd.CombinedOutput()
 	if err != nil {

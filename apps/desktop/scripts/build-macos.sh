@@ -2,13 +2,12 @@
 set -euo pipefail
 
 # Build PostPerch Desktop (.app) for macOS with CGO_ENABLED=0 and version derived
-# strictly from the repository root package.json.
+# strictly from apps/desktop/VERSION (pure POSIX/macOS /bin/bash 3.2, no node/python3).
 # Compatible with macOS /bin/bash 3.2 (no bash 4+ syntax).
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DESKTOP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_ROOT="$(cd "${DESKTOP_DIR}/../.." && pwd)"
-ROOT_PKG_JSON="${REPO_ROOT}/package.json"
+VERSION_FILE="${DESKTOP_DIR}/VERSION"
 NOTICES_SRC="${DESKTOP_DIR}/THIRD_PARTY_NOTICES"
 
 BUILDINFO_PKG="github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
@@ -84,37 +83,29 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ ! -f "${ROOT_PKG_JSON}" ]; then
-  echo "error: root package.json not found at ${ROOT_PKG_JSON}" >&2
+if [ ! -f "${VERSION_FILE}" ]; then
+  echo "error: desktop VERSION file not found at ${VERSION_FILE}" >&2
   exit 1
 fi
 
-read_root_version() {
-  if command -v node >/dev/null 2>&1; then
-    node -e '
-      const fs = require("node:fs");
-      const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      if (typeof pkg.version !== "string" || pkg.version.trim() === "") {
-        process.exit(1);
-      }
-      process.stdout.write(pkg.version.trim());
-    ' "${ROOT_PKG_JSON}"
-    return
+read_desktop_version() {
+  local line=""
+  local trimmed=""
+  local found=""
+  local count=0
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%$'\r'}"
+    trimmed="$(printf '%s' "${line}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [ -n "${trimmed}" ]; then
+      count=$((count + 1))
+      found="${trimmed}"
+    fi
+  done < "${VERSION_FILE}"
+  if [ "${count}" -ne 1 ]; then
+    echo "error: ${VERSION_FILE} must contain exactly one non-empty SemVer line" >&2
+    exit 1
   fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    pkg = json.load(fh)
-v = pkg.get("version", "")
-if not isinstance(v, str) or not v.strip():
-    sys.exit(1)
-sys.stdout.write(v.strip())
-' "${ROOT_PKG_JSON}"
-    return
-  fi
-  echo "error: node or python3 is required to read ${ROOT_PKG_JSON}" >&2
-  exit 1
+  printf '%s' "${found}"
 }
 
 if [ ! -f "${NOTICES_SRC}" ]; then
@@ -205,10 +196,10 @@ verify_built_binary() {
   fi
 }
 
-PRODUCT_VERSION="$(read_root_version)"
+PRODUCT_VERSION="$(read_desktop_version)"
 SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 if ! [[ "${PRODUCT_VERSION}" =~ ${SEMVER_RE} ]]; then
-  echo "error: root package.json version '${PRODUCT_VERSION}' is not valid SemVer 2.0.0" >&2
+  echo "error: ${VERSION_FILE} version '${PRODUCT_VERSION}' is not valid SemVer 2.0.0" >&2
   exit 1
 fi
 
@@ -262,7 +253,7 @@ case "${PLATFORM}" in
     ;;
 esac
 
-COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo "unknown")"
+COMMIT_SHA="$(git -C "${DESKTOP_DIR}" rev-parse HEAD 2>/dev/null || echo "unknown")"
 
 case "${OUT_DIR}" in
   /*)

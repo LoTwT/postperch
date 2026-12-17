@@ -1,7 +1,6 @@
 package buildinfo
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +12,7 @@ import (
 const (
 	// DevFallbackVersion is used only when ProductVersion is not injected via -ldflags
 	// (for example, bare `go test` or `go run`). Production builds must inject the exact
-	// version from the repository root package.json.
+	// version from apps/desktop/VERSION.
 	DevFallbackVersion = "0.0.0-dev"
 
 	// versionStampPrefix is optionally prepended by build-macos.sh when injecting ProductVersion
@@ -124,23 +123,26 @@ func ShortBundleVersion(raw string) (string, error) {
 	return parsed.ShortBundleVersion(), nil
 }
 
-// ReadRootPackageVersion reads and validates the authoritative product version from the
-// repository root package.json.
-func ReadRootPackageVersion(repoRoot string) (string, error) {
-	pkgPath := filepath.Join(repoRoot, "package.json")
-	data, err := os.ReadFile(pkgPath)
+// ReadDesktopVersion reads and validates the authoritative desktop product version
+// from <desktopDir>/VERSION (single non-empty SemVer 2.0.0 line).
+func ReadDesktopVersion(desktopDir string) (string, error) {
+	versionPath := filepath.Join(desktopDir, "VERSION")
+	data, err := os.ReadFile(versionPath)
 	if err != nil {
-		return "", fmt.Errorf("buildinfo: read root package.json: %w", err)
+		return "", fmt.Errorf("buildinfo: read desktop VERSION: %w", err)
 	}
-	var pkg struct {
-		Version string `json:"version"`
+	var nonEmpty []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			nonEmpty = append(nonEmpty, trimmed)
+		}
 	}
-	if err := json.Unmarshal(data, &pkg); err != nil {
-		return "", fmt.Errorf("buildinfo: parse root package.json: %w", err)
+	if len(nonEmpty) != 1 {
+		return "", fmt.Errorf("buildinfo: desktop VERSION must contain exactly one non-empty SemVer line (got %d)", len(nonEmpty))
 	}
-	parsed, err := ParseSemVer(pkg.Version)
+	parsed, err := ParseSemVer(nonEmpty[0])
 	if err != nil {
-		return "", fmt.Errorf("buildinfo: root package.json version invalid: %w", err)
+		return "", fmt.Errorf("buildinfo: desktop VERSION invalid: %w", err)
 	}
 	return parsed.Raw, nil
 }

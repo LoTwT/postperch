@@ -10,15 +10,13 @@ import (
 	"testing"
 )
 
-func repoPaths(t *testing.T) (repoRoot, desktopDir string) {
+func desktopDirPath(t *testing.T) string {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
-	desktopDir = filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
-	repoRoot = filepath.Clean(filepath.Join(desktopDir, "..", ".."))
-	return repoRoot, desktopDir
+	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
 }
 
 func TestParseSemVerAndShortBundleVersion(t *testing.T) {
@@ -110,16 +108,56 @@ func TestCurrentAndValidateInjectedVersion(t *testing.T) {
 	}
 }
 
-func TestRootPackageVersionAndBuildScriptConsistency(t *testing.T) {
-	repoRoot, desktopDir := repoPaths(t)
+func TestReadDesktopVersionValidation(t *testing.T) {
+	t.Parallel()
 
-	rootVersion, err := ReadRootPackageVersion(repoRoot)
-	if err != nil {
-		t.Fatalf("ReadRootPackageVersion: %v", err)
+	cases := []struct {
+		name    string
+		content string
+		want    string
+		wantErr bool
+	}{
+		{name: "valid_with_newline", content: "0.0.1-dev.0\n", want: "0.0.1-dev.0"},
+		{name: "valid_crlf", content: "1.2.3\r\n", want: "1.2.3"},
+		{name: "empty", content: "\n", wantErr: true},
+		{name: "multiline", content: "0.0.1-dev.0\n0.0.2\n", wantErr: true},
+		{name: "invalid_semver", content: "v0.0.1\n", wantErr: true},
 	}
-	wantShort, err := ShortBundleVersion(rootVersion)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "VERSION"), []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write VERSION: %v", err)
+			}
+			got, err := ReadDesktopVersion(dir)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ReadDesktopVersion(%q) = %q, want error", tc.content, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ReadDesktopVersion(%q) error: %v", tc.content, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ReadDesktopVersion(%q) = %q, want %q", tc.content, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDesktopVersionAndBuildScriptConsistency(t *testing.T) {
+	desktopDir := desktopDirPath(t)
+
+	desktopVersion, err := ReadDesktopVersion(desktopDir)
 	if err != nil {
-		t.Fatalf("ShortBundleVersion(%q): %v", rootVersion, err)
+		t.Fatalf("ReadDesktopVersion: %v", err)
+	}
+	wantShort, err := ShortBundleVersion(desktopVersion)
+	if err != nil {
+		t.Fatalf("ShortBundleVersion(%q): %v", desktopVersion, err)
 	}
 
 	// Ensure mygo.json follows formal PostPerch identity and never hardcodes a stale version.
@@ -132,7 +170,7 @@ func TestRootPackageVersionAndBuildScriptConsistency(t *testing.T) {
 		t.Fatalf("parse mygo.json: %v", err)
 	}
 	if _, hasVersion := cfg["version"]; hasVersion {
-		t.Fatalf("apps/desktop/mygo.json must not hardcode version (version derives from root package.json)")
+		t.Fatalf("apps/desktop/mygo.json must not hardcode version (version derives from apps/desktop/VERSION)")
 	}
 	if cfg["name"] != ProductionAppName {
 		t.Fatalf("mygo.json name = %v, want %q", cfg["name"], ProductionAppName)
@@ -141,7 +179,7 @@ func TestRootPackageVersionAndBuildScriptConsistency(t *testing.T) {
 		t.Fatalf("mygo.json identifier = %v, want %q", cfg["identifier"], ProductionBundleID)
 	}
 
-	// Verify build-macos.sh --print-version parses under macOS /bin/bash and matches root package.json.
+	// Verify build-macos.sh --print-version parses under macOS /bin/bash and matches apps/desktop/VERSION.
 	scriptPath := filepath.Join(desktopDir, "scripts", "build-macos.sh")
 	cmd := exec.Command("/bin/bash", scriptPath, "--print-version")
 	out, err := cmd.CombinedOutput()
@@ -156,19 +194,57 @@ func TestRootPackageVersionAndBuildScriptConsistency(t *testing.T) {
 			kv[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	if kv["PRODUCT_VERSION"] != rootVersion {
-		t.Fatalf("build-macos.sh PRODUCT_VERSION = %q, want root package.json %q", kv["PRODUCT_VERSION"], rootVersion)
+	if kv["PRODUCT_VERSION"] != desktopVersion {
+		t.Fatalf("build-macos.sh PRODUCT_VERSION = %q, want apps/desktop/VERSION %q", kv["PRODUCT_VERSION"], desktopVersion)
 	}
 	if kv["SHORT_VERSION"] != wantShort {
 		t.Fatalf("build-macos.sh SHORT_VERSION = %q, want %q", kv["SHORT_VERSION"], wantShort)
 	}
+
+	// Verify build-macos.sh --print-version works in an isolated directory without root package.json or node.
+	isolatedDesktop := filepath.Join(t.TempDir(), "standalone-desktop")
+	if err := os.MkdirAll(filepath.Join(isolatedDesktop, "scripts"), 0o755); err != nil {
+		t.Fatalf("mkdir isolated scripts: %v", err)
+	}
+	scriptBytes, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read build-macos.sh: %v", err)
+	}
+	versionBytes, err := os.ReadFile(filepath.Join(desktopDir, "VERSION"))
+	if err != nil {
+		t.Fatalf("read VERSION: %v", err)
+	}
+	noticesBytes, err := os.ReadFile(filepath.Join(desktopDir, "THIRD_PARTY_NOTICES"))
+	if err != nil {
+		t.Fatalf("read THIRD_PARTY_NOTICES: %v", err)
+	}
+	isolatedScript := filepath.Join(isolatedDesktop, "scripts", "build-macos.sh")
+	if err := os.WriteFile(isolatedScript, scriptBytes, 0o755); err != nil {
+		t.Fatalf("write isolated build-macos.sh: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(isolatedDesktop, "VERSION"), versionBytes, 0o600); err != nil {
+		t.Fatalf("write isolated VERSION: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(isolatedDesktop, "THIRD_PARTY_NOTICES"), noticesBytes, 0o600); err != nil {
+		t.Fatalf("write isolated THIRD_PARTY_NOTICES: %v", err)
+	}
+	isolatedCmd := exec.Command("/bin/bash", isolatedScript, "--print-version")
+	isolatedCmd.Env = []string{"PATH=/usr/bin:/bin"}
+	isolatedOut, err := isolatedCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("isolated build-macos.sh --print-version failed: %v\n%s", err, isolatedOut)
+	}
+	wantOut := "PRODUCT_VERSION=" + desktopVersion + "\nSHORT_VERSION=" + wantShort
+	if strings.TrimSpace(string(isolatedOut)) != wantOut {
+		t.Fatalf("isolated build-macos.sh --print-version = %q, want %q", strings.TrimSpace(string(isolatedOut)), wantOut)
+	}
 }
 
 func TestBuildScriptRejectsUninjectedVersionAndAcceptsInjectedBinary(t *testing.T) {
-	repoRoot, desktopDir := repoPaths(t)
-	rootVersion, err := ReadRootPackageVersion(repoRoot)
+	desktopDir := desktopDirPath(t)
+	desktopVersion, err := ReadDesktopVersion(desktopDir)
 	if err != nil {
-		t.Fatalf("ReadRootPackageVersion: %v", err)
+		t.Fatalf("ReadDesktopVersion: %v", err)
 	}
 
 	scriptPath := filepath.Join(desktopDir, "scripts", "build-macos.sh")
@@ -193,9 +269,9 @@ func TestBuildScriptRejectsUninjectedVersionAndAcceptsInjectedBinary(t *testing.
 		t.Fatalf("expected rejection output to mention %q, got:\n%s", DevFallbackVersion, out)
 	}
 
-	// 2. Positive test: a binary compiled with exact root version injection passes verification.
+	// 2. Positive test: a binary compiled with exact desktop VERSION injection passes verification.
 	injectedBin := filepath.Join(tmpDir, "postperch-injected")
-	ldflags := "-X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.ProductVersion=" + rootVersion +
+	ldflags := "-X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.ProductVersion=" + desktopVersion +
 		" -X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.CommitSHA=testcommit"
 	buildInjected := exec.Command("go", "build", "-ldflags", ldflags, "-o", injectedBin, "./cmd/postperch")
 	buildInjected.Dir = desktopDir
@@ -216,11 +292,11 @@ func TestBuildScriptRejectsUninjectedVersionAndAcceptsInjectedBinary(t *testing.
 		crossArch = "arm64"
 	}
 	crossPlatform := "darwin/" + crossArch
-	stampedVal := versionStampPrefix + rootVersion
+	stampedVal := versionStampPrefix + desktopVersion
 
 	crossMisspelledBin := filepath.Join(tmpDir, "postperch-cross-misspelled")
 	badCrossLDFlags := "-s -w -X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.ProductVersoin=" + stampedVal +
-		" -X github.com/egoist/mygo.packageVersion=" + rootVersion
+		" -X github.com/egoist/mygo.packageVersion=" + desktopVersion
 	buildCrossBad := exec.Command("go", "build", "-trimpath", "-ldflags", badCrossLDFlags, "-o", crossMisspelledBin, "./cmd/postperch")
 	buildCrossBad.Dir = desktopDir
 	buildCrossBad.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=auto", "GOOS=darwin", "GOARCH="+crossArch)
@@ -235,7 +311,7 @@ func TestBuildScriptRejectsUninjectedVersionAndAcceptsInjectedBinary(t *testing.
 
 	crossGoodBin := filepath.Join(tmpDir, "postperch-cross-good")
 	goodCrossLDFlags := "-s -w -X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.ProductVersion=" + stampedVal +
-		" -X github.com/egoist/mygo.packageVersion=" + rootVersion
+		" -X github.com/egoist/mygo.packageVersion=" + desktopVersion
 	buildCrossGood := exec.Command("go", "build", "-trimpath", "-ldflags", goodCrossLDFlags, "-o", crossGoodBin, "./cmd/postperch")
 	buildCrossGood.Dir = desktopDir
 	buildCrossGood.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=auto", "GOOS=darwin", "GOARCH="+crossArch)
@@ -250,7 +326,7 @@ func TestBuildScriptRejectsUninjectedVersionAndAcceptsInjectedBinary(t *testing.
 }
 
 func TestThirdPartyNoticesCoversAllLinkedModules(t *testing.T) {
-	_, desktopDir := repoPaths(t)
+	desktopDir := desktopDirPath(t)
 
 	noticesPath := filepath.Join(desktopDir, "THIRD_PARTY_NOTICES")
 	raw, err := os.ReadFile(noticesPath)

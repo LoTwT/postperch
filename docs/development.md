@@ -10,8 +10,9 @@
 
 - **PostPerch Desktop（`apps/desktop`）**：
   - macOS `12.0+`（原生窗口、`codesign` 与 `footprint` 采样均面向 macOS）
-  - Go `1.27.3`（配合 `GOTOOLCHAIN=auto` 自动解析，强制 `CGO_ENABLED=0`）
-  - Node.js `>= 26.0.0` 与根目录已执行 `pnpm install --frozen-lockfile`（用于 `internal/mcpserver` 与 `internal/ui` 中对接真实 `@modelcontextprotocol/sdk` TypeScript Client 的互操作验收测试）
+  - Go `1.27.3`（配合 `GOTOOLCHAIN=auto` 自动解析，默认生产构建强制 `CGO_ENABLED=0`；`-race` 检测需 `CGO_ENABLED=1`）
+  - **纯 Go 构建与测试零 Node 依赖**：版本源已独立为 [`apps/desktop/VERSION`](../apps/desktop/VERSION)，纯 Go 环境（无 `node_modules`、无根 `package.json`）可直接跑通 `go test ./...` 与 `build-macos.sh --print-version`
+  - **可选 TS MCP SDK 互操作验收**：如需运行 `internal/mcpserver` 与 `internal/ui` 中对接真实 `@modelcontextprotocol/sdk` TypeScript Client 的互操作用例，准备 Node.js `>= 26.0.0` 并通过 `POSTPERCH_MCP_SDK_DIR`、`apps/desktop/testdata/ts-interop/node_modules` 或仓库根 `pnpm install --frozen-lockfile` 提供 SDK，配合 `POSTPERCH_REQUIRE_TS_INTEROP=1` 强制校验（缺失依赖直接失败而非跳过）
 - **TS Monorepo（维护冻结基线）**：
   - Node.js `>= 26.0.0`（内置 `node:sqlite` 与 `node:http`）
   - pnpm `12.x`（`pnpm-workspace.yaml` 管理 `plugins/*` 与 `apps/web-inbox`，显式排除 `!apps/desktop`）
@@ -20,34 +21,40 @@
 
 ## 二、PostPerch Desktop（`apps/desktop`）开发与验收命令
 
-### 2.1 Go 质量门禁（本地必跑）
+### 2.1 Go 质量门禁与 CI（[`.github/workflows/desktop-ci.yml`](../.github/workflows/desktop-ci.yml)）
 
-> `pnpm check` 仅覆盖 TS 根包、`plugins/*` 与 `apps/web-inbox`，**不覆盖 Go 代码**。凡修改 `apps/desktop/` 均必须在本地跑通全套 Go 门禁并确认 `pnpm check` 零破坏。
+> `pnpm check` 仅覆盖维护冻结中的 TS 根包、`plugins/*` 与 `apps/web-inbox`，**不覆盖 Go 代码**。仓库已配置桌面端 Go CI [`.github/workflows/desktop-ci.yml`](../.github/workflows/desktop-ci.yml)，拆分 **`desktop-go-pure`**（无 Node / 无 `pnpm install` 的纯 Go 门禁）与 **`desktop-mcp-ts-interop`**（`POSTPERCH_REQUIRE_TS_INTEROP=1` 强制运行真实 TS SDK 互操作测试）两个 job。凡修改 `apps/desktop/` 均必须在本地跑通全套 Go 门禁并确认 `pnpm check` 零破坏。
 
 ```bash
-# 1. 在仓库根目录确保 node_modules 就绪（供真实 TS MCP Client 互操作测试使用）
-pnpm install --frozen-lockfile
-
-# 2. 在 apps/desktop/ 目录下执行全套 Go 门禁
+# 1. 纯 Go 桌面端门禁（无需 node_modules；TS 互操作子测在缺失 SDK 时自动 skip，不阻断纯 Go 验收）
 cd apps/desktop
 gofmt -l .                                         # 必须输出为空
 GOTOOLCHAIN=auto CGO_ENABLED=0 go vet ./...
 GOTOOLCHAIN=auto CGO_ENABLED=0 go tool mygo vet
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -count=1 ./...
-GOTOOLCHAIN=auto CGO_ENABLED=0 go test -race -count=1 ./...
+GOTOOLCHAIN=auto CGO_ENABLED=1 go test -race -count=1 ./...
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -tags postperch_dev -count=1 ./internal/buildinfo ./internal/secrets ./internal/application
+./scripts/build-macos.sh --print-version
 
-# 3. 回到仓库根目录验证 TS 基线零破坏
+# 2. 完整本地验收：强制开启真实 TS @modelcontextprotocol/sdk 互操作（缺失 node/SDK 时硬失败，绝不假绿）
+#    SDK 查找优先级：POSTPERCH_MCP_SDK_DIR > apps/desktop/testdata/ts-interop/node_modules > 仓库根 node_modules
+cd ../..
+pnpm install --frozen-lockfile
+cd apps/desktop
+POSTPERCH_REQUIRE_TS_INTEROP=1 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -count=1 ./...
+POSTPERCH_REQUIRE_TS_INTEROP=1 GOTOOLCHAIN=auto CGO_ENABLED=1 go test -race -count=1 ./...
+
+# 3. 回到仓库根目录验证 TS 旧栈基线零破坏
 cd ../..
 pnpm check
 ```
 
 ### 2.2 构建可签名本地 macOS `.app`（`CGO_ENABLED=0`）
 
-[`apps/desktop/scripts/build-macos.sh`](../apps/desktop/scripts/build-macos.sh) 从仓库根 [`package.json`](../package.json) 派生注入产品版本（当前 `0.0.1-dev.0`），将 [`apps/desktop/THIRD_PARTY_NOTICES`](../apps/desktop/THIRD_PARTY_NOTICES) 复制进 `PostPerch.app/Contents/Resources/THIRD_PARTY_NOTICES` 后执行签名，并自动核验 `Info.plist`、`codesign --verify --strict`、二进制 `CGO_ENABLED=0`、禁用 `postperch_dev` tag、`--version` 精确匹配及 `THIRD_PARTY_NOTICES` 逐字节一致：
+[`apps/desktop/scripts/build-macos.sh`](../apps/desktop/scripts/build-macos.sh) 以纯 POSIX / macOS `/bin/bash 3.2` 直接从 [`apps/desktop/VERSION`](../apps/desktop/VERSION) 读取并校验产品版本（当前 `0.0.1-dev.0`，不依赖根 `package.json`、`node` 或 `python3`；[`apps/desktop/mygo.json`](../apps/desktop/mygo.json) 禁止自带 `version` 字段），经 `-ldflags` 注入 `buildinfo.ProductVersion` 与 `buildinfo.CommitSHA`，将 [`apps/desktop/THIRD_PARTY_NOTICES`](../apps/desktop/THIRD_PARTY_NOTICES) 复制进 `PostPerch.app/Contents/Resources/THIRD_PARTY_NOTICES` 后执行签名，并自动核验 `Info.plist`（`CFBundleShortVersionString` / `CFBundleVersion` / `CFBundleGetInfoString`）、`codesign --verify --strict`、二进制 `CGO_ENABLED=0`、禁用 `postperch_dev` tag、`--version` 精确匹配及 `THIRD_PARTY_NOTICES` 逐字节一致：
 
 ```bash
-# 仅打印从根 package.json 派生的版本
+# 仅打印从 apps/desktop/VERSION 派生的版本（纯 bash 3.2，无需 node/python3）
 bash apps/desktop/scripts/build-macos.sh --print-version
 
 # 构建 darwin/arm64（默认自动匹配宿主机架构）到指定输出目录（勿提交到仓库）
@@ -158,17 +165,17 @@ POSTPERCH_DATA_DIR=/private/tmp/postperch-manual-check \
 
 ## 四、Desktop Go 测试结构
 
-- `apps/desktop/internal/buildinfo/`：SemVer 与短版本号派生、`build-macos.sh` 参数/产物校验、`THIRD_PARTY_NOTICES` 覆盖全部链接模块校验。
-- `apps/desktop/internal/domain/`：时间格式、游标编解码、三态补丁、高精度 JSON 等价比较、目标配置失配与重试矩阵单元测试。
-- `apps/desktop/internal/store/`：独立 Schema v2 初始化与拒开旧 TS v1 / 高版本库、`R1-a` 独立清理上下文回滚与坏连接丢弃、`R5-a`/`R5-b` 交付状态机、单调 `resource_watermarks` 与 `pending_dispatches` 测试。
+- `apps/desktop/internal/buildinfo/`：`apps/desktop/VERSION` 解析与 SemVer/短版本号派生、`mygo.json` 禁含 `version` 校验、`build-macos.sh` 独立环境参数/产物校验、`THIRD_PARTY_NOTICES` 覆盖全部链接模块校验。
+- `apps/desktop/internal/domain/`：时间格式、游标编解码、三态补丁、高精度 JSON 等价比较、网络代理设置校验、目标配置失配与重试矩阵单元测试。
+- `apps/desktop/internal/store/`：独立 Schema v3 初始化（含 `app_settings` 表）、v1/v2 → v3 单事务原子升级、`application_id` 校验与拒开非空 v0 / 旧 TS v1 / 高版本库、`R1-a` 独立清理上下文回滚与坏连接丢弃、`R5-a`/`R5-b` 交付状态机、单调 `resource_watermarks` 与 `pending_dispatches` 测试。
 - `apps/desktop/internal/service/`：`F9` 释放写锁后逐监听器 `recover()` 异常隔离 EventBus 与 `NextDeadlineTimer` 单闹钟测试。
 - `apps/desktop/internal/secrets/`：编译期隔离测试（默认生产构建拒绝/忽略 `POSTPERCH_DEV_SECRETS_FILE`；`-tags postperch_dev` 验证 `0600` 与拒 symlink）。
-- `apps/desktop/internal/mcpserver/`：回环/`Host`/`Origin`/Bearer Token/4 工具与 2 资源白名单/轮换断 SSE（`F12`）及真实 TS `@modelcontextprotocol/sdk` Client 互操作测试。
-- `apps/desktop/plugins/official/`：只读官方插件目录（`catalog.go`）、内嵌单文件官方插件源码（如 `github-source/github-source.ts`）与静态 Manifest / `moejs.CompileTS` 校验测试。
-- `apps/desktop/internal/plugins/`：`moejs` 解释器无 JIT 断言、静态 Manifest 预审与 SHA-256 绑定、多仓 GitHub `AuthBinding` 与运行期公开仓门禁、`R1-b` 超时/重入/`runGen` 过期拒写、`R2-a`/`F20` 受控解压双阶段上限、`R2-b` SHA-256 入站探针与全出口脱敏、`R3` IP 级 SSRF 与分层重定向（含 `304` 放行）。
-- `apps/desktop/internal/scheduler/`：Source 调度与 `Retry-After`、Target Runner 托管生命周期、内容寻址 `CatalogStore` 落盘与引用计数 GC、`ReauthorizePlugin` 原子升级、`Power.OnResume`、`github_source_official_test.go` 真插件全链路 Mock GitHub 验收矩阵与 `R4`/`R5` 回归测试。
-- `apps/desktop/internal/application/`：单实例锁、开发/生产数据目录隔离、官方插件目录门面、登录自启与优雅退出顺序测试。
-- `apps/desktop/internal/ui/`：Paper · Sky 主题与三栏护栏、收件箱 5 分组与草稿/冲突/无损标签/跨视口选区（`F1`/`F3`/`F4`）、外发与交付记录恢复、官方插件目录审查导入与升级 diff（`plugins_catalog_ui_test.go`、`github_source_ui_e2e_test.go`）、MCP/通用/诊断与菜单栏联动，以及 `m5_acceptance_test.go`（`F15` 启动打点、外置 Canary + 真实 TS MCP Client 全链路端到端验收、200 轮 `moejs` + SQLite 压测 `F6`/`F14`/`F18`）。
+- `apps/desktop/internal/mcpserver/`：回环/`Host`/`Origin`/Bearer Token/4 工具与 2 资源白名单/轮换断 SSE（`F12`）及受 `POSTPERCH_REQUIRE_TS_INTEROP=1` 门控的真实 TS `@modelcontextprotocol/sdk` Client 互操作测试。
+- `apps/desktop/plugins/official/`：只读官方插件目录（`catalog.go`）、内嵌单文件官方插件源码（如 `github-source/github-source.ts` v1.1.0）与静态 Manifest / `moejs.CompileTS` 校验测试。
+- `apps/desktop/internal/plugins/`：`moejs` 解释器无 JIT 断言、静态 Manifest 预审与 SHA-256 绑定、多仓 GitHub `AuthBinding` 与运行期公开仓门禁、`R1-b` 超时/重入/`runGen` 过期拒写、`R2-a`/`F20` 受控解压双阶段上限、`R2-b` SHA-256 入站探针与全出口脱敏、`R3` IP 级 SSRF 与分层重定向（含 `304` 放行），以及 `system_proxy.go` 受控代理探测与 HTTPS TUN Fake-IP（`198.18.0.0/15`）放行测试。
+- `apps/desktop/internal/scheduler/`：Source 调度与 `Retry-After`、Target Runner 托管生命周期、内容寻址 `CatalogStore` 落盘与引用计数 GC、`ReauthorizePlugin` 原子升级、`Power.OnResume`、`github_source_official_test.go` / `github_source_v110_filters_test.go` 真插件全链路 Mock GitHub 验收矩阵与 `R4`/`R5` 回归测试。
+- `apps/desktop/internal/application/`：单实例锁、开发/生产数据目录隔离、官方插件目录门面、桌面网络设置持久化与热刷新、登录自启与优雅退出顺序测试。
+- `apps/desktop/internal/ui/`：Paper · Sky 主题与三栏护栏、收件箱 5 分组与草稿/冲突/无损标签/跨视口选区（`F1`/`F3`/`F4`）、外发与交付记录恢复、官方插件目录审查导入与升级 diff（`plugins_catalog_ui_test.go`、`plugins_enum_schema_ui_test.go`、`github_source_ui_e2e_test.go`）、MCP/通用（含网络与代理设置 `network_ux_ui_test.go`）/诊断与菜单栏联动，以及 `m5_acceptance_test.go`（`F15` 启动打点、外置 Canary 全链路端到端验收 + 独立门控的真实 TS MCP Client 子测、200 轮 `moejs` + SQLite 压测 `F6`/`F14`/`F18`）。
 
 ---
 
