@@ -299,12 +299,15 @@ func TestPRB3FollowupsF1F2F3Regressions(t *testing.T) {
 
 	// Case F1-a: Contiguous (prev=60..11 with hasMore=true next=11, fresh=63..14 with hasMore=true next=14)
 	// freshMinSeq (14) <= prevMaxSeq (60) + 1 -> merges to 63..11 (53 items) preserving old tail cursor!
-	merged, hasMore, nextBefore := mergeBackgroundObservations(
+	merged, hasMore, nextBefore, gapReset := mergeBackgroundObservations(
 		makeObs(60, 11),
 		makeObs(63, 14),
 		true, domain.Ptr(int64(11)),
 		true, domain.Ptr(int64(14)),
 	)
+	if gapReset {
+		t.Fatalf("F1 contiguous merge unexpectedly reported gapReset=true")
+	}
 	if len(merged) != 53 || merged[0].ObservationSeq != 63 || merged[len(merged)-1].ObservationSeq != 11 {
 		t.Fatalf("F1 contiguous merge got len=%d range=[%d..%d], want 53 [63..11]", len(merged), merged[0].ObservationSeq, merged[len(merged)-1].ObservationSeq)
 	}
@@ -314,12 +317,15 @@ func TestPRB3FollowupsF1F2F3Regressions(t *testing.T) {
 
 	// Case F1-b: Gap burst (>50 new observations arrived: prev=60..11, fresh=120..71).
 	// freshMinSeq (71) > prevMaxSeq (60) + 1 -> discard stale tail, use fresh page & fresh cursor (71)!
-	gapMerged, gapHasMore, gapNext := mergeBackgroundObservations(
+	gapMerged, gapHasMore, gapNext, didGapReset := mergeBackgroundObservations(
 		makeObs(60, 11),
 		makeObs(120, 71),
 		true, domain.Ptr(int64(11)),
 		true, domain.Ptr(int64(71)),
 	)
+	if !didGapReset {
+		t.Fatalf("F1 gap reset expected gapReset=true")
+	}
 	if len(gapMerged) != 50 || gapMerged[0].ObservationSeq != 120 || gapMerged[len(gapMerged)-1].ObservationSeq != 71 {
 		t.Fatalf("F1 gap reset got len=%d range=[%d..%d], want 50 [120..71]", len(gapMerged), gapMerged[0].ObservationSeq, gapMerged[len(gapMerged)-1].ObservationSeq)
 	}
@@ -563,5 +569,434 @@ func TestPRC1RenderScreenshots(t *testing.T) {
 		saveTesterPNG(t, tt, outDir, "settings-general-retention-1280x800.png")
 		assertNoForbiddenInternalCopy(t, tt)
 		assertReactiveHygiene(t, tt)
+	}
+}
+
+func TestR1RetentionUnsavedPolicyGuard(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clk := newMutableTestClock(base)
+
+	svc, err := application.NewAppService(ctx, application.Options{
+		Paths:                application.PathOptions{DataDir: t.TempDir()},
+		Clock:                clk,
+		SecretsOptions:       secrets.Options{Keychain: &stubKeychain{}},
+		Power:                application.NoopPowerController{},
+		Autostart:            stubAutostart{},
+		DisableKeepRunning:   true,
+		DisableAutoRetention: true,
+	})
+	if err != nil {
+		t.Fatalf("NewAppService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	// Seed an archived entity at base time and persist archive retention ENABLED (7 days).
+	m, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r1",
+		ExternalID:  "r1-arch-1",
+		Kind:        "note",
+		Title:       "R1 Expired Archived Entity",
+		Content:     "body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	if _, err := svc.TriageEntity(ctx, domain.EntityTriageInput{
+		EntityID:         m.Message.EntityID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+		ExplicitStatus:   true,
+	}); err != nil {
+		t.Fatalf("TriageEntity: %v", err)
+	}
+
+	persisted := domain.DefaultRetentionSettings()
+	persisted.EntityArchiveRetentionEnabled = true
+	persisted.EntityArchiveRetentionDays = 7
+	if _, err := svc.UpdateRetentionSettings(ctx, persisted); err != nil {
+		t.Fatalf("UpdateRetentionSettings: %v", err)
+	}
+	clk.Set(base.Add(30 * 24 * time.Hour))
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{}, 1280, 800)
+	ctrl := view.controller()
+	ctrl.NavigateToSection(SectionGeneral)
+	tt.Frame()
+
+	// Initial state: persisted policy is enabled, badge reflects persisted policy, no unsaved indicator.
+	if !tt.HasText("事件 + 归档老化清理已开启") {
+		t.Fatalf("expected persisted status badge 事件 + 归档老化清理已开启")
+	}
+	if tt.HasText("有未保存更改") {
+		t.Fatalf("unexpected unsaved changes badge before editing draft")
+	}
+
+	// Case 1: User unchecks archive retention WITHOUT saving -> badge MUST still reflect persisted ENABLED,
+	// unsaved badge MUST appear, and RunRetentionNow MUST be blocked with zero DB deletions!
+	ctrl.generalSettings.retentionArchiveEnabled.Set(false)
+	tt.Frame()
+	if !tt.HasText("事件 + 归档老化清理已开启") {
+		t.Fatalf("status badge leaked unsaved draft instead of persisted policy")
+	}
+	if !tt.HasText("有未保存更改") {
+		t.Fatalf("expected unsaved changes badge after unchecking draft")
+	}
+	ctrl.generalSettings.RunRetentionNow()
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+	if !strings.Contains(ctrl.generalSettings.retentionError.Peek(), "保存清理策略") {
+		t.Fatalf("RunRetentionNow with unsaved uncheck error = %q, want save reminder", ctrl.generalSettings.retentionError.Peek())
+	}
+	if _, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: m.Message.EntityID}); err != nil {
+		t.Fatalf("archived entity was deleted despite unsaved draft guard: %v", err)
+	}
+
+	// Case 2: Re-check archive retention but change days without saving -> still blocked with zero deletions.
+	ctrl.generalSettings.retentionArchiveEnabled.Set(true)
+	ctrl.generalSettings.retentionArchiveDaysInput.Set("60")
+	tt.Frame()
+	if !tt.HasText("有未保存更改") {
+		t.Fatalf("expected unsaved changes badge after changing retention days")
+	}
+	ctrl.generalSettings.RunRetentionNow()
+	waitForInboxIdle(t, tt, view)
+	if !strings.Contains(ctrl.generalSettings.retentionError.Peek(), "保存清理策略") {
+		t.Fatalf("RunRetentionNow with unsaved days error = %q, want save reminder", ctrl.generalSettings.retentionError.Peek())
+	}
+	if _, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: m.Message.EntityID}); err != nil {
+		t.Fatalf("archived entity was deleted despite unsaved days guard: %v", err)
+	}
+
+	// Case 3: Save archive retention DISABLED -> badge updates to 仅清理超期事件（归档清理关闭）; then check ENABLED without saving ->
+	// badge STILL shows 仅清理超期事件（归档清理关闭） and RunRetentionNow is blocked.
+	ctrl.generalSettings.retentionArchiveEnabled.Set(false)
+	ctrl.generalSettings.retentionArchiveDaysInput.Set("7")
+	ctrl.generalSettings.SaveRetentionSettings()
+	tt.Frame()
+	if !tt.HasText("仅清理超期事件（归档清理关闭）") {
+		t.Fatalf("after saving disabled policy, expected badge 仅清理超期事件（归档清理关闭）")
+	}
+	if tt.HasText("有未保存更改") {
+		t.Fatalf("after saving disabled policy, unsaved badge should disappear")
+	}
+	ctrl.generalSettings.retentionArchiveEnabled.Set(true)
+	tt.Frame()
+	if !tt.HasText("仅清理超期事件（归档清理关闭）") {
+		t.Fatalf("after checking draft enabled without saving, badge must stay 仅清理超期事件（归档清理关闭）")
+	}
+	ctrl.generalSettings.RunRetentionNow()
+	waitForInboxIdle(t, tt, view)
+	if !strings.Contains(ctrl.generalSettings.retentionError.Peek(), "保存清理策略") {
+		t.Fatalf("RunRetentionNow with unsaved enable error = %q, want save reminder", ctrl.generalSettings.retentionError.Peek())
+	}
+	if _, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: m.Message.EntityID}); err != nil {
+		t.Fatalf("archived entity was deleted despite unsaved enable guard: %v", err)
+	}
+
+	// Case 4: Save archive retention ENABLED (7 days) -> RunRetentionNow succeeds and prunes the archived entity.
+	ctrl.generalSettings.SaveRetentionSettings()
+	tt.Frame()
+	if !tt.HasText("事件 + 归档老化清理已开启") || tt.HasText("有未保存更改") {
+		t.Fatalf("after saving enabled policy, badge/unsaved state invalid")
+	}
+	ctrl.generalSettings.RunRetentionNow()
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+	if ctrl.generalSettings.retentionError.Peek() != "" {
+		t.Fatalf("RunRetentionNow after saving failed: %q", ctrl.generalSettings.retentionError.Peek())
+	}
+	if _, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: m.Message.EntityID}); !domain.IsErrorCode(err, domain.ErrCodeNotFound) {
+		t.Fatalf("expected archived entity to be pruned after saving policy, got err=%v", err)
+	}
+}
+
+func TestR2BatchSelectionBlockedDuringFilterResetAndSearchDebounce(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppService(t, "0.0.1-dev.0")
+
+	var untriagedIDs []string
+	for i := 1; i <= 3; i++ {
+		m, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+			SourceID:    "src-r2",
+			ExternalID:  fmt.Sprintf("r2-%d", i),
+			Kind:        "note",
+			Title:       fmt.Sprintf("R2 Untriaged #%d", i),
+			Content:     "untriaged body",
+			ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("seed r2 %d: %v", i, err)
+		}
+		untriagedIDs = append(untriagedIDs, m.Message.EntityID)
+	}
+
+	archivedQueryStarted := make(chan struct{}, 1)
+	releaseArchivedQuery := make(chan struct{})
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		searchDebounceDelay: 200 * time.Millisecond,
+		listEntities: func(ctx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
+			if in.TriageStatus != nil && *in.TriageStatus == domain.TriageStatusArchived {
+				select {
+				case archivedQueryStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseArchivedQuery:
+				case <-ctx.Done():
+					return domain.EntityListOutput{}, ctx.Err()
+				}
+			}
+			return svc.ListEntities(ctx, in)
+		},
+	}, 1280, 800)
+	ctrl := view.controller()
+	waitForInboxIdle(t, tt, view)
+
+	// Enter batch mode while viewing untriaged group (3 items).
+	ctrl.ToggleBatchMode()
+	tt.Frame()
+
+	// Case A: Switch to empty GroupArchived while its reload is still in flight -> old 3 untriaged items
+	// are still transiently displayed, so SelectAll / ToggleBatchSelect / BatchTriage MUST all be blocked!
+	ctrl.SelectGroup(GroupArchived)
+	select {
+	case <-archivedQueryStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for archived query to start")
+	}
+	tt.Frame()
+
+	ctrl.BatchSelectAllLoaded()
+	ctrl.ToggleBatchSelectEntity(untriagedIDs[0], 0)
+	ctrl.BatchTriage(domain.TriageStatusDismissed)
+	tt.Frame()
+
+	if len(ctrl.batchSelected.Peek()) != 0 {
+		t.Fatalf("batchSelected during group switch = %v, want empty", ctrl.batchSelected.Peek())
+	}
+
+	// Release the archived query and verify archived list is empty and all 3 untriaged entities are intact.
+	close(releaseArchivedQuery)
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+	if len(ctrl.listState.Peek().entities) != 0 {
+		t.Fatalf("archived group entities = %d, want 0", len(ctrl.listState.Peek().entities))
+	}
+	for _, id := range untriagedIDs {
+		got, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: id})
+		if err != nil || got.Entity.TriageStatus != domain.TriageStatusUntriaged {
+			t.Fatalf("entity %s was unexpectedly mutated during group switch: status=%v err=%v", id, got.Entity.TriageStatus, err)
+		}
+	}
+
+	// Case B: Switch back to GroupUntriaged, start typing a search query (200ms debounce pending),
+	// and immediately attempt SelectAll + BatchTriage -> MUST be blocked with zero DB mutations!
+	ctrl.SelectGroup(GroupUntriaged)
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+	if len(ctrl.listState.Peek().entities) != 3 {
+		t.Fatalf("untriaged group entities = %d, want 3", len(ctrl.listState.Peek().entities))
+	}
+
+	ctrl.searchInput.Set("完全不存在的搜索词")
+	ctrl.OnSearchInputChanged()
+	tt.Frame()
+
+	ctrl.BatchSelectAllLoaded()
+	ctrl.ToggleBatchSelectEntity(untriagedIDs[0], 0)
+	ctrl.BatchTriage(domain.TriageStatusDismissed)
+	tt.Frame()
+
+	if len(ctrl.batchSelected.Peek()) != 0 {
+		t.Fatalf("batchSelected during search debounce = %v, want empty", ctrl.batchSelected.Peek())
+	}
+
+	// Advance debounce timer past 200ms and wait idle -> search results empty, all 3 untriaged entities intact!
+	tt.Advance(250 * time.Millisecond)
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+	if len(ctrl.listState.Peek().entities) != 0 {
+		t.Fatalf("empty-match search entities = %d, want 0", len(ctrl.listState.Peek().entities))
+	}
+	for _, id := range untriagedIDs {
+		got, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: id})
+		if err != nil || got.Entity.TriageStatus != domain.TriageStatusUntriaged {
+			t.Fatalf("entity %s was unexpectedly mutated during search debounce: status=%v err=%v", id, got.Entity.TriageStatus, err)
+		}
+	}
+}
+
+func TestR4LateEarlierObservationsDiscardedAfterBackgroundGapReset(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestAppService(t, "0.0.1-dev.0")
+
+	m, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r4",
+		ExternalID:  "r4-entity",
+		Kind:        "note",
+		Title:       "R4 Gap Race Entity",
+		Content:     "head body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	entityID := m.Message.EntityID
+	headMsg := m.Message
+
+	makeObs := func(fromSeq, toSeq int64) []domain.EntityObservationSummary {
+		out := make([]domain.EntityObservationSummary, 0, fromSeq-toSeq+1)
+		for s := fromSeq; s >= toSeq; s-- {
+			out = append(out, domain.EntityObservationSummary{
+				MessageID:      fmt.Sprintf("r4-obs-%d", s),
+				ObservationSeq: s,
+				Title:          fmt.Sprintf("Obs #%d", s),
+			})
+		}
+		return out
+	}
+
+	var mu sync.Mutex
+	headFetchCount := 0
+	earlierStarted := make(chan struct{}, 1)
+	releaseEarlier := make(chan struct{})
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		getEntity: func(ctx context.Context, in domain.EntityGetInput) (domain.EntityGetOutput, error) {
+			if in.EntityID != entityID {
+				return svc.GetEntity(ctx, in)
+			}
+			// Paged request before_seq=11 -> block until background gap reset finishes.
+			if in.BeforeObservationSeq != nil && *in.BeforeObservationSeq == 11 {
+				select {
+				case earlierStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseEarlier:
+				case <-ctx.Done():
+					return domain.EntityGetOutput{}, ctx.Err()
+				}
+				return domain.EntityGetOutput{
+					Entity:              domain.Entity{ID: entityID, SourceKey: "src-r4", HeadMessageID: headMsg.ID, ObservationSeq: 60},
+					HeadMessage:         headMsg,
+					Observations:        makeObs(10, 1),
+					HasMoreObservations: false,
+					NextBeforeSeq:       nil,
+				}, nil
+			}
+			mu.Lock()
+			headFetchCount++
+			callNum := headFetchCount
+			mu.Unlock()
+			if callNum == 1 {
+				// Initial load: observations 60..11, cursor=11.
+				return domain.EntityGetOutput{
+					Entity:              domain.Entity{ID: entityID, SourceKey: "src-r4", HeadMessageID: headMsg.ID, ObservationSeq: 60},
+					HeadMessage:         headMsg,
+					Observations:        makeObs(60, 11),
+					HasMoreObservations: true,
+					NextBeforeSeq:       domain.Ptr(int64(11)),
+				}, nil
+			}
+			// Background refresh after burst: observations 120..71, cursor=71 (gap: 71 > 60+1).
+			return domain.EntityGetOutput{
+				Entity:              domain.Entity{ID: entityID, SourceKey: "src-r4", HeadMessageID: headMsg.ID, ObservationSeq: 120},
+				HeadMessage:         headMsg,
+				Observations:        makeObs(120, 71),
+				HasMoreObservations: true,
+				NextBeforeSeq:       domain.Ptr(int64(71)),
+			}, nil
+		},
+	}, 1280, 800)
+	ctrl := view.controller()
+	waitForInboxIdle(t, tt, view)
+
+	// 1. Select entity -> loads 60..11 with nextBeforeSeq=11.
+	ctrl.SelectEntity(entityID)
+	waitForInboxIdle(t, tt, view)
+	det1 := ctrl.detail.Peek()
+	if len(det1.observations) != 50 || det1.observations[0].ObservationSeq != 60 || det1.nextBeforeSeq == nil || *det1.nextBeforeSeq != 11 {
+		t.Fatalf("initial detail observations invalid: len=%d next=%v", len(det1.observations), det1.nextBeforeSeq)
+	}
+
+	// 2. Start LoadEarlierObservations (before_seq=11) and wait until it blocks in flight.
+	ctrl.LoadEarlierObservations()
+	select {
+	case <-earlierStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for LoadEarlierObservations(before_seq=11)")
+	}
+
+	// 3. Trigger background refresh returning 120..71 (gap reset -> nextBeforeSeq=71).
+	ctrl.scheduleInboxEventBusRefresh()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		d := ctrl.detail.Peek()
+		if len(d.observations) > 0 && d.observations[0].ObservationSeq == 120 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	detAfterGap := ctrl.detail.Peek()
+	if len(detAfterGap.observations) != 50 || detAfterGap.observations[0].ObservationSeq != 120 || detAfterGap.nextBeforeSeq == nil || *detAfterGap.nextBeforeSeq != 71 {
+		t.Fatalf("after gap reset got len=%d top=%d next=%v, want len=50 top=120 next=71",
+			len(detAfterGap.observations), detAfterGap.observations[0].ObservationSeq, detAfterGap.nextBeforeSeq)
+	}
+
+	// 4. Release the late before_seq=11 (10..1) response and drain all async work.
+	close(releaseEarlier)
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	// 5. Late 10..1 response MUST be discarded: observations stay 120..71, cursor stays 71, hasMore=true!
+	finalDet := ctrl.detail.Peek()
+	if len(finalDet.observations) != 50 {
+		t.Fatalf("late before_seq=11 polluted observations: len=%d, want 50 (120..71)", len(finalDet.observations))
+	}
+	if finalDet.observations[0].ObservationSeq != 120 || finalDet.observations[49].ObservationSeq != 71 {
+		t.Fatalf("final observations range = [%d..%d], want [120..71]",
+			finalDet.observations[0].ObservationSeq, finalDet.observations[49].ObservationSeq)
+	}
+	if !finalDet.hasMoreObservations || finalDet.nextBeforeSeq == nil || *finalDet.nextBeforeSeq != 71 {
+		t.Fatalf("final pagination cursor = (hasMore=%v, next=%v), want (true, 71)",
+			finalDet.hasMoreObservations, finalDet.nextBeforeSeq)
+	}
+	if ctrl.loadingMoreObs.Peek() {
+		t.Fatalf("loadingMoreObs stuck true after gap reset + late response")
+	}
+}
+
+func TestR5RetentionUIPartialCompletionErrorCopy(t *testing.T) {
+	svc := newTestAppService(t, "0.0.1-dev.0")
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		runRetentionNow: func(ctx context.Context) (domain.RetentionRunSummary, error) {
+			return domain.RetentionRunSummary{
+				EventsDeleted:     4,
+				EntitiesDeleted:   2,
+				MessagesDeleted:   5,
+				DeliveriesDeleted: 1,
+			}, context.Canceled
+		},
+	}, 1280, 800)
+	ctrl := view.controller()
+	ctrl.NavigateToSection(SectionGeneral)
+	tt.Frame()
+
+	ctrl.generalSettings.RunRetentionNow()
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	errMsg := ctrl.generalSettings.retentionError.Peek()
+	if !strings.Contains(errMsg, "部分清理已完成") ||
+		!strings.Contains(errMsg, "4 条事件") ||
+		!strings.Contains(errMsg, "2 项归档/忽略事项") ||
+		!strings.Contains(errMsg, "5 条历史快照") {
+		t.Fatalf("partial retention error copy = %q, want partial completion counts", errMsg)
 	}
 }

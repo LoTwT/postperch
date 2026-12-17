@@ -116,3 +116,86 @@ func TestAppServiceRetentionAutoScheduleSingleFlightAndCloseOrder(t *testing.T) 
 		t.Fatalf("RunRetentionNow after Close err = %v, want context.Canceled", err)
 	}
 }
+
+func TestAppServiceRetentionPartialCommitPreservesSummaryAndNotifiesUI(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clk := &controllableClock{now: base}
+
+	svc, err := NewAppService(ctx, Options{
+		Paths:                PathOptions{DataDir: t.TempDir()},
+		Clock:                clk,
+		SecretsOptions:       secrets.Options{Keychain: &memKeychain{data: make(map[string][]byte)}},
+		Power:                &fakePower{},
+		Autostart:            &fakeAutostart{},
+		DisableKeepRunning:   true,
+		DisableAutoRetention: true,
+	})
+	if err != nil {
+		t.Fatalf("NewAppService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	// Seed 1 expired archived entity.
+	msg, err := svc.CreateMessage(ctx, domain.MessageCreateInput{
+		SourceID:    "src-r5",
+		ExternalID:  "r5-1",
+		Kind:        "note",
+		Title:       "R5 Partial Commit Entity",
+		Content:     "body",
+		ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	if _, err := svc.TriageEntity(ctx, domain.EntityTriageInput{
+		EntityID:         msg.Message.EntityID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: 0,
+		ExplicitStatus:   true,
+	}); err != nil {
+		t.Fatalf("TriageEntity: %v", err)
+	}
+
+	settings := domain.DefaultRetentionSettings()
+	settings.EntityArchiveRetentionEnabled = true
+	settings.EntityArchiveRetentionDays = 7
+	if _, err := svc.UpdateRetentionSettings(ctx, settings); err != nil {
+		t.Fatalf("UpdateRetentionSettings: %v", err)
+	}
+	clk.Set(base.Add(30 * 24 * time.Hour))
+
+	var notified []domain.RetentionRunSummary
+	var notifyMu sync.Mutex
+	unsub := svc.OnRetentionPruned(func(summary domain.RetentionRunSummary) {
+		notifyMu.Lock()
+		notified = append(notified, summary)
+		notifyMu.Unlock()
+	})
+	defer unsub()
+
+	// Cancel caller context immediately after micro-batch 1 commits the entity deletion.
+	runCtx, cancelRun := context.WithCancel(ctx)
+	svc.retention.afterBatchFn = func(batch int) {
+		if batch == 1 {
+			cancelRun()
+		}
+	}
+	defer func() { svc.retention.afterBatchFn = nil }()
+
+	summary, err := svc.RunRetentionNow(runCtx)
+	if err != context.Canceled {
+		t.Fatalf("RunRetentionNow err = %v, want context.Canceled", err)
+	}
+	if summary.EntitiesDeleted != 1 || summary.MessagesDeleted != 1 {
+		t.Fatalf("partial summary lost committed counts: %+v, want EntitiesDeleted=1 MessagesDeleted=1", summary)
+	}
+
+	notifyMu.Lock()
+	gotNotifications := append([]domain.RetentionRunSummary(nil), notified...)
+	notifyMu.Unlock()
+	if len(gotNotifications) != 1 || gotNotifications[0].EntitiesDeleted != 1 {
+		t.Fatalf("OnRetentionPruned notifications = %+v, want 1 notification with EntitiesDeleted=1", gotNotifications)
+	}
+}

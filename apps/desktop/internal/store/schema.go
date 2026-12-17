@@ -1447,6 +1447,11 @@ func verifyDesktopSchemaV5(ctx context.Context, conn *sql.Conn) error {
 		return domain.UnsupportedSchema("desktop schema v5 entity_search_fts must use fts5 with trigram tokenizer")
 	}
 
+	// Verify entity_search_docs.doc_id is a single-column INTEGER PRIMARY KEY.
+	if err := verifyTableHasSingleIntegerPrimaryKey(ctx, conn, "entity_search_docs", "doc_id"); err != nil {
+		return err
+	}
+
 	// Verify entity_search_docs enforces UNIQUE(entity_id).
 	hasUniqueEntityID, err := verifyTableHasUniqueSingleColumnIndex(ctx, conn, "entity_search_docs", "entity_id")
 	if err != nil {
@@ -1457,6 +1462,47 @@ func verifyDesktopSchemaV5(ctx context.Context, conn *sql.Conn) error {
 	}
 
 	return verifyDesktopSchemaV5Integrity(ctx, conn)
+}
+
+func verifyTableHasSingleIntegerPrimaryKey(ctx context.Context, conn *sql.Conn, table, column string) error {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("inspect %s primary key: %w", table, err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	foundTargetPK := false
+	pkCount := 0
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return fmt.Errorf("scan %s table_info for primary key: %w", table, err)
+		}
+		if pk > 0 {
+			pkCount++
+			if name == column && pk == 1 && strings.EqualFold(strings.TrimSpace(colType), "INTEGER") {
+				foundTargetPK = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate %s table_info for primary key: %w", table, err)
+	}
+	if !foundTargetPK || pkCount != 1 {
+		return domain.UnsupportedSchema(
+			fmt.Sprintf("desktop schema v5 %s.%s must be a single-column INTEGER PRIMARY KEY", table, column),
+		)
+	}
+	return nil
 }
 
 func verifyTableHasUniqueSingleColumnIndex(ctx context.Context, conn *sql.Conn, table, column string) (bool, error) {
@@ -1524,6 +1570,33 @@ func verifyTableHasUniqueSingleColumnIndex(ctx context.Context, conn *sql.Conn, 
 }
 
 func verifyDesktopSchemaV5Integrity(ctx context.Context, conn *sql.Conn) error {
+	var (
+		totalDocs    int
+		distinctDocs int
+		nullDocIDs   int
+		totalFTS     int
+	)
+	if err := conn.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*), COUNT(DISTINCT doc_id), COALESCE(SUM(CASE WHEN doc_id IS NULL THEN 1 ELSE 0 END), 0)
+		 FROM entity_search_docs`,
+	).Scan(&totalDocs, &distinctDocs, &nullDocIDs); err != nil {
+		return fmt.Errorf("verify entity_search_docs doc_id uniqueness: %w", err)
+	}
+	if nullDocIDs > 0 || totalDocs != distinctDocs {
+		return domain.UnsupportedSchema(
+			fmt.Sprintf("desktop schema v5 integrity error: entity_search_docs doc_id not unique/non-null (total=%d distinct=%d null=%d)", totalDocs, distinctDocs, nullDocIDs),
+		)
+	}
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM entity_search_fts").Scan(&totalFTS); err != nil {
+		return fmt.Errorf("verify entity_search_fts count: %w", err)
+	}
+	if totalFTS != totalDocs {
+		return domain.UnsupportedSchema(
+			fmt.Sprintf("desktop schema v5 integrity error: entity_search_docs count (%d) != entity_search_fts count (%d)", totalDocs, totalFTS),
+		)
+	}
+
 	var missingDocCount int
 	if err := conn.QueryRowContext(
 		ctx,

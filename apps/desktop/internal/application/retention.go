@@ -140,14 +140,14 @@ func (r *retentionRunner) runAutoCycle() {
 		return
 	}
 	summary, err := r.executeCycle(r.stopCtx)
+	if summary.EntitiesDeleted > 0 && r.onPruned != nil {
+		r.onPruned(summary)
+	}
 	if err != nil {
 		if r.onError != nil && r.stopCtx.Err() == nil {
 			r.onError(err)
 		}
 		return
-	}
-	if summary.EntitiesDeleted > 0 && r.onPruned != nil {
-		r.onPruned(summary)
 	}
 }
 
@@ -180,11 +180,11 @@ func (r *retentionRunner) RunNow(ctx context.Context) (domain.RetentionRunSummar
 	}
 
 	summary, err := r.executeCycle(runCtx)
-	if err != nil {
-		return domain.RetentionRunSummary{}, err
-	}
 	if summary.EntitiesDeleted > 0 && r.onPruned != nil {
 		r.onPruned(summary)
+	}
+	if err != nil {
+		return summary, err
 	}
 	return summary, nil
 }
@@ -262,7 +262,7 @@ func (r *retentionRunner) executeCycle(ctx context.Context) (domain.RetentionRun
 			summary.DeliveriesDeleted += entRes.DeliveriesDeleted
 		}
 
-		if evRes.EventsDeleted == 0 && entRes.EntitiesDeleted == 0 {
+		if evRes.EventsDeleted == 0 && entRes.EntitiesDeleted == 0 && entRes.MessagesDeleted == 0 {
 			break
 		}
 
@@ -275,7 +275,7 @@ func (r *retentionRunner) executeCycle(ctx context.Context) (domain.RetentionRun
 		}
 	}
 
-	if (summary.EventsDeleted > 0 || summary.EntitiesDeleted > 0) && ctx.Err() == nil {
+	if (summary.EventsDeleted > 0 || summary.EntitiesDeleted > 0 || summary.MessagesDeleted > 0) && ctx.Err() == nil {
 		if err := r.store.RunPostRetentionMaintenance(ctx); err != nil && r.onError != nil {
 			r.onError(err)
 		}

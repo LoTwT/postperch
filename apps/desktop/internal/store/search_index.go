@@ -141,59 +141,68 @@ func deleteEntitySearchIndexTx(ctx context.Context, conn *sql.Conn, entityID str
 	return nil
 }
 
+const maxSQLiteInChunkSize = 500
+
 func deleteEntitySearchIndexBatchTx(ctx context.Context, conn *sql.Conn, entityIDs []string) error {
 	if len(entityIDs) == 0 {
 		return nil
 	}
-	placeholders, args := buildInPlaceholders(entityIDs)
-	rows, err := conn.QueryContext(
-		ctx,
-		"SELECT doc_id FROM entity_search_docs WHERE entity_id IN ("+placeholders+")",
-		args...,
-	)
-	if err != nil {
-		return fmt.Errorf("query entity_search_docs doc_ids for batch delete: %w", err)
-	}
 	var docIDs []int64
-	for rows.Next() {
-		var docID int64
-		if err := rows.Scan(&docID); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan doc_id for batch delete: %w", err)
+	for start := 0; start < len(entityIDs); start += maxSQLiteInChunkSize {
+		end := min(start+maxSQLiteInChunkSize, len(entityIDs))
+		placeholders, args := buildInPlaceholders(entityIDs[start:end])
+		rows, err := conn.QueryContext(
+			ctx,
+			"SELECT doc_id FROM entity_search_docs WHERE entity_id IN ("+placeholders+")",
+			args...,
+		)
+		if err != nil {
+			return fmt.Errorf("query entity_search_docs doc_ids for batch delete: %w", err)
 		}
-		docIDs = append(docIDs, docID)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("iterate doc_ids for batch delete: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close doc_ids rows for batch delete: %w", err)
+		for rows.Next() {
+			var docID int64
+			if err := rows.Scan(&docID); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan doc_id for batch delete: %w", err)
+			}
+			docIDs = append(docIDs, docID)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate doc_ids for batch delete: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close doc_ids rows for batch delete: %w", err)
+		}
 	}
 	if len(docIDs) == 0 {
 		return nil
 	}
 
-	docPlaceholders := make([]string, len(docIDs))
-	docArgs := make([]any, len(docIDs))
-	for i, id := range docIDs {
-		docPlaceholders[i] = "?"
-		docArgs[i] = id
-	}
-	inClause := strings.Join(docPlaceholders, ", ")
-	if _, err := conn.ExecContext(
-		ctx,
-		"DELETE FROM entity_search_fts WHERE rowid IN ("+inClause+")",
-		docArgs...,
-	); err != nil {
-		return fmt.Errorf("batch delete entity_search_fts: %w", err)
-	}
-	if _, err := conn.ExecContext(
-		ctx,
-		"DELETE FROM entity_search_docs WHERE doc_id IN ("+inClause+")",
-		docArgs...,
-	); err != nil {
-		return fmt.Errorf("batch delete entity_search_docs: %w", err)
+	for start := 0; start < len(docIDs); start += maxSQLiteInChunkSize {
+		end := min(start+maxSQLiteInChunkSize, len(docIDs))
+		chunk := docIDs[start:end]
+		docPlaceholders := make([]string, len(chunk))
+		docArgs := make([]any, len(chunk))
+		for i, id := range chunk {
+			docPlaceholders[i] = "?"
+			docArgs[i] = id
+		}
+		inClause := strings.Join(docPlaceholders, ", ")
+		if _, err := conn.ExecContext(
+			ctx,
+			"DELETE FROM entity_search_fts WHERE rowid IN ("+inClause+")",
+			docArgs...,
+		); err != nil {
+			return fmt.Errorf("batch delete entity_search_fts: %w", err)
+		}
+		if _, err := conn.ExecContext(
+			ctx,
+			"DELETE FROM entity_search_docs WHERE doc_id IN ("+inClause+")",
+			docArgs...,
+		); err != nil {
+			return fmt.Errorf("batch delete entity_search_docs: %w", err)
+		}
 	}
 	return nil
 }

@@ -150,9 +150,13 @@ func (s *SQLiteStore) PruneExpiredEntitiesBatch(
 		//   - all three timestamps older than cutoff (last_activity_at, updated_at, triaged_at if non-null)
 		//   - zero pending_dispatches rows across all messages of the entity
 		//   - zero non-terminal deliveries (strict terminal allowlist: delivered, failed)
+		type candidateEntity struct {
+			id            string
+			headMessageID string
+		}
 		candRows, err := wtx.conn.QueryContext(
 			ctx,
-			`SELECT e.id
+			`SELECT e.id, e.head_message_id
 			 FROM entities e
 			 WHERE e.triage_status IN ('archived', 'dismissed')
 			   AND e.last_activity_at < ?
@@ -179,14 +183,14 @@ func (s *SQLiteStore) PruneExpiredEntitiesBatch(
 		if err != nil {
 			return fmt.Errorf("retention query candidate entities: %w", err)
 		}
-		var candidateIDs []string
+		var candidates []candidateEntity
 		for candRows.Next() {
-			var id string
-			if err := candRows.Scan(&id); err != nil {
+			var c candidateEntity
+			if err := candRows.Scan(&c.id, &c.headMessageID); err != nil {
 				_ = candRows.Close()
-				return fmt.Errorf("retention scan candidate entity id: %w", err)
+				return fmt.Errorf("retention scan candidate entity: %w", err)
 			}
-			candidateIDs = append(candidateIDs, id)
+			candidates = append(candidates, c)
 		}
 		if err := candRows.Err(); err != nil {
 			_ = candRows.Close()
@@ -195,51 +199,124 @@ func (s *SQLiteStore) PruneExpiredEntitiesBatch(
 		if err := candRows.Close(); err != nil {
 			return fmt.Errorf("retention close candidate entities: %w", err)
 		}
-		if len(candidateIDs) == 0 {
+		if len(candidates) == 0 {
 			return nil
 		}
 
-		// Step 2: Fix the exact batch entityIDs and complete messageIDs within the maxMessages budget.
-		entityIDs := make([]string, 0, len(candidateIDs))
-		messageIDs := make([]string, 0, len(candidateIDs))
-		for _, eid := range candidateIDs {
+		// Step 2: Strictly enforce the per-micro-batch maxMessages budget without ever building
+		// unbounded SQL IN (...) parameter lists. If the first eligible entity has more than
+		// maxMessages observations, trim only up to maxMessages non-head historical observations
+		// in this micro-batch (keeping head_message_id, foreign keys, and FTS5 completely valid)
+		// until its remaining observations fit within maxMessages on a subsequent micro-batch.
+		entityIDs := make([]string, 0, len(candidates))
+		messageIDs := make([]string, 0, min(maxMessages, len(candidates)*4))
+		for _, cand := range candidates {
+			var msgCount int
+			if err := wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT COUNT(*) FROM messages WHERE entity_id = ?",
+				cand.id,
+			).Scan(&msgCount); err != nil {
+				return fmt.Errorf("retention count messages for entity %q: %w", cand.id, err)
+			}
+
+			if msgCount > maxMessages {
+				if len(entityIDs) > 0 {
+					// Already have eligible whole entities within budget; handle oversized entity next batch.
+					break
+				}
+				// Trim up to maxMessages non-head historical messages from this oversized entity.
+				nonHeadRows, err := wtx.conn.QueryContext(
+					ctx,
+					`SELECT id FROM messages
+					 WHERE entity_id = ? AND id != ?
+					 ORDER BY observation_seq ASC, id ASC
+					 LIMIT ?`,
+					cand.id,
+					cand.headMessageID,
+					maxMessages,
+				)
+				if err != nil {
+					return fmt.Errorf("retention query non-head history for oversized entity %q: %w", cand.id, err)
+				}
+				trimIDs := make([]string, 0, maxMessages)
+				for nonHeadRows.Next() {
+					var mid string
+					if err := nonHeadRows.Scan(&mid); err != nil {
+						_ = nonHeadRows.Close()
+						return fmt.Errorf("retention scan non-head message for entity %q: %w", cand.id, err)
+					}
+					trimIDs = append(trimIDs, mid)
+				}
+				if err := nonHeadRows.Err(); err != nil {
+					_ = nonHeadRows.Close()
+					return fmt.Errorf("retention iterate non-head messages for entity %q: %w", cand.id, err)
+				}
+				if err := nonHeadRows.Close(); err != nil {
+					return fmt.Errorf("retention close non-head messages for entity %q: %w", cand.id, err)
+				}
+				if len(trimIDs) == 0 {
+					return nil
+				}
+
+				if err := s.runRetentionStepHook("delete_deliveries"); err != nil {
+					return err
+				}
+				deliveriesDeleted, err := deleteTerminalDeliveriesChunkedTx(ctx, wtx.conn, trimIDs)
+				if err != nil {
+					return fmt.Errorf("retention delete terminal deliveries for oversized entity %q: %w", cand.id, err)
+				}
+
+				if err := s.runRetentionStepHook("delete_messages"); err != nil {
+					return err
+				}
+				messagesDeleted, err := deleteMessagesChunkedTx(ctx, wtx.conn, trimIDs)
+				if err != nil {
+					return fmt.Errorf("retention delete non-head messages for oversized entity %q: %w", cand.id, err)
+				}
+
+				result = RetentionEntityBatchResult{
+					EntitiesDeleted:   0,
+					MessagesDeleted:   messagesDeleted,
+					DeliveriesDeleted: deliveriesDeleted,
+				}
+				return nil
+			}
+
+			if len(messageIDs)+msgCount > maxMessages {
+				break
+			}
+
 			mRows, err := wtx.conn.QueryContext(
 				ctx,
 				"SELECT id FROM messages WHERE entity_id = ?",
-				eid,
+				cand.id,
 			)
 			if err != nil {
-				return fmt.Errorf("retention query messages for entity %q: %w", eid, err)
+				return fmt.Errorf("retention query messages for entity %q: %w", cand.id, err)
 			}
-			var entMsgs []string
 			for mRows.Next() {
 				var mid string
 				if err := mRows.Scan(&mid); err != nil {
 					_ = mRows.Close()
-					return fmt.Errorf("retention scan message id for entity %q: %w", eid, err)
+					return fmt.Errorf("retention scan message id for entity %q: %w", cand.id, err)
 				}
-				entMsgs = append(entMsgs, mid)
+				messageIDs = append(messageIDs, mid)
 			}
 			if err := mRows.Err(); err != nil {
 				_ = mRows.Close()
-				return fmt.Errorf("retention iterate messages for entity %q: %w", eid, err)
+				return fmt.Errorf("retention iterate messages for entity %q: %w", cand.id, err)
 			}
 			if err := mRows.Close(); err != nil {
-				return fmt.Errorf("retention close messages for entity %q: %w", eid, err)
+				return fmt.Errorf("retention close messages for entity %q: %w", cand.id, err)
 			}
-			// Always allow at least one entity per micro-batch so an entity with >maxMessages
-			// observations cannot permanently starve pruning.
-			if len(entityIDs) > 0 && len(messageIDs)+len(entMsgs) > maxMessages {
-				break
-			}
-			entityIDs = append(entityIDs, eid)
-			messageIDs = append(messageIDs, entMsgs...)
+			entityIDs = append(entityIDs, cand.id)
 		}
 		if len(entityIDs) == 0 {
 			return nil
 		}
 
-		// Step 3: Remove FTS5 index and doc mapping rows.
+		// Step 3: Remove FTS5 index and doc mapping rows (chunked <= 500 vars).
 		if err := s.runRetentionStepHook("delete_search_index"); err != nil {
 			return err
 		}
@@ -247,35 +324,31 @@ func (s *SQLiteStore) PruneExpiredEntitiesBatch(
 			return fmt.Errorf("retention delete entity search index: %w", err)
 		}
 
-		// Step 4: Remove terminal deliveries attached to messageIDs.
+		// Step 4: Remove terminal deliveries attached to messageIDs (chunked <= 500 vars).
 		var deliveriesDeleted int64
 		if len(messageIDs) > 0 {
 			if err := s.runRetentionStepHook("delete_deliveries"); err != nil {
 				return err
 			}
-			msgPlaceholders, msgArgs := buildInPlaceholders(messageIDs)
-			delRes, err := wtx.conn.ExecContext(
-				ctx,
-				"DELETE FROM deliveries WHERE message_id IN ("+msgPlaceholders+") AND status IN ('delivered', 'failed')",
-				msgArgs...,
-			)
+			deliveriesDeleted, err = deleteTerminalDeliveriesChunkedTx(ctx, wtx.conn, messageIDs)
 			if err != nil {
 				return fmt.Errorf("retention delete terminal deliveries: %w", err)
 			}
-			if n, nErr := delRes.RowsAffected(); nErr == nil {
-				deliveriesDeleted = n
-			}
 
-			// Step 5: Break the cyclic FK messages.entity_id -> entities.id safely.
+			// Step 5: Break the cyclic FK messages.entity_id -> entities.id safely (chunked <= 500 vars).
 			if err := s.runRetentionStepHook("detach_messages"); err != nil {
 				return err
 			}
-			if _, err := wtx.conn.ExecContext(
-				ctx,
-				"UPDATE messages SET entity_id = NULL WHERE id IN ("+msgPlaceholders+")",
-				msgArgs...,
-			); err != nil {
-				return fmt.Errorf("retention detach messages.entity_id: %w", err)
+			for start := 0; start < len(entityIDs); start += maxSQLiteInChunkSize {
+				end := min(start+maxSQLiteInChunkSize, len(entityIDs))
+				entPlaceholders, entArgs := buildInPlaceholders(entityIDs[start:end])
+				if _, err := wtx.conn.ExecContext(
+					ctx,
+					"UPDATE messages SET entity_id = NULL WHERE entity_id IN ("+entPlaceholders+")",
+					entArgs...,
+				); err != nil {
+					return fmt.Errorf("retention detach messages.entity_id: %w", err)
+				}
 			}
 		}
 
@@ -283,33 +356,33 @@ func (s *SQLiteStore) PruneExpiredEntitiesBatch(
 		if err := s.runRetentionStepHook("delete_entities"); err != nil {
 			return err
 		}
-		entPlaceholders, entArgs := buildInPlaceholders(entityIDs)
-		entRes, err := wtx.conn.ExecContext(
-			ctx,
-			"DELETE FROM entities WHERE id IN ("+entPlaceholders+")",
-			entArgs...,
-		)
-		if err != nil {
-			return fmt.Errorf("retention delete entities: %w", err)
+		var entitiesDeleted int64
+		for start := 0; start < len(entityIDs); start += maxSQLiteInChunkSize {
+			end := min(start+maxSQLiteInChunkSize, len(entityIDs))
+			entPlaceholders, entArgs := buildInPlaceholders(entityIDs[start:end])
+			entRes, err := wtx.conn.ExecContext(
+				ctx,
+				"DELETE FROM entities WHERE id IN ("+entPlaceholders+")",
+				entArgs...,
+			)
+			if err != nil {
+				return fmt.Errorf("retention delete entities: %w", err)
+			}
+			if n, nErr := entRes.RowsAffected(); nErr == nil {
+				entitiesDeleted += n
+			}
 		}
-		entitiesDeleted, _ := entRes.RowsAffected()
 
-		// Step 7: Delete all associated messages (zero entity_id IS NULL rows remain on commit).
+		// Step 7: Delete all associated messages (chunked <= 500 vars; zero entity_id IS NULL rows remain).
 		var messagesDeleted int64
 		if len(messageIDs) > 0 {
 			if err := s.runRetentionStepHook("delete_messages"); err != nil {
 				return err
 			}
-			msgPlaceholders, msgArgs := buildInPlaceholders(messageIDs)
-			msgRes, err := wtx.conn.ExecContext(
-				ctx,
-				"DELETE FROM messages WHERE id IN ("+msgPlaceholders+")",
-				msgArgs...,
-			)
+			messagesDeleted, err = deleteMessagesChunkedTx(ctx, wtx.conn, messageIDs)
 			if err != nil {
 				return fmt.Errorf("retention delete messages: %w", err)
 			}
-			messagesDeleted, _ = msgRes.RowsAffected()
 		}
 
 		result = RetentionEntityBatchResult{
@@ -323,6 +396,46 @@ func (s *SQLiteStore) PruneExpiredEntitiesBatch(
 		return RetentionEntityBatchResult{}, err
 	}
 	return result, nil
+}
+
+func deleteTerminalDeliveriesChunkedTx(ctx context.Context, conn *sql.Conn, messageIDs []string) (int64, error) {
+	var total int64
+	for start := 0; start < len(messageIDs); start += maxSQLiteInChunkSize {
+		end := min(start+maxSQLiteInChunkSize, len(messageIDs))
+		placeholders, args := buildInPlaceholders(messageIDs[start:end])
+		res, err := conn.ExecContext(
+			ctx,
+			"DELETE FROM deliveries WHERE message_id IN ("+placeholders+") AND status IN ('delivered', 'failed')",
+			args...,
+		)
+		if err != nil {
+			return 0, err
+		}
+		if n, nErr := res.RowsAffected(); nErr == nil {
+			total += n
+		}
+	}
+	return total, nil
+}
+
+func deleteMessagesChunkedTx(ctx context.Context, conn *sql.Conn, messageIDs []string) (int64, error) {
+	var total int64
+	for start := 0; start < len(messageIDs); start += maxSQLiteInChunkSize {
+		end := min(start+maxSQLiteInChunkSize, len(messageIDs))
+		placeholders, args := buildInPlaceholders(messageIDs[start:end])
+		res, err := conn.ExecContext(
+			ctx,
+			"DELETE FROM messages WHERE id IN ("+placeholders+")",
+			args...,
+		)
+		if err != nil {
+			return 0, err
+		}
+		if n, nErr := res.RowsAffected(); nErr == nil {
+			total += n
+		}
+	}
+	return total, nil
 }
 
 // PruneExpiredEventsBatch deletes a contiguous historical prefix of expired events inside one

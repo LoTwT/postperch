@@ -883,3 +883,381 @@ func TestRetentionEventsPrefixKeepFloorAndGapDetected(t *testing.T) {
 		t.Fatalf("EventList(after_seq=4) = (pruned=%d, gap=%v, err=%v), want (4, false)", evCaughtUp.PrunedThroughSeq, evCaughtUp.GapDetected, err)
 	}
 }
+
+func TestRetentionOversizedEntityBudgetAndSQLiteVarLimit(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	oldTS := domain.FormatUTC(baseTime)
+	cutoff := domain.FormatUTC(baseTime.Add(30 * 24 * time.Hour))
+
+	seedOversizedHistory := func(t *testing.T, st *SQLiteStore, entityID, sourceID string, extraNonHead int) {
+		t.Helper()
+		tc, err := st.TargetConfigCreate(ctx, domain.TargetConfigCreateInput{
+			TargetID:         "tgt-big",
+			PluginInstanceID: "inst-tgt-big",
+			Idempotency:      domain.TargetIdempotencyDeliveryID,
+			MaxAttempts:      3,
+		})
+		if err != nil {
+			t.Fatalf("TargetConfigCreate tgt-big: %v", err)
+		}
+		targetInstanceID := tc.InstanceID
+		tx, err := st.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin bulk seed tx: %v", err)
+		}
+		stmtMsg, err := tx.PrepareContext(
+			ctx,
+			`INSERT INTO messages (
+				id, entity_id, source_id, external_id, kind, title, content, content_type,
+				received_at, read_status, triage_status, triage_revision, labels_json,
+				observation_seq, change, metadata_json
+			) VALUES (?, ?, ?, ?, 'note', 'hist', 'hist body', 'plain', ?, 'read', 'archived', 1, '[]', ?, 'updated', '{}')`,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("prepare msg insert: %v", err)
+		}
+		stmtDel, err := tx.PrepareContext(
+			ctx,
+			`INSERT INTO deliveries (
+				id, message_id, target_id, target_instance_id, config_revision,
+				target_idempotency, request_id, status, attempt_count,
+				created_at, updated_at
+			) VALUES (?, ?, 'tgt-big', ?, 1, 'at_most_once', ?, 'delivered', 1, ?, ?)`,
+		)
+		if err != nil {
+			_ = stmtMsg.Close()
+			_ = tx.Rollback()
+			t.Fatalf("prepare delivery insert: %v", err)
+		}
+		for i := 0; i < extraNonHead; i++ {
+			msgID := fmt.Sprintf("hist-%s-%06d", entityID, i)
+			extID := fmt.Sprintf("ext-%s-%06d", entityID, i)
+			if _, err := stmtMsg.ExecContext(ctx, msgID, entityID, sourceID, extID, oldTS, i+2); err != nil {
+				_ = stmtMsg.Close()
+				_ = stmtDel.Close()
+				_ = tx.Rollback()
+				t.Fatalf("insert hist msg %d: %v", i, err)
+			}
+			// Attach terminal delivery to every 500th historical observation to exercise chunked delivery pruning too.
+			if i%500 == 0 {
+				delID := fmt.Sprintf("del-%s-%06d", entityID, i)
+				reqID := fmt.Sprintf("req-%s-%06d", entityID, i)
+				if _, err := stmtDel.ExecContext(ctx, delID, msgID, targetInstanceID, reqID, oldTS, oldTS); err != nil {
+					_ = stmtMsg.Close()
+					_ = stmtDel.Close()
+					_ = tx.Rollback()
+					t.Fatalf("insert hist delivery %d: %v", i, err)
+				}
+			}
+		}
+		_ = stmtMsg.Close()
+		_ = stmtDel.Close()
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE entities SET last_activity_at = ?, updated_at = ?, triaged_at = ?, observation_seq = ? WHERE id = ?`,
+			oldTS, oldTS, oldTS, extraNonHead+2, entityID,
+		); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("update oversized entity timestamps: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit bulk seed tx: %v", err)
+		}
+	}
+
+	verifyIntegrity := func(t *testing.T, st *SQLiteStore, label string) {
+		t.Helper()
+		var fkViolations int
+		rows, err := st.db.QueryContext(ctx, "PRAGMA foreign_key_check")
+		if err != nil {
+			t.Fatalf("%s PRAGMA foreign_key_check: %v", label, err)
+		}
+		for rows.Next() {
+			fkViolations++
+		}
+		_ = rows.Close()
+		if fkViolations != 0 {
+			t.Fatalf("%s found %d foreign_key_check violations", label, fkViolations)
+		}
+		if err := st.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+			return verifyDesktopSchemaV5(ctx, conn)
+		}); err != nil {
+			t.Fatalf("%s verifyDesktopSchemaV5 failed: %v", label, err)
+		}
+	}
+
+	// Case A: 1,001 messages with maxMessages = 1000 + a second eligible archived entity behind it.
+	t.Run("max_messages_1001_two_batches", func(t *testing.T) {
+		clk := newStepClock(baseTime)
+		st, err := Open(ctx, Options{DBPath: ":memory:", Clock: clk})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		bigMsg, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID:    "src-big",
+			ExternalID:  "big-head",
+			Kind:        "note",
+			Title:       "OversizedArchived1001",
+			Content:     "head content",
+			ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("seed big head: %v", err)
+		}
+		if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+			EntityID:         bigMsg.Message.EntityID,
+			TriageStatus:     domain.TriageStatusArchived,
+			Actor:            domain.TriageActorHuman,
+			ExpectedRevision: 0,
+			ExplicitStatus:   true,
+		}); err != nil {
+			t.Fatalf("archive big entity: %v", err)
+		}
+		seedOversizedHistory(t, st, bigMsg.Message.EntityID, "src-big", 1000) // total = 1001 messages
+
+		clk.Set(baseTime.Add(time.Hour))
+		smallMsg, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID:    "src-big",
+			ExternalID:  "small-head",
+			Kind:        "note",
+			Title:       "TrailingEligibleEntity",
+			Content:     "small body",
+			ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("seed small entity: %v", err)
+		}
+		if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+			EntityID:         smallMsg.Message.EntityID,
+			TriageStatus:     domain.TriageStatusArchived,
+			Actor:            domain.TriageActorHuman,
+			ExpectedRevision: 0,
+			ExplicitStatus:   true,
+		}); err != nil {
+			t.Fatalf("archive small entity: %v", err)
+		}
+
+		// Micro-batch 1: MUST trim strictly <= 1000 non-head messages and keep entity + head valid.
+		r1, err := st.PruneExpiredEntitiesBatch(ctx, cutoff, 200, 1000)
+		if err != nil {
+			t.Fatalf("batch 1 failed: %v", err)
+		}
+		if r1.EntitiesDeleted != 0 || r1.MessagesDeleted != 1000 {
+			t.Fatalf("batch 1 = %+v, want EntitiesDeleted=0 MessagesDeleted=1000", r1)
+		}
+		if _, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: bigMsg.Message.EntityID}); err != nil {
+			t.Fatalf("big entity missing mid-trim: %v", err)
+		}
+		verifyIntegrity(t, st, "case A mid-trim")
+
+		// Micro-batch 2: Remaining 1 message of big entity + 1 message of small entity -> both deleted.
+		r2, err := st.PruneExpiredEntitiesBatch(ctx, cutoff, 200, 1000)
+		if err != nil {
+			t.Fatalf("batch 2 failed: %v", err)
+		}
+		if r2.EntitiesDeleted != 2 || r2.MessagesDeleted != 2 {
+			t.Fatalf("batch 2 = %+v, want EntitiesDeleted=2 MessagesDeleted=2", r2)
+		}
+		verifyIntegrity(t, st, "case A final")
+	})
+
+	// Case B: 33,000 messages (> SQLite 32,766 parameter limit) + trailing eligible entity must never fail or starve.
+	t.Run("exceeds_sqlite_var_limit_33000_messages", func(t *testing.T) {
+		clk := newStepClock(baseTime)
+		st, err := Open(ctx, Options{DBPath: ":memory:", Clock: clk})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		hugeMsg, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID:    "src-huge",
+			ExternalID:  "huge-head",
+			Kind:        "note",
+			Title:       "HugeArchived33000",
+			Content:     "head body",
+			ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("seed huge head: %v", err)
+		}
+		if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+			EntityID:         hugeMsg.Message.EntityID,
+			TriageStatus:     domain.TriageStatusArchived,
+			Actor:            domain.TriageActorHuman,
+			ExpectedRevision: 0,
+			ExplicitStatus:   true,
+		}); err != nil {
+			t.Fatalf("archive huge entity: %v", err)
+		}
+		seedOversizedHistory(t, st, hugeMsg.Message.EntityID, "src-huge", 33000) // total = 33001 messages
+
+		clk.Set(baseTime.Add(time.Hour))
+		afterMsg, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID:    "src-huge",
+			ExternalID:  "after-huge",
+			Kind:        "note",
+			Title:       "AfterHugeEntity",
+			Content:     "must not starve",
+			ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("seed trailing entity: %v", err)
+		}
+		if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+			EntityID:         afterMsg.Message.EntityID,
+			TriageStatus:     domain.TriageStatusArchived,
+			Actor:            domain.TriageActorHuman,
+			ExpectedRevision: 0,
+			ExplicitStatus:   true,
+		}); err != nil {
+			t.Fatalf("archive trailing entity: %v", err)
+		}
+
+		var totalEnt, totalMsg int64
+		batches := 0
+		for {
+			res, err := st.PruneExpiredEntitiesBatch(ctx, cutoff, 200, 1000)
+			if err != nil {
+				t.Fatalf("batch %d failed (must never hit too many SQL variables): %v", batches, err)
+			}
+			if res.MessagesDeleted > 1000 {
+				t.Fatalf("batch %d exceeded maxMessages budget: deleted %d > 1000", batches, res.MessagesDeleted)
+			}
+			totalEnt += res.EntitiesDeleted
+			totalMsg += res.MessagesDeleted
+			batches++
+			if res.EntitiesDeleted == 0 && res.MessagesDeleted == 0 {
+				break
+			}
+			if batches > 50 {
+				t.Fatalf("too many batches (%d), possible infinite loop", batches)
+			}
+		}
+		if totalEnt != 2 || totalMsg != 33002 {
+			t.Fatalf("total pruned = (entities=%d, messages=%d), want (2, 33002)", totalEnt, totalMsg)
+		}
+		verifyIntegrity(t, st, "case B 33000 final")
+	})
+}
+
+func TestSchemaV5RejectsCorruptedDocIDPrimaryKeyAndOrphanFTS(t *testing.T) {
+	ctx := context.Background()
+
+	seedTwoEntitiesFile := func(t *testing.T) string {
+		t.Helper()
+		dbPath := filepath.Join(t.TempDir(), "corrupt-v5.db")
+		st, err := Open(ctx, Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("Open seed: %v", err)
+		}
+		for i := 1; i <= 2; i++ {
+			if _, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+				SourceID:    "src-v5-corrupt",
+				ExternalID:  fmt.Sprintf("v5-c-%d", i),
+				Kind:        "note",
+				Title:       fmt.Sprintf("Entity %d", i),
+				Content:     fmt.Sprintf("Content %d", i),
+				ContentType: domain.ContentTypePlain,
+			}); err != nil {
+				_ = st.Close()
+				t.Fatalf("MessageCreate %d: %v", i, err)
+			}
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close seed: %v", err)
+		}
+		return dbPath
+	}
+
+	assertRejected := func(t *testing.T, dbPath, caseName string) {
+		t.Helper()
+		st, err := Open(ctx, Options{DBPath: dbPath})
+		if err == nil {
+			_ = st.Close()
+			t.Fatalf("%s: expected Open to reject corrupted v5 DB, got nil", caseName)
+		}
+		if !domain.IsErrorCode(err, domain.ErrCodeUnsupportedSchemaVersion) {
+			t.Fatalf("%s: expected unsupported_schema_version error, got %v", caseName, err)
+		}
+	}
+
+	// 1. Duplicate doc_id (recreate entity_search_docs without PRIMARY KEY, both rows share doc_id=1).
+	t.Run("duplicate_doc_id", func(t *testing.T) {
+		dbPath := seedTwoEntitiesFile(t)
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		defer func() { _ = raw.Close() }()
+		stmts := []string{
+			`CREATE TABLE entity_search_docs_bad (
+				doc_id INTEGER NOT NULL,
+				entity_id TEXT NOT NULL UNIQUE REFERENCES entities(id),
+				labels_text TEXT NOT NULL DEFAULT ''
+			)`,
+			`INSERT INTO entity_search_docs_bad (doc_id, entity_id, labels_text)
+			 SELECT 1, entity_id, labels_text FROM entity_search_docs`,
+			`DROP TABLE entity_search_docs`,
+			`ALTER TABLE entity_search_docs_bad RENAME TO entity_search_docs`,
+		}
+		for _, q := range stmts {
+			if _, err := raw.ExecContext(ctx, q); err != nil {
+				t.Fatalf("corrupt duplicate_doc_id (%s): %v", q, err)
+			}
+		}
+		_ = raw.Close()
+		assertRejected(t, dbPath, "duplicate_doc_id")
+	})
+
+	// 2. Missing doc_id INTEGER PRIMARY KEY constraint (unique integer values, but no PK constraint).
+	t.Run("missing_doc_id_primary_key", func(t *testing.T) {
+		dbPath := seedTwoEntitiesFile(t)
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		defer func() { _ = raw.Close() }()
+		stmts := []string{
+			`CREATE TABLE entity_search_docs_nopk (
+				doc_id INTEGER NOT NULL,
+				entity_id TEXT NOT NULL UNIQUE REFERENCES entities(id),
+				labels_text TEXT NOT NULL DEFAULT ''
+			)`,
+			`INSERT INTO entity_search_docs_nopk (doc_id, entity_id, labels_text)
+			 SELECT doc_id, entity_id, labels_text FROM entity_search_docs`,
+			`DROP TABLE entity_search_docs`,
+			`ALTER TABLE entity_search_docs_nopk RENAME TO entity_search_docs`,
+		}
+		for _, q := range stmts {
+			if _, err := raw.ExecContext(ctx, q); err != nil {
+				t.Fatalf("corrupt missing_doc_id_primary_key (%s): %v", q, err)
+			}
+		}
+		_ = raw.Close()
+		assertRejected(t, dbPath, "missing_doc_id_primary_key")
+	})
+
+	// 3. Orphan FTS rowid not present in entity_search_docs.doc_id.
+	t.Run("orphan_fts_rowid", func(t *testing.T) {
+		dbPath := seedTwoEntitiesFile(t)
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		defer func() { _ = raw.Close() }()
+		if _, err := raw.ExecContext(
+			ctx,
+			`INSERT INTO entity_search_fts (rowid, title, content, summary, labels_text)
+			 VALUES (999999, 'orphan', 'orphan body', '', '')`,
+		); err != nil {
+			t.Fatalf("insert orphan fts row: %v", err)
+		}
+		_ = raw.Close()
+		assertRejected(t, dbPath, "orphan_fts_rowid")
+	})
+}

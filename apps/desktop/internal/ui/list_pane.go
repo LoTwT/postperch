@@ -361,8 +361,9 @@ func renderEntityListPane(ctrl *inboxController) {
 
 func renderBatchActionBar(ctrl *inboxController) {
 	isSubmitting := func() bool { return ctrl.batchSubmitting.Get() }
+	batchBlocked := func() bool { return ctrl.isBatchSelectionBlocked() }
 	hasSelection := func() bool { return len(ctrl.batchSelected.Get()) > 0 }
-	actionDisabled := func() bool { return isSubmitting() || !hasSelection() }
+	actionDisabled := func() bool { return batchBlocked() || !hasSelection() }
 
 	mygoui.Column().
 		Label("batch-action-bar").
@@ -390,7 +391,7 @@ func renderBatchActionBar(ctrl *inboxController) {
 				mygoui.Spacer()
 				mygoui.Button("全选").
 					Label("batch-select-all-btn").
-					Disabled(isSubmitting).
+					Disabled(batchBlocked).
 					Style(subtleTinyButtonStyle()).
 					OnClick(ctrl.BatchSelectAllLoaded)
 				mygoui.Show(hasSelection, func() {
@@ -577,7 +578,7 @@ func renderEntityRow(ctrl *inboxController, item domain.EntityListItem) {
 					return ""
 				}).
 					Label("batch-check-"+entityID).
-					Disabled(func() bool { return ctrl.batchSubmitting.Get() }).
+					Disabled(func() bool { return ctrl.isBatchSelectionBlocked() }).
 					Style(
 						s.Width(18),
 						s.Height(18),

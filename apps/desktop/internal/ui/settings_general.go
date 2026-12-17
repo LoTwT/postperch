@@ -38,6 +38,8 @@ type generalSettingsController struct {
 	networkError      *mygoui.Signal[string]
 
 	// Controlled data retention & storage pruning settings
+	persistedRetention         *mygoui.Signal[domain.RetentionSettings]
+	retentionLoaded            *mygoui.Signal[bool]
 	retentionEventDaysInput    *mygoui.Signal[string]
 	retentionEventMinKeepInput *mygoui.Signal[string]
 	retentionArchiveEnabled    *mygoui.Signal[bool]
@@ -78,11 +80,13 @@ func (g *generalSettingsController) init() {
 	}
 
 	initRet := domain.DefaultRetentionSettings()
+	initRetLoaded := false
 	initRetErr := ""
 	if loaded, err := g.svc.GetRetentionSettings(context.Background()); err != nil {
 		initRetErr = "读取数据保留策略失败：" + sanitizeUserVisibleSummary(err.Error())
 	} else {
 		initRet = loaded
+		initRetLoaded = true
 	}
 
 	g.autostartState = mygoui.NewSignal(initState)
@@ -95,6 +99,8 @@ func (g *generalSettingsController) init() {
 	g.networkFeedback = mygoui.NewSignal("")
 	g.networkError = mygoui.NewSignal(initNetErr)
 
+	g.persistedRetention = mygoui.NewSignal(initRet)
+	g.retentionLoaded = mygoui.NewSignal(initRetLoaded)
 	g.retentionEventDaysInput = mygoui.NewSignal(strconv.Itoa(initRet.EventRetentionDays))
 	g.retentionEventMinKeepInput = mygoui.NewSignal(strconv.Itoa(initRet.EventMinKeepCount))
 	g.retentionArchiveEnabled = mygoui.NewSignal(initRet.EntityArchiveRetentionEnabled)
@@ -184,13 +190,38 @@ func (g *generalSettingsController) RefreshRetentionSettings() {
 	g.retentionError.Set("")
 	loaded, err := g.svc.GetRetentionSettings(context.Background())
 	if err != nil {
+		g.retentionLoaded.Set(false)
 		g.retentionError.Set("读取数据保留策略失败：" + sanitizeUserVisibleSummary(err.Error()))
 		return
 	}
+	g.persistedRetention.Set(loaded)
+	g.retentionLoaded.Set(true)
 	g.retentionEventDaysInput.Set(strconv.Itoa(loaded.EventRetentionDays))
 	g.retentionEventMinKeepInput.Set(strconv.Itoa(loaded.EventMinKeepCount))
 	g.retentionArchiveEnabled.Set(loaded.EntityArchiveRetentionEnabled)
 	g.retentionArchiveDaysInput.Set(strconv.Itoa(loaded.EntityArchiveRetentionDays))
+}
+
+func (g *generalSettingsController) hasUnsavedRetentionChanges() bool {
+	if !g.retentionLoaded.Get() {
+		return false
+	}
+	p := g.persistedRetention.Get()
+	return strings.TrimSpace(g.retentionEventDaysInput.Get()) != strconv.Itoa(p.EventRetentionDays) ||
+		strings.TrimSpace(g.retentionEventMinKeepInput.Get()) != strconv.Itoa(p.EventMinKeepCount) ||
+		g.retentionArchiveEnabled.Get() != p.EntityArchiveRetentionEnabled ||
+		strings.TrimSpace(g.retentionArchiveDaysInput.Get()) != strconv.Itoa(p.EntityArchiveRetentionDays)
+}
+
+func (g *generalSettingsController) hasUnsavedRetentionChangesPeek() bool {
+	if !g.retentionLoaded.Peek() {
+		return false
+	}
+	p := g.persistedRetention.Peek()
+	return strings.TrimSpace(g.retentionEventDaysInput.Peek()) != strconv.Itoa(p.EventRetentionDays) ||
+		strings.TrimSpace(g.retentionEventMinKeepInput.Peek()) != strconv.Itoa(p.EventMinKeepCount) ||
+		g.retentionArchiveEnabled.Peek() != p.EntityArchiveRetentionEnabled ||
+		strings.TrimSpace(g.retentionArchiveDaysInput.Peek()) != strconv.Itoa(p.EntityArchiveRetentionDays)
 }
 
 func (g *generalSettingsController) OnRetentionFieldChanged() {
@@ -232,6 +263,8 @@ func (g *generalSettingsController) SaveRetentionSettings() {
 		g.retentionError.Set("保存数据保留策略失败：" + sanitizeUserVisibleSummary(err.Error()))
 		return
 	}
+	g.persistedRetention.Set(saved)
+	g.retentionLoaded.Set(true)
 	g.retentionEventDaysInput.Set(strconv.Itoa(saved.EventRetentionDays))
 	g.retentionEventMinKeepInput.Set(strconv.Itoa(saved.EventMinKeepCount))
 	g.retentionArchiveEnabled.Set(saved.EntityArchiveRetentionEnabled)
@@ -241,6 +274,16 @@ func (g *generalSettingsController) SaveRetentionSettings() {
 
 func (g *generalSettingsController) RunRetentionNow() {
 	if g.retentionRunning.Peek() || g.parent.closed.Load() {
+		return
+	}
+	if !g.retentionLoaded.Peek() {
+		g.retentionFeedback.Set("")
+		g.retentionError.Set("当前数据保留策略尚未成功读取，请先刷新或保存清理策略后再执行立即清理。")
+		return
+	}
+	if g.hasUnsavedRetentionChangesPeek() {
+		g.retentionFeedback.Set("")
+		g.retentionError.Set("请先点击「保存清理策略」使修改生效后再执行立即清理")
 		return
 	}
 	g.retentionFeedback.Set("")
@@ -254,7 +297,15 @@ func (g *generalSettingsController) RunRetentionNow() {
 		ctx, cancel := context.WithTimeout(g.parent.bgCtx, 30*time.Second)
 		defer cancel()
 
-		summary, err := g.svc.RunRetentionNow(ctx)
+		var (
+			summary domain.RetentionRunSummary
+			err     error
+		)
+		if g.parent.opts.runRetentionNow != nil {
+			summary, err = g.parent.opts.runRetentionNow(ctx)
+		} else {
+			summary, err = g.svc.RunRetentionNow(ctx)
+		}
 		if g.parent.closed.Load() {
 			g.parent.finishAsyncOp()
 			return
@@ -266,10 +317,21 @@ func (g *generalSettingsController) RunRetentionNow() {
 				return
 			}
 			if err != nil {
+				if summary.EventsDeleted > 0 || summary.EntitiesDeleted > 0 || summary.MessagesDeleted > 0 {
+					g.retentionError.Set(fmt.Sprintf(
+						"部分清理已完成（已移除 %d 条事件、%d 项归档/忽略事项、%d 条历史快照、%d 条终态交付记录），但后续中断：%s",
+						summary.EventsDeleted,
+						summary.EntitiesDeleted,
+						summary.MessagesDeleted,
+						summary.DeliveriesDeleted,
+						sanitizeUserVisibleSummary(err.Error()),
+					))
+					return
+				}
 				g.retentionError.Set("执行清理失败：" + sanitizeUserVisibleSummary(err.Error()))
 				return
 			}
-			if summary.EventsDeleted == 0 && summary.EntitiesDeleted == 0 {
+			if summary.EventsDeleted == 0 && summary.EntitiesDeleted == 0 && summary.MessagesDeleted == 0 {
 				g.retentionFeedback.Set("已完成检查：当前没有符合保留策略条件的超期事件或可清理事项。")
 				return
 			}
@@ -861,6 +923,9 @@ func renderGeneralNetworkProxySection(gc *generalSettingsController) {
 func renderGeneralRetentionSection(gc *generalSettingsController) {
 	isRunning := func() bool { return gc.retentionRunning.Get() }
 	archiveEnabled := func() bool { return gc.retentionArchiveEnabled.Get() }
+	runNowDisabled := func() bool {
+		return gc.retentionRunning.Get() || !gc.retentionLoaded.Get() || gc.hasUnsavedRetentionChanges()
+	}
 
 	mygoui.Column().
 		Label("general-retention-section").
@@ -881,7 +946,10 @@ func renderGeneralRetentionSection(gc *generalSettingsController) {
 							s.TextColor(paperSky.TextPrimary),
 						)
 						mygoui.Text(func() string {
-							if gc.retentionArchiveEnabled.Get() {
+							if !gc.retentionLoaded.Get() {
+								return "策略加载失败"
+							}
+							if gc.persistedRetention.Get().EntityArchiveRetentionEnabled {
 								return "事件 + 归档老化清理已开启"
 							}
 							return "仅清理超期事件（归档清理关闭）"
@@ -894,7 +962,23 @@ func renderGeneralRetentionSection(gc *generalSettingsController) {
 								s.Radius(paperSky.RadiusControl),
 								s.TextColor(paperSky.TextAccent),
 								s.Background(paperSky.AccentSoft),
+								s.When(func() bool { return !gc.retentionLoaded.Get() },
+									s.TextColor(paperSky.DangerFg),
+									s.Background(paperSky.DangerBg),
+								),
 							)
+						mygoui.Show(gc.hasUnsavedRetentionChanges, func() {
+							mygoui.Text("有未保存更改").
+								Label("retention-unsaved-badge").
+								Style(
+									s.FontSize(12),
+									s.FontWeight(s.Semibold),
+									s.Padding(2, 8),
+									s.Radius(paperSky.RadiusControl),
+									s.TextColor(paperSky.WarningFg),
+									s.Background(paperSky.WarningBg),
+								)
+						})
 					})
 					mygoui.Text("后台每 24 小时按微批执行受控清理，也可随时手动触发；不会中断正常同步与阅读。").Style(
 						s.Width(s.Fill),
@@ -911,8 +995,15 @@ func renderGeneralRetentionSection(gc *generalSettingsController) {
 						return "立即清理"
 					}).
 						Label("retention-run-now-btn").
-						Disabled(isRunning).
-						Style(secondaryCompactButtonStyle()).
+						Disabled(runNowDisabled).
+						Style(
+							secondaryCompactButtonStyle(),
+							s.When(runNowDisabled,
+								s.Background(paperSky.SurfaceSubtle),
+								s.TextColor(paperSky.TextMuted),
+								s.BorderColor(paperSky.BorderSubtle),
+							),
+						).
 						OnClick(gc.RunRetentionNow)
 
 					mygoui.Button("保存清理策略").
