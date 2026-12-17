@@ -965,6 +965,7 @@ func renderPluginWriteOnlySecretsSection(pc *pluginsController, es *pluginDetail
 			for _, secRef := range es.Manifest.Permissions.Secrets {
 				ref := secRef
 				configured := es.SecretPresence[ref]
+				optional := isSecretSlotOptional(es.Manifest, ref)
 				sig := pc.getOrCreateSecretInput(es.InstanceID, ref)
 
 				mygoui.Column().
@@ -977,12 +978,23 @@ func renderPluginWriteOnlySecretsSection(pc *pluginsController, es *pluginDetail
 						s.Background(paperSky.SurfaceCanvas),
 					).
 					Children(func() {
-						mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
 							mygoui.Text(ref).Style(
 								s.FontSize(13),
 								s.FontWeight(s.Semibold),
 								s.TextColor(paperSky.TextPrimary),
 							)
+							if optional {
+								mygoui.Text("可选").Style(
+									s.FontSize(11),
+									s.FontWeight(s.Medium),
+									s.TextColor(paperSky.TextAccent),
+									s.Background(paperSky.AccentSoft),
+									s.Padding(2, 6),
+									s.Radius(paperSky.RadiusControl),
+									s.NoShrink(true),
+								)
+							}
 							if configured {
 								mygoui.Text("已配置").Style(
 									s.FontSize(12),
@@ -1003,10 +1015,14 @@ func renderPluginWriteOnlySecretsSection(pc *pluginsController, es *pluginDetail
 							}
 						})
 
+						placeholder := "输入新凭据以设置或覆盖（只写不回显）"
+						if optional {
+							placeholder = "输入新凭据以设置或覆盖（可选，可留空，只写不回显）"
+						}
 						mygoui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 							ti := mygoui.TextInput(sig).
 								Password(true).
-								Placeholder("输入新凭据以设置或覆盖（只写不回显）")
+								Placeholder(placeholder)
 							ti.Label("secret-input-"+ref).Style(textFieldStyle(), s.Grow(1), s.Width(0))
 
 							mygoui.Button("保存凭据").

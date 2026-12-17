@@ -1503,6 +1503,9 @@ func formatRedactedTestResult(res any) string {
 		if msg, exists := m["message"]; exists && fmt.Sprint(msg) != "" {
 			parts = append(parts, sanitizeUserVisibleSummary(fmt.Sprint(msg)))
 		}
+		if note, exists := m["note"]; exists && fmt.Sprint(note) != "" {
+			parts = append(parts, sanitizeUserVisibleSummary(fmt.Sprint(note)))
+		}
 		if len(parts) > 0 {
 			return strings.Join(parts, " · ")
 		}

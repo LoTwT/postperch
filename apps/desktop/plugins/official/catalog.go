@@ -143,6 +143,9 @@ func NewCatalogFromSources(defs ...SourceDef) (*Catalog, error) {
 //go:embed github-source/github-source.ts
 var embeddedGitHubSourceTS []byte
 
+//go:embed webhook-target/webhook-target.ts
+var embeddedWebhookTargetTS []byte
+
 var defaultProductionCatalog = mustBuildDefaultProductionCatalog()
 
 func mustBuildDefaultProductionCatalog() *Catalog {
@@ -151,6 +154,11 @@ func mustBuildDefaultProductionCatalog() *Catalog {
 			Summary:       "只读同步公开 GitHub 仓库的 Issues、Pull Requests 与 Releases 状态变更（v1.2.0 基于宿主持久化实体无界跟踪、默认仅开放项、跳过草稿 PR/机器人并抑制元数据噪音，支持标签过滤与可选 PAT 提额，严格仅限公开仓库）。",
 			EntryFilename: "github-source.ts",
 			SourceBytes:   embeddedGitHubSourceTS,
+		},
+		SourceDef{
+			Summary:       "将收件箱消息或历史快照外发至公网 HTTP/HTTPS Webhook 或 ntfy 端点（支持标准 JSON envelope 与 ntfy 双格式、可选 Bearer 认证与可选 HMAC-SHA256 签名、无副作用 HEAD 连接探测及严格幂等投递语义）。",
+			EntryFilename: "webhook-target.ts",
+			SourceBytes:   embeddedWebhookTargetTS,
 		},
 	)
 	if err != nil {
@@ -360,6 +368,7 @@ func cloneManifest(m plugins.Manifest) plugins.Manifest {
 	cp.Permissions.Network.Hosts = slices.Clone(m.Permissions.Network.Hosts)
 	cp.Permissions.Network.DeriveHostsFromConfig = slices.Clone(m.Permissions.Network.DeriveHostsFromConfig)
 	cp.Permissions.Secrets = slices.Clone(m.Permissions.Secrets)
+	cp.Permissions.OptionalSecrets = slices.Clone(m.Permissions.OptionalSecrets)
 	cp.Permissions.CryptoHMACSecrets = slices.Clone(m.Permissions.CryptoHMACSecrets)
 	if len(m.Permissions.AuthBindings) > 0 {
 		cp.Permissions.AuthBindings = make([]plugins.AuthBinding, len(m.Permissions.AuthBindings))
