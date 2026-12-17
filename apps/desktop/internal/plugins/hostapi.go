@@ -182,6 +182,10 @@ func (rs *runState) lookupHostError(v engine.Value) (error, bool) {
 
 func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 	realm := rt.Realm()
+	typedArrayTagGetter, err := captureIntrinsicTypedArrayTagGetter(realm)
+	if err != nil {
+		return err
+	}
 
 	hostObj := realm.NewObject()
 	setFrozenProp(realm, hostObj, "instanceId", moejs.String(s.instanceID))
@@ -285,7 +289,7 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		if secretRef == "" {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.crypto.hmacSha256: secret_ref must be a non-empty string"))
 		}
-		payload, err := extractStrictBytesArg(args[1], s.maxDecodeBytes, "host.crypto.hmacSha256: payload")
+		payload, err := extractStrictBytesArg(r, args[1], typedArrayTagGetter, s.maxDecodeBytes, "host.crypto.hmacSha256: payload")
 		if err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
@@ -951,7 +955,27 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 	return engine.ObjectValue(outObj), nil
 }
 
-func extractStrictBytesArg(v engine.Value, maxBytes int, label string) ([]byte, error) {
+func captureIntrinsicTypedArrayTagGetter(realm *engine.Realm) (*engine.Object, error) {
+	probe, err := realm.NewUint8Array(nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("capture Uint8Array intrinsic: %w", err)
+	}
+	u8Proto := probe.Proto()
+	if u8Proto == nil {
+		return nil, fmt.Errorf("capture Uint8Array intrinsic: missing Uint8Array.prototype")
+	}
+	taProto := u8Proto.Proto()
+	if taProto == nil {
+		return nil, fmt.Errorf("capture Uint8Array intrinsic: missing TypedArray.prototype")
+	}
+	desc, ok := taProto.GetOwnProperty(engine.SymbolKey(engine.SymToStringTag))
+	if !ok || !desc.HasGet() || desc.GetterObject() == nil {
+		return nil, fmt.Errorf("capture Uint8Array intrinsic: missing TypedArray.prototype[Symbol.toStringTag] getter")
+	}
+	return desc.GetterObject(), nil
+}
+
+func extractStrictBytesArg(r *engine.Realm, v engine.Value, taTagGetter *engine.Object, maxBytes int, label string) ([]byte, error) {
 	if v.IsString() {
 		str := v.AsString().String()
 		if maxBytes > 0 && len(str) > maxBytes {
@@ -959,17 +983,41 @@ func extractStrictBytesArg(v engine.Value, maxBytes int, label string) ([]byte, 
 		}
 		return []byte(str), nil
 	}
-	if v.IsObject() {
-		if data, ok := v.AsObject().BufferData(); ok {
-			if maxBytes > 0 && len(data) > maxBytes {
-				return nil, fmt.Errorf("%w: binary input %d bytes exceeds limit %d", ErrInputTooLarge, len(data), maxBytes)
-			}
-			copied := make([]byte, len(data))
-			copy(copied, data)
-			return copied, nil
-		}
+	if !v.IsObject() {
+		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
 	}
-	return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
+	obj := v.AsObject()
+	if obj.Class() != engine.ClassTypedArray {
+		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
+	}
+	if obj.IsDetachedBuffer() {
+		return nil, domain.InvalidArgument(label + " Uint8Array buffer is detached")
+	}
+	elems, ok := obj.TypedArrayElements()
+	if !ok {
+		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
+	}
+	u8Data, isU8 := elems.([]uint8)
+	if !isU8 {
+		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
+	}
+	// Verify the immutable internal [[TypedArrayName]] slot via the intrinsic
+	// %TypedArray%.prototype[Symbol.toStringTag] getter captured before any plugin
+	// code runs, rejecting Uint8ClampedArray even if globalThis.Uint8Array or
+	// object prototypes are tampered with.
+	if taTagGetter == nil {
+		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
+	}
+	tagVal, err := r.Call(engine.ObjectValue(taTagGetter), engine.ObjectValue(obj), nil)
+	if err != nil || !tagVal.IsString() || tagVal.AsString().String() != "Uint8Array" {
+		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
+	}
+	if maxBytes > 0 && len(u8Data) > maxBytes {
+		return nil, fmt.Errorf("%w: binary input %d bytes exceeds limit %d", ErrInputTooLarge, len(u8Data), maxBytes)
+	}
+	copied := make([]byte, len(u8Data))
+	copy(copied, u8Data)
+	return copied, nil
 }
 
 func extractBytesArg(r *engine.Realm, v engine.Value, maxBytes int) ([]byte, error) {

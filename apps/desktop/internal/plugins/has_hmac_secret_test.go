@@ -298,6 +298,38 @@ export function signString(ref, payload) {
 export function signBytes(ref, arr) {
   return host.crypto.hmacSha256(ref, new Uint8Array(arr));
 }
+export function signSubarray(ref, arr, start, end) {
+  const full = new Uint8Array(arr);
+  return host.crypto.hmacSha256(ref, full.subarray(start, end));
+}
+export function signOffsetView(ref, arr, offset, length) {
+  const full = new Uint8Array(arr);
+  return host.crypto.hmacSha256(ref, new Uint8Array(full.buffer, offset, length));
+}
+export function signEmptyUint8Array(ref) {
+  return host.crypto.hmacSha256(ref, new Uint8Array(0));
+}
+export function signArrayBuffer() {
+  return host.crypto.hmacSha256("hmac_secret", new ArrayBuffer(4));
+}
+export function signDataView() {
+  return host.crypto.hmacSha256("hmac_secret", new DataView(new ArrayBuffer(4)));
+}
+export function signUint16Array() {
+  return host.crypto.hmacSha256("hmac_secret", new Uint16Array([1, 2]));
+}
+export function signInt8Array() {
+  return host.crypto.hmacSha256("hmac_secret", new Int8Array([1, 2]));
+}
+export function signUint8ClampedArray() {
+  return host.crypto.hmacSha256("hmac_secret", new Uint8ClampedArray([1, 2, 3]));
+}
+export function signSpoofedClampedArray() {
+  const clamped = new Uint8ClampedArray([1, 2, 3]);
+  Object.setPrototypeOf(clamped, Uint8Array.prototype);
+  Object.defineProperty(clamped, Symbol.toStringTag, { value: "Uint8Array" });
+  return host.crypto.hmacSha256("hmac_secret", clamped);
+}
 export function signArrayRef() {
   return host.crypto.hmacSha256(["hmac_secret"], "test");
 }
@@ -327,7 +359,7 @@ export function signThreeArgs() {
 		t.Fatalf("signString = %v, want %s", gotStr, wantStr)
 	}
 
-	// Valid Uint8Array payload.
+	// Valid Uint8Array payload (including empty, subarray with byteOffset > 0, and explicit byteOffset view).
 	gotU8, err := sb.Call(context.Background(), "signBytes", "hmac_secret", []int{1, 2, 3})
 	if err != nil {
 		t.Fatalf("signBytes valid failed: %v", err)
@@ -337,6 +369,53 @@ export function signThreeArgs() {
 	wantU8 := hex.EncodeToString(mac2.Sum(nil))
 	if gotU8 != wantU8 {
 		t.Fatalf("signBytes = %v, want %s", gotU8, wantU8)
+	}
+
+	gotSub, err := sb.Call(context.Background(), "signSubarray", "hmac_secret", []int{10, 20, 30, 40, 50, 60}, 2, 5)
+	if err != nil {
+		t.Fatalf("signSubarray valid failed: %v", err)
+	}
+	macSub := hmac.New(sha256.New, []byte(hmacSecret))
+	_, _ = macSub.Write([]byte{30, 40, 50})
+	wantSub := hex.EncodeToString(macSub.Sum(nil))
+	if gotSub != wantSub {
+		t.Fatalf("signSubarray = %v, want %s", gotSub, wantSub)
+	}
+
+	gotOff, err := sb.Call(context.Background(), "signOffsetView", "hmac_secret", []int{10, 20, 30, 40, 50, 60}, 1, 3)
+	if err != nil {
+		t.Fatalf("signOffsetView valid failed: %v", err)
+	}
+	macOff := hmac.New(sha256.New, []byte(hmacSecret))
+	_, _ = macOff.Write([]byte{20, 30, 40})
+	wantOff := hex.EncodeToString(macOff.Sum(nil))
+	if gotOff != wantOff {
+		t.Fatalf("signOffsetView = %v, want %s", gotOff, wantOff)
+	}
+
+	gotEmpty, err := sb.Call(context.Background(), "signEmptyUint8Array", "hmac_secret")
+	if err != nil {
+		t.Fatalf("signEmptyUint8Array valid failed: %v", err)
+	}
+	macEmpty := hmac.New(sha256.New, []byte(hmacSecret))
+	wantEmpty := hex.EncodeToString(macEmpty.Sum(nil))
+	if gotEmpty != wantEmpty {
+		t.Fatalf("signEmptyUint8Array = %v, want %s", gotEmpty, wantEmpty)
+	}
+
+	// Non-Uint8Array binary types (ArrayBuffer, DataView, Uint16Array, Int8Array, Uint8ClampedArray,
+	// and prototype/globalThis spoofed Uint8ClampedArray) MUST all be rejected with invalid_argument.
+	for _, fn := range []string{
+		"signArrayBuffer",
+		"signDataView",
+		"signUint16Array",
+		"signInt8Array",
+		"signUint8ClampedArray",
+		"signSpoofedClampedArray",
+	} {
+		if _, err := sb.Call(context.Background(), fn); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+			t.Fatalf("%s expected invalid_argument, got %v", fn, err)
+		}
 	}
 
 	// Strict rejection of coerced/invalid secret_ref, wrong arg counts, and invalid payload types.
