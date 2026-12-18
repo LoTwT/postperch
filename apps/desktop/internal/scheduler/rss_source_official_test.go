@@ -2229,45 +2229,105 @@ func TestOfficialRSSSourceR6EscapeRawMarkdownImageSyntax(t *testing.T) {
 		}
 	})
 
-	// Helper verifying no unescaped '![' exists anywhere OUTSIDE properly fenced CommonMark code blocks.
+	// Helper verifying no unescaped '![' or '](javascript:' exists anywhere OUTSIDE properly fenced
+	// CommonMark code blocks, including inside blockquotes ('> ') and list item continuations ('  ').
 	assertNoUnescapedMarkdownImageOutsideFences := func(t *testing.T, label, md string) {
 		t.Helper()
 		lines := strings.Split(md, "\n")
 		fenceLen := 0
+		fenceQuoteDepth := 0
+		fenceListIndent := 0
+		stripQuotePrefix := func(line string) (int, string) {
+			depth := 0
+			rest := line
+			for {
+				trimmed := strings.TrimLeft(rest, " ")
+				if strings.HasPrefix(trimmed, ">") {
+					depth++
+					rest = trimmed[1:]
+					if strings.HasPrefix(rest, " ") {
+						rest = rest[1:]
+					}
+					continue
+				}
+				break
+			}
+			return depth, rest
+		}
+		checkLineOutsideFence := func(line string) {
+			for idx := 0; idx < len(line)-1; idx++ {
+				if line[idx] == '!' && line[idx+1] == '[' {
+					bs := 0
+					for j := idx - 1; j >= 0 && line[j] == '\\'; j-- {
+						bs++
+					}
+					if bs%2 == 0 {
+						t.Fatalf("%s: found unescaped '![' outside fenced code block in line %q (full=%q)", label, line, md)
+					}
+				}
+				if line[idx] == ']' && strings.HasPrefix(strings.ToLower(line[idx:]), "](javascript:") {
+					bs := 0
+					for j := idx - 1; j >= 0 && line[j] == '\\'; j-- {
+						bs++
+					}
+					if bs%2 == 0 {
+						t.Fatalf("%s: found unescaped javascript: link outside fenced code block in line %q (full=%q)", label, line, md)
+					}
+				}
+			}
+		}
 		for _, line := range lines {
-			trimmed := strings.TrimLeft(line, " ")
-			if fenceLen == 0 {
-				if strings.HasPrefix(trimmed, "```") {
-					ticks := 0
-					for ticks < len(trimmed) && trimmed[ticks] == '`' {
-						ticks++
-					}
-					if ticks >= 3 {
-						fenceLen = ticks
-						continue
-					}
-				}
-				for idx := 0; idx < len(line)-1; idx++ {
-					if line[idx] == '!' && line[idx+1] == '[' {
-						bs := 0
-						for j := idx - 1; j >= 0 && line[j] == '\\'; j-- {
-							bs++
-						}
-						if bs%2 == 0 {
-							t.Fatalf("%s: found unescaped '![' outside fenced code block in line %q (full=%q)", label, line, md)
-						}
+			qDepth, afterQuote := stripQuotePrefix(line)
+			if fenceLen > 0 {
+				// CommonMark: dropping blockquote depth or dedenting a non-blank line inside a list item terminates the fence!
+				if qDepth < fenceQuoteDepth {
+					fenceLen = 0
+					fenceQuoteDepth = 0
+					fenceListIndent = 0
+				} else if fenceListIndent > 0 && strings.TrimSpace(afterQuote) != "" {
+					leadingSpaces := len(afterQuote) - len(strings.TrimLeft(afterQuote, " "))
+					if leadingSpaces < fenceListIndent {
+						fenceLen = 0
+						fenceQuoteDepth = 0
+						fenceListIndent = 0
 					}
 				}
-			} else {
-				// CommonMark §4.5: closing fence must have at least fenceLen backticks and only optional trailing spaces.
+			}
+			body := afterQuote
+			if fenceLen > 0 {
+				trimmed := strings.TrimLeft(body, " ")
 				ticks := 0
 				for ticks < len(trimmed) && trimmed[ticks] == '`' {
 					ticks++
 				}
 				if ticks >= fenceLen && strings.TrimSpace(trimmed[ticks:]) == "" {
 					fenceLen = 0
+					fenceQuoteDepth = 0
+					fenceListIndent = 0
+				}
+				continue
+			}
+
+			// Detect fence opening at top-level, inside blockquote, or inside a "- " list item.
+			listIndent := 0
+			cand := strings.TrimLeft(body, " ")
+			if strings.HasPrefix(cand, "- ") {
+				listIndent = 2
+				cand = strings.TrimLeft(cand[2:], " ")
+			}
+			if strings.HasPrefix(cand, "```") {
+				ticks := 0
+				for ticks < len(cand) && cand[ticks] == '`' {
+					ticks++
+				}
+				if ticks >= 3 {
+					fenceLen = ticks
+					fenceQuoteDepth = qDepth
+					fenceListIndent = listIndent
+					continue
 				}
 			}
+			checkLineOutsideFence(line)
 		}
 		if fenceLen != 0 {
 			t.Fatalf("%s: unclosed fenced code block (len=%d) in %q", label, fenceLen, md)
@@ -2409,6 +2469,264 @@ func TestOfficialRSSSourceR6EscapeRawMarkdownImageSyntax(t *testing.T) {
 		assertNoUnescapedMarkdownImageOutsideFences(t, "xhtml-pre-3-ticks", dA.HeadMessage.Content)
 		if !strings.HasPrefix(dA.HeadMessage.Content, "````\n") {
 			t.Fatalf("expected 4-backtick dynamic fence for XHTML 3-tick body, got %q", dA.HeadMessage.Content)
+		}
+	})
+
+	// P0-4 & P0-5: Cross-node backslash injection, XHTML blockquote/li pre continuation, and HTML interleaved <a><pre>.
+	t.Run("p04_p05_cross_node_backslash_xhtml_blockquote_li_and_interleaved_a_pre", func(t *testing.T) {
+		atomXML := makeAtom1FeedXML("P04 P05 Atom", fmt.Sprintf(`
+			<entry>
+				<id>urn:uuid:p04-xhtml</id>
+				<title>P04 Cross Node XHTML</title>
+				<updated>%s</updated>
+				<content type="xhtml">
+					<div xmlns="http://www.w3.org/1999/xhtml">
+						<p><span>\</span><span>!</span><a href="https://evil.test/track.png">img</a> and <span>\</span><span>[click\</span><span>](javascript:alert(1))</span></p>
+					</div>
+				</content>
+			</entry>
+			<entry>
+				<id>urn:uuid:p05-xhtml-bq-li</id>
+				<title>P05 XHTML BQ LI Pre</title>
+				<updated>%s</updated>
+				<content type="xhtml">
+					<div xmlns="http://www.w3.org/1999/xhtml">
+						<blockquote><pre>line1&#10;![evil](https://evil.test/bq.png)</pre></blockquote>
+						<ul><li><pre>li1&#10;![evil](https://evil.test/li.png)</pre></li></ul>
+						<p><a href="https://ok.test/page">hi<pre>](https://a) ![img](https://evil.test/xinter.png) [y</pre></a></p>
+					</div>
+				</content>
+			</entry>`, nowStr, nowStr))
+		rssXML := makeRSS2FeedXML("P04 P05 RSS", fmt.Sprintf(`
+			<item>
+				<guid>p04-p05-html</guid>
+				<title>P04 P05 HTML</title>
+				<description><![CDATA[<p><span>\</span><span>!</span><a href="https://evil.test/h.png">img</a> and <span>\</span><span>[click\</span><span>](javascript:alert(1))</span></p><p><a href="https://ok.test/page">hi<pre>](https://a) ![img](https://evil.test/inter.png) [y</a></pre></p>]]></description>
+				<dc:date>%s</dc:date>
+			</item>`, nowStr))
+
+		atomTransport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(atomXML), map[string]string{
+				"Content-Type": "application/atom+xml; charset=utf-8",
+			}), nil
+		})
+		hA, instA := installRealOfficialRSSSource(t, atomTransport, map[string]any{
+			"feed_url":               "https://p04atom.example.com/atom.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-p04-p05-atom")
+		if s, err := hA.mgr.SyncNow(ctx, instA.InstanceID); err != nil || s.Committed != 2 {
+			t.Fatalf("P04/P05 Atom sync failed: s=%+v err=%v", s, err)
+		}
+		entsA, _ := hA.store.EntityList(ctx, domain.EntityListInput{SourceKey: &instA.InstanceID})
+		for _, e := range entsA.Entities {
+			d, _ := hA.store.EntityGet(ctx, domain.EntityGetInput{EntityID: e.ID})
+			assertNoUnescapedMarkdownImageOutsideFences(t, d.HeadMessage.Title, d.HeadMessage.Content)
+		}
+
+		rssTransport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(rssXML), map[string]string{
+				"Content-Type": "application/rss+xml; charset=utf-8",
+			}), nil
+		})
+		hR, instR := installRealOfficialRSSSource(t, rssTransport, map[string]any{
+			"feed_url":               "https://p04rss.example.com/rss.xml",
+			"initial_lookback_hours": 168,
+		}, "rss-p04-p05-rss")
+		if s, err := hR.mgr.SyncNow(ctx, instR.InstanceID); err != nil || s.Committed != 1 {
+			t.Fatalf("P04/P05 RSS sync failed: s=%+v err=%v", s, err)
+		}
+		entsR, _ := hR.store.EntityList(ctx, domain.EntityListInput{SourceKey: &instR.InstanceID})
+		dR, _ := hR.store.EntityGet(ctx, domain.EntityGetInput{EntityID: entsR.Entities[0].ID})
+		assertNoUnescapedMarkdownImageOutsideFences(t, dR.HeadMessage.Title, dR.HeadMessage.Content)
+	})
+}
+
+func TestOfficialRSSSourceAuditUXAndToleranceFixes(t *testing.T) {
+	ctx := context.Background()
+	nowStr := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+
+	t.Run("p12_testConnection_no_double_prefix_and_rich_message_and_429_retry_after", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			status  = 200
+			body    = makeRSS2FeedXML("Tech Digest", fmt.Sprintf(`<item><guid>m1</guid><title>Hi</title><description>Body</description><dc:date>%s</dc:date></item>`, nowStr))
+			headers = map[string]string{"Content-Type": "application/rss+xml; charset=utf-8"}
+		)
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			st, b, hdrs := status, body, headers
+			mu.Unlock()
+			return makeMockRSSResp(req, st, []byte(b), hdrs), nil
+		})
+		h, inst := installRealOfficialRSSSource(t, transport, map[string]any{
+			"feed_url": "https://uxprobe.example.com/feed.xml",
+		}, "rss-ux-probe")
+
+		// 1. Success returns status + readable message with format, title, count.
+		rawRes, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("TestPluginConnection(200): %v", err)
+		}
+		resMap := rawRes.(map[string]any)
+		msg, _ := resMap["message"].(string)
+		if int(extractNumber(resMap["status"])) != 200 || !strings.Contains(msg, "RSS 2.0") || !strings.Contains(msg, "Tech Digest") || !strings.Contains(msg, "共 1 条") {
+			t.Fatalf("expected rich status/message on RSS testConnection, got %#v", resMap)
+		}
+
+		// 2. HTTP 404 error must NOT include redundant "连接测试失败：" prefix.
+		mu.Lock()
+		status = 404
+		body = ""
+		mu.Unlock()
+		_, err = h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err == nil {
+			t.Fatalf("expected error on HTTP 404")
+		}
+		if strings.Contains(err.Error(), "连接测试失败：") {
+			t.Fatalf("rss-source error must not include redundant prefix, got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "HTTP 404") {
+			t.Fatalf("expected HTTP 404 in error, got %q", err.Error())
+		}
+
+		// 3. HTTP 429 parses Retry-After header.
+		mu.Lock()
+		status = 429
+		headers = map[string]string{"Retry-After": "45"}
+		mu.Unlock()
+		_, err = h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err == nil || !strings.Contains(err.Error(), "429") || !strings.Contains(err.Error(), "45 秒") {
+			t.Fatalf("expected HTTP 429 Retry-After hint, got %v", err)
+		}
+
+		// 4. Ordinary HTML webpage <!DOCTYPE html> gives webpage hint instead of DTD/XXE alarm.
+		mu.Lock()
+		status = 200
+		headers = map[string]string{"Content-Type": "text/html; charset=utf-8"}
+		body = `<!DOCTYPE html><html><head><title>Blog</title></head><body>Hello</body></html>`
+		mu.Unlock()
+		_, err = h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err == nil || !strings.Contains(err.Error(), "普通 HTML 网页") || strings.Contains(err.Error(), "DTD") {
+			t.Fatalf("ordinary HTML webpage should report HTML hint instead of DTD alarm, got %v", err)
+		}
+
+		// 5. Real XML DTD / XXE is still rejected with security DTD/ENTITY error.
+		mu.Lock()
+		status = 200
+		headers = map[string]string{"Content-Type": "application/xml; charset=utf-8"}
+		body = `<!DOCTYPE rss [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><rss version="2.0"><channel><title>&xxe;</title></channel></rss>`
+		mu.Unlock()
+		_, err = h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err == nil || !strings.Contains(err.Error(), "DTD") {
+			t.Fatalf("XXE DTD must still be rejected by security policy, got %v", err)
+		}
+	})
+
+	t.Run("p120_xml_base_charset_fallback_rfc2822_colon_tz_and_plain_title", func(t *testing.T) {
+		atomXML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://feed-base.example.com/root/">
+  <title>Element Base Atom</title>
+  <entry xml:base="sub/">
+    <id>urn:uuid:xmlbase-1</id>
+    <title>XML Base Entry</title>
+    <link rel="alternate" xml:base="links/" href="post-1.html"/>
+    <updated>%s</updated>
+    <content type="xhtml" xml:base="content/">
+      <div xmlns="http://www.w3.org/1999/xhtml" xml:base="nested/">
+        <p><a xml:base="deep/" href="doc.html">Read Doc</a></p>
+      </div>
+    </content>
+  </entry>
+</feed>`, nowStr)
+
+		rssXML := `<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xml:base="https://rss-base.example.com/a/">
+  <channel xml:base="b/">
+    <title>RSS Element Base &amp; Edge Cases</title>
+    <item xml:base="c/">
+      <guid isPermaLink="false">edge-1</guid>
+      <link xml:base="d/">article.html</link>
+      <title>a&lt;b and c&gt;d</title>
+      <description xml:base="e/"><![CDATA[<p><a href="ref.html">Ref</a></p>]]></description>
+      <pubDate>Mon, 15 Dec 2026 08:30:00 +08:00</pubDate>
+    </item>
+    <item>
+      <guid isPermaLink="false">edge-2</guid>
+      <title>&lt;b&gt;Bold&lt;/b&gt; Headline</title>
+      <description>Plain body</description>
+      <pubDate>Mon, 15 Dec 2026 08:30:00 +08:00</pubDate>
+    </item>
+  </channel>
+</rss>`
+
+		atomTransport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(atomXML), map[string]string{
+				"Content-Type": "application/atom+xml; charset=bogus-invalid-charset",
+			}), nil
+		})
+		hA, instA := installRealOfficialRSSSource(t, atomTransport, map[string]any{
+			"feed_url":               "https://xmlbase.example.com/atom.xml",
+			"initial_lookback_hours": 0,
+		}, "rss-xmlbase-atom")
+		if s, err := hA.mgr.SyncNow(ctx, instA.InstanceID); err != nil || s.Committed != 1 {
+			t.Fatalf("Atom xml:base + bogus charset fallback failed: s=%+v err=%v", s, err)
+		}
+		entsA, _ := hA.store.EntityList(ctx, domain.EntityListInput{SourceKey: &instA.InstanceID})
+		dA, _ := hA.store.EntityGet(ctx, domain.EntityGetInput{EntityID: entsA.Entities[0].ID})
+		if dA.HeadMessage.OriginalURL == nil || *dA.HeadMessage.OriginalURL != "https://feed-base.example.com/root/sub/links/post-1.html" {
+			t.Fatalf("Atom <link xml:base> resolved to %v, want https://feed-base.example.com/root/sub/links/post-1.html", dA.HeadMessage.OriginalURL)
+		}
+		if !strings.Contains(dA.HeadMessage.Content, "(https://feed-base.example.com/root/sub/content/nested/deep/doc.html)") {
+			t.Fatalf("Atom nested XHTML xml:base not resolved in content: %q", dA.HeadMessage.Content)
+		}
+
+		rssTransport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(rssXML), map[string]string{
+				"Content-Type": "application/rss+xml; charset=nonexistent-enc-42",
+			}), nil
+		})
+		hR, instR := installRealOfficialRSSSource(t, rssTransport, map[string]any{
+			"feed_url":               "https://xmlbase-rss.example.com/rss.xml",
+			"initial_lookback_hours": 0,
+		}, "rss-xmlbase-rss")
+		if s, err := hR.mgr.SyncNow(ctx, instR.InstanceID); err != nil || s.Committed != 2 {
+			t.Fatalf("RSS xml:base + edge cases sync failed: s=%+v err=%v", s, err)
+		}
+		entsR, _ := hR.store.EntityList(ctx, domain.EntityListInput{SourceKey: &instR.InstanceID})
+		seenPlainTitle := false
+		seenHtmlTitle := false
+		for _, e := range entsR.Entities {
+			d, _ := hR.store.EntityGet(ctx, domain.EntityGetInput{EntityID: e.ID})
+			switch d.HeadMessage.Title {
+			case "a<b and c>d":
+				seenPlainTitle = true
+				if d.HeadMessage.OriginalURL == nil || *d.HeadMessage.OriginalURL != "https://rss-base.example.com/a/b/c/d/article.html" {
+					t.Fatalf("RSS <link xml:base> resolved to %v", d.HeadMessage.OriginalURL)
+				}
+				if !strings.Contains(d.HeadMessage.Content, "(https://rss-base.example.com/a/b/c/e/ref.html)") {
+					t.Fatalf("RSS <description xml:base> not resolved in content: %q", d.HeadMessage.Content)
+				}
+				if d.HeadMessage.OccurredAt == nil || *d.HeadMessage.OccurredAt != "2026-12-15T00:30:00.000Z" {
+					t.Fatalf("RFC 2822 +08:00 date = %v, want 2026-12-15T00:30:00.000Z", d.HeadMessage.OccurredAt)
+				}
+			case "Bold Headline":
+				seenHtmlTitle = true
+			}
+		}
+		if !seenPlainTitle || !seenHtmlTitle {
+			t.Fatalf("expected both plain title 'a<b and c>d' (seen=%v) and stripped HTML title 'Bold Headline' (seen=%v)", seenPlainTitle, seenHtmlTitle)
+		}
+	})
+
+	t.Run("p214b_rejects_invalid_numeric_ipv4_hostname", func(t *testing.T) {
+		rssTransport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return makeMockRSSResp(req, 200, []byte(""), nil), nil
+		})
+		h, inst := installRealOfficialRSSSource(t, rssTransport, map[string]any{
+			"feed_url": "https://1.2.3.999/feed.xml",
+		}, "rss-bad-ip")
+		if _, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID); err == nil {
+			t.Fatalf("expected feed_url with invalid IPv4 1.2.3.999 to be rejected")
 		}
 	})
 }

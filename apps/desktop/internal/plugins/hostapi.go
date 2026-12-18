@@ -182,7 +182,7 @@ func (rs *runState) lookupHostError(v engine.Value) (error, bool) {
 
 func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 	realm := rt.Realm()
-	typedArrayTagGetter, err := captureIntrinsicTypedArrayTagGetter(realm)
+	bufIntrinsics, err := captureIntrinsicBufferHelpers(realm)
 	if err != nil {
 		return err
 	}
@@ -215,7 +215,7 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 	// host.http
 	httpObj := realm.NewObject()
 	setFrozenProp(realm, httpObj, "request", rt.Function("request", 1, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
-		return handleHostHTTPRequest(rt, r, s, rs, engine.Arg(args, 0))
+		return handleHostHTTPRequest(rt, r, s, rs, bufIntrinsics, engine.Arg(args, 0))
 	}))
 	httpObj.Freeze(realm)
 	setFrozenProp(realm, hostObj, "http", engine.ObjectValue(httpObj))
@@ -226,7 +226,7 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
-		data, err := extractBytesArg(r, engine.Arg(args, 0), s.maxDecodeBytes)
+		data, err := extractBytesArg(r, engine.Arg(args, 0), bufIntrinsics, s.maxDecodeBytes)
 		if err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
@@ -289,7 +289,7 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		if secretRef == "" {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.crypto.hmacSha256: secret_ref must be a non-empty string"))
 		}
-		payload, err := extractStrictBytesArg(r, args[1], typedArrayTagGetter, s.maxDecodeBytes, "host.crypto.hmacSha256: payload")
+		payload, err := extractStrictBytesArg(r, args[1], bufIntrinsics, s.maxDecodeBytes, "host.crypto.hmacSha256: payload")
 		if err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
@@ -329,7 +329,7 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
-		rawBytes, err := extractBytesArg(r, engine.Arg(args, 0), s.maxDecodeBytes)
+		rawBytes, err := extractBytesArg(r, engine.Arg(args, 0), bufIntrinsics, s.maxDecodeBytes)
 		if err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
@@ -344,8 +344,12 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		if err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
-		// Always redact decoded text before returning to JS.
-		return moejs.String(s.redactor.RedactString(decoded)), nil
+		// Always redact decoded text and charge realm memory before returning to JS.
+		redacted := s.redactor.RedactString(decoded)
+		if err := r.ChargeMemory(len(redacted)); err != nil {
+			return engine.Undefined(), err
+		}
+		return moejs.String(redacted), nil
 	}))
 	textObj.Freeze(realm)
 	setFrozenProp(realm, hostObj, "text", engine.ObjectValue(textObj))
@@ -373,7 +377,11 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		if !found {
 			return engine.Null(), nil
 		}
-		return moejs.String(s.redactor.RedactString(val)), nil
+		redacted := s.redactor.RedactString(val)
+		if err := r.ChargeMemory(len(redacted)); err != nil {
+			return engine.Undefined(), err
+		}
+		return moejs.String(redacted), nil
 	}))
 	setFrozenProp(realm, kvObj, "set", rt.Function("set", 2, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {
 		if rs.readOnly {
@@ -507,7 +515,7 @@ func setFrozenProp(r *engine.Realm, obj *engine.Object, name string, val engine.
 	_, _ = obj.DefineOwnProperty(r, engine.InternKey(name), desc)
 }
 
-func handleHostHTTPRequest(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runState, optsVal engine.Value) (engine.Value, error) {
+func handleHostHTTPRequest(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runState, intr *bufferIntrinsics, optsVal engine.Value) (engine.Value, error) {
 	if err := s.checkRunActive(rs.ctx, rs.gen); err != nil {
 		return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 	}
@@ -548,7 +556,7 @@ func handleHostHTTPRequest(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *r
 	} else if !hVal.IsUndefined() && !hVal.IsNull() {
 		rawHdrs, err := rt.ToGoWith(hVal, moejs.DecodeOptions{MaxBytes: s.maxDecodeBytes})
 		if err != nil {
-			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: headers: %w", ErrInputTooLarge, err))
+			return engine.Undefined(), wrapDecodeHostError(r, rs, s.redactor, "host.http.request: headers", err)
 		}
 		hdrMap, ok := rawHdrs.(map[string]any)
 		if !ok {
@@ -566,7 +574,7 @@ func handleHostHTTPRequest(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *r
 	if bVal, err := optsObj.GetProp(r, engine.InternKey("body")); err != nil {
 		return engine.Undefined(), err
 	} else if !bVal.IsUndefined() && !bVal.IsNull() {
-		bodyBytes, err = extractBytesArg(r, bVal, s.maxDecodeBytes)
+		bodyBytes, err = extractBytesArg(r, bVal, intr, s.maxDecodeBytes)
 		if err != nil {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, err)
 		}
@@ -683,7 +691,11 @@ func handleHostHTTPRequest(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *r
 		_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("body"), engine.ObjectValue(u8))
 		_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("body_bytes"), engine.ObjectValue(u8))
 	} else {
-		_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("body"), moejs.String(string(respBytes)))
+		bodyStr := string(respBytes)
+		if err := r.ChargeMemory(len(bodyStr)); err != nil {
+			return engine.Undefined(), err
+		}
+		_ = resObj.CreateDataPropertyOrThrow(r, engine.InternKey("body"), moejs.String(bodyStr))
 	}
 
 	return engine.ObjectValue(resObj), nil
@@ -715,6 +727,13 @@ func handleEntitiesLookup(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *ru
 
 	rawVal, err := rt.ToGoWith(keysVal, moejs.DecodeOptions{MaxBytes: domain.MaxEntityLookupInputBytes})
 	if err != nil {
+		if isFatalEngineError(err) {
+			return engine.Undefined(), err
+		}
+		var exc *engine.Exception
+		if errors.As(err, &exc) {
+			return engine.Undefined(), err
+		}
 		if errors.Is(err, moejs.ErrTooLarge) {
 			return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: %w", ErrInputTooLarge, domain.InvalidArgument(fmt.Sprintf("host.entities.lookup: keys input exceeds %d bytes", domain.MaxEntityLookupInputBytes))))
 		}
@@ -831,7 +850,7 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 	decodeOpts := moejs.DecodeOptions{MaxBytes: s.maxDecodeBytes}
 	rawMessages, err := rt.ToGoWith(messagesVal, decodeOpts)
 	if err != nil {
-		return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: messages: %w", ErrInputTooLarge, err))
+		return engine.Undefined(), wrapDecodeHostError(r, rs, s.redactor, "host.commitBatch: messages", err)
 	}
 	msgSlice, ok := rawMessages.([]any)
 	if !ok {
@@ -869,7 +888,7 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 			checkpointJSON = json.RawMessage("null")
 		} else {
 			if err := rt.UnmarshalWith(checkpointVal, &checkpointJSON, decodeOpts); err != nil {
-				return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: checkpoint: %w", ErrInputTooLarge, err))
+				return engine.Undefined(), wrapDecodeHostError(r, rs, s.redactor, "host.commitBatch: checkpoint", err)
 			}
 			checkpointJSON = s.redactor.RedactJSON(checkpointJSON)
 		}
@@ -884,7 +903,22 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 	)
 	if !expectedRevVal.IsUndefined() && !expectedRevVal.IsNull() {
 		if expectedRevVal.IsObject() {
+			isOptsArr, err := r.IsArray(expectedRevVal)
+			if err != nil {
+				return engine.Undefined(), err
+			}
+			if isOptsArr {
+				return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument("host.commitBatch: options must be a plain object or non-negative integer"))
+			}
 			optsObj := expectedRevVal.AsObject()
+			for _, pk := range optsObj.OwnEnumerableStringKeys() {
+				keyName := pk.ToJSString(r).String()
+				switch keyName {
+				case "expected_revision", "expected_checkpoint", "checkpoint_kv_key":
+				default:
+					return engine.Undefined(), throwHostError(r, rs, s.redactor, domain.InvalidArgument(fmt.Sprintf("host.commitBatch: unknown option %q", keyName)))
+				}
+			}
 			if revProp, err := optsObj.GetProp(r, engine.InternKey("expected_revision")); err != nil {
 				return engine.Undefined(), err
 			} else if !revProp.IsUndefined() && !revProp.IsNull() {
@@ -903,7 +937,7 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 					expectedCheckpoint = json.RawMessage("null")
 				} else {
 					if err := rt.UnmarshalWith(cpProp, &expectedCheckpoint, decodeOpts); err != nil {
-						return engine.Undefined(), throwHostError(r, rs, s.redactor, fmt.Errorf("%w: expected_checkpoint: %w", ErrInputTooLarge, err))
+						return engine.Undefined(), wrapDecodeHostError(r, rs, s.redactor, "host.commitBatch: expected_checkpoint", err)
 					}
 					expectedCheckpoint = s.redactor.RedactJSON(expectedCheckpoint)
 				}
@@ -955,7 +989,15 @@ func handleCommitBatch(rt *moejs.Runtime, r *engine.Realm, s *Sandbox, rs *runSt
 	return engine.ObjectValue(outObj), nil
 }
 
-func captureIntrinsicTypedArrayTagGetter(realm *engine.Realm) (*engine.Object, error) {
+type bufferIntrinsics struct {
+	taTagGetter     *engine.Object
+	taBufferGetter  *engine.Object
+	taAtMethod      *engine.Object
+	dvBufferGetter  *engine.Object
+	dvByteLenGetter *engine.Object
+}
+
+func captureIntrinsicBufferHelpers(realm *engine.Realm) (*bufferIntrinsics, error) {
 	probe, err := realm.NewUint8Array(nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("capture Uint8Array intrinsic: %w", err)
@@ -968,14 +1010,87 @@ func captureIntrinsicTypedArrayTagGetter(realm *engine.Realm) (*engine.Object, e
 	if taProto == nil {
 		return nil, fmt.Errorf("capture Uint8Array intrinsic: missing TypedArray.prototype")
 	}
-	desc, ok := taProto.GetOwnProperty(engine.SymbolKey(engine.SymToStringTag))
-	if !ok || !desc.HasGet() || desc.GetterObject() == nil {
+	tagDesc, ok := taProto.GetOwnProperty(engine.SymbolKey(engine.SymToStringTag))
+	if !ok || !tagDesc.HasGet() || tagDesc.GetterObject() == nil {
 		return nil, fmt.Errorf("capture Uint8Array intrinsic: missing TypedArray.prototype[Symbol.toStringTag] getter")
 	}
-	return desc.GetterObject(), nil
+	bufDesc, ok := taProto.GetOwnProperty(engine.InternKey("buffer"))
+	if !ok || !bufDesc.HasGet() || bufDesc.GetterObject() == nil {
+		return nil, fmt.Errorf("capture Uint8Array intrinsic: missing TypedArray.prototype.buffer getter")
+	}
+	atDesc, ok := taProto.GetOwnProperty(engine.InternKey("at"))
+	if !ok || !atDesc.IsDataDescriptor() || !atDesc.Value.IsObject() {
+		return nil, fmt.Errorf("capture Uint8Array intrinsic: missing TypedArray.prototype.at method")
+	}
+
+	intr := &bufferIntrinsics{
+		taTagGetter:    tagDesc.GetterObject(),
+		taBufferGetter: bufDesc.GetterObject(),
+		taAtMethod:     atDesc.Value.AsObject(),
+	}
+	if dvCtorVal, ok := realm.Global.GetOwnDataValue(engine.InternKey("DataView")); ok && dvCtorVal.IsObject() {
+		if dvProtoVal, ok := dvCtorVal.AsObject().GetOwnDataValue(engine.InternKey("prototype")); ok && dvProtoVal.IsObject() {
+			dvProto := dvProtoVal.AsObject()
+			if d, ok := dvProto.GetOwnProperty(engine.InternKey("buffer")); ok && d.HasGet() && d.GetterObject() != nil {
+				intr.dvBufferGetter = d.GetterObject()
+			}
+			if d, ok := dvProto.GetOwnProperty(engine.InternKey("byteLength")); ok && d.HasGet() && d.GetterObject() != nil {
+				intr.dvByteLenGetter = d.GetterObject()
+			}
+		}
+	}
+	return intr, nil
 }
 
-func extractStrictBytesArg(r *engine.Realm, v engine.Value, taTagGetter *engine.Object, maxBytes int, label string) ([]byte, error) {
+func validateTypedArrayView(r *engine.Realm, obj *engine.Object, intr *bufferIntrinsics, label string) error {
+	if intr == nil || intr.taBufferGetter == nil || intr.taAtMethod == nil {
+		return domain.InvalidArgument(label + " buffer validator unavailable")
+	}
+	bufVal, err := r.Call(engine.ObjectValue(intr.taBufferGetter), engine.ObjectValue(obj), nil)
+	if err != nil {
+		if isFatalEngineError(err) {
+			return err
+		}
+		return domain.InvalidArgument(label + " buffer is invalid")
+	}
+	if bufVal.IsObject() && bufVal.AsObject().IsDetachedBuffer() {
+		return domain.InvalidArgument(label + " buffer is detached")
+	}
+	// %TypedArray%.prototype.at(0) validates out-of-bounds ResizableArrayBuffer views
+	// while succeeding with undefined on valid empty views (e.g. new Uint8Array(0)).
+	if _, err := r.Call(engine.ObjectValue(intr.taAtMethod), engine.ObjectValue(obj), []engine.Value{engine.IntValue(0)}); err != nil {
+		if isFatalEngineError(err) {
+			return err
+		}
+		return domain.InvalidArgument(label + " buffer is detached or out of bounds")
+	}
+	return nil
+}
+
+func validateDataViewBuffer(r *engine.Realm, obj *engine.Object, intr *bufferIntrinsics) error {
+	if intr == nil || intr.dvBufferGetter == nil || intr.dvByteLenGetter == nil {
+		return domain.InvalidArgument("DataView buffer validator unavailable")
+	}
+	bufVal, err := r.Call(engine.ObjectValue(intr.dvBufferGetter), engine.ObjectValue(obj), nil)
+	if err != nil {
+		if isFatalEngineError(err) {
+			return err
+		}
+		return domain.InvalidArgument("DataView buffer is invalid")
+	}
+	if bufVal.IsObject() && bufVal.AsObject().IsDetachedBuffer() {
+		return domain.InvalidArgument("DataView buffer is detached")
+	}
+	if _, err := r.Call(engine.ObjectValue(intr.dvByteLenGetter), engine.ObjectValue(obj), nil); err != nil {
+		if isFatalEngineError(err) {
+			return err
+		}
+		return domain.InvalidArgument("DataView buffer is detached or out of bounds")
+	}
+	return nil
+}
+
+func extractStrictBytesArg(r *engine.Realm, v engine.Value, intr *bufferIntrinsics, maxBytes int, label string) ([]byte, error) {
 	if v.IsString() {
 		str := v.AsString().String()
 		if maxBytes > 0 && len(str) > maxBytes {
@@ -990,8 +1105,25 @@ func extractStrictBytesArg(r *engine.Realm, v engine.Value, taTagGetter *engine.
 	if obj.Class() != engine.ClassTypedArray {
 		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
 	}
-	if obj.IsDetachedBuffer() {
-		return nil, domain.InvalidArgument(label + " Uint8Array buffer is detached")
+	// Verify the immutable internal [[TypedArrayName]] slot via the intrinsic
+	// %TypedArray%.prototype[Symbol.toStringTag] getter captured before any plugin
+	// code runs, rejecting Uint8ClampedArray even if globalThis.Uint8Array or
+	// object prototypes are tampered with.
+	if intr == nil || intr.taTagGetter == nil {
+		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
+	}
+	tagVal, err := r.Call(engine.ObjectValue(intr.taTagGetter), engine.ObjectValue(obj), nil)
+	if err != nil {
+		if isFatalEngineError(err) {
+			return nil, err
+		}
+		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
+	}
+	if !tagVal.IsString() || tagVal.AsString().String() != "Uint8Array" {
+		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
+	}
+	if err := validateTypedArrayView(r, obj, intr, label+" Uint8Array"); err != nil {
+		return nil, err
 	}
 	elems, ok := obj.TypedArrayElements()
 	if !ok {
@@ -999,17 +1131,6 @@ func extractStrictBytesArg(r *engine.Realm, v engine.Value, taTagGetter *engine.
 	}
 	u8Data, isU8 := elems.([]uint8)
 	if !isU8 {
-		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
-	}
-	// Verify the immutable internal [[TypedArrayName]] slot via the intrinsic
-	// %TypedArray%.prototype[Symbol.toStringTag] getter captured before any plugin
-	// code runs, rejecting Uint8ClampedArray even if globalThis.Uint8Array or
-	// object prototypes are tampered with.
-	if taTagGetter == nil {
-		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
-	}
-	tagVal, err := r.Call(engine.ObjectValue(taTagGetter), engine.ObjectValue(obj), nil)
-	if err != nil || !tagVal.IsString() || tagVal.AsString().String() != "Uint8Array" {
 		return nil, domain.InvalidArgument(label + " must be a string or Uint8Array")
 	}
 	if maxBytes > 0 && len(u8Data) > maxBytes {
@@ -1020,9 +1141,23 @@ func extractStrictBytesArg(r *engine.Realm, v engine.Value, taTagGetter *engine.
 	return copied, nil
 }
 
-func extractBytesArg(r *engine.Realm, v engine.Value, maxBytes int) ([]byte, error) {
+func extractBytesArg(r *engine.Realm, v engine.Value, intr *bufferIntrinsics, maxBytes int) ([]byte, error) {
 	if v.IsObject() {
 		obj := v.AsObject()
+		switch obj.Class() {
+		case engine.ClassArrayBuffer:
+			if obj.IsDetachedBuffer() {
+				return nil, domain.InvalidArgument("ArrayBuffer is detached")
+			}
+		case engine.ClassTypedArray:
+			if err := validateTypedArrayView(r, obj, intr, "TypedArray"); err != nil {
+				return nil, err
+			}
+		case engine.ClassDataView:
+			if err := validateDataViewBuffer(r, obj, intr); err != nil {
+				return nil, err
+			}
+		}
 		if data, ok := obj.BufferData(); ok {
 			if maxBytes > 0 && len(data) > maxBytes {
 				return nil, fmt.Errorf("%w: binary input %d bytes exceeds limit %d", ErrInputTooLarge, len(data), maxBytes)
@@ -1091,7 +1226,39 @@ func decodeTextWithEncoding(raw []byte, encName string, maxOutputBytes int) (str
 	return string(out), nil
 }
 
+func isFatalEngineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var intr *engine.InterruptedError
+	if errors.As(err, &intr) {
+		return true
+	}
+	var mem *engine.MemoryLimitError
+	if errors.As(err, &mem) {
+		return true
+	}
+	return errors.Is(err, moejs.ErrMemoryLimit)
+}
+
+func wrapDecodeHostError(r *engine.Realm, rs *runState, redactor *Redactor, label string, err error) error {
+	if isFatalEngineError(err) {
+		return err
+	}
+	var exc *engine.Exception
+	if errors.As(err, &exc) {
+		return err
+	}
+	if errors.Is(err, moejs.ErrTooLarge) {
+		return throwHostError(r, rs, redactor, fmt.Errorf("%w: %s: %w", ErrInputTooLarge, label, err))
+	}
+	return throwHostError(r, rs, redactor, domain.InvalidArgument(fmt.Sprintf("%s: %v", label, err)))
+}
+
 func throwHostError(r *engine.Realm, rs *runState, redactor *Redactor, err error) error {
+	if isFatalEngineError(err) {
+		return err
+	}
 	redacted := WrapRedactedError(err, redactor)
 	errObj := r.NewError(engine.KindError, "%s", redacted.Error())
 	rs.recordHostError(errObj, redacted)
@@ -1099,6 +1266,9 @@ func throwHostError(r *engine.Realm, rs *runState, redactor *Redactor, err error
 }
 
 func throwNetworkError(r *engine.Realm, rs *runState, redactor *Redactor, err error) error {
+	if isFatalEngineError(err) {
+		return err
+	}
 	phase, mayHaveSent := ClassifyNetworkError(err)
 	redacted := WrapRedactedError(err, redactor)
 	var existing *NetworkError

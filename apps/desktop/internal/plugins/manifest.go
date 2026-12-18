@@ -571,8 +571,11 @@ func validateAllowlistHostPattern(h string) error {
 	}
 	if strings.HasPrefix(h, "*.") {
 		rest := h[2:]
-		if rest == "" || strings.Contains(rest, "*") || strings.HasPrefix(rest, ".") || strings.HasSuffix(rest, ".") {
+		if rest == "" || strings.Contains(rest, "*") || strings.HasPrefix(rest, ".") || strings.HasSuffix(rest, ".") || strings.Contains(rest, "..") {
 			return fmt.Errorf("malformed wildcard host")
+		}
+		if !strings.Contains(rest, ".") {
+			return fmt.Errorf("wildcard host %q must include at least two domain labels", h)
 		}
 		return nil
 	}
@@ -626,11 +629,11 @@ func DeriveNetworkTargetsFromConfig(m *Manifest, config map[string]any) (hosts [
 				continue
 			}
 			if rawURL != strings.TrimSpace(rawURL) {
-				return nil, nil, fmt.Errorf("%w: config key %q URL %q must not have leading/trailing whitespace", ErrManifestInvalid, key, rawURL)
+				return nil, nil, fmt.Errorf("%w: config key %q URL %q must not have leading/trailing whitespace", ErrManifestInvalid, key, ScrubURLUserinfo(rawURL))
 			}
 			u, err := url.Parse(rawURL)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-				return nil, nil, fmt.Errorf("%w: config key %q contains invalid URL %q", ErrManifestInvalid, key, rawURL)
+				return nil, nil, fmt.Errorf("%w: config key %q contains invalid URL %q", ErrManifestInvalid, key, ScrubURLUserinfo(rawURL))
 			}
 			host := strings.ToLower(u.Hostname())
 			port := u.Port()
@@ -639,12 +642,12 @@ func DeriveNetworkTargetsFromConfig(m *Manifest, config map[string]any) (hosts [
 			}
 			if isLoopbackHost(host) {
 				if !m.Permissions.Network.AllowLoopbackConfig {
-					return nil, nil, fmt.Errorf("%w: loopback URL %q requires allow_loopback_config", ErrDerivedHostNotAuthorized, rawURL)
+					return nil, nil, fmt.Errorf("%w: loopback URL %q requires allow_loopback_config", ErrDerivedHostNotAuthorized, ScrubURLUserinfo(rawURL))
 				}
 				// Record exact host/ip:port for loopback authorization.
 				loopTarget := normalizeLoopbackAddr(host, port)
 				loopSet[loopTarget] = struct{}{}
-				hostSet[host] = struct{}{}
+				hostSet[strings.TrimSuffix(host, ".")] = struct{}{}
 				continue
 			}
 			hostSet[host] = struct{}{}
@@ -1402,11 +1405,37 @@ func defaultPortForScheme(scheme string) string {
 	}
 }
 
-func isLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+func isLocalhostName(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" {
 		return true
 	}
+	if !strings.HasSuffix(h, ".localhost") {
+		return false
+	}
+	prefix := strings.TrimSuffix(h, ".localhost")
+	if prefix == "" || strings.HasPrefix(prefix, ".") || strings.HasSuffix(prefix, ".") {
+		return false
+	}
+	for _, label := range strings.Split(prefix, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isLoopbackHost(host string) bool {
+	if isLocalhostName(host) {
+		return true
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
 	addr, err := netip.ParseAddr(h)
 	if err != nil {
 		return false
@@ -1415,7 +1444,7 @@ func isLoopbackHost(host string) bool {
 }
 
 func normalizeLoopbackAddr(host, port string) string {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if addr, err := netip.ParseAddr(h); err == nil {
 		h = addr.Unmap().String()
 	}

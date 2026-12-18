@@ -646,7 +646,42 @@ function formatNtfyTags(rawLabels: unknown): string {
     tags.push(bounded);
     totalBytes += addBytes;
   }
-  return tags.join(",");
+  const joined = tags.join(",");
+  if (!joined) {
+    return "";
+  }
+  if (PRINTABLE_ASCII_RE.test(joined) && joined.indexOf("=?") < 0) {
+    return joined;
+  }
+  return encodeRFC2047UTF8Base64(joined);
+}
+
+function formatNtfyClickHeader(rawUrl: unknown): string {
+  if (typeof rawUrl !== "string" || !isValidHTTPURL(rawUrl, MAX_CLICK_URL_BYTES)) {
+    return "";
+  }
+  if (PRINTABLE_ASCII_RE.test(rawUrl)) {
+    return rawUrl;
+  }
+  let encoded = "";
+  for (let i = 0; i < rawUrl.length; ) {
+    const cp = rawUrl.codePointAt(i) as number;
+    const step = cp > 0xffff ? 2 : 1;
+    if (cp >= 0x21 && cp <= 0x7e) {
+      encoded += rawUrl.slice(i, i + step);
+    } else {
+      const bytes = utf8Encode(rawUrl.slice(i, i + step));
+      for (let b = 0; b < bytes.length; b++) {
+        const hex = bytes[b].toString(16).toUpperCase();
+        encoded += "%" + (hex.length < 2 ? "0" + hex : hex);
+      }
+    }
+    i += step;
+  }
+  if (!encoded || utf8ByteLength(encoded) > MAX_CLICK_URL_BYTES || !PRINTABLE_ASCII_RE.test(encoded)) {
+    return "";
+  }
+  return encoded;
 }
 
 function buildNtfyBody(message: MessagePayload): string {
@@ -807,31 +842,68 @@ function parseRetryAfterMs(raw: unknown): number {
   return Math.floor(ms);
 }
 
+function formatWebhookProbeNetworkError(err: any): Error {
+  const phase = String((err && err.error_phase) || "");
+  const msg = String((err && err.message) || err);
+  switch (phase) {
+    case "ssrf_blocked":
+      return new Error("目标地址被 SSRF 安全策略拦截（禁止访问未授权的私网、回环或元数据地址）：" + msg);
+    case "domain_denied":
+      return new Error("目标域名被安全策略拒绝（domain_denied）：" + msg);
+    case "redirect_blocked":
+      return new Error("目标端点触发了重定向，外发 Webhook 禁止自动重定向：" + msg);
+    case "dns":
+      return new Error("目标域名 DNS 解析失败：" + msg);
+    case "connect_refused":
+      return new Error("无法连接到目标端点（连接被拒绝）：" + msg);
+    case "tls_error":
+      return new Error("目标端点 TLS 证书或握手校验失败：" + msg);
+    case "timeout":
+      return new Error("连接目标端点超时：" + msg);
+    default:
+      return new Error("连接目标端点失败：" + msg);
+  }
+}
+
 export async function testConnection(
   _ctx: { instance_id: string }
 ): Promise<Record<string, unknown>> {
   const cfg = parseAndValidateConfig();
+  // Verify optional HMAC Keychain readability early so a locked/corrupted Keychain fails fast.
+  const hmacConfigured = host.crypto.hasHmacSecret("hmac_secret");
+
   const headers: Record<string, string> = {};
   const keys = Object.keys(cfg.customHeaders);
   for (let i = 0; i < keys.length; i++) {
     headers[keys[i]] = cfg.customHeaders[keys[i]];
   }
 
-  const resp = host.http.request({
-    url: cfg.webhookUrl,
-    method: "HEAD",
-    headers,
-  });
+  let resp: HttpResponse;
+  try {
+    resp = host.http.request({
+      url: cfg.webhookUrl,
+      method: "HEAD",
+      headers,
+    });
+  } catch (err: any) {
+    throw formatWebhookProbeNetworkError(err);
+  }
 
   host.log(
     "info",
-    "webhook-target testConnection HEAD status=" + resp.status + " format=" + cfg.format
+    "webhook-target testConnection HEAD status=" +
+      resp.status +
+      " format=" +
+      cfg.format +
+      " hmac=" +
+      String(hmacConfigured)
   );
 
   if (resp.status >= 200 && resp.status < 300) {
     return {
       ok: true,
       status: resp.status,
+      hmac_configured: hmacConfigured,
       note: "端点可达（HEAD 成功）",
     };
   }
@@ -839,6 +911,7 @@ export async function testConnection(
     return {
       ok: true,
       status: resp.status,
+      hmac_configured: hmacConfigured,
       note: "端点可达（上游不支持 HEAD，未验证 POST 投递能力）",
     };
   }
@@ -884,11 +957,9 @@ export async function deliver(
     if (tagsHeader) {
       headers["Tags"] = tagsHeader;
     }
-    if (
-      typeof message.original_url === "string" &&
-      isValidHTTPURL(message.original_url, MAX_CLICK_URL_BYTES)
-    ) {
-      headers["Click"] = message.original_url;
+    const clickHeader = formatNtfyClickHeader(message.original_url);
+    if (clickHeader) {
+      headers["Click"] = clickHeader;
     }
     if (cfg.ntfyPriority !== "default") {
       headers["Priority"] = cfg.ntfyPriority;

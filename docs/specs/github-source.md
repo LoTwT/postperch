@@ -113,4 +113,4 @@
 - **限流与多仓故障隔离**：
   - 检测到 `429` 或 `403` 主/次级限流（`X-RateLimit-Remaining: 0` + `X-RateLimit-Reset`、`Retry-After` 或响应体 `secondary rate limit`，缺头保底 `60s`）时立即停止后续请求，保留已提交分段，记录 `warn` 日志并**正常返回 `{ committed, deduplicated, observed_updated, revision, retry_after_ms }`**（不 `throw`）；
   - 单仓 `401` / `404` / 私有拒收 / `5xx` 均记录仓级诊断与短退避并继续尝试后续仓库；仅当整轮逻辑扫描遍历完所有配置仓库且全部失败时，先安全落盘单仓退避/轮转进度再 `throw`。
-- **只读 `testConnection()`**：最多探测前 `5` 个配置仓库的 `GET /repos/<o>/<r>`，核验 `200` 与 `private === false`，返回脱敏摘要（已核验仓数、剩余限流配额、匿名/PAT 鉴权模式），**绝不调用 `host.entities.lookup`**、零 KV 写入、零 `commitBatch`。
+- **只读 `testConnection()`**：最多探测前 `5` 个配置仓库的 `GET /repos/<o>/<r>`，核验 `200` 与 `private === false`，复用 `detectRateLimit()` 检测 `429` 与 `403` 主/次级限流（输出等待时长，并在匿名 60 次/小时模式下提示配置可选 `github_pat` 提额至 5,000 次/小时），遇 `401` 或限流立即短路中断循环；对 404/更名/非 JSON 响应给出中文化报错，部分仓失败返回 `{ ok: false, ... }` 并由 UI 按失败态展示；**绝不调用 `host.entities.lookup`**、零 KV 写入、零 `commitBatch`。

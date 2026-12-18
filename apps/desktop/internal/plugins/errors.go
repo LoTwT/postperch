@@ -201,6 +201,10 @@ func ClassifyNetworkError(err error) (NetworkErrorPhase, bool) {
 		return PhaseResponseTooLarge, true
 	case errors.Is(err, ErrUnsupportedEncoding):
 		return PhaseUnsupportedEncoding, true
+	case errors.Is(err, ErrSecretNotAuthorized), errors.Is(err, ErrRedactionUnavailable):
+		return PhaseNetworkError, false
+	case errors.Is(err, ErrRunExpired):
+		return PhaseTimeout, false
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, os.ErrDeadlineExceeded):
 		return PhaseTimeout, true
 	}
@@ -272,6 +276,7 @@ type RingBuffer[T any] struct {
 	cap   int
 	start int
 	count int
+	total uint64
 }
 
 // NewRingBuffer creates a fixed-capacity RingBuffer (capacity < 1 defaults to 64).
@@ -289,6 +294,7 @@ func NewRingBuffer[T any](capacity int) *RingBuffer[T] {
 func (r *RingBuffer[T]) Push(item T) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.total++
 	if r.count < r.cap {
 		idx := (r.start + r.count) % r.cap
 		r.items[idx] = item
@@ -297,6 +303,33 @@ func (r *RingBuffer[T]) Push(item T) {
 	}
 	r.items[r.start] = item
 	r.start = (r.start + 1) % r.cap
+}
+
+// TotalPushed returns the monotonic count of items ever pushed into the buffer.
+func (r *RingBuffer[T]) TotalPushed() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.total
+}
+
+// SnapshotSince returns a chronological copy of items currently in the buffer pushed after since.
+func (r *RingBuffer[T]) SnapshotSince(since uint64) []T {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.total <= since || r.count == 0 {
+		return nil
+	}
+	delta := r.total - since
+	n := r.count
+	if delta < uint64(n) {
+		n = int(delta)
+	}
+	skip := r.count - n
+	out := make([]T, n)
+	for i := 0; i < n; i++ {
+		out[i] = r.items[(r.start+skip+i)%r.cap]
+	}
+	return out
 }
 
 // Snapshot returns a chronological copy of all items currently in the buffer.

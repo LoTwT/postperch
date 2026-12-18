@@ -580,6 +580,7 @@ function isValidHostname(host: string): boolean {
   if (isValidIPv4(host)) return true;
   const trimmed = host.endsWith(".") ? host.slice(0, host.length - 1) : host;
   if (!trimmed) return false;
+  if (/^\d+(?:\.\d+)*$/.test(trimmed)) return false;
   const labels = trimmed.split(".");
   for (let i = 0; i < labels.length; i++) {
     if (!HOST_LABEL_RE.test(labels[i])) return false;
@@ -959,8 +960,34 @@ function decodeFeedBytes(rawBytes: Uint8Array, contentTypeHeader: string): { tex
   const headerEnc = parseContentTypeCharset(contentTypeHeader);
   const prologEnc = sniffXmlPrologEncoding(rawBytes);
 
-  const chosen = bomEnc || headerEnc || prologEnc || "utf-8";
-  let decoded = host.text.decode(rawBytes, chosen) as string;
+  const candidates: string[] = [];
+  if (bomEnc) candidates.push(bomEnc);
+  if (headerEnc && candidates.indexOf(headerEnc) === -1) candidates.push(headerEnc);
+  if (prologEnc && candidates.indexOf(prologEnc) === -1) candidates.push(prologEnc);
+  if (candidates.indexOf("utf-8") === -1) candidates.push("utf-8");
+
+  let chosen = "utf-8";
+  let decoded = "";
+  let lastErr: unknown = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i];
+    try {
+      decoded = host.text.decode(rawBytes, cand) as string;
+      chosen = cand;
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      const msg = extractErrorMessage(err).toLowerCase();
+      if (msg.indexOf("unsupported") === -1 && msg.indexOf("encoding") === -1) {
+        throw err;
+      }
+      host.log("warn", 'rss-source: unsupported charset "' + cand + '", falling back to next encoding');
+    }
+  }
+  if (lastErr !== null) {
+    throw lastErr;
+  }
   if (decoded.length > 0 && decoded.charCodeAt(0) === 0xfeff) {
     decoded = decoded.slice(1);
   }
@@ -1232,6 +1259,22 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
       }
       const headUpper = xml.slice(pos, Math.min(len, pos + 16)).toUpperCase();
       if (headUpper.startsWith("<!DOCTYPE") || headUpper.startsWith("<!ENTITY")) {
+        if (headUpper.startsWith("<!DOCTYPE")) {
+          const declEnd = xml.indexOf(">", pos + 9);
+          const declSlice = xml.slice(
+            pos,
+            declEnd === -1 ? Math.min(len, pos + 256) : Math.min(declEnd + 1, pos + 256)
+          );
+          if (
+            /^<!DOCTYPE\s+html(?:\s+PUBLIC\s+"-\/\/W3C\/\/DTD\s+(?:X?HTML)[^"]*"(?:\s+"[^"]*")?)?\s*>$/i.test(
+              declSlice.trim()
+            )
+          ) {
+            throw new Error(
+              "目标地址返回的是普通 HTML 网页而非 RSS/Atom XML 订阅源，请填写正确的 RSS/Atom Feed URL"
+            );
+          }
+        }
         throw new Error("安全策略拒绝包含 DTD 或实体扩展声明（<!DOCTYPE / <!ENTITY>）的 XML Feed");
       }
       throw new Error("XML 解析失败：不支持或非法的声明结构");
@@ -1755,16 +1798,11 @@ function escapeRawMarkdownText(text: string): string {
         segStart = i + 1;
       }
     } else if (c === 0x5c) {
-      // '\' before '\', '!', '[', ']' -> '\\' so attacker backslashes cannot unescape our escapes
-      if (i + 1 < len) {
-        const nc = text.charCodeAt(i + 1);
-        if (nc === 0x5c || nc === 0x21 || nc === 0x5b || nc === 0x5d) {
-          if (!parts) parts = [];
-          if (i > segStart) parts.push(text.slice(segStart, i));
-          parts.push("\\\\");
-          segStart = i + 1;
-        }
-      }
+      // Unconditionally escape every '\' to '\\' so cross-node boundaries can never unescape subsequent tokens.
+      if (!parts) parts = [];
+      if (i > segStart) parts.push(text.slice(segStart, i));
+      parts.push("\\\\");
+      segStart = i + 1;
     }
   }
   if (!parts) return text;
@@ -1778,8 +1816,25 @@ function guardTrailingBangBeforeLink(parts: string[]): void {
     if (p.length === 0) continue;
     if (p.charCodeAt(p.length - 1) === 0x21) {
       let bs = 0;
-      for (let j = p.length - 2; j >= 0 && p.charCodeAt(j) === 0x5c; j--) {
-        bs += 1;
+      let idx = i;
+      let pos = p.length - 2;
+      while (idx >= 0) {
+        const cur = parts[idx];
+        let stopped = false;
+        while (pos >= 0) {
+          if (cur.charCodeAt(pos) === 0x5c) {
+            bs += 1;
+            pos -= 1;
+          } else {
+            stopped = true;
+            break;
+          }
+        }
+        if (stopped) break;
+        idx -= 1;
+        if (idx >= 0) {
+          pos = parts[idx].length - 1;
+        }
       }
       if (bs % 2 === 0) {
         parts[i] = p.slice(0, p.length - 1) + "\\!";
@@ -1826,7 +1881,7 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
   };
 
   const pushRawText = (decoded: string): void => {
-    if (inPre > 0) {
+    if (inPre > 0 && linkDepth === 0) {
       parts.push(stripControlCharsPreserveNewlines(decoded));
     } else {
       const collapsed = collapseInlineSpaces(decoded);
@@ -1909,6 +1964,10 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
     }
     if (tag === "a") {
       if (!isClosing && !selfClosing) {
+        // Inside an active <pre> block, keep link contents as literal code text rather than opening a link.
+        if (inPre > 0) {
+          continue;
+        }
         if (linkDepth === 0) {
           const attrs = parseHtmlTagAttributes(attrSlice);
           activeLinkHref = attrs["href"] ? resolveRelativeHttpUrl(attrs["href"], baseUrl) : "";
@@ -1917,26 +1976,35 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
         linkDepth += 1;
       } else if (isClosing && linkDepth > 0) {
         linkDepth -= 1;
-        if (linkDepth === 0 && activeLinkHref) {
-          const linkText = cleanSingleLine(parts.slice(activeLinkStartIdx).join(""));
-          parts.length = activeLinkStartIdx;
-          if (escapeMarkdown) {
-            guardTrailingBangBeforeLink(parts);
+        if (linkDepth === 0) {
+          if (inPre > 0) {
+            inPre = 0;
           }
-          if (linkText && linkText !== activeLinkHref) {
-            parts.push(escapeMarkdown ? "[" + linkText + "](" + activeLinkHref + ")" : linkText);
-          } else if (!linkText) {
-            parts.push(activeLinkHref);
-          } else {
-            parts.push(linkText);
+          if (activeLinkHref) {
+            const linkText = cleanSingleLine(parts.slice(activeLinkStartIdx).join(""));
+            parts.length = activeLinkStartIdx;
+            if (escapeMarkdown) {
+              guardTrailingBangBeforeLink(parts);
+            }
+            if (linkText && linkText !== activeLinkHref) {
+              parts.push(escapeMarkdown ? "[" + linkText + "](" + activeLinkHref + ")" : linkText);
+            } else if (!linkText) {
+              parts.push(activeLinkHref);
+            } else {
+              parts.push(linkText);
+            }
+            activeLinkHref = "";
           }
-          activeLinkHref = "";
         }
       }
       continue;
     }
     if (tag === "pre") {
       if (!isClosing && !selfClosing) {
+        // Never enter raw-unescaped <pre> mode while inside an inline <a> link.
+        if (linkDepth > 0) {
+          continue;
+        }
         if (inPre === 0) {
           preStartIdx = parts.length;
         }
@@ -2009,6 +2077,13 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
   return normalizeMarkdownWhitespace(parts.join(""));
 }
 
+function resolveElementBase(node: XmlNode | null, parentBaseUrl: string): string {
+  if (!node) return parentBaseUrl;
+  const attr = node.xmlBase.trim();
+  if (!attr) return parentBaseUrl;
+  return resolveRelativeHttpUrl(attr, parentBaseUrl) || parentBaseUrl;
+}
+
 // Single shared output buffer across recursive XHTML traversal guarantees cross-node
 // trailing '!' guards work at arbitrary inline nesting depth (e.g. !<span><b><a>img</a></b></span>).
 function appendXhtmlNodeToSafeMarkdown(
@@ -2022,7 +2097,7 @@ function appendXhtmlNodeToSafeMarkdown(
   for (let i = 0; i < node.children.length; i++) {
     const child = node.children[i];
     if (typeof child === "string") {
-      if (inPre) {
+      if (inPre && !inLink) {
         outParts.push(stripControlCharsPreserveNewlines(child));
       } else {
         const collapsed = collapseInlineSpaces(child);
@@ -2031,6 +2106,7 @@ function appendXhtmlNodeToSafeMarkdown(
       continue;
     }
     const tag = child.localName;
+    const childBaseUrl = resolveElementBase(child, baseUrl);
     if (hasOwn(DROP_HTML_BLOCKS, tag)) {
       continue;
     }
@@ -2051,13 +2127,17 @@ function appendXhtmlNodeToSafeMarkdown(
       continue;
     }
     if (tag === "a") {
-      if (inLink) {
-        appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, true, escapeMarkdown, outParts);
+      if (inPre) {
+        appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, true, false, escapeMarkdown, outParts);
         continue;
       }
-      const safeHref = child.attrs["href"] ? resolveRelativeHttpUrl(child.attrs["href"], baseUrl) : "";
+      if (inLink) {
+        appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, false, true, escapeMarkdown, outParts);
+        continue;
+      }
+      const safeHref = child.attrs["href"] ? resolveRelativeHttpUrl(child.attrs["href"], childBaseUrl) : "";
       const linkParts: string[] = [];
-      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, true, escapeMarkdown, linkParts);
+      appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, false, true, escapeMarkdown, linkParts);
       const linkText = cleanSingleLine(linkParts.join(""));
       if (escapeMarkdown) {
         guardTrailingBangBeforeLink(outParts);
@@ -2072,11 +2152,14 @@ function appendXhtmlNodeToSafeMarkdown(
       continue;
     }
     if (tag === "pre") {
-      if (inPre) {
-        appendXhtmlNodeToSafeMarkdown(child, baseUrl, true, inLink, escapeMarkdown, outParts);
+      if (inLink) {
+        // Inline Markdown links cannot contain fenced code blocks; render escaped inline text instead.
+        appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, false, true, escapeMarkdown, outParts);
+      } else if (inPre) {
+        appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, true, false, escapeMarkdown, outParts);
       } else {
         const preParts: string[] = [];
-        appendXhtmlNodeToSafeMarkdown(child, baseUrl, true, inLink, escapeMarkdown, preParts);
+        appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, true, false, escapeMarkdown, preParts);
         const preBody = preParts.join("");
         const fence = computeCodeFence(preBody);
         outParts.push("\n\n" + fence + "\n" + preBody + "\n" + fence + "\n\n");
@@ -2084,31 +2167,45 @@ function appendXhtmlNodeToSafeMarkdown(
       continue;
     }
     if (tag === "code") {
-      if (inPre) {
-        appendXhtmlNodeToSafeMarkdown(child, baseUrl, true, inLink, escapeMarkdown, outParts);
+      if (inPre && !inLink) {
+        appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, true, false, escapeMarkdown, outParts);
       } else {
         outParts.push("`");
-        appendXhtmlNodeToSafeMarkdown(child, baseUrl, false, inLink, escapeMarkdown, outParts);
+        appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, false, inLink, escapeMarkdown, outParts);
         outParts.push("`");
       }
       continue;
     }
     if (tag === "li") {
       const liParts: string[] = [];
-      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, liParts);
-      outParts.push("\n- " + liParts.join("").trim() + "\n");
+      appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, inPre, inLink, escapeMarkdown, liParts);
+      const liText = normalizeMarkdownWhitespace(liParts.join(""));
+      if (liText) {
+        const indented = liText
+          .split("\n")
+          .map((line, idx) => (idx === 0 ? line : line.length > 0 ? "  " + line : ""))
+          .join("\n");
+        outParts.push("\n- " + indented + "\n");
+      }
       continue;
     }
     if (tag === "blockquote") {
       const bqParts: string[] = [];
-      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, bqParts);
-      outParts.push("\n\n> " + bqParts.join("").trim() + "\n\n");
+      appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, inPre, inLink, escapeMarkdown, bqParts);
+      const bqText = normalizeMarkdownWhitespace(bqParts.join(""));
+      if (bqText) {
+        const quoted = bqText
+          .split("\n")
+          .map((line) => (line.length > 0 ? "> " + line : ">"))
+          .join("\n");
+        outParts.push("\n\n" + quoted + "\n\n");
+      }
       continue;
     }
     if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
       const level = Number(tag.charAt(1));
       const hParts: string[] = [];
-      appendXhtmlNodeToSafeMarkdown(child, baseUrl, false, inLink, escapeMarkdown, hParts);
+      appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, false, inLink, escapeMarkdown, hParts);
       outParts.push("\n\n" + "#".repeat(Math.min(6, Math.max(1, level))) + " " + cleanSingleLine(hParts.join("")) + "\n\n");
       continue;
     }
@@ -2126,16 +2223,16 @@ function appendXhtmlNodeToSafeMarkdown(
       tag === "dd"
     ) {
       outParts.push("\n\n");
-      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, outParts);
+      appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, inPre, inLink, escapeMarkdown, outParts);
       outParts.push("\n\n");
       continue;
     }
     if (tag === "td" || tag === "th") {
-      appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, outParts);
+      appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, inPre, inLink, escapeMarkdown, outParts);
       outParts.push(" ");
       continue;
     }
-    appendXhtmlNodeToSafeMarkdown(child, baseUrl, inPre, inLink, escapeMarkdown, outParts);
+    appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, inPre, inLink, escapeMarkdown, outParts);
   }
 }
 
@@ -2277,6 +2374,13 @@ function parseRfc2822Date(raw: string): number | null {
       if (tzh <= 23 && tzm <= 59) {
         offsetMin = sign * (tzh * 60 + tzm);
       }
+    } else if (/^[+-]\d{2}:\d{2}$/.test(tzTok)) {
+      const sign = tzTok.charAt(0) === "-" ? -1 : 1;
+      const tzh = Number(tzTok.slice(1, 3));
+      const tzm = Number(tzTok.slice(4, 6));
+      if (tzh <= 23 && tzm <= 59) {
+        offsetMin = sign * (tzh * 60 + tzm);
+      }
     }
   }
   const utcMs = Date.UTC(year, month, day, hour, min, Math.min(59, sec), 0) - offsetMin * 60000;
@@ -2304,12 +2408,72 @@ function parseFeedDate(raw: string): { iso: string; ms: number } | null {
 
 // --- RSS 2.0 & Atom 1.0 Feed Extraction ---
 
+const KNOWN_TITLE_HTML_TAGS: Record<string, boolean> = {
+  a: true,
+  abbr: true,
+  b: true,
+  cite: true,
+  code: true,
+  del: true,
+  div: true,
+  em: true,
+  font: true,
+  i: true,
+  ins: true,
+  mark: true,
+  p: true,
+  q: true,
+  s: true,
+  script: true,
+  small: true,
+  span: true,
+  strong: true,
+  style: true,
+  sub: true,
+  sup: true,
+  u: true,
+};
+
+function containsLikelyHtmlMarkup(raw: string): boolean {
+  if (raw.indexOf("<") === -1) return false;
+  const lower = raw.toLowerCase();
+  let pos = 0;
+  while (pos < lower.length) {
+    const lt = lower.indexOf("<", pos);
+    if (lt === -1) break;
+    const gt = findHtmlTagEnd(lower, lt + 1);
+    if (gt === -1) break;
+    const inner = lower.slice(lt + 1, gt).trim();
+    pos = gt + 1;
+    if (!inner || inner.startsWith("/") || inner.startsWith("!") || inner.startsWith("?")) {
+      continue;
+    }
+    let nameEnd = 0;
+    while (nameEnd < inner.length) {
+      const c = inner.charCodeAt(nameEnd);
+      if (isXmlSpace(c) || c === 0x2f) break;
+      nameEnd += 1;
+    }
+    const tag = inner.slice(0, nameEnd);
+    if (tag === "br" || tag === "hr" || tag === "img") {
+      return true;
+    }
+    if (hasOwn(KNOWN_TITLE_HTML_TAGS, tag)) {
+      if (lower.indexOf("</" + tag, gt + 1) !== -1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function extractAtomTextNode(
   node: XmlNode | null,
-  baseUrl: string,
+  parentBaseUrl: string,
   allowMarkdown: boolean
 ): { text: string; isMarkdown: boolean } {
   if (!node) return { text: "", isMarkdown: false };
+  const baseUrl = resolveElementBase(node, parentBaseUrl);
   const rawType = (node.attrs["type"] || "text").trim().toLowerCase();
   if (rawType === "xhtml" || rawType === "application/xhtml+xml") {
     const md = normalizeMarkdownWhitespace(
@@ -2442,10 +2606,12 @@ function parseRss2Feed(
   finalRespUrl: string,
   cfg: PluginConfig
 ): ParsedFeed {
+  const rssBaseUrl = resolveElementBase(root, finalRespUrl);
   const channel = findFirstChildNS(root, "", "channel");
   if (!channel) {
     throw new Error("RSS 2.0 解析失败：缺少 <channel> 元素");
   }
+  const channelBaseUrl = resolveElementBase(channel, rssBaseUrl);
   const titleNode = findFirstChildNS(channel, "", "title");
   const feedTitle = cleanSingleLine(titleNode ? collectRawText(titleNode) : "") || cfg.feed_url;
 
@@ -2456,30 +2622,36 @@ function parseRss2Feed(
 
   for (let i = 0; i < itemNodes.length; i++) {
     const itemNode = itemNodes[i];
+    const itemBaseUrl = resolveElementBase(itemNode, channelBaseUrl);
     const guidNode = findFirstChildNS(itemNode, "", "guid");
     const guid = cleanSingleLine(guidNode ? collectRawText(guidNode) : "");
     const guidIsPermaLink = guidNode ? (guidNode.attrs["ispermalink"] || "true").toLowerCase() !== "false" : false;
 
     const linkNode = findFirstChildNS(itemNode, "", "link");
     let rawLink = cleanSingleLine(linkNode ? collectRawText(linkNode) : "");
+    let linkBaseUrl = resolveElementBase(linkNode, itemBaseUrl);
     if (!rawLink && guid && guidIsPermaLink) {
       rawLink = guid;
+      linkBaseUrl = resolveElementBase(guidNode, itemBaseUrl);
     }
-    const resolvedLink = rawLink ? resolveRelativeHttpUrl(rawLink, finalRespUrl) : "";
+    const resolvedLink = rawLink ? resolveRelativeHttpUrl(rawLink, linkBaseUrl) : "";
 
     const itemTitleNode = findFirstChildNS(itemNode, "", "title");
+    const titleBaseUrl = resolveElementBase(itemTitleNode, itemBaseUrl);
     const rawTitleText = itemTitleNode ? collectRawText(itemTitleNode) : "";
-    const cleanTitle =
-      rawTitleText.indexOf("<") !== -1 ? cleanSingleLine(htmlToSafeMarkdown(rawTitleText, finalRespUrl, false)) : rawTitleText;
+    const cleanTitle = containsLikelyHtmlMarkup(rawTitleText)
+      ? cleanSingleLine(htmlToSafeMarkdown(rawTitleText, titleBaseUrl, false))
+      : rawTitleText;
 
     const encodedNode = findFirstChildNS(itemNode, NS_RSS_CONTENT, "encoded");
     const descNode = findFirstChildNS(itemNode, "", "description");
     const encodedRaw = encodedNode ? collectRawText(encodedNode).trim() : "";
     const descRaw = descNode ? collectRawText(descNode).trim() : "";
     const chosenBody = encodedRaw || descRaw;
+    const bodyBaseUrl = resolveElementBase(encodedRaw ? encodedNode : descNode, itemBaseUrl);
     const isMarkdownBody = Boolean(chosenBody && chosenBody.indexOf("<") !== -1);
     const contentType: "text/plain" | "text/markdown" = isMarkdownBody ? "text/markdown" : "text/plain";
-    const content = chosenBody ? htmlToSafeMarkdown(chosenBody, finalRespUrl, isMarkdownBody) : "";
+    const content = chosenBody ? htmlToSafeMarkdown(chosenBody, bodyBaseUrl, isMarkdownBody) : "";
 
     const pubDateNode = findFirstChildNS(itemNode, "", "pubdate");
     const dcDateNode = findFirstChildNS(itemNode, NS_DC, "date");
@@ -2531,10 +2703,10 @@ function parseRss2Feed(
   };
 }
 
-function selectAtomAlternateHref(entryNode: XmlNode): string {
+function selectAtomAlternateLinkNode(entryNode: XmlNode): XmlNode | null {
   const linkNodes = findAllChildrenNS(entryNode, NS_ATOM, "link");
-  let fallbackHref = "";
-  let firstAlternateHref = "";
+  let fallbackNode: XmlNode | null = null;
+  let firstAlternateNode: XmlNode | null = null;
   for (let i = 0; i < linkNodes.length; i++) {
     const ln = linkNodes[i];
     const href = (ln.attrs["href"] || "").trim();
@@ -2543,16 +2715,16 @@ function selectAtomAlternateHref(entryNode: XmlNode): string {
     const mime = (ln.attrs["type"] || "").trim().toLowerCase();
     if (rel === "alternate" || rel === "") {
       if (mime === "" || mime === "text/html" || mime === "application/xhtml+xml") {
-        return href;
+        return ln;
       }
-      if (!firstAlternateHref) {
-        firstAlternateHref = href;
+      if (!firstAlternateNode) {
+        firstAlternateNode = ln;
       }
-    } else if (!fallbackHref && rel !== "self" && rel !== "enclosure" && rel !== "replies") {
-      fallbackHref = href;
+    } else if (!fallbackNode && rel !== "self" && rel !== "enclosure" && rel !== "replies") {
+      fallbackNode = ln;
     }
   }
-  return firstAlternateHref || fallbackHref;
+  return firstAlternateNode || fallbackNode;
 }
 
 function extractAtomAuthorName(container: XmlNode): string {
@@ -2571,8 +2743,7 @@ function parseAtom1Feed(
   finalRespUrl: string,
   cfg: PluginConfig
 ): ParsedFeed {
-  const feedBaseAttr = root.xmlBase.trim();
-  const feedBaseUrl = feedBaseAttr ? resolveRelativeHttpUrl(feedBaseAttr, finalRespUrl) || finalRespUrl : finalRespUrl;
+  const feedBaseUrl = resolveElementBase(root, finalRespUrl);
 
   const feedTitleRes = extractAtomTextNode(findFirstChildNS(root, NS_ATOM, "title"), feedBaseUrl, false);
   const feedTitle = feedTitleRes.text || cfg.feed_url;
@@ -2585,16 +2756,15 @@ function parseAtom1Feed(
 
   for (let i = 0; i < entryNodes.length; i++) {
     const entry = entryNodes[i];
-    const entryBaseAttr = entry.xmlBase.trim();
-    const entryBaseUrl = entryBaseAttr
-      ? resolveRelativeHttpUrl(entryBaseAttr, feedBaseUrl) || feedBaseUrl
-      : feedBaseUrl;
+    const entryBaseUrl = resolveElementBase(entry, feedBaseUrl);
 
     const idNode = findFirstChildNS(entry, NS_ATOM, "id");
     const entryId = cleanSingleLine(idNode ? collectRawText(idNode) : "");
 
-    const rawHref = selectAtomAlternateHref(entry);
-    const resolvedLink = rawHref ? resolveRelativeHttpUrl(rawHref, entryBaseUrl) : "";
+    const linkNode = selectAtomAlternateLinkNode(entry);
+    const rawHref = linkNode ? (linkNode.attrs["href"] || "").trim() : "";
+    const linkBaseUrl = resolveElementBase(linkNode, entryBaseUrl);
+    const resolvedLink = rawHref ? resolveRelativeHttpUrl(rawHref, linkBaseUrl) : "";
 
     const titleRes = extractAtomTextNode(findFirstChildNS(entry, NS_ATOM, "title"), entryBaseUrl, false);
 
@@ -3068,12 +3238,41 @@ function splitEntriesIntoBatches(entries: EntityBatchEntry[]): EntityBatchEntry[
 
 // --- Exported Hooks: testConnection & sync ---
 
+function formatRssNon200Error(
+  status: number,
+  headers: Record<string, string> | undefined,
+  suffix: string
+): string {
+  if (status === 429) {
+    const ra = getHeaderCI(headers, "retry-after").trim();
+    let waitHint = "";
+    if (ra !== "") {
+      if (/^\d+$/.test(ra)) {
+        const secs = Number(ra);
+        if (Number.isFinite(secs) && secs > 0) {
+          waitHint = "，建议约 " + Math.ceil(secs) + " 秒后重试";
+        }
+      } else {
+        const targetMs = Date.parse(ra);
+        if (Number.isFinite(targetMs)) {
+          const deltaSec = Math.ceil((targetMs - Date.now()) / 1000);
+          if (deltaSec > 0) {
+            waitHint = "，建议约 " + deltaSec + " 秒后重试";
+          }
+        }
+      }
+    }
+    return "订阅源触发限流（HTTP 429）" + (waitHint || "，请稍后重试") + suffix;
+  }
+  return "订阅源返回 HTTP " + status + suffix;
+}
+
 export async function testConnection(): Promise<Record<string, unknown>> {
   const cfg = loadConfig();
   // Read-only GET without conditional headers; never calls host.entities.lookup or host.commitBatch.
   const resp = fetchFeedBytes(cfg, null);
   if (resp.status !== 200) {
-    throw new Error("连接测试失败：订阅源返回 HTTP " + resp.status + "（期望 HTTP 200）");
+    throw new Error(formatRssNon200Error(resp.status, resp.headers, resp.status === 429 ? "" : "（期望 HTTP 200）"));
   }
   const contentType = getHeaderCI(resp.headers, "content-type");
   const rawBytes = resp.body_bytes || resp.body;
@@ -3081,11 +3280,26 @@ export async function testConnection(): Promise<Record<string, unknown>> {
   const finalUrl = resp.url || cfg.feed_url;
   const parsed = parseFeedXml(decoded.text, finalUrl, cfg);
 
+  const formatLabel = parsed.format === "atom1" ? "Atom 1.0" : "RSS 2.0";
+  let summary =
+    "格式: " +
+    formatLabel +
+    " · 标题: " +
+    parsed.title +
+    " · 共 " +
+    parsed.totalItemCount +
+    " 条";
+  if (parsed.truncatedCount > 0) {
+    summary += "（已截断 " + parsed.truncatedCount + " 条）";
+  }
+
   const out: Record<string, unknown> = {
     ok: true,
+    status: resp.status,
     format: parsed.format,
     feed_title: parsed.title,
     item_count: parsed.totalItemCount,
+    message: summary,
   };
   if (parsed.truncatedCount > 0) {
     out["processed_items"] = parsed.items.length;
@@ -3131,7 +3345,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     };
   }
   if (resp.status !== 200) {
-    throw new Error("订阅源返回异常状态码 HTTP " + resp.status + "（未推进 checkpoint）");
+    throw new Error(formatRssNon200Error(resp.status, resp.headers, "（未推进 checkpoint）"));
   }
 
   const contentType = getHeaderCI(resp.headers, "content-type");

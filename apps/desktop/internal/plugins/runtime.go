@@ -147,11 +147,11 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 
 	derivedHosts, derivedLoopbacks, err := DeriveNetworkTargetsFromConfig(&manifestCopy, opts.Config)
 	if err != nil {
-		return nil, err
+		return nil, scrubDerivedConfigError(err, redactor)
 	}
 	staticAuthBindings, derivedAuthBindings, err := ResolveAuthBindings(&manifestCopy, opts.Config)
 	if err != nil {
-		return nil, err
+		return nil, scrubDerivedConfigError(err, redactor)
 	}
 	effectiveAuthBindings := make([]AuthBinding, 0, len(staticAuthBindings)+len(derivedAuthBindings))
 	effectiveAuthBindings = append(effectiveAuthBindings, staticAuthBindings...)
@@ -309,6 +309,7 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 	// Reset per-call public-repo verification state and RequirePublicOnly derived bindings
 	// so every Call (sync or testConnection) must freshly verify GET /repos/<o>/<r>.
 	s.netGuard.ResetPublicRepoVerification()
+	diagStartSeq := s.netGuard.Diagnostics().TotalPushed()
 
 	runCtx, cancel := context.WithTimeout(ctx, s.runTimeout)
 	gen := s.beginRun(runCtx, cancel)
@@ -431,7 +432,7 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 		case moejs.PromiseFulfilled:
 			finalVal = settled
 		case moejs.PromiseRejected:
-			return nil, s.finalizeRejectedPromise(rt, rs, runCtx, settled)
+			return nil, s.finalizeRejectedPromise(rs, runCtx, settled, diagStartSeq)
 		default:
 			if runCtx.Err() != nil {
 				return nil, s.finalizeContextErrorWithRunState(rs, runCtx.Err())
@@ -475,39 +476,58 @@ func (s *Sandbox) finalizeCallError(rt *moejs.Runtime, rs *runState, runCtx cont
 	return s.redactor.RedactError(err)
 }
 
-func (s *Sandbox) finalizeRejectedPromise(rt *moejs.Runtime, rs *runState, runCtx context.Context, reason moejs.Value) error {
+func (s *Sandbox) finalizeRejectedPromise(rs *runState, runCtx context.Context, reason moejs.Value, diagStartSeq uint64) error {
 	if hostErr, found := rs.lookupHostError(reason); found {
 		return s.redactor.RedactError(hostErr)
 	}
 	if runCtx != nil && runCtx.Err() != nil {
 		return s.finalizeContextErrorWithRunState(rs, runCtx.Err())
 	}
-	// If webapi.fetch rejected with TypeError("fetch failed", { cause }), link the matching
-	// NetworkDiagnostic sentinel error so Go callers can match errors.Is(err, ErrSSRFBlocked) etc.
+	// Inspect own data property cause / cause.message without ever invoking untrusted JS getters or toString().
+	var causeMsg string
 	if reason.IsObject() {
-		if causeVal, err := reason.AsObject().GetProp(rt.Realm(), engine.InternKey("cause")); err == nil && causeVal.IsObject() {
-			if msgVal, err := causeVal.AsObject().GetProp(rt.Realm(), engine.InternKey("message")); err == nil && !msgVal.IsUndefined() {
-				if msgStr, err := rt.Realm().ToString(msgVal); err == nil {
-					causeMsg := msgStr.String()
-					diags := s.netGuard.Diagnostics().Snapshot()
-					for i := len(diags) - 1; i >= 0; i-- {
-						if diags[i].Err != nil && strings.Contains(causeMsg, diags[i].Err.Error()) {
-							return s.redactor.RedactError(diags[i].Err)
-						}
+		reasonObj := reason.AsObject()
+		if reasonObj.Class() != engine.ClassProxy {
+			if causeVal, ok := reasonObj.GetOwnDataValue(engine.InternKey("cause")); ok {
+				if causeVal.IsString() {
+					causeMsg = causeVal.AsString().String()
+				} else if causeVal.IsObject() && causeVal.AsObject().Class() != engine.ClassProxy {
+					if msgVal, ok := causeVal.AsObject().GetOwnDataValue(engine.InternKey("message")); ok && msgVal.IsString() {
+						causeMsg = msgVal.AsString().String()
 					}
 				}
 			}
 		}
 	}
-	exc := &engine.Exception{Value: reason}
-	msg := exc.Error()
-	if sVal, err := rt.Realm().ToString(reason); err == nil {
-		txt := sVal.String()
-		if txt != "" && !strings.Contains(msg, txt) {
-			msg = txt
+	// If webapi.fetch rejected with TypeError("fetch failed", { cause }), link the matching
+	// NetworkDiagnostic sentinel error recorded during THIS Call only.
+	if causeMsg != "" {
+		diags := s.netGuard.Diagnostics().SnapshotSince(diagStartSeq)
+		for i := len(diags) - 1; i >= 0; i-- {
+			if diags[i].Err != nil && strings.Contains(causeMsg, diags[i].Err.Error()) {
+				return s.redactor.RedactError(diags[i].Err)
+			}
 		}
 	}
-	return WrapRedactedError(fmt.Errorf("%w: %s", exc, msg), s.redactor)
+	exc := &engine.Exception{Value: reason}
+	if causeMsg != "" && !strings.Contains(exc.Error(), causeMsg) {
+		return WrapRedactedError(fmt.Errorf("%w: %s", exc, causeMsg), s.redactor)
+	}
+	return s.redactor.RedactError(exc)
+}
+
+func scrubDerivedConfigError(err error, redactor *Redactor) error {
+	if err == nil {
+		return nil
+	}
+	msg := ScrubURLUserinfo(err.Error())
+	if redactor != nil {
+		msg = redactor.RedactString(msg)
+	}
+	return &RedactedError{
+		message: msg,
+		cause:   err,
+	}
 }
 
 func (s *Sandbox) finalizeContextErrorWithRunState(rs *runState, ctxErr error) error {
