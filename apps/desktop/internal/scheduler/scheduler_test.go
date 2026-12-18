@@ -412,6 +412,10 @@ export async function sync(ctx: any) {
 		ArtifactPath: pluginFile,
 		Config:       map[string]any{"mode": "cas_mismatch", "test_mode": "ok"},
 	})
+	// Pause background auto-polling so UpdatePluginConfig reschedules never race with manual SyncNow calls below.
+	if _, err := h.mgr.SetPluginPaused(ctx, inst.InstanceID, true); err != nil {
+		t.Fatalf("SetPluginPaused(src-honest): %v", err)
+	}
 
 	// 1. testConnection is strictly read-only: host.commitBatch is not exposed, host.kv.set is rejected.
 	res, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)

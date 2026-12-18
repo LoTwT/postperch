@@ -22,7 +22,7 @@
 
 ### 2.1 Go 质量门禁与 CI（[`.github/workflows/desktop-ci.yml`](../.github/workflows/desktop-ci.yml)）
 
-仓库配置的桌面端 CI [`.github/workflows/desktop-ci.yml`](../.github/workflows/desktop-ci.yml) 包含两个独立 job：**`desktop-go-pure`**（无 Node / 无 `node_modules` 的纯 Go 门禁）与 **`desktop-mcp-ts-interop`**（基于 `apps/desktop/testdata/ts-interop/pnpm-lock.yaml` 与 `POSTPERCH_REQUIRE_TS_INTEROP=1` 强制运行真实 TS SDK 互操作测试）。凡修改 `apps/desktop/` 均必须在本地跑通全套门禁。
+仓库配置的桌面端 CI [`.github/workflows/desktop-ci.yml`](../.github/workflows/desktop-ci.yml) 包含两个独立 job：**`desktop-go-pure`**（无 Node / 无 `node_modules` 的纯 Go 门禁）与 **`desktop-mcp-ts-interop`**（基于 `apps/desktop/testdata/ts-interop/pnpm-lock.yaml` 与 `POSTPERCH_REQUIRE_TS_INTEROP=1` 强制运行真实 TS SDK 互操作测试）。CI 仅对触及 `apps/desktop/**` 或 `.github/workflows/desktop-ci.yml` 的 Ready-for-Review PR（自动跳过 Draft 与纯文档 PR）、`v*` 发版 tag 及手动 `workflow_dispatch` 触发，避免合并后重复双跑。凡修改 `apps/desktop/` 均必须在本地跑通全套门禁。
 
 ```bash
 # 1. 纯 Go 洁净门禁（零 Node / 零 node_modules；TS 互操作子测在缺失 SDK 时自动 skip，不阻断纯 Go 验收）

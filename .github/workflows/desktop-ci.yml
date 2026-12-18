@@ -1,12 +1,21 @@
 name: Desktop Go CI
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
     branches:
       - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    paths:
+      - 'apps/desktop/**'
+      - '.github/workflows/desktop-ci.yml'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,6 +27,7 @@ concurrency:
 jobs:
   desktop-go-pure:
     name: Desktop Pure Go Gate
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 30
     env:
@@ -82,6 +92,7 @@ jobs:
 
   desktop-mcp-ts-interop:
     name: Desktop MCP TS SDK Interop
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 20
     env:

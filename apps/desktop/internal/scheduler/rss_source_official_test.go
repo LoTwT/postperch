@@ -1099,9 +1099,10 @@ func TestOfficialRSSSourceMultiBatchAtomicFinalETagAnd304(t *testing.T) {
 
 	// Verify 1.5 MiB serialized batch byte cap splitting with large items containing Go-escaped chars (<, >, &).
 	t.Run("byte_cap_1_5_mib_splitting", func(t *testing.T) {
-		// 48 items each ~32 KiB (with literal ' < ', ' > ', ' & ' that survive into JSON and expand 6x under Go json.Marshal).
-		heavyChunk := strings.Repeat("PostPerch desktop RSS article paragraph content 中文正文内容与性能测试。", 360) +
-			strings.Repeat(" a & b < c > d ", 120)
+		// 48 items (~9 KiB raw each, rich in literal '&', '<', '>' that expand 6x under Go json.Marshal to ~38 KiB/item,
+		// totaling > 1.8 MiB serialized while keeping raw XML parsing fast under -race).
+		heavyChunk := "PostPerch desktop RSS article paragraph content 中文正文内容与性能测试。" +
+			strings.Repeat("&&& < > ", 1100)
 		var bigBuf strings.Builder
 		for i := 1; i <= 48; i++ {
 			ts := now.Add(-time.Duration(i) * time.Minute).Format(time.RFC3339)
@@ -1133,10 +1134,15 @@ func TestOfficialRSSSourceMultiBatchAtomicFinalETagAnd304(t *testing.T) {
 		if len(calls) < 2 {
 			t.Fatalf("expected >= 2 batches split by 1.5 MiB serialized cap (for 48 items < 50 emit cap), got %d calls", len(calls))
 		}
+		totalSerialized := 0
 		for _, c := range calls {
+			totalSerialized += c.MessagesJSONSz
 			if c.MessagesJSONSz > domain.MaxBatchSerializedBytes {
 				t.Fatalf("batch %d exceeded 1.5 MiB limit: %d > %d", c.CallIndex, c.MessagesJSONSz, domain.MaxBatchSerializedBytes)
 			}
+		}
+		if totalSerialized <= domain.MaxBatchSerializedBytes {
+			t.Fatalf("expected total serialized payload > 1.5 MiB to prove byte-cap splitting, got %d <= %d", totalSerialized, domain.MaxBatchSerializedBytes)
 		}
 	})
 }
