@@ -1,5 +1,6 @@
 # PostPerch v0.4 Spec（本地 Web 收件箱）
 
+> **历史归档参考规格**：本文档记录已于阶段 C `PR-C4` 正式退场的早期 TypeScript 原型栈（开发里程碑 `v0.4`，非已发布版本），仅保留用于历史设计追溯；当前主线架构与实现请查阅 [PostPerch Desktop 正式规格](desktop.md) 与 [架构说明](../architecture.md)。
 > 本文档为 PostPerch v0.4 的定稿规格，建立在 [PostPerch v0.2 规格](postperch-v0.2.md) 与 [PostPerch v0.3 规格](postperch-v0.3.md) 之上。v0.4 **不改动 PostPerch 核心 `src/` 协议、数据库结构与根包运行时依赖**，也不提前定型插件底座，聚焦于交付独立的一等本地 Web 客户端 `@postperch/web-inbox`（`apps/web-inbox`），让人能够直观浏览收件箱、复核 Agent 分拣、按需外发并核查异常交付。
 > 历史说明：本文档中的 `v0.2`～`v0.4` 仅表示早期开发里程碑，不代表已发布的 SemVer 产品版本；产品版本治理见 [版本管理与发布说明](../release.md)。
 

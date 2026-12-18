@@ -258,21 +258,18 @@ func TestM5StartupFirstInteractiveErrorGatingAndOrderR3(t *testing.T) {
 	}
 }
 
-func resolveM5TSInteropDeps(t *testing.T, desktopDir string) (nodeBin, sdkBase string, ok bool) {
-	t.Helper()
-	requireInterop := strings.TrimSpace(os.Getenv("POSTPERCH_REQUIRE_TS_INTEROP")) == "1"
-
-	nodeBin, err := exec.LookPath("node")
+func resolveM5TSInteropDepsWith(
+	desktopDir string,
+	getenv func(string) string,
+	lookPath func(string) (string, error),
+) (nodeBin, sdkBase string, checked []string, err error) {
+	nodeBin, err = lookPath("node")
 	if err != nil {
-		if requireInterop {
-			t.Fatalf("POSTPERCH_REQUIRE_TS_INTEROP=1: node binary is required for M5 real TS MCP client acceptance: %v", err)
-		}
-		t.Skipf("skipping M5 real TS MCP client interop subtest: node binary not found in PATH (set POSTPERCH_REQUIRE_TS_INTEROP=1 to fail instead of skip): %v", err)
-		return "", "", false
+		return "", "", nil, fmt.Errorf("node binary not found in PATH: %w", err)
 	}
 
 	var candidates []string
-	if envDir := strings.TrimSpace(os.Getenv("POSTPERCH_MCP_SDK_DIR")); envDir != "" {
+	if envDir := strings.TrimSpace(getenv("POSTPERCH_MCP_SDK_DIR")); envDir != "" {
 		cleanEnv := filepath.Clean(envDir)
 		candidates = append(candidates,
 			filepath.Join(cleanEnv, "dist", "esm"),
@@ -282,27 +279,98 @@ func resolveM5TSInteropDeps(t *testing.T, desktopDir string) (nodeBin, sdkBase s
 	}
 	candidates = append(candidates,
 		filepath.Join(desktopDir, "testdata", "ts-interop", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm"),
-		filepath.Join(desktopDir, "..", "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm"),
 	)
 
-	var checked []string
 	for _, cand := range candidates {
 		clean := filepath.Clean(cand)
 		checked = append(checked, clean)
 		if _, statErr := os.Stat(filepath.Join(clean, "client", "streamableHttp.js")); statErr == nil {
 			if _, idxErr := os.Stat(filepath.Join(clean, "client", "index.js")); idxErr == nil {
 				if _, typesErr := os.Stat(filepath.Join(clean, "types.js")); typesErr == nil {
-					return nodeBin, clean, true
+					return nodeBin, clean, checked, nil
 				}
 			}
 		}
 	}
+	return "", "", checked, fmt.Errorf("@modelcontextprotocol/sdk not found (checked: %s)", strings.Join(checked, ", "))
+}
+
+func resolveM5TSInteropDeps(t *testing.T, desktopDir string) (nodeBin, sdkBase string, ok bool) {
+	t.Helper()
+	requireInterop := strings.TrimSpace(os.Getenv("POSTPERCH_REQUIRE_TS_INTEROP")) == "1"
+
+	nodeBin, sdkBase, _, err := resolveM5TSInteropDepsWith(desktopDir, os.Getenv, exec.LookPath)
+	if err == nil {
+		return nodeBin, sdkBase, true
+	}
 
 	if requireInterop {
-		t.Fatalf("POSTPERCH_REQUIRE_TS_INTEROP=1: @modelcontextprotocol/sdk not found (checked: %s); run pnpm install --frozen-lockfile or set POSTPERCH_MCP_SDK_DIR", strings.Join(checked, ", "))
+		t.Fatalf("POSTPERCH_REQUIRE_TS_INTEROP=1: %v (run \"pnpm install --frozen-lockfile\" in apps/desktop/testdata/ts-interop or set POSTPERCH_MCP_SDK_DIR)", err)
 	}
-	t.Skipf("skipping M5 real TS MCP client interop subtest: @modelcontextprotocol/sdk not found (checked: %s); set POSTPERCH_MCP_SDK_DIR, install under apps/desktop/testdata/ts-interop/node_modules, or run pnpm install --frozen-lockfile at repo root (set POSTPERCH_REQUIRE_TS_INTEROP=1 to fail instead of skip)", strings.Join(checked, ", "))
+	t.Skipf("skipping M5 real TS MCP client interop subtest: %v (set POSTPERCH_MCP_SDK_DIR or run \"pnpm install --frozen-lockfile\" in apps/desktop/testdata/ts-interop; set POSTPERCH_REQUIRE_TS_INTEROP=1 to fail instead of skip)", err)
 	return "", "", false
+}
+
+func TestResolveM5TSInteropDepsPriorityAndNoRootFallback(t *testing.T) {
+	t.Parallel()
+
+	mkSDK := func(t *testing.T, esmDir string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(esmDir, "client"), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", esmDir, err)
+		}
+		for _, rel := range []string{
+			filepath.Join("client", "streamableHttp.js"),
+			filepath.Join("client", "index.js"),
+			"types.js",
+		} {
+			if err := os.WriteFile(filepath.Join(esmDir, rel), []byte("export {}\n"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+	}
+
+	repoDir := t.TempDir()
+	desktopDir := filepath.Join(repoDir, "apps", "desktop")
+	if err := os.MkdirAll(desktopDir, 0o755); err != nil {
+		t.Fatalf("mkdir desktopDir: %v", err)
+	}
+
+	fakeLookPath := func(name string) (string, error) { return "/usr/local/bin/" + name, nil }
+	missingNode := func(string) (string, error) { return "", exec.ErrNotFound }
+
+	if _, _, _, err := resolveM5TSInteropDepsWith(desktopDir, func(string) string { return "" }, missingNode); err == nil {
+		t.Fatalf("expected error when node is missing")
+	}
+
+	// Legacy repo root node_modules must NOT be used as a fallback.
+	rootESM := filepath.Join(repoDir, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm")
+	mkSDK(t, rootESM)
+	if _, got, _, err := resolveM5TSInteropDepsWith(desktopDir, func(string) string { return "" }, fakeLookPath); err == nil {
+		t.Fatalf("legacy repo root node_modules must not be used as fallback, got %q", got)
+	}
+
+	// Standalone apps/desktop/testdata/ts-interop/node_modules resolves cleanly.
+	testdataESM := filepath.Join(desktopDir, "testdata", "ts-interop", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm")
+	mkSDK(t, testdataESM)
+	_, got, _, err := resolveM5TSInteropDepsWith(desktopDir, func(string) string { return "" }, fakeLookPath)
+	if err != nil || got != testdataESM {
+		t.Fatalf("testdata priority: got (%q, %v), want (%q, nil)", got, err, testdataESM)
+	}
+
+	// POSTPERCH_MCP_SDK_DIR overrides testdata/ts-interop/node_modules.
+	envPkgDir := filepath.Join(t.TempDir(), "custom-sdk")
+	envESM := filepath.Join(envPkgDir, "dist", "esm")
+	mkSDK(t, envESM)
+	_, got, _, err = resolveM5TSInteropDepsWith(desktopDir, func(k string) string {
+		if k == "POSTPERCH_MCP_SDK_DIR" {
+			return envPkgDir
+		}
+		return ""
+	}, fakeLookPath)
+	if err != nil || got != envESM {
+		t.Fatalf("env priority: got (%q, %v), want (%q, nil)", got, err, envESM)
+	}
 }
 
 func TestM5FullBaseEndToEndAcceptance(t *testing.T) {

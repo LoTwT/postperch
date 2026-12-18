@@ -1,5 +1,6 @@
 # PostPerch v0.3 Spec（最小闭环与插件边界）
 
+> **历史归档参考规格**：本文档记录已于阶段 C `PR-C4` 正式退场的早期 TypeScript 原型栈（开发里程碑 `v0.3`，非已发布版本），仅保留用于历史设计追溯；当前主线架构与实现请查阅 [PostPerch Desktop 正式规格](desktop.md) 与 [架构说明](../architecture.md)。
 > 本文档定义 PostPerch v0.3 的最小端到端闭环规格与早期插件边界，建立在 [PostPerch v0.2 规格](postperch-v0.2.md) 之上。v0.3 **不改动 PostPerch 核心协议与核心依赖**，聚焦于通过进程外 MCP Client 插件跑通「真实入站 → 分拣决策 → 定向外推 → 目标触达」的完整闭环。
 > 历史说明：本文档中的 `v0.2` / `v0.3` 仅表示早期开发里程碑，不代表已发布的 SemVer 产品版本；产品版本治理见 [版本管理与发布说明](../release.md)。
 

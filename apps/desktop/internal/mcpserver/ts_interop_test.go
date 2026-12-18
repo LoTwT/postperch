@@ -58,7 +58,6 @@ func resolveTSInteropDeps(
 	}
 	candidates = append(candidates,
 		filepath.Join(desktopDir, "testdata", "ts-interop", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm"),
-		filepath.Join(desktopDir, "..", "..", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm"),
 	)
 
 	for _, cand := range candidates {
@@ -104,28 +103,27 @@ func TestResolveTSInteropDepsPriorityAndGating(t *testing.T) {
 		t.Fatalf("expected error when node is missing")
 	}
 
-	// 2. Missing SDK in all 3 locations fails resolution.
+	// 2. Missing SDK in both allowed locations fails resolution.
 	if _, _, _, err := resolveTSInteropDeps(desktopDir, func(string) string { return "" }, fakeLookPath); err == nil {
 		t.Fatalf("expected error when SDK is absent")
 	}
 
-	// 3. Fallback to repo root node_modules.
+	// 3. Legacy repo root node_modules must NOT be used as a fallback.
 	rootESM := filepath.Join(repoDir, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm")
 	mkSDK(t, rootESM)
-	_, got, _, err := resolveTSInteropDeps(desktopDir, func(string) string { return "" }, fakeLookPath)
-	if err != nil || got != rootESM {
-		t.Fatalf("root fallback: got (%q, %v), want (%q, nil)", got, err, rootESM)
+	if _, got, _, err := resolveTSInteropDeps(desktopDir, func(string) string { return "" }, fakeLookPath); err == nil {
+		t.Fatalf("legacy repo root node_modules must not be used as fallback, got %q", got)
 	}
 
-	// 4. apps/desktop/testdata/ts-interop/node_modules overrides repo root.
+	// 4. apps/desktop/testdata/ts-interop/node_modules resolves when installed.
 	testdataESM := filepath.Join(desktopDir, "testdata", "ts-interop", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm")
 	mkSDK(t, testdataESM)
-	_, got, _, err = resolveTSInteropDeps(desktopDir, func(string) string { return "" }, fakeLookPath)
+	_, got, _, err := resolveTSInteropDeps(desktopDir, func(string) string { return "" }, fakeLookPath)
 	if err != nil || got != testdataESM {
 		t.Fatalf("testdata priority: got (%q, %v), want (%q, nil)", got, err, testdataESM)
 	}
 
-	// 5. POSTPERCH_MCP_SDK_DIR overrides both testdata and repo root.
+	// 5. POSTPERCH_MCP_SDK_DIR overrides testdata/ts-interop/node_modules.
 	envPkgDir := filepath.Join(t.TempDir(), "custom-sdk")
 	envESM := filepath.Join(envPkgDir, "dist", "esm")
 	mkSDK(t, envESM)
@@ -153,9 +151,9 @@ func TestRealTypeScriptMCPClientInterop(t *testing.T) {
 	nodeBin, sdkBase, _, err := resolveTSInteropDeps(desktopDir, os.Getenv, exec.LookPath)
 	if err != nil {
 		if requireTSInterop(os.Getenv) {
-			t.Fatalf("POSTPERCH_REQUIRE_TS_INTEROP=1: %v (run pnpm install --frozen-lockfile or set POSTPERCH_MCP_SDK_DIR)", err)
+			t.Fatalf("POSTPERCH_REQUIRE_TS_INTEROP=1: %v (run \"pnpm install --frozen-lockfile\" in apps/desktop/testdata/ts-interop or set POSTPERCH_MCP_SDK_DIR)", err)
 		}
-		t.Skipf("skipping TS MCP Client interop test: %v (set POSTPERCH_MCP_SDK_DIR, install under apps/desktop/testdata/ts-interop/node_modules, or run pnpm install --frozen-lockfile at repo root; set POSTPERCH_REQUIRE_TS_INTEROP=1 to fail instead of skip)", err)
+		t.Skipf("skipping TS MCP Client interop test: %v (set POSTPERCH_MCP_SDK_DIR or run \"pnpm install --frozen-lockfile\" in apps/desktop/testdata/ts-interop; set POSTPERCH_REQUIRE_TS_INTEROP=1 to fail instead of skip)", err)
 	}
 
 	desktopVersion, err := buildinfo.ReadDesktopVersion(desktopDir)

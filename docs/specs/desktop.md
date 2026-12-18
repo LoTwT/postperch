@@ -1,8 +1,8 @@
 # PostPerch Desktop 正式规格
 
-> **状态**：已定稿并持续随实现同步。M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）、M6-1 官方插件目录与受控代理/枚举 UI（`PR #25–#29`）、阶段 A 解耦与稳定性加固（`PR-A1`/`PR-A2` #30–#31）、阶段 B 一等事项实体模型、`github-source v1.2.0` 与异步单飞实体收件箱 UI（`PR-B1`–`PR-B3`）、阶段 C `PR-C1`（Schema v5 FTS5 中英文全文搜索、UI 人工多选批量分拣与受控数据保留清理）、`PR-C2`（`host.crypto.hasHmacSecret`、已发 POST 后 `redirect_blocked` 语义对齐、可选凭据 UI 标识与官方 Target 插件 `postperch.webhook-target v1.0.0`）以及 `PR-C3`（官方 Source 插件 `postperch.rss-source v1.0.0`，支持 RSS 2.0 / Atom 1.0、多编码转码、首次截断抑制基线与终批原子发布 ETag）均已落实；桌面端三款官方业务插件全部就位，已满足 Sunset Gate 业务插件条件，并通过 `apps/desktop/VERSION` 与 `.github/workflows/desktop-ci.yml` 解耦旧 TS 栈。
+> **状态**：已定稿并持续随实现同步。M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）、M6-1 官方插件目录与受控代理/枚举 UI（`PR #25–#29`）、阶段 A 解耦与稳定性加固（`PR-A1`/`PR-A2` #30–#31）、阶段 B 一等事项实体模型、`github-source v1.2.0` 与异步单飞实体收件箱 UI（`PR-B1`–`PR-B3`），以及阶段 C 全部四步——`PR-C1`（Schema v5 FTS5 中英文全文搜索、UI 人工多选批量分拣与受控数据保留清理）、`PR-C2`（`host.crypto.hasHmacSecret`、已发 POST 后 `redirect_blocked` 语义对齐、可选凭据 UI 标识与官方 Target 插件 `postperch.webhook-target v1.0.0`）、`PR-C3`（官方 Source 插件 `postperch.rss-source v1.0.0`）与 `PR-C4`（自包含 `apps/desktop/testdata/ts-interop/` 夹具、单栈 CI 切换、旧版 TS 栈正式退场与全仓文档单栈化收口）——均已落实。Sunset Gate 已正式达成，当前仓库为纯 Go Desktop 单栈架构，三款官方业务插件（`github-source v1.2.0`、`webhook-target v1.0.0`、`rss-source v1.0.0`）全部就位。
 > **当前版本**：`apps/desktop/VERSION` 为 `0.0.1-dev.0`（暂不创建 Tag、GitHub Release 或公开发布；M0-B 初始立项基线为 `bc2075fdc9ee9c49cc6f5e0cd9504a7344ea28b8`）。
-> **关联文档**：插件宿主与安全沙箱细则见 [moejs 全插件化底座规格](moejs-plugins.md)；产品版本治理见 [版本管理与发布说明](../release.md)；现有 TS 核心架构与开发基线见 [架构说明](../architecture.md) 与 [开发与验证指南](../development.md)。
+> **关联文档**：插件宿主与安全沙箱细则见 [moejs 全插件化底座规格](moejs-plugins.md)；产品版本治理见 [版本管理与发布说明](../release.md)；单栈架构与开发门禁见 [架构说明](../architecture.md) 与 [开发与验证指南](../development.md)。
 
 ## 章节导览
 
@@ -42,7 +42,7 @@ PostPerch Desktop 是面向 macOS 的纯 Go 单二进制原生桌面应用，集
 | **保持与 TS 相同语义的行为** | • `message_create` 按 `(source_id, external_id)` 直接去重返回 `deduplicated: true`，不比较新旧消息内容<br>• 固定 3 位毫秒 UTC 时间戳（`2006-01-02T15:04:05.000Z`）与 `(received_at DESC, id DESC)` 文本键集分页<br>• `delivery_id` 目标按剩余尝试次数重试 vs `unknown` 目标不自动重试、`max_attempts` 上限与错误码<br>• 迟到 `delivery_report` 遇已过期租约时先提交过期结算及 Outbox 事件再返 `claim_not_active`<br>• 收件箱 5 分组（待分拣 / 跟进中 / 已归档 / 已忽略 / **Agent 忽略**）+ 可叠加「仅未读」与来源/标签筛选<br>• 打开消息不自动标为已读；无损标签保护；外发幂等 `request_id` 持久化恢复与 `unknown` 二次确认<br>• Paper · Sky 亮色视觉色板与防误操作护栏（对齐 [PostPerch v0.4 规格](postperch-v0.4.md)） |
 | **Desktop 主动强化的行为** | • **唯一核心所有权**：原生 UI 与内置插件进程内直调 Go Application Service，单实例常驻菜单栏<br>• **一等事项实体（`sources` / `entities`）与分拣联动矩阵（Schema v4→v5）**：`entities` 作为分拣/已读/标签/摘要唯一真源，支持 7×4 上游观测分拣联动（含可选 `auto_archive_on_terminal`、静默快照零副作用、`system` 内部状态机身份）、跨重装原子来源恢复与 `human_dismiss_protected` 防多步绕过保护<br>• **中英文全文搜索（Schema v5 FTS5）**：基于 `entity_search_docs` 稳定 `doc_id` 映射表 + `entity_search_fts`（FTS5 `trigram`），全部 7 处实体写路径事务内强一致维护；`>=3` rune 词项走双引号纯字面短语防语法注入，`1–2` rune 短词走字面量子串匹配，多词 `AND` 并与分组/来源/未读/标签筛选及键集分页无缝组合（同时覆盖 UI 与 MCP `entity_list`）<br>• **UI 人工多选批量分拣（仅限人工，不暴露 MCP）**：单 `BEGIN IMMEDIATE` 事务按锁定的 `{entity_id, expected_revision}` 逐项校验（仅 `triage_conflict`/`not_found` 记入部分失败，任何 SQL/FTS/事件写错或取消整批回滚），与标签筛选面板互斥收起守住 `900×600` 高度预算<br>• **受控数据保留与清理**：默认自动保留 30 天事件日志（至少保留 5,000 条实际记录），超期归档/已忽略实体老化清理默认关闭可按需开启；全程 `foreign_keys = ON` 破环微批删除并严格保护待分拣/跟进中/未决交付项；事件连续前缀清理单调推进 `events_pruned_through_seq` 并在 `event_list` 声明 `gap_detected`<br>• **原子分拣保护与三态补丁**：写事务内严格按人工保护/`human_dismiss_protected` → `triage_revision` CAS → `based_on_seq` 顺序校验；区分 `preserve`/`clear`/`set`；冲突返最新快照且确认覆盖仍走 CAS<br>• **交付目标强绑定（R5-a / R5-b）**：`target_configs` tombstone 软删 + 不可复用 `instance_id` + 事务内单调递增 `config_revision` + 持久化单调「可能已发送」事实 `send_attempted`<br>• **高精度 JSON 等价校验**：`delivery_report` 重复/冲突载荷与空写幂等保留大整数精度（防 `float64` 精度丢失）<br>• **外部 MCP 默认关闭与最小权限**：独立高熵 Bearer Token、轮换即断旧 SSE、仅 5 工具（`entity_list`/`entity_get`/`entity_triage`/`message_get`/`event_list`）与 2 资源 URI 白名单<br>• **统一 `moejs` 插件宿主**：静态 Manifest 预审 + SHA-256 哈希绑定授权、IP 级 SSRF、R2-a 宿主受控解压与全出口脱敏<br>• **桌面系统能力**：登录自启（第一期底座必选）、`Power.OnResume` + `KeepRunning` 休眠保活、编译期生产/开发凭据隔离 |
 | **明确停止支持或破坏性变更的能力** | • **破坏性独立 Desktop Schema（无旧 TS `v1` 导入）**：PostPerch 此前未投入真实使用，Desktop 从头建立独立数据目录与干净 Schema，**不实现旧 TS `v1` SQLite 数据库导入或双向共写**<br>• **取消直连 SQLite 的 `stdio` MCP**：杜绝多进程争抢写锁及分裂 EventBus / 租约闹钟（若远期确有需要，仅允许极薄的 `stdio → local HTTP` 代理）<br>• **取消外部 Agent `override_human`**：外部 MCP 工具白名单彻底排除 `override_human`，且不向外部 Agent 暴露 `message_create`、`message_set_read`、`delivery_create`、`delivery_claim`、`delivery_report` 或任何批量写工具 |
-| **M6+ / 阶段 C 后续与延后能力** | • 官方插件目录三款官方业务插件已全部就位：`postperch.github-source v1.2.0`（[github-source.md](github-source.md)）、`postperch.rss-source v1.0.0`（[rss-source.md](rss-source.md)）与 `postperch.webhook-target v1.0.0`（[webhook-target.md](webhook-target.md)），已满足 Sunset Gate 业务插件条件；旧 TS 栈退场与自包含 TS 互操作夹具将在阶段 C `PR-C4` 实施（底座验收继续使用外置 Canary 插件夹具）<br>• GitHub 私有仓隔离、插件市场与在线 npm 安装<br>• 深色模式、多语言、精准未读数字红点角标、收藏、自主无人值守常驻分拣 Agent<br>• 自动更新、Windows / Linux 分发、SQLite 在线备份与恢复 UI、正式发布 Tag / GitHub Release |
+| **已完成的三款官方业务插件与延后能力** | • 官方插件目录三款官方业务插件已全部就位：`postperch.github-source v1.2.0`（[github-source.md](github-source.md)）、`postperch.webhook-target v1.0.0`（[webhook-target.md](webhook-target.md)）与 `postperch.rss-source v1.0.0`（[rss-source.md](rss-source.md)）；Sunset Gate 已正式达成，旧版 TS 栈已于阶段 C `PR-C4` 正式退场并保留自包含 `apps/desktop/testdata/ts-interop/` 互操作夹具（底座验收继续使用外置 Canary 插件夹具）<br>• 后续延后能力：GitHub 私有仓隔离、插件市场与在线 npm 安装、深色模式、多语言、精准未读数字红点角标、收藏、自主无人值守常驻分拣 Agent、自动更新、Windows / Linux 分发、SQLite 在线备份与恢复 UI、正式发布 Tag / GitHub Release |
 
 ---
 
@@ -50,39 +50,37 @@ PostPerch Desktop 是面向 macOS 的纯 Go 单二进制原生桌面应用，集
 
 ### 2.1 目录布局与工具链隔离规范
 
-Desktop 纯 Go 模块固定位于 `apps/desktop/`（不含 `package.json`），与现有 TypeScript Monorepo 严格物理隔离。自 `PR-1a` 起须同步配置以下隔离项：
+Desktop 纯 Go 模块固定位于 `apps/desktop/`（不含生产态 Node 依赖），仓库已于 `PR-C4` 完成旧版 TS 栈退场，当前仅保留：
 
-| 文件 | 隔离规则与目的 |
-|---|---|
-| `pnpm-workspace.yaml` | 显式添加 `"!apps/desktop"`，防止 `pnpm --filter "./apps/*"` 将纯 Go 目录误识别为 JS/TS 工作区包 |
-| `.oxlintrc.json` | 精确排除 `apps/desktop/**`，避免 `oxlint` 误扫 Go 源码、构建目录或 `apps/desktop/testdata/canary/` 下的单文件 JS/TS 测试夹具 |
-| `.oxfmtrc.json` | 在 `ignorePatterns` 中精确排除 `apps/desktop/**`，避免 `oxfmt` 改动或误检桌面夹具与配置 |
-| `.gitignore` | 新增 `apps/desktop/build/` 与 `*.app/`，防止本地编译产物和签名包意外入库 |
+- `apps/desktop/`：纯 Go 桌面应用源码、内嵌官方单文件插件（`apps/desktop/plugins/official/`）、外置 Canary 测试夹具（`apps/desktop/testdata/canary/`）与独立 TS MCP SDK 互操作夹具（`apps/desktop/testdata/ts-interop/`，含锁定 `@modelcontextprotocol/sdk@1.32.2` 与 `pnpm@12.23.0` 的 `package.json` + `pnpm-lock.yaml`）；
+- `.gitignore`：覆盖 `node_modules/`（含 `apps/desktop/testdata/ts-interop/node_modules/`）、`apps/desktop/build/` 与 `*.app/`，防止本地编译产物、依赖目录与签名包意外入库。
 
 **Go 质量门禁约定**：
 
-- 仓库已配置独立桌面端 Go CI 工作流 [`.github/workflows/desktop-ci.yml`](../../.github/workflows/desktop-ci.yml)，拆分为纯 Go 门禁 job **`desktop-go-pure`**（不安装 Node / 不执行 `pnpm install`）与真实 TS SDK 互操作 job **`desktop-mcp-ts-interop`**（强制 `POSTPERCH_REQUIRE_TS_INTEROP=1`）；`pnpm check` 仅覆盖维护冻结中的 TS 根包、`plugins/*` 与 `apps/web-inbox`，**不覆盖 Go 代码**。
-- 凡涉及 `apps/desktop/` 的 PR，合入前必须在本地与 CI 通过全套 Go 门禁（并在仓库存在 TS 旧栈时确认 `pnpm check` 零破坏）：
+- 仓库配置的单栈桌面端 CI 工作流 [`.github/workflows/desktop-ci.yml`](../../.github/workflows/desktop-ci.yml) 拆分为纯 Go 门禁 job **`desktop-go-pure`**（零 Node / 零 `node_modules`）与真实 TS SDK 互操作 job **`desktop-mcp-ts-interop`**（基于 `apps/desktop/testdata/ts-interop/pnpm-lock.yaml` 与 `POSTPERCH_REQUIRE_TS_INTEROP=1` 强门禁，SDK 探测严格限定 2 级：`POSTPERCH_MCP_SDK_DIR` → `apps/desktop/testdata/ts-interop/node_modules`）。
+- 凡涉及 `apps/desktop/` 的 PR，合入前必须在本地与 CI 通过双洁净环境门禁：
   ```bash
-  # 在 apps/desktop/ 目录下执行纯 Go 门禁（无需 node_modules）
+  # 环境 A：纯 Go 洁净门禁（零 node_modules）
+  cd apps/desktop
   gofmt -l .                                  # 必须输出为空
   GOTOOLCHAIN=auto CGO_ENABLED=0 go vet ./...
   GOTOOLCHAIN=auto CGO_ENABLED=0 go tool mygo vet
   GOTOOLCHAIN=auto CGO_ENABLED=0 go test -count=1 ./...
-  GOTOOLCHAIN=auto CGO_ENABLED=1 go test -race -count=1 ./...
+  GOTOOLCHAIN=auto CGO_ENABLED=1 go test -race -p 2 -timeout 15m -count=1 ./...
   GOTOOLCHAIN=auto CGO_ENABLED=0 go test -tags postperch_dev -count=1 ./internal/buildinfo ./internal/secrets ./internal/application
   ./scripts/build-macos.sh --print-version
-  # 含 TS MCP SDK 互操作强校验（需 node 与 @modelcontextprotocol/sdk 就绪）
-  POSTPERCH_REQUIRE_TS_INTEROP=1 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -count=1 ./internal/mcpserver ./internal/ui
-  # 在仓库根目录执行（TS 旧栈维护冻结基线）
-  pnpm check
+
+  # 环境 B：独立 testdata/ts-interop SDK 强校验（缺失依赖直接硬失败）
+  (cd testdata/ts-interop && pnpm install --frozen-lockfile)
+  POSTPERCH_REQUIRE_TS_INTEROP=1 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/mcpserver -run '^TestRealTypeScriptMCPClientInterop$'
+  POSTPERCH_REQUIRE_TS_INTEROP=1 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run '^TestM5FullBaseEndToEndAcceptance$'
   ```
 
 ### 2.2 桌面端自有版本源与派生注入
 
-遵循 [版本管理与发布说明](../release.md) 的版本治理原则，桌面端已与旧 TS 栈根 `package.json` 解耦：
+遵循 [版本管理与发布说明](../release.md) 的版本治理原则，桌面端以独立版本文件作为全仓唯一权威版本源：
 
-- **桌面端唯一权威版本源**：[`apps/desktop/VERSION`](../../apps/desktop/VERSION)（单行合法 SemVer 2.0.0，结尾换行；当前为 `0.0.1-dev.0`）。生产代码与纯 Go 测试不依赖根 `package.json` 或 Node.js。
+- **桌面端唯一权威版本源**：[`apps/desktop/VERSION`](../../apps/desktop/VERSION)（单行合法 SemVer 2.0.0，结尾换行；当前为 `0.0.1-dev.0`）。生产代码与纯 Go 测试零 Node.js 依赖。
 - **禁止硬编码版本**：严禁在 `apps/desktop/mygo.json`、Go 源码或 MCP `Implementation.Version` 中硬编码 `0.1.0` 等伪版本号；**`apps/desktop/mygo.json` 明确不写 `version` 字段**（由 `internal/buildinfo/buildinfo_test.go` 单测强约束）。
 - **派生注入机制**：
   1. **Go 运行时版本**：[`apps/desktop/scripts/build-macos.sh`](../../apps/desktop/scripts/build-macos.sh) 以纯 POSIX / macOS `/bin/bash 3.2` 直接读取 `apps/desktop/VERSION` 并校验 SemVer，通过 `-ldflags "-X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.ProductVersion=postperch.version=<semver> -X github.com/LoTwT/postperch/apps/desktop/internal/buildinfo.CommitSHA=<sha> -X github.com/egoist/mygo.packageVersion=<semver>"` 注入二进制，统一供应 MCP `Implementation.Version`、`--version` 输出、诊断页面与宿主元信息；未注入（如裸 `go test`）时回退为 `0.0.0-dev`（`buildinfo.DevFallbackVersion`），并在 `build-macos.sh --verify-binary` 中拦截生产构建遗漏。
@@ -91,8 +89,8 @@ Desktop 纯 Go 模块固定位于 `apps/desktop/`（不含 `package.json`），�
 
 ### 2.3 TS 旧栈维护冻结与退场条件
 
-1. **维护冻结时机**：自 **`PR-1a` 合并启动起**，仓库根部 TS 核心（`src/`）及相关旧栈进入**维护冻结（Maintenance Freeze）**——仅保持 `pnpm check` 绿灯，不再同步追加 Desktop 新增特性，避免长期双核心双维护。
-2. **退场条件（Sunset Gate）**：待 **M5 底座 `.app` 验收通过** 且 **M6 官方业务插件（RSS / 公开 GitHub / Webhook）全部完成验收** 后，由用户决策是否归档或移除 TS 核心与旧版 `apps/web-inbox`。**当前状态**：M5 底座 `.app` 验收与全部三款官方业务插件（`postperch.github-source v1.2.0`、`postperch.webhook-target v1.0.0`、`postperch.rss-source v1.0.0`）均已完成验收，Sunset Gate 业务插件条件已满足，待 `PR-C4` 执行正式退场。
+1. **历史维护冻结期（`PR-1a`–`PR-C3`）**：自 `PR-1a` 合并起，早期 TS 原型栈进入维护冻结，仅保持基线绿灯、不再同步追加 Desktop 新特性。
+2. **Sunset Gate 正式达成与退场完成（`PR-C4`）**：M5 底座 `.app` 与全部三款官方业务插件（`postperch.github-source v1.2.0`、`postperch.webhook-target v1.0.0`、`postperch.rss-source v1.0.0`）均已通过验收合入 `main`，Sunset Gate 全部条件正式达成；`PR-C4` 已按授权移除旧版 TS 栈代码与根配置文件，将真实 `@modelcontextprotocol/sdk` 互操作测试迁移至自包含 `apps/desktop/testdata/ts-interop/` 夹具，并保留 `docs/specs/postperch-v0.1.md`～`v0.4.md` 为历史归档参考规格。
 
 ---
 
@@ -193,7 +191,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 
 ### 4.3 规范化 JSON 深度等价比较归属纠偏
 
-- **`message_create` 直接去重**：与 `origin/main` 的 `src/store/sqlite-store.ts` 保持完全一致——遇到已存在的 `(source_id, external_id)` 直接返回已有消息及 `deduplicated: true`，**不比较新旧内容**，也不报错。
+- **`message_create` 直接去重**：延续既有消息幂等契约——遇到已存在的 `(source_id, external_id)` 直接返回已有消息及 `deduplicated: true`，**不比较新旧内容**，也不报错。
 - **保留大整数精度的规范化 JSON 深度等价比较**：专门归属于：
   1. `delivery_report` 对已接受的 `finalized_by = "sender"` 同 `claim_id` 终态执行重复/冲突载荷校验（比对 `receipt` 或 `error`）；
   2. 空写幂等校验（判断传入载荷与已存储规范化 JSON 是否语义等价）。
@@ -390,7 +388,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | **关窗隐藏后台 CPU** | 30 次采样均值 `0.153%`（第 3–30 次均为 `0.0%`） | 强门禁项 | `≤ 1.0%` | `> 3.0%` |
 | **多轮压测内存与协程趋势** | 200 轮 `moejs`+SQLite 压测 `goroutines 8→8`、`HeapAlloc 15.32→15.33 MB` | 强门禁项 | 多轮采样无持续单调爬升且零 SQLite 错误（`F6`/`F14`） | 出现持续泄漏趋势即阻断合并 |
 
-**构建产物溯源门禁（`R7`）**：M5 验收构建的本地 `.app` 必须来自干净最终 Head，经 `go version -m <app-binary>` 核验满足 `CGO_ENABLED=0`、`vcs.revision == Head`、`vcs.modified == false`，并留存原始可追溯的 `go test`、`mygo vet`、`pnpm check` 与 `footprint` 实测日志。
+**构建产物溯源门禁（`R7`）**：发布与验收构建的本地 `.app` 必须来自干净最终 Head，经 `go version -m <app-binary>` 核验满足 `CGO_ENABLED=0`、`vcs.revision == Head`、`vcs.modified == false`，并留存原始可追溯的 `go test`、`mygo vet` 与 `footprint` 实测日志。
 
 ### 7.2 `THIRD_PARTY_NOTICES` 依赖归属表
 
@@ -454,10 +452,10 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 
 | 批次 | PR 编号 | 里程碑 | 前置依赖 / 并行关系 | 核心交付范围与退出门禁 |
 |---|---|---|---|---|
-| **第 1 批** | **`PR-0`** | M0-B | `origin/main` | 落盘 `docs/specs/desktop.md`、`docs/specs/moejs-plugins.md`，更新 `docs/index.md`；链接与 `pnpm check` 零破坏 |
-| **第 2 批** | **`PR-1a`** | M2a-1 | 依赖 `PR-0` | `apps/desktop/` Go 模块脚手架与工具链隔离（`pnpm-workspace.yaml`、`!apps/desktop`、`.oxlintrc.json`/`.oxfmtrc.json`/`.gitignore`）+ 全新破坏性 Desktop SQLite Schema（`user_version` 校验拒高版本，无旧 TS 导入）、单写者/`BEGIN IMMEDIATE` + 独立清理上下文 `ROLLBACK` 坏连接丢弃（`R1-a`）+ 消息去重/固定 `.000Z` 键集分页/原子 `triage_revision` CAS + 人工保护 + 三态补丁（`R6`）；**自此 PR 合并起 TS `src/` 进入维护冻结** |
+| **第 1 批** | **`PR-0`** | M0-B | `origin/main` | 落盘 `docs/specs/desktop.md`、`docs/specs/moejs-plugins.md`，更新 `docs/index.md`；文档链接零破坏（历史双栈过渡期同步保持旧栈门禁通过） |
+| **第 2 批** | **`PR-1a`** | M2a-1 | 依赖 `PR-0` | `apps/desktop/` Go 模块脚手架与历史双栈工具链隔离 + 全新破坏性 Desktop SQLite Schema（`user_version` 校验拒高版本，无旧 TS 导入）、单写者/`BEGIN IMMEDIATE` + 独立清理上下文 `ROLLBACK` 坏连接丢弃（`R1-a`）+ 消息去重/固定 `.000Z` 键集分页/原子 `triage_revision` CAS + 人工保护 + 三态补丁（`R6`）；**自此 PR 合并起早期 TS 栈进入维护冻结** |
 | **第 2 批** | **`PR-1b`** | M2a-2 | 依赖 `PR-1a` | 交付状态机（`request_id`、`R5-a` tombstone/不可复用 `instance_id`/单调 `config_revision`、`R5-b` 持久化单调 `send_attempted`、高精度 JSON `delivery_report` 重复/冲突校验、租约过期全分支与迟到报告先提交结算再返 `claim_not_active`）+ 释放写锁后异常隔离 EventBus（`F9`）+ 租约单闹钟 |
-| **第 2 批** | **`PR-2a`** | M2b-1 | 依赖 `PR-1b` | 单实例 Go 原生应用壳、开发/生产独立数据目录、编译期隔离凭据模块（生产强制 `mygo.Secrets` 拒/忽略 `POSTPERCH_DEV_SECRETS_FILE`，非生产显式 `0600` 文件开关与负向测试）、`Power.OnResume`/`KeepRunning` 接入租约闹钟、**登录自启系统能力接入**、最薄可运行 MyGo `v1.0.0-beta.2` 原生窗口与菜单栏、首次可签名 `.app` 构建骨架与根 `package.json` 版本单一来源派生注入 |
+| **第 2 批** | **`PR-2a`** | M2b-1 | 依赖 `PR-1b` | 单实例 Go 原生应用壳、开发/生产独立数据目录、编译期隔离凭据模块（生产强制 `mygo.Secrets` 拒/忽略 `POSTPERCH_DEV_SECRETS_FILE`，非生产显式 `0600` 文件开关与负向测试）、`Power.OnResume`/`KeepRunning` 接入租约闹钟、**登录自启系统能力接入**、最薄可运行 MyGo `v1.0.0-beta.2` 原生窗口与菜单栏、首次可签名 `.app` 构建骨架与版本单一来源派生注入（后于 `PR-A1` 解耦至 `apps/desktop/VERSION`） |
 | **第 2 批** | **`PR-2b`** | M2b-2 | 依赖 `PR-2a`（可与 `PR-3a` 并行） | 受控本地回环 Streamable HTTP MCP（`go-sdk@v1.9.1`，默认关闭、高熵 Token、轮换/关闭立即断旧 SSE 并使旧 `Mcp-Session-Id` 返 `401`、严格 `Host`/`Origin`、`DisallowUnknownFields`、4 工具白名单含按 ID 查询 `message_get`、强制 `actor="agent"` 且禁 `override_human`、2 资源 URI 白名单与真实单调水位/同快照 `event_list`、按 session 退订清理、真实 TS MCP Client 互操作） |
 | **第 2 批** | **`PR-3a`** | M3-1 | 依赖 `PR-1b`（可与 `PR-2a`/`PR-2b` 并行） | `moejs@v0.2.0-alpha.3` 沙箱运行时（无 JIT、静态 Manifest 预审 + 制品 SHA-256 绑定授权、禁动态代码、同实例互斥防重入、`runCtx`/`runGen` 写入点复验、双轨内存护栏与 `ToGoWith` 上限）+ IP 级 SSRF + 静态/动态域名 + 分层重定向 + **`R2-a` 宿主受控解压**（双阶段上限含多成员 gzip 边界、检查全部 `Header.Values("Content-Encoding")`、`statusText` 脱敏）+ 五元组凭据注入与全出口脱敏 + `host.crypto` + 非 UTF-8 解码 |
 | **第 2 批** | **`PR-3b`** | M3-2 | 依赖 `PR-2a`、`PR-3a` | 插件实例调度器（互斥、动态 `Retry-After` 退避、绑定 `Power.OnResume`）、Source `commitBatch` 原子提交 + 隔离 KV、宿主托管 Target Runner（4 态、结构化网络错误阶段、重启恢复、`R5-a/b` 协同）+ 外置单文件 Canary 制品（`apps/desktop/testdata/canary/`，不内嵌生产默认列表）打通最薄原生窗口纵切闭环 |
@@ -466,4 +464,4 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | **第 3 批** | **`PR-4c`** | M4-3 | 依赖 `PR-4b` | Manifest 驱动的插件授权导入与管理 UI（导入本地单文件、静态权限审查、制品变更重授、配置表单、凭据只写不回显、在途配置变更提示、启停/暂停/立即同步、状态诊断）+ 外部 MCP 设置（开关/地址/Token 轮换/复制配置）+ 通用设置（含**登录自启**、关窗隐藏、数据目录）+ 运行诊断页（脱敏日志）+ 首次引导空态 + 完整菜单栏状态联动 |
 | **第 3 批** | **`PR-5`** | M5 | 依赖 `PR-4c` | 补齐完整 `THIRD_PARTY_NOTICES`、同步更新 `docs/architecture.md` 与 `docs/development.md`、在干净最终 Head 构建本地 `.app`（`CGO_ENABLED=0`、`vcs.modified=false`）并用外置 Canary 跑通完整底座端到端实机验收（同口径资源基线复测、实机中文 IME 与 macOS 系统剪贴板点验；保持 `0.0.1-dev.0` 不发布） |
 
-- **M6+ / 阶段 C 交付进展与后续阶段**：M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）已验收交付；`PR #25–#29`（M6-1）已落地只读官方插件目录（`apps/desktop/plugins/official`）、受控网络代理/HTTPS TUN Fake-IP 与 JSON Schema 枚举分段选择 UI；阶段 A–B（`PR-A1`–`PR-B3`）已交付 `apps/desktop/VERSION` 解耦、一等实体模型、官方 `postperch.github-source v1.2.0` 与异步单飞实体收件箱 UI；阶段 C `PR-C1` 已交付 Schema v5 FTS5 中英文全文搜索、UI 人工多选批量分拣与受控数据保留清理；`PR-C2` 已交付底座 `host.crypto.hasHmacSecret`、已发 POST 后 `redirect_blocked` `may_have_sent` 对齐、可选凭据 UI 标识及官方 Target 插件 `postperch.webhook-target v1.0.0`（支持 `envelope`/`ntfy` 双格式）；`PR-C3` 已交付官方 Source 插件 `postperch.rss-source v1.0.0`（RSS 2.0 / Atom 1.0、多编码转码、线性 XML 解析、首次截断抑制基线与终批原子发布 ETag），全部三款官方插件就位并满足 Sunset Gate 业务插件条件；后续 `PR-C4` 将完成自包含 TS 互操作夹具与旧 TS 栈退场。
+- **M6+ / 阶段 C 交付完成记录**：M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）已验收交付；`PR #25–#29`（M6-1）已落地只读官方插件目录（`apps/desktop/plugins/official`）、受控网络代理/HTTPS TUN Fake-IP 与 JSON Schema 枚举分段选择 UI；阶段 A–B（`PR-A1`–`PR-B3`）已交付 `apps/desktop/VERSION` 解耦、一等实体模型、官方 `postperch.github-source v1.2.0` 与异步单飞实体收件箱 UI；阶段 C 全部四步均已完成：`PR-C1` 交付 Schema v5 FTS5 中英文全文搜索、UI 人工多选批量分拣与受控数据保留清理；`PR-C2` 交付底座 `host.crypto.hasHmacSecret`、已发 POST 后 `redirect_blocked` `may_have_sent` 对齐、可选凭据 UI 标识及官方 Target 插件 `postperch.webhook-target v1.0.0`（支持 `envelope`/`ntfy` 双格式）；`PR-C3` 交付官方 Source 插件 `postperch.rss-source v1.0.0`（RSS 2.0 / Atom 1.0、多编码转码、线性 XML 解析、首次截断抑制基线与终批原子发布 ETag）；`PR-C4` 完成自包含 `apps/desktop/testdata/ts-interop/` 夹具、`.github/workflows/desktop-ci.yml` 切换、旧版 TS 栈正式退场与全仓文档单栈化收口。
