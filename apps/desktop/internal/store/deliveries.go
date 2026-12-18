@@ -981,6 +981,89 @@ func (s *SQLiteStore) DeliveryReleaseUnsentClaim(
 	return result, nil
 }
 
+// SettleOrphanedPendingDeliveriesForTargetInstance settles all pending deliveries bound strictly
+// to targetInstanceID whose target config has been soft-deleted or updated (R5-a/b).
+// Because the query filters by target_instance_id (not target_id), it can never interfere with
+// a newly reinstalled target plugin that reuses the same target_id.
+func (s *SQLiteStore) SettleOrphanedPendingDeliveriesForTargetInstance(
+	ctx context.Context,
+	targetInstanceID string,
+) (int, error) {
+	targetInstanceID = strings.TrimSpace(targetInstanceID)
+	if targetInstanceID == "" {
+		return 0, domain.InvalidArgument("target_instance_id must be a non-empty string")
+	}
+
+	settledCount := 0
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		liveTarget, err := queryTargetConfigByInstanceTx(ctx, wtx.conn, targetInstanceID)
+		if err != nil {
+			return err
+		}
+		rows, err := wtx.conn.QueryContext(
+			ctx,
+			"SELECT "+deliverySelectColumns+
+				" FROM deliveries WHERE target_instance_id = ? AND status = 'pending'"+
+				" ORDER BY updated_at ASC, created_at ASC, id ASC",
+			targetInstanceID,
+		)
+		if err != nil {
+			return fmt.Errorf("query orphaned pending deliveries for target_instance_id %q: %w", targetInstanceID, err)
+		}
+		var candidates []domain.Delivery
+		for rows.Next() {
+			del, scanErr := scanDelivery(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan orphaned pending delivery: %w", scanErr)
+			}
+			candidates = append(candidates, del)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close orphaned pending deliveries rows: %w", err)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate orphaned pending deliveries: %w", err)
+		}
+		if len(candidates) == 0 {
+			return nil
+		}
+
+		nowISO := domain.FormatUTC(s.clock.Now())
+		for _, candidate := range candidates {
+			if domain.TargetConfigMatchesDelivery(candidate, liveTarget) {
+				continue
+			}
+			settlement, err := evaluateRetryEligibility(
+				candidate,
+				liveTarget,
+				domain.RetryTriggerPreSendConfigMismatch,
+				nil,
+				nowISO,
+			)
+			if err != nil {
+				return err
+			}
+			if err := persistDeliveryStateTx(ctx, wtx, settlement.Delivery); err != nil {
+				return err
+			}
+			sourceID, err := lookupMessageSourceIDTx(ctx, wtx.conn, candidate.MessageID)
+			if err != nil {
+				return err
+			}
+			if err := emitDeliverySettledEventTx(ctx, wtx, settlement, sourceID, nowISO); err != nil {
+				return err
+			}
+			settledCount++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return settledCount, nil
+}
+
 // DeliveryClaim settles expired leases for input.TargetID, evicts any pending deliveries whose
 // bound (instance_id, config_revision) is no longer valid via evaluateRetryEligibility so stale
 // rows never jam the queue or reroute to a new destination, and claims the next valid pending
@@ -1008,12 +1091,12 @@ func (s *SQLiteStore) DeliveryClaim(
 		}
 		leaseExpiresAt := domain.FormatUTC(nowFloor.Add(leaseTTL))
 
-		// 1. Lazily settle expired claimed leases for this target.
+		// 1. Lazily settle expired claimed leases for this target using idx_deliveries_claimed_expiry.
 		if _, _, err := s.settleClaimedDeliveriesTx(
 			ctx,
 			wtx,
-			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE target_id = ? AND status = 'claimed'",
-			[]any{input.TargetID},
+			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? AND target_id = ?",
+			[]any{nowISO, input.TargetID},
 			now,
 		); err != nil {
 			return err
@@ -1235,16 +1318,54 @@ func (s *SQLiteStore) DeliveryReport(
 		return domain.Delivery{}, err
 	}
 	if outcomeErr != nil {
-		return domain.Delivery{}, outcomeErr
+		return result, outcomeErr
 	}
 	return result, nil
 }
 
-// DeliveryGet fetches a single delivery by ID inside BEGIN IMMEDIATE, lazily settling it
-// if its lease has expired. Historical deliveries for soft-deleted targets remain queryable.
+// DeliveryGet fetches a single delivery by ID. It checks a read-only WAL snapshot first and
+// acquires BEGIN IMMEDIATE only when the delivery has an expired claimed lease that needs
+// lazy settlement. Historical deliveries for soft-deleted targets remain queryable.
 func (s *SQLiteStore) DeliveryGet(ctx context.Context, deliveryID string) (domain.Delivery, error) {
 	if strings.TrimSpace(deliveryID) == "" {
 		return domain.Delivery{}, domain.InvalidArgument("delivery_id must be a non-empty string")
+	}
+
+	var (
+		snapshot    domain.Delivery
+		needsSettle bool
+	)
+	if err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		del, err := scanDelivery(
+			conn.QueryRowContext(
+				ctx,
+				"SELECT "+deliverySelectColumns+" FROM deliveries WHERE id = ?",
+				deliveryID,
+			),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.NotFound(fmt.Sprintf("delivery %q not found", deliveryID))
+		}
+		if err != nil {
+			return fmt.Errorf("query delivery %q: %w", deliveryID, err)
+		}
+		if del.Status == domain.DeliveryStatusClaimed && del.LeaseExpiresAt != nil {
+			expired, expErr := domain.IsLeaseExpired(*del.LeaseExpiresAt, s.clock.Now())
+			if expErr != nil {
+				return fmt.Errorf("parse lease_expires_at for delivery %q: %w", del.ID, expErr)
+			}
+			if expired {
+				needsSettle = true
+				return nil
+			}
+		}
+		snapshot = del
+		return nil
+	}); err != nil {
+		return domain.Delivery{}, err
+	}
+	if !needsSettle {
+		return snapshot, nil
 	}
 
 	var result domain.Delivery
@@ -1276,8 +1397,111 @@ func (s *SQLiteStore) DeliveryGet(ctx context.Context, deliveryID string) (domai
 	return result, nil
 }
 
+func hasExpiredClaimedDeliveriesTx(
+	ctx context.Context,
+	conn *sql.Conn,
+	messageID *string,
+	targetID *string,
+	nowISO string,
+) (bool, error) {
+	conds := []string{"status = 'claimed'", "lease_expires_at IS NOT NULL", "lease_expires_at <= ?"}
+	args := []any{nowISO}
+	if messageID != nil {
+		conds = append(conds, "message_id = ?")
+		args = append(args, *messageID)
+	}
+	if targetID != nil {
+		conds = append(conds, "target_id = ?")
+		args = append(args, *targetID)
+	}
+	var exists int
+	if err := conn.QueryRowContext(
+		ctx,
+		"SELECT EXISTS(SELECT 1 FROM deliveries WHERE "+strings.Join(conds, " AND ")+" LIMIT 1)",
+		args...,
+	).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check expired claimed deliveries: %w", err)
+	}
+	return exists != 0, nil
+}
+
+func queryDeliveryListTx(
+	ctx context.Context,
+	conn *sql.Conn,
+	validated domain.ValidatedDeliveryListInput,
+) (domain.DeliveryListOutput, error) {
+	var conds []string
+	var args []any
+	if validated.MessageID != nil {
+		conds = append(conds, "message_id = ?")
+		args = append(args, *validated.MessageID)
+	}
+	if validated.TargetID != nil {
+		conds = append(conds, "target_id = ?")
+		args = append(args, *validated.TargetID)
+	}
+	if validated.Status != nil {
+		conds = append(conds, "status = ?")
+		args = append(args, string(*validated.Status))
+	}
+	if validated.FinalizedBy != nil {
+		conds = append(conds, "finalized_by = ?")
+		args = append(args, string(*validated.FinalizedBy))
+	}
+	if validated.Cursor != nil {
+		conds = append(conds, "(created_at < ? OR (created_at = ? AND id < ?))")
+		args = append(args, validated.CursorTSUTC, validated.CursorTSUTC, validated.Cursor.ID)
+	}
+
+	whereClause := ""
+	if len(conds) > 0 {
+		whereClause = " WHERE " + strings.Join(conds, " AND ")
+	}
+	query := "SELECT " + deliverySelectColumns + " FROM deliveries" + whereClause +
+		" ORDER BY created_at DESC, id DESC LIMIT ?"
+	args = append(args, validated.Limit+1)
+
+	rows, err := conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return domain.DeliveryListOutput{}, fmt.Errorf("list deliveries: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	deliveries := make([]domain.Delivery, 0, validated.Limit)
+	hasMore := false
+	for rows.Next() {
+		del, err := scanDelivery(rows)
+		if err != nil {
+			return domain.DeliveryListOutput{}, fmt.Errorf("scan delivery row: %w", err)
+		}
+		if len(deliveries) == validated.Limit {
+			hasMore = true
+			break
+		}
+		deliveries = append(deliveries, del)
+	}
+	if err := rows.Err(); err != nil {
+		return domain.DeliveryListOutput{}, fmt.Errorf("iterate delivery rows: %w", err)
+	}
+
+	var nextCursor *string
+	if hasMore && len(deliveries) > 0 {
+		last := deliveries[len(deliveries)-1]
+		encoded := domain.EncodeKeysetCursor(domain.CursorKindDelivery, last.CreatedAt, last.ID)
+		nextCursor = &encoded
+	}
+
+	return domain.DeliveryListOutput{
+		Deliveries: deliveries,
+		NextCursor: nextCursor,
+	}, nil
+}
+
 // DeliveryList queries deliveries with filters and stable (created_at DESC, id DESC) keyset
-// pagination inside BEGIN IMMEDIATE, lazily settling matching expired claimed leases first.
+// pagination. It checks a read-only WAL snapshot first and acquires BEGIN IMMEDIATE only when
+// matching expired claimed leases exist and require lazy settlement.
 // Historical deliveries for soft-deleted targets remain queryable.
 func (s *SQLiteStore) DeliveryList(
 	ctx context.Context,
@@ -1288,11 +1512,36 @@ func (s *SQLiteStore) DeliveryList(
 		return domain.DeliveryListOutput{}, err
 	}
 
-	var output domain.DeliveryListOutput
+	var (
+		output     domain.DeliveryListOutput
+		hasExpired bool
+	)
+	if err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		nowISO := domain.FormatUTC(s.clock.Now())
+		exists, err := hasExpiredClaimedDeliveriesTx(ctx, conn, validated.MessageID, validated.TargetID, nowISO)
+		if err != nil {
+			return err
+		}
+		if exists {
+			hasExpired = true
+			return nil
+		}
+		output, err = queryDeliveryListTx(ctx, conn, validated)
+		return err
+	}); err != nil {
+		return domain.DeliveryListOutput{}, err
+	}
+	if !hasExpired {
+		return output, nil
+	}
+
 	err = s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		// 1. Lazily settle expired claimed deliveries scoped to (message_id, target_id).
-		settleConds := []string{"status = 'claimed'"}
-		var settleArgs []any
+		now := s.clock.Now()
+		nowISO := domain.FormatUTC(now)
+		// 1. Lazily settle expired claimed deliveries scoped to (message_id, target_id),
+		//    filtering lease_expires_at <= nowISO to hit idx_deliveries_claimed_expiry.
+		settleConds := []string{"status = 'claimed'", "lease_expires_at IS NOT NULL", "lease_expires_at <= ?"}
+		settleArgs := []any{nowISO}
 		if validated.MessageID != nil {
 			settleConds = append(settleConds, "message_id = ?")
 			settleArgs = append(settleArgs, *validated.MessageID)
@@ -1306,79 +1555,17 @@ func (s *SQLiteStore) DeliveryList(
 			wtx,
 			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE "+strings.Join(settleConds, " AND "),
 			settleArgs,
-			s.clock.Now(),
+			now,
 		); err != nil {
 			return err
 		}
 
 		// 2. Query matching deliveries with full filters and keyset cursor pagination.
-		var conds []string
-		var args []any
-		if validated.MessageID != nil {
-			conds = append(conds, "message_id = ?")
-			args = append(args, *validated.MessageID)
-		}
-		if validated.TargetID != nil {
-			conds = append(conds, "target_id = ?")
-			args = append(args, *validated.TargetID)
-		}
-		if validated.Status != nil {
-			conds = append(conds, "status = ?")
-			args = append(args, string(*validated.Status))
-		}
-		if validated.FinalizedBy != nil {
-			conds = append(conds, "finalized_by = ?")
-			args = append(args, string(*validated.FinalizedBy))
-		}
-		if validated.Cursor != nil {
-			conds = append(conds, "(created_at < ? OR (created_at = ? AND id < ?))")
-			args = append(args, validated.CursorTSUTC, validated.CursorTSUTC, validated.Cursor.ID)
-		}
-
-		whereClause := ""
-		if len(conds) > 0 {
-			whereClause = " WHERE " + strings.Join(conds, " AND ")
-		}
-		query := "SELECT " + deliverySelectColumns + " FROM deliveries" + whereClause +
-			" ORDER BY created_at DESC, id DESC LIMIT ?"
-		args = append(args, validated.Limit+1)
-
-		rows, err := wtx.conn.QueryContext(ctx, query, args...)
+		out, err := queryDeliveryListTx(ctx, wtx.conn, validated)
 		if err != nil {
-			return fmt.Errorf("list deliveries: %w", err)
+			return err
 		}
-		defer func() {
-			_ = rows.Close()
-		}()
-
-		deliveries := make([]domain.Delivery, 0, validated.Limit)
-		hasMore := false
-		for rows.Next() {
-			del, err := scanDelivery(rows)
-			if err != nil {
-				return fmt.Errorf("scan delivery row: %w", err)
-			}
-			if len(deliveries) == validated.Limit {
-				hasMore = true
-				break
-			}
-			deliveries = append(deliveries, del)
-		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("iterate delivery rows: %w", err)
-		}
-
-		var nextCursor *string
-		if hasMore && len(deliveries) > 0 {
-			last := deliveries[len(deliveries)-1]
-			encoded := domain.EncodeKeysetCursor(domain.CursorKindDelivery, last.CreatedAt, last.ID)
-			nextCursor = &encoded
-		}
-
-		output = domain.DeliveryListOutput{
-			Deliveries: deliveries,
-			NextCursor: nextCursor,
-		}
+		output = out
 		return nil
 	})
 	if err != nil {
@@ -1400,6 +1587,34 @@ func (s *SQLiteStore) HasAnyDeliveryHistory(ctx context.Context) (bool, error) {
 	return exists != 0, nil
 }
 
+// HasPendingOrExpiredDeliveryForTarget reports whether targetID has at least one pending delivery
+// or expired claimed lease using a pure read-only WAL snapshot (avoiding redundant artifact/Keychain
+// verification and BEGIN IMMEDIATE on idle or draining-complete target wakes, P2-12).
+func (s *SQLiteStore) HasPendingOrExpiredDeliveryForTarget(ctx context.Context, targetID string) (bool, error) {
+	if strings.TrimSpace(targetID) == "" {
+		return false, nil
+	}
+	var exists int
+	nowISO := domain.FormatUTC(s.clock.Now())
+	err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		return conn.QueryRowContext(
+			ctx,
+			`SELECT EXISTS(
+				SELECT 1 FROM deliveries WHERE target_id = ? AND status = 'pending' LIMIT 1
+			) OR EXISTS(
+				SELECT 1 FROM deliveries WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? AND target_id = ? LIMIT 1
+			)`,
+			targetID,
+			nowISO,
+			targetID,
+		).Scan(&exists)
+	})
+	if err != nil {
+		return false, fmt.Errorf("check pending deliveries for target %q: %w", targetID, err)
+	}
+	return exists != 0, nil
+}
+
 // RecoverExpiredLeases settles all expired claimed deliveries across the database in one
 // BEGIN IMMEDIATE transaction (for startup, timer expiration, and sleep/wake recovery),
 // returning the number of settled rows and the earliest remaining unexpired lease deadline.
@@ -1408,13 +1623,19 @@ func (s *SQLiteStore) RecoverExpiredLeases(
 ) (domain.RecoverExpiredLeasesOutput, error) {
 	var output domain.RecoverExpiredLeasesOutput
 	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
-		settledCount, nextExpires, err := s.settleClaimedDeliveriesTx(
+		now := s.clock.Now()
+		nowISO := domain.FormatUTC(now)
+		settledCount, _, err := s.settleClaimedDeliveriesTx(
 			ctx,
 			wtx,
-			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE status = 'claimed'",
-			nil,
-			s.clock.Now(),
+			"SELECT "+deliverySelectColumns+" FROM deliveries WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?",
+			[]any{nowISO},
+			now,
 		)
+		if err != nil {
+			return err
+		}
+		nextExpires, err := queryNextLeaseExpirationTx(ctx, wtx.conn)
 		if err != nil {
 			return err
 		}
@@ -1428,6 +1649,25 @@ func (s *SQLiteStore) RecoverExpiredLeases(
 		return domain.RecoverExpiredLeasesOutput{}, err
 	}
 	return output, nil
+}
+
+func queryNextLeaseExpirationTx(ctx context.Context, conn *sql.Conn) (*time.Time, error) {
+	var minExpires sql.NullString
+	err := conn.QueryRowContext(
+		ctx,
+		"SELECT MIN(lease_expires_at) FROM deliveries WHERE status = 'claimed' AND lease_expires_at IS NOT NULL",
+	).Scan(&minExpires)
+	if err != nil {
+		return nil, fmt.Errorf("query next lease expiration: %w", err)
+	}
+	if !minExpires.Valid || minExpires.String == "" {
+		return nil, nil
+	}
+	parsed, err := domain.ParseUTC(minExpires.String)
+	if err != nil {
+		return nil, fmt.Errorf("parse next lease expiration %q: %w", minExpires.String, err)
+	}
+	return &parsed, nil
 }
 
 // NextLeaseExpiration returns the earliest lease_expires_at among currently claimed deliveries,

@@ -44,12 +44,15 @@ type eventListenerEntry struct {
 // synchronous and asynchronous subscribers with strict per-listener panic isolation (F9).
 type ResourceEventBus struct {
 	mu             sync.RWMutex
+	closed         bool
 	nextID         uint64
 	uriListeners   map[string][]resourceListenerEntry
 	eventListeners []eventListenerEntry
 	onPanic        PanicHandler
 
-	asyncWG sync.WaitGroup
+	asyncMu       sync.Mutex
+	asyncCond     *sync.Cond
+	asyncInFlight int
 }
 
 // NewResourceEventBus constructs a post-commit ResourceEventBus.
@@ -57,6 +60,7 @@ func NewResourceEventBus(opts ...EventBusOption) *ResourceEventBus {
 	b := &ResourceEventBus{
 		uriListeners: make(map[string][]resourceListenerEntry),
 	}
+	b.asyncCond = sync.NewCond(&b.asyncMu)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(b)
@@ -93,6 +97,10 @@ func (b *ResourceEventBus) subscribeURI(
 		return func() {}
 	}
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return func() {}
+	}
 	b.nextID++
 	id := b.nextID
 	b.uriListeners[uri] = append(b.uriListeners[uri], resourceListenerEntry{
@@ -138,6 +146,10 @@ func (b *ResourceEventBus) subscribeEvents(listener DomainEventListener, async b
 		return func() {}
 	}
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return func() {}
+	}
 	b.nextID++
 	id := b.nextID
 	b.eventListeners = append(b.eventListeners, eventListenerEntry{
@@ -177,12 +189,22 @@ func (b *ResourceEventBus) PublishEvents(events []domain.DomainEvent) {
 	}
 
 	b.mu.RLock()
+	if b.closed {
+		b.mu.RUnlock()
+		return
+	}
 	onPanic := b.onPanic
 	var dispatches []uriDispatch
+	var asyncCount int
 	for _, uri := range affectedURIs {
 		if entries := b.uriListeners[uri]; len(entries) > 0 {
 			copied := make([]resourceListenerEntry, len(entries))
 			copy(copied, entries)
+			for _, e := range copied {
+				if e.async {
+					asyncCount++
+				}
+			}
 			dispatches = append(dispatches, uriDispatch{uri: uri, entries: copied})
 		}
 	}
@@ -190,15 +212,22 @@ func (b *ResourceEventBus) PublishEvents(events []domain.DomainEvent) {
 	if len(b.eventListeners) > 0 {
 		evListeners = make([]eventListenerEntry, len(b.eventListeners))
 		copy(evListeners, b.eventListeners)
+		for _, e := range evListeners {
+			if e.async {
+				asyncCount++
+			}
+		}
+	}
+	if asyncCount > 0 {
+		b.addAsyncInFlight(asyncCount)
 	}
 	b.mu.RUnlock()
 
 	for _, d := range dispatches {
 		for _, entry := range d.entries {
 			if entry.async {
-				b.asyncWG.Add(1)
 				go func(fn ResourceUpdateListener, targetURI string, panicFn PanicHandler) {
-					defer b.asyncWG.Done()
+					defer b.doneAsyncInFlight()
 					invokeResourceListenerSafe(fn, targetURI, panicFn)
 				}(entry.listener, d.uri, onPanic)
 			} else {
@@ -210,9 +239,8 @@ func (b *ResourceEventBus) PublishEvents(events []domain.DomainEvent) {
 	for _, entry := range evListeners {
 		cloned := cloneEvents(events)
 		if entry.async {
-			b.asyncWG.Add(1)
 			go func(fn DomainEventListener, batch []domain.DomainEvent, panicFn PanicHandler) {
-				defer b.asyncWG.Done()
+				defer b.doneAsyncInFlight()
 				invokeEventListenerSafe(fn, batch, panicFn)
 			}(entry.listener, cloned, onPanic)
 		} else {
@@ -221,9 +249,109 @@ func (b *ResourceEventBus) PublishEvents(events []domain.DomainEvent) {
 	}
 }
 
+// NotifyResourceURIs fans out non-persisted resource update notifications (e.g. after entity
+// retention pruning) to matching URI subscribers without writing domain events or moving watermarks.
+func (b *ResourceEventBus) NotifyResourceURIs(uris ...string) {
+	if len(uris) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(uris))
+	deduped := make([]string, 0, len(uris))
+	for _, uri := range uris {
+		if uri == "" {
+			continue
+		}
+		if _, ok := seen[uri]; ok {
+			continue
+		}
+		seen[uri] = struct{}{}
+		deduped = append(deduped, uri)
+	}
+	if len(deduped) == 0 {
+		return
+	}
+
+	type uriDispatch struct {
+		uri     string
+		entries []resourceListenerEntry
+	}
+
+	b.mu.RLock()
+	if b.closed {
+		b.mu.RUnlock()
+		return
+	}
+	onPanic := b.onPanic
+	var dispatches []uriDispatch
+	var asyncCount int
+	for _, uri := range deduped {
+		if entries := b.uriListeners[uri]; len(entries) > 0 {
+			copied := make([]resourceListenerEntry, len(entries))
+			copy(copied, entries)
+			for _, e := range copied {
+				if e.async {
+					asyncCount++
+				}
+			}
+			dispatches = append(dispatches, uriDispatch{uri: uri, entries: copied})
+		}
+	}
+	if asyncCount > 0 {
+		b.addAsyncInFlight(asyncCount)
+	}
+	b.mu.RUnlock()
+
+	for _, d := range dispatches {
+		for _, entry := range d.entries {
+			if entry.async {
+				go func(fn ResourceUpdateListener, targetURI string, panicFn PanicHandler) {
+					defer b.doneAsyncInFlight()
+					invokeResourceListenerSafe(fn, targetURI, panicFn)
+				}(entry.listener, d.uri, onPanic)
+			} else {
+				invokeResourceListenerSafe(entry.listener, d.uri, onPanic)
+			}
+		}
+	}
+}
+
+func (b *ResourceEventBus) addAsyncInFlight(delta int) {
+	b.asyncMu.Lock()
+	b.asyncInFlight += delta
+	b.asyncMu.Unlock()
+}
+
+func (b *ResourceEventBus) doneAsyncInFlight() {
+	b.asyncMu.Lock()
+	b.asyncInFlight--
+	if b.asyncInFlight == 0 && b.asyncCond != nil {
+		b.asyncCond.Broadcast()
+	}
+	b.asyncMu.Unlock()
+}
+
 // Wait blocks until all currently in-flight asynchronous listener goroutines finish.
+// Safe to call concurrently with PublishEvents or NotifyResourceURIs.
 func (b *ResourceEventBus) Wait() {
-	b.asyncWG.Wait()
+	b.asyncMu.Lock()
+	for b.asyncInFlight > 0 {
+		if b.asyncCond == nil {
+			b.asyncCond = sync.NewCond(&b.asyncMu)
+		}
+		b.asyncCond.Wait()
+	}
+	b.asyncMu.Unlock()
+}
+
+// Close marks the bus closed so no further notifications or async listener goroutines start,
+// clears all registered listeners, and waits for all in-flight async listeners to complete.
+func (b *ResourceEventBus) Close() {
+	b.mu.Lock()
+	b.closed = true
+	b.uriListeners = make(map[string][]resourceListenerEntry)
+	b.eventListeners = nil
+	b.mu.Unlock()
+	b.Wait()
 }
 
 // Clear removes all registered listeners.

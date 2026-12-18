@@ -294,10 +294,15 @@ func (s *SQLiteStore) consolidateAllLegacyGitHubSourcesOnOpen(ctx context.Contex
 	if err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		rows, err := conn.QueryContext(
 			ctx,
-			`SELECT DISTINCT e.source_key
-			 FROM entities e
-			 JOIN sources s ON s.source_key = e.source_key
-			 WHERE s.plugin_id = ? AND e.entity_key LIKE 'msg:%'`,
+			`SELECT s.source_key
+			 FROM sources s
+			 WHERE s.plugin_id = ?
+			   AND EXISTS (
+			     SELECT 1 FROM entities e
+			     WHERE e.source_key = s.source_key
+			       AND e.entity_key >= 'msg:'
+			       AND e.entity_key < 'msg;'
+			   )`,
 			githubSourcePluginID,
 		)
 		if err != nil {
@@ -571,7 +576,7 @@ func (s *SQLiteStore) consolidateLegacyGitHubEntitiesTx(
 		        m.original_url, m.change, m.observation_seq
 		 FROM entities e
 		 JOIN messages m ON m.entity_id = e.id
-		 WHERE e.source_key = ? AND e.entity_key LIKE 'msg:%'
+		 WHERE e.source_key = ? AND e.entity_key >= 'msg:' AND e.entity_key < 'msg;'
 		 ORDER BY m.rowid ASC`,
 		sourceKey,
 	)

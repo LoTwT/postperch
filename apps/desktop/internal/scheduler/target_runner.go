@@ -32,11 +32,15 @@ type TargetRunnerOptions struct {
 }
 
 type targetWorker struct {
-	targetID string
-	wakeCh   chan struct{}
+	targetID   string
+	wakeCh     chan struct{}
+	retireCh   chan struct{}
+	retireOnce sync.Once
+	retired    atomic.Bool
 
-	mu             sync.Mutex
-	retryNotBefore time.Time
+	mu               sync.Mutex
+	retryNotBefore   time.Time
+	retiredInstances []string
 }
 
 // TargetRunner is the host-managed delivery runner implementing:
@@ -52,6 +56,7 @@ type TargetRunner struct {
 	defaultRetryDelay       time.Duration
 	beforeMarkSendAttempted func(del domain.Delivery)
 	beforeSubmitReport      func(del domain.Delivery)
+	afterDeliveryClaim      func(del domain.Delivery) // unexported deterministic test hook (nil in production)
 
 	stopCh         chan struct{}
 	stopping       atomic.Bool
@@ -163,6 +168,7 @@ func (r *TargetRunner) WakeTarget(targetID string) {
 		w = &targetWorker{
 			targetID: targetID,
 			wakeCh:   make(chan struct{}, 1),
+			retireCh: make(chan struct{}),
 		}
 		r.workers[targetID] = w
 		r.workerWG.Add(1)
@@ -176,6 +182,176 @@ func (r *TargetRunner) WakeTarget(targetID string) {
 	}
 }
 
+// RetireTarget gracefully exits any active worker for a soft-deleted/uninstalled targetID,
+// removes its entry from r.workers, and settles any orphaned pending deliveries via R5-a (P2-11).
+func (r *TargetRunner) RetireTarget(targetID string) {
+	r.RetireTargetInstance(targetID, "")
+}
+
+// RetireTargetInstance gracefully exits any active worker for a soft-deleted/uninstalled targetID,
+// removes its entry from r.workers, and settles orphaned pending deliveries strictly scoped to
+// targetInstanceID (R2: never touching a newly reinstalled target reusing the same target_id).
+func (r *TargetRunner) RetireTargetInstance(targetID, targetInstanceID string) {
+	targetID = strings.TrimSpace(targetID)
+	targetInstanceID = strings.TrimSpace(targetInstanceID)
+	if targetID == "" {
+		return
+	}
+
+	r.mu.Lock()
+	started := r.started
+	stopping := r.stopping.Load()
+	w, ok := r.workers[targetID]
+	if ok {
+		// R2-a.1: Keep w registered in r.workers[targetID] until w finishes its current
+		// in-flight delivery and detaches itself in runWorker() so at most one worker ever
+		// runs concurrently for targetID (preserving strict per-target serial delivery).
+		if targetInstanceID != "" {
+			w.mu.Lock()
+			w.retiredInstances = append(w.retiredInstances, targetInstanceID)
+			w.mu.Unlock()
+		}
+		w.retired.Store(true)
+		w.retireOnce.Do(func() { close(w.retireCh) })
+	}
+	r.mu.Unlock()
+
+	if stopping {
+		return
+	}
+	if targetInstanceID != "" {
+		// Always settle orphaned pending rows for this soft-deleted target_instance_id
+		// strictly scoped to targetInstanceID (never touching a reinstalled target).
+		r.settleOrphanedTargetInstance(targetInstanceID)
+		// R2-a.1: Only spawn a fresh worker here when NO live worker exists for targetID.
+		// If a live worker exists, runWorker() hands off to a new worker strictly after
+		// finishing its in-flight delivery and removing itself from r.workers[targetID].
+		if !ok {
+			r.wakeTargetIfActiveWorkRemains(targetID)
+		}
+		return
+	}
+	if ok || !started {
+		return
+	}
+	// Legacy fallback when caller did not provide targetInstanceID: only settle if targetID has no
+	// active config (never claiming for a newly reinstalled target).
+	checkCtx, releaseCheck, allowed := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !allowed {
+		return
+	}
+	_, tcErr := r.manager.store.TargetConfigGet(checkCtx, targetID)
+	releaseCheck()
+	if !domain.IsErrorCode(tcErr, domain.ErrCodeNotFound) {
+		return
+	}
+	claimCtx, releaseClaim, allowed := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !allowed {
+		return
+	}
+	_, _ = r.manager.store.DeliveryClaim(claimCtx, domain.DeliveryClaimInput{
+		TargetID: targetID,
+		LeaseTTL: r.leaseTTL,
+	})
+	releaseClaim()
+}
+
+func (r *TargetRunner) settleOrphanedTargetInstance(targetInstanceID string) {
+	targetInstanceID = strings.TrimSpace(targetInstanceID)
+	if targetInstanceID == "" || r.stopping.Load() {
+		return
+	}
+	ctx, release, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	_, _ = r.manager.store.SettleOrphanedPendingDeliveriesForTargetInstance(ctx, targetInstanceID)
+	release()
+}
+
+func (r *TargetRunner) settleRetiredTargetInstances(w *targetWorker) {
+	if w == nil || r.stopping.Load() {
+		return
+	}
+	w.mu.Lock()
+	ids := append([]string(nil), w.retiredInstances...)
+	w.mu.Unlock()
+	if len(ids) > 0 {
+		for _, targetInstanceID := range ids {
+			r.settleOrphanedTargetInstance(targetInstanceID)
+		}
+		return
+	}
+	// Legacy retire path without an explicit targetInstanceID: settle only if no active target
+	// exists for w.targetID so a reinstalled target is never touched.
+	checkCtx, releaseCheck, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	_, tcErr := r.manager.store.TargetConfigGet(checkCtx, w.targetID)
+	releaseCheck()
+	if !domain.IsErrorCode(tcErr, domain.ErrCodeNotFound) {
+		return
+	}
+	claimCtx, releaseClaim, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	_, _ = r.manager.store.DeliveryClaim(claimCtx, domain.DeliveryClaimInput{
+		TargetID: w.targetID,
+		LeaseTTL: r.leaseTTL,
+	})
+	releaseClaim()
+}
+
+// wakeTargetIfActiveWorkRemains re-arms a fresh worker for targetID after an old worker retires
+// whenever a newly reinstalled active Target reusing targetID has pending/expired deliveries
+// whose wakeup may have been routed to the retiring worker (R2-a).
+func (r *TargetRunner) wakeTargetIfActiveWorkRemains(targetID string) {
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" || r.stopping.Load() {
+		return
+	}
+	r.mu.Lock()
+	started := r.started
+	_, hasWorker := r.workers[targetID]
+	r.mu.Unlock()
+	if !started || hasWorker || r.stopping.Load() {
+		return
+	}
+
+	tcCtx, releaseTC, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	tc, tcErr := r.manager.store.TargetConfigGet(tcCtx, targetID)
+	releaseTC()
+	if tcErr != nil {
+		return
+	}
+
+	workCtx, releaseWork, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	hasWork, hasWorkErr := r.manager.store.HasPendingOrExpiredDeliveryForTarget(workCtx, targetID)
+	releaseWork()
+	if hasWorkErr != nil || !hasWork {
+		return
+	}
+
+	instCtx, releaseInst, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	inst, instErr := r.manager.store.PluginInstanceGet(instCtx, tc.PluginInstanceID)
+	releaseInst()
+	if instErr != nil || !inst.Enabled || inst.Paused || inst.Status == domain.PluginStatusReapprovalRequired {
+		return
+	}
+	r.WakeTarget(targetID)
+}
+
 // WakeAll wakes workers for every active target and any target with pending deliveries.
 // No-op before Start() or after Stop() (N1).
 func (r *TargetRunner) WakeAll() {
@@ -185,33 +361,43 @@ func (r *TargetRunner) WakeAll() {
 	if !started || r.stopping.Load() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
 
 	targets := make(map[string]struct{})
-	if cfgs, err := r.manager.store.TargetConfigList(ctx, false); err == nil {
-		for _, tc := range cfgs {
-			targets[tc.TargetID] = struct{}{}
+	if cfgCtx, releaseCfg, ok := r.manager.enterStoreAccess(nil, 2*time.Second); ok {
+		cfgs, err := r.manager.store.TargetConfigList(cfgCtx, false)
+		releaseCfg()
+		if err == nil {
+			for _, tc := range cfgs {
+				targets[tc.TargetID] = struct{}{}
+			}
 		}
+	} else {
+		return
 	}
 	pendingStatus := domain.DeliveryStatusPending
 	limit := domain.MaxListLimit
-	if out, err := r.manager.store.DeliveryList(ctx, domain.DeliveryListInput{
-		Status: &pendingStatus,
-		Limit:  &limit,
-	}); err == nil {
-		for _, del := range out.Deliveries {
-			targets[del.TargetID] = struct{}{}
+	if listCtx, releaseList, ok := r.manager.enterStoreAccess(nil, 2*time.Second); ok {
+		out, err := r.manager.store.DeliveryList(listCtx, domain.DeliveryListInput{
+			Status: &pendingStatus,
+			Limit:  &limit,
+		})
+		releaseList()
+		if err == nil {
+			for _, del := range out.Deliveries {
+				targets[del.TargetID] = struct{}{}
+			}
 		}
+	} else {
+		return
 	}
 	for targetID := range targets {
 		r.WakeTarget(targetID)
 	}
 }
 
-// Stop stops claiming new deliveries immediately, waits for all in-flight deliver calls
-// and their DeliveryReport/DeliveryAbandon commits within ctx, and cancels only if ctx expires.
-func (r *TargetRunner) Stop(ctx context.Context) {
+// BeginStop immediately prevents new delivery claims and detaches event bus wakeups
+// without blocking on in-flight deliveries. Safe to call multiple times.
+func (r *TargetRunner) BeginStop() {
 	if !r.stopping.Swap(true) {
 		r.mu.Lock()
 		unsub := r.unsubBus
@@ -222,6 +408,12 @@ func (r *TargetRunner) Stop(ctx context.Context) {
 		}
 		close(r.stopCh)
 	}
+}
+
+// Stop stops claiming new deliveries immediately, waits for all in-flight deliver calls
+// and their DeliveryReport/DeliveryAbandon commits within ctx, and cancels & returns if ctx expires.
+func (r *TargetRunner) Stop(ctx context.Context) {
+	r.BeginStop()
 
 	done := make(chan struct{})
 	go func() {
@@ -229,33 +421,79 @@ func (r *TargetRunner) Stop(ctx context.Context) {
 		close(done)
 	}()
 
+	if ctx == nil {
+		<-done
+		r.inflightCancel()
+		return
+	}
+
 	select {
 	case <-done:
 		r.inflightCancel()
 	case <-ctx.Done():
+		// R3-b.1: Honor the shutdown ctx budget rather than blocking unconditionally on <-done
+		// (which would self-deadlock if a synchronous EventBus listener on a worker goroutine
+		// re-entrantly called Manager.Close). Manager.Close subsequently closes sandboxes and
+		// seals SQLiteStore access so resuming workers exit cleanly without DB errors.
 		r.inflightCancel()
-		<-done
 	}
 }
 
 func (r *TargetRunner) runWorker(w *targetWorker) {
-	defer r.workerWG.Done()
+	defer func() {
+		retired := w.retired.Load()
+		r.mu.Lock()
+		if r.workers[w.targetID] == w {
+			delete(r.workers, w.targetID)
+		}
+		r.mu.Unlock()
+		// R2-a.1: Hand off to a fresh worker strictly AFTER removing w from r.workers[targetID]
+		// so at most one worker ever executes for targetID at any moment.
+		if retired && !r.stopping.Load() {
+			r.wakeTargetIfActiveWorkRemains(w.targetID)
+		}
+		r.workerWG.Done()
+	}()
 	for {
 		select {
 		case <-r.stopCh:
+			return
+		case <-w.retireCh:
+			if !r.stopping.Load() {
+				r.settleRetiredTargetInstances(w)
+			}
 			return
 		case <-w.wakeCh:
 			if r.stopping.Load() {
 				return
 			}
 			r.drainTarget(w)
+			if w.retired.Load() {
+				if !r.stopping.Load() {
+					r.settleRetiredTargetInstances(w)
+				}
+				return
+			}
 		}
 	}
+}
+
+type preVerifiedTargetContext struct {
+	targetInstanceID string
+	inst             domain.PluginInstance
+	sb               *plugins.Sandbox
+	runGen           uint64
+	expect           store.PluginApprovalExpectation
+	release          func()
 }
 
 func (r *TargetRunner) drainTarget(w *targetWorker) {
 	for {
 		if r.stopping.Load() {
+			return
+		}
+		if w.retired.Load() {
+			r.settleRetiredTargetInstances(w)
 			return
 		}
 
@@ -271,6 +509,8 @@ func (r *TargetRunner) drainTarget(w *targetWorker) {
 				case <-r.stopCh:
 					timer.Stop()
 					return
+				case <-w.retireCh:
+					timer.Stop()
 				case <-timer.C:
 				}
 			}
@@ -285,25 +525,34 @@ func (r *TargetRunner) drainTarget(w *targetWorker) {
 		}
 
 		// Check active TargetConfig & its plugin instance governance BEFORE claiming.
-		checkCtx, cancelCheck := context.WithTimeout(r.inflightCtx, 2*time.Second)
+		checkCtx, releaseCheck, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+		if !ok {
+			return
+		}
 		targetCfg, tcErr := r.manager.store.TargetConfigGet(checkCtx, w.targetID)
-		cancelCheck()
+		releaseCheck()
 		if tcErr != nil {
 			if domain.IsErrorCode(tcErr, domain.ErrCodeNotFound) {
 				// Target was soft-deleted (R5-a): call DeliveryClaim to settle any orphaned pending
 				// rows via EvaluateRetryEligibility (!send_attempted -> failed, send_attempted -> unknown)
 				// with zero outbound requests (destBHits == 0).
-				claimCtx, cancelClaim := context.WithTimeout(r.inflightCtx, 2*time.Second)
-				_, _ = r.manager.store.DeliveryClaim(claimCtx, domain.DeliveryClaimInput{
-					TargetID: w.targetID,
-					LeaseTTL: r.leaseTTL,
-				})
-				cancelClaim()
+				if claimCtx, releaseClaim, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second); ok {
+					_, _ = r.manager.store.DeliveryClaim(claimCtx, domain.DeliveryClaimInput{
+						TargetID: w.targetID,
+						LeaseTTL: r.leaseTTL,
+					})
+					releaseClaim()
+				}
 			}
 			return
 		}
 
-		inst, instErr := r.manager.store.PluginInstanceGet(r.inflightCtx, targetCfg.PluginInstanceID)
+		instCtx, releaseInst, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+		if !ok {
+			return
+		}
+		inst, instErr := r.manager.store.PluginInstanceGet(instCtx, targetCfg.PluginInstanceID)
+		releaseInst()
 		if instErr != nil {
 			return
 		}
@@ -311,31 +560,81 @@ func (r *TargetRunner) drainTarget(w *targetWorker) {
 			return
 		}
 
-		// Pre-claim artifact SHA-256 verification gate: never claim deliveries for a tampered artifact.
+		// P2-12: Fast read-only check before artifact disk read / Keychain IPC so idle wakes
+		// and post-delivery loop termination skip redundant verification work.
+		hasWorkCtx, releaseHasWork, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+		if !ok {
+			return
+		}
+		hasWork, hasWorkErr := r.manager.store.HasPendingOrExpiredDeliveryForTarget(hasWorkCtx, w.targetID)
+		releaseHasWork()
+		if hasWorkErr != nil || !hasWork {
+			return
+		}
+
+		// Pre-claim artifact SHA-256 verification & sandbox acquisition: never claim deliveries
+		// for a tampered artifact, and reuse the verified sandbox when the claimed delivery binds
+		// to the same target instance & generation (P2-12: avoids redundant disk read / Keychain IPC).
 		deliverTimeout := r.DeliverTimeout()
-		if _, _, _, _, _, _, gateErr := r.manager.verifyInstanceArtifact(r.inflightCtx, inst.InstanceID); gateErr != nil {
+		preInst, preSB, preRunGen, preExpect, preRelease, gateErr := r.manager.acquireVerifiedSandboxWithMeta(
+			r.inflightCtx,
+			inst.InstanceID,
+			deliverTimeout,
+		)
+		if gateErr != nil {
+			preRelease()
+			return
+		}
+		if !preInst.Enabled || preInst.Paused || preInst.Status == domain.PluginStatusReapprovalRequired {
+			preRelease()
 			return
 		}
 
-		if r.stopping.Load() {
+		if r.stopping.Load() || w.retired.Load() {
+			preRelease()
+			if w.retired.Load() && !r.stopping.Load() {
+				r.settleRetiredTargetInstances(w)
+			}
 			return
 		}
 
-		claimCtx, cancelClaim := context.WithTimeout(r.inflightCtx, 2*time.Second)
+		claimCtx, releaseClaim, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+		if !ok {
+			preRelease()
+			return
+		}
 		claimOut, claimErr := r.manager.store.DeliveryClaim(claimCtx, domain.DeliveryClaimInput{
 			TargetID: w.targetID,
 			LeaseTTL: r.leaseTTL,
 		})
-		cancelClaim()
+		releaseClaim()
 		if claimErr != nil || claimOut.Delivery == nil || claimOut.Message == nil {
+			preRelease()
 			return
 		}
+		if hook := r.afterDeliveryClaim; hook != nil {
+			hook(*claimOut.Delivery)
+		}
 
-		retryDelay := r.processClaimedDelivery(*claimOut.Delivery, *claimOut.Message, targetCfg.PluginInstanceID, deliverTimeout)
+		preCtx := &preVerifiedTargetContext{
+			targetInstanceID: targetCfg.InstanceID,
+			inst:             preInst,
+			sb:               preSB,
+			runGen:           preRunGen,
+			expect:           preExpect,
+			release:          preRelease,
+		}
+		retryDelay := r.processClaimedDeliveryWithPreCtx(*claimOut.Delivery, *claimOut.Message, preCtx, deliverTimeout)
 		if retryDelay > 0 {
 			w.mu.Lock()
 			w.retryNotBefore = time.Now().Add(retryDelay)
 			w.mu.Unlock()
+		}
+		if w.retired.Load() {
+			if !r.stopping.Load() {
+				r.settleRetiredTargetInstances(w)
+			}
+			return
 		}
 	}
 }
@@ -346,23 +645,88 @@ func (r *TargetRunner) processClaimedDelivery(
 	pluginInstanceID string,
 	deliverTimeout time.Duration,
 ) time.Duration {
+	return r.processClaimedDeliveryWithPreCtx(del, msg, &preVerifiedTargetContext{
+		targetInstanceID: "",
+		inst:             domain.PluginInstance{InstanceID: pluginInstanceID},
+	}, deliverTimeout)
+}
+
+func (r *TargetRunner) processClaimedDeliveryWithPreCtx(
+	del domain.Delivery,
+	msg domain.Message,
+	preCtx *preVerifiedTargetContext,
+	deliverTimeout time.Duration,
+) time.Duration {
 	r.inflightWG.Add(1)
 	defer r.inflightWG.Done()
 
 	if del.ClaimID == nil {
+		if preCtx != nil && preCtx.release != nil {
+			preCtx.release()
+		}
 		return 0
 	}
 	claimID := *del.ClaimID
 
-	// Re-verify artifact SHA-256 & build sandbox BEFORE MarkDeliverySendAttempted (zero outbound I/O).
-	inst, sb, runGen, expect, releaseSB, gateErr := r.manager.acquireVerifiedSandboxWithMeta(r.inflightCtx, pluginInstanceID, deliverTimeout)
+	var (
+		inst      domain.PluginInstance
+		sb        *plugins.Sandbox
+		runGen    uint64
+		expect    store.PluginApprovalExpectation
+		releaseSB func()
+		gateErr   error
+	)
+
+	// P2-12: Always resolve the authoritative plugin_instance_id from del.TargetInstanceID to
+	// avoid reinstall TOCTOU. Reuse preCtx when target_instance_id and generation still match.
+	if preCtx != nil &&
+		preCtx.sb != nil &&
+		preCtx.targetInstanceID == del.TargetInstanceID &&
+		r.manager.isInstanceGenCurrent(preCtx.inst.InstanceID, preCtx.runGen) {
+		inst = preCtx.inst
+		sb = preCtx.sb
+		runGen = preCtx.runGen
+		expect = preCtx.expect
+		releaseSB = preCtx.release
+	} else {
+		if preCtx != nil && preCtx.release != nil {
+			preCtx.release()
+		}
+		pluginInstanceID := ""
+		if del.TargetInstanceID != "" {
+			lookupCtx, releaseLookup, ok := r.manager.enterStoreAccess(nil, 2*time.Second)
+			if !ok {
+				return 0
+			}
+			tc, tcErr := r.manager.store.TargetConfigGetByInstanceID(lookupCtx, del.TargetInstanceID)
+			releaseLookup()
+			if tcErr == nil {
+				pluginInstanceID = tc.PluginInstanceID
+			} else if preCtx != nil && preCtx.inst.InstanceID != "" && preCtx.sb == nil {
+				// Fallback only for direct white-box test calls without target_configs lookup.
+				pluginInstanceID = preCtx.inst.InstanceID
+			} else {
+				r.releaseUnsentClaimForSupersededRun(del, claimID)
+				return 0
+			}
+		} else if preCtx != nil {
+			pluginInstanceID = preCtx.inst.InstanceID
+		}
+		inst, sb, runGen, expect, releaseSB, gateErr = r.manager.acquireVerifiedSandboxWithMeta(r.inflightCtx, pluginInstanceID, deliverTimeout)
+	}
+	if releaseSB == nil {
+		releaseSB = func() {}
+	}
 	defer releaseSB()
 	if gateErr != nil {
-		// R2-b: If a concurrent plugin upgrade/re-authorization invalidated this pre-send run,
-		// release the unsent claim back to pending for the upgraded version without marking unknown
-		// or polluting the upgraded instance's error state.
-		if errors.Is(gateErr, plugins.ErrRunExpired) {
-			r.releaseUnsentClaimForSupersededRun(del, claimID)
+		// R2-b & P1-14: If a concurrent upgrade, disable, pause, or graceful shutdown invalidated
+		// this pre-send run, release the unsent claim back to pending without marking failed/unknown
+		// or polluting instance error state.
+		if errors.Is(gateErr, plugins.ErrRunExpired) ||
+			errors.Is(gateErr, plugins.ErrInstanceClosed) ||
+			errors.Is(gateErr, plugins.ErrInstanceDisabled) {
+			wake := errors.Is(gateErr, plugins.ErrRunExpired)
+			r.releaseUnsentClaim(del, claimID, wake)
 			return 0
 		}
 		redactor, redactorErr := r.manager.buildInstanceRedactor(context.Background(), inst)
@@ -377,6 +741,14 @@ func (r *TargetRunner) processClaimedDelivery(
 		// reapproval_required). Record delivery settlement diagnostics without resetting
 		// plugin_instances.status back to idle.
 		r.recordGateFailureReportOutcome(inst.InstanceID, del.ID, outcome, reported, reportErr, redactedSummary, redactor, redactorErr)
+		return 0
+	}
+
+	// R1: Re-validate instance governance after sandbox acquisition/re-acquisition so a Target
+	// paused/disabled between DeliveryClaim and MarkDeliverySendAttempted releases its unsent
+	// claim back to pending without incrementing attempt_count or invoking deliver().
+	if !inst.Enabled || inst.Paused || inst.Status == domain.PluginStatusReapprovalRequired {
+		r.releaseUnsentClaim(del, claimID, false)
 		return 0
 	}
 
@@ -397,9 +769,12 @@ func (r *TargetRunner) processClaimedDelivery(
 		markErr   error
 	)
 	if !supersededBeforeSend {
-		markCtx, cancelMark := context.WithTimeout(context.Background(), reportCommitTimeout)
-		markedDel, markErr = r.manager.store.MarkDeliverySendAttempted(markCtx, del.ID, claimID)
-		cancelMark()
+		if markCtx, releaseMark, ok := r.manager.enterStoreAccess(nil, reportCommitTimeout); ok {
+			markedDel, markErr = r.manager.store.MarkDeliverySendAttempted(markCtx, del.ID, claimID)
+			releaseMark()
+		} else {
+			supersededBeforeSend = true
+		}
 	}
 	unlockLifecycle()
 
@@ -447,10 +822,17 @@ func (r *TargetRunner) processClaimedDelivery(
 }
 
 func (r *TargetRunner) releaseUnsentClaimForSupersededRun(del domain.Delivery, claimID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), reportCommitTimeout)
+	r.releaseUnsentClaim(del, claimID, true)
+}
+
+func (r *TargetRunner) releaseUnsentClaim(del domain.Delivery, claimID string, wake bool) {
+	ctx, releaseDB, ok := r.manager.enterStoreAccess(nil, reportCommitTimeout)
+	if !ok {
+		return
+	}
 	released, err := r.manager.store.DeliveryReleaseUnsentClaim(ctx, del.ID, claimID)
-	cancel()
-	if err == nil && released.Status == domain.DeliveryStatusPending {
+	releaseDB()
+	if wake && err == nil && released.Status == domain.DeliveryStatusPending {
 		r.WakeTarget(del.TargetID)
 	}
 }
@@ -487,7 +869,7 @@ func (r *TargetRunner) handleDeliverResult(
 	case "failed":
 		errJSON := marshalRedactedErrorField(resMap["error"], "delivery_failed", "target plugin reported delivery failure", redactor)
 		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusFailed, nil, errJSON)
-		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
+		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusFailed, reported, reportErr, false, duration, formatDeliveryErrorSummary(errJSON), redactor, nowISO)
 		return 0
 
 	case "unknown":
@@ -496,7 +878,7 @@ func (r *TargetRunner) handleDeliverResult(
 			errJSON = marshalRedactedErrorField(resMap["error"], "delivery_unknown", "target plugin reported unknown outcome", redactor)
 		}
 		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
+		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, formatDeliveryErrorSummary(errJSON), redactor, nowISO)
 		return 0
 
 	case "abandon":
@@ -505,7 +887,7 @@ func (r *TargetRunner) handleDeliverResult(
 			errJSON = marshalRedactedErrorField(resMap["error"], "delivery_abandoned", "target plugin requested retry", redactor)
 		}
 		settled, abandonErr := r.submitAbandon(del, claimID, errJSON)
-		r.recordAbandonOutcome(inst.InstanceID, runGen, expect, del.ID, settled, abandonErr, duration, string(errJSON), redactor, nowISO)
+		r.recordAbandonOutcome(inst.InstanceID, runGen, expect, del.ID, settled, abandonErr, duration, formatDeliveryErrorSummary(errJSON), redactor, nowISO)
 		if abandonErr == nil && settled.Status == domain.DeliveryStatusPending {
 			if retryMs := extractNumber(resMap["retry_after_ms"]); retryMs > 0 {
 				return clampDelay(time.Duration(retryMs)*time.Millisecond, 10*time.Millisecond, maxTargetRetryDelay)
@@ -517,7 +899,7 @@ func (r *TargetRunner) handleDeliverResult(
 	default:
 		errJSON := mustMarshalDeliveryError("invalid_plugin_outcome", fmt.Sprintf("unsupported deliver() outcome %q", outcomeStr))
 		reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, string(errJSON), redactor, nowISO)
+		r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, formatDeliveryErrorSummary(errJSON), redactor, nowISO)
 		return 0
 	}
 }
@@ -550,6 +932,7 @@ func (r *TargetRunner) handleDeliverError(
 	if isNetErr && phase != "" {
 		code = string(phase)
 	}
+	msg = stripRedundantCodePrefix(code, msg)
 	errJSON := mustMarshalDeliveryError(code, msg)
 
 	if isNetErr {
@@ -622,8 +1005,11 @@ func (r *TargetRunner) submitReport(
 	if r.beforeSubmitReport != nil {
 		r.beforeSubmitReport(del)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), reportCommitTimeout)
-	defer cancel()
+	ctx, releaseDB, ok := r.manager.enterStoreAccess(nil, reportCommitTimeout)
+	if !ok {
+		return domain.Delivery{}, plugins.ErrInstanceClosed
+	}
+	defer releaseDB()
 	return r.manager.store.DeliveryReport(ctx, domain.DeliveryReportInput{
 		DeliveryID:  del.ID,
 		ClaimID:     claimID,
@@ -641,8 +1027,11 @@ func (r *TargetRunner) submitAbandon(
 	if r.beforeSubmitReport != nil {
 		r.beforeSubmitReport(del)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), reportCommitTimeout)
-	defer cancel()
+	ctx, releaseDB, ok := r.manager.enterStoreAccess(nil, reportCommitTimeout)
+	if !ok {
+		return domain.Delivery{}, plugins.ErrInstanceClosed
+	}
+	defer releaseDB()
 	return r.manager.store.DeliveryAbandon(ctx, domain.DeliveryAbandonInput{
 		DeliveryID: del.ID,
 		ClaimID:    claimID,
@@ -784,7 +1173,11 @@ func (r *TargetRunner) recordTargetRun(
 		unlockLifecycle()
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, releaseDB, ok := r.manager.enterStoreAccess(nil, 2*time.Second)
+	if !ok {
+		unlockLifecycle()
+		return
+	}
 	_, matched, err := r.manager.store.PluginInstanceRecordRunStateIfMatching(
 		ctx,
 		instanceID,
@@ -794,7 +1187,7 @@ func (r *TargetRunner) recordTargetRun(
 		errPtr,
 		nil,
 	)
-	cancel()
+	releaseDB()
 	unlockLifecycle()
 	if err == nil && !matched {
 		return
@@ -911,7 +1304,43 @@ func marshalRedactedErrorField(raw any, defaultCode, defaultMessage string, reda
 	if strings.TrimSpace(message) == "" {
 		message = defaultMessage
 	}
+	message = stripRedundantCodePrefix(code, message)
 	return mustMarshalDeliveryError(code, message)
+}
+
+// formatDeliveryErrorSummary extracts clean human-readable plain text from a serialized
+// DeliveryError JSON payload for plugin_instances.last_error_summary and RunRecord diagnostics (P2-10).
+func formatDeliveryErrorSummary(errJSON json.RawMessage) string {
+	if len(errJSON) == 0 {
+		return ""
+	}
+	var de domain.DeliveryError
+	if err := json.Unmarshal(errJSON, &de); err != nil {
+		return strings.TrimSpace(string(errJSON))
+	}
+	code := strings.TrimSpace(de.Code)
+	msg := stripRedundantCodePrefix(code, strings.TrimSpace(de.Message))
+	if msg != "" {
+		return msg
+	}
+	return code
+}
+
+func stripRedundantCodePrefix(code, msg string) string {
+	code = strings.TrimSpace(code)
+	msg = strings.TrimSpace(msg)
+	if code == "" || msg == "" {
+		return msg
+	}
+	prefix := code + ":"
+	for strings.HasPrefix(msg, prefix) {
+		rest := strings.TrimSpace(strings.TrimPrefix(msg, prefix))
+		if rest == "" {
+			return msg
+		}
+		msg = rest
+	}
+	return msg
 }
 
 func mustMarshalDeliveryError(code, message string) json.RawMessage {

@@ -124,7 +124,9 @@ func EvaluateRetryEligibility(
 
 	// Config still matches, but target is non-idempotent or attempt_count >= max_attempts -> unknown.
 	var errJSON json.RawMessage
-	if delivery.TargetIdempotency == TargetIdempotencyDeliveryID {
+	if trigger == RetryTriggerAbandon && len(abandonError) > 0 {
+		errJSON = append(json.RawMessage(nil), abandonError...)
+	} else if delivery.TargetIdempotency == TargetIdempotencyDeliveryID {
 		raw, err := json.Marshal(DeliveryError{
 			Code:    "max_attempts_exceeded",
 			Message: "Delivery reached max_attempts before sender reported a terminal outcome.",
@@ -133,8 +135,6 @@ func EvaluateRetryEligibility(
 			return RetrySettlement{}, fmt.Errorf("marshal max_attempts_exceeded error: %w", err)
 		}
 		errJSON = raw
-	} else if trigger == RetryTriggerAbandon && len(abandonError) > 0 {
-		errJSON = append(json.RawMessage(nil), abandonError...)
 	} else if trigger == RetryTriggerAbandon {
 		raw, err := json.Marshal(DeliveryError{
 			Code:    "delivery_abandoned",

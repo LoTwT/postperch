@@ -729,7 +729,9 @@ func TestM5FullBaseEndToEndAcceptance(t *testing.T) {
 				if err := tt.Click("确认轮换令牌"); err != nil {
 					t.Fatalf("click 确认轮换令牌: %v", err)
 				}
-				tt.Frame()
+				if !waitForUIText(tt, "令牌已轮换", 3*time.Second) {
+					t.Fatalf("timed out waiting for async MCP token rotation; texts=%v", tt.Texts())
+				}
 				tok2, err := svc.MCP().Token()
 				if err != nil || tok2 == "" || tok2 == token1 {
 					t.Fatalf("expected distinct rotated MCP token, err=%v", err)
@@ -768,7 +770,9 @@ func TestM5FullBaseEndToEndAcceptance(t *testing.T) {
 		if err := tt.Click("确认轮换令牌"); err != nil {
 			t.Fatalf("click 确认轮换令牌 (pure-Go): %v", err)
 		}
-		tt.Frame()
+		if !waitForUIText(tt, "令牌已轮换", 3*time.Second) {
+			t.Fatalf("timed out waiting for async MCP token rotation (pure-Go); texts=%v", tt.Texts())
+		}
 		tok2, err := svc.MCP().Token()
 		if err != nil || tok2 == "" || tok2 == token1 {
 			t.Fatalf("expected distinct rotated MCP token (pure-Go), err=%v", err)

@@ -451,6 +451,86 @@ func checkAndReserveInstanceIDTx(ctx context.Context, conn *sql.Conn, instanceID
 	return nil
 }
 
+func isInstallReservedTx(ctx context.Context, conn *sql.Conn, instanceID string) (bool, error) {
+	var dummy int
+	err := conn.QueryRowContext(
+		ctx,
+		"SELECT 1 FROM plugin_kv WHERE instance_id = ? AND key = ? LIMIT 1",
+		instanceID,
+		installReservationKVKey,
+	).Scan(&dummy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check install reservation for %q: %w", instanceID, err)
+	}
+	return true, nil
+}
+
+// PluginInstanceCleanupOrphanReservations removes any unfinalized Phase-1 install reservation
+// placeholders left behind by a crash between ReserveInstall and ActivateWithSourceAndTarget.
+// Preserves used_instance_ids so crashed instance IDs are never reused.
+func (s *SQLiteStore) PluginInstanceCleanupOrphanReservations(ctx context.Context) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cleaned int
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		rows, err := wtx.conn.QueryContext(
+			ctx,
+			"SELECT DISTINCT instance_id FROM plugin_kv WHERE key = ?",
+			installReservationKVKey,
+		)
+		if err != nil {
+			return fmt.Errorf("query orphan install reservations: %w", err)
+		}
+		var orphanIDs []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan orphan install reservation id: %w", err)
+			}
+			orphanIDs = append(orphanIDs, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate orphan install reservations: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close orphan install reservations: %w", err)
+		}
+		if len(orphanIDs) == 0 {
+			return nil
+		}
+
+		for _, id := range orphanIDs {
+			if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM target_configs WHERE plugin_instance_id = ?", id); err != nil {
+				return fmt.Errorf("cleanup orphan reservation target_configs %q: %w", id, err)
+			}
+			if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM sources WHERE bound_instance_id = ?", id); err != nil {
+				return fmt.Errorf("cleanup orphan reservation sources %q: %w", id, err)
+			}
+			if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM plugin_instances WHERE instance_id = ?", id); err != nil {
+				return fmt.Errorf("cleanup orphan reservation plugin_instance %q: %w", id, err)
+			}
+			if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM plugin_kv WHERE instance_id = ?", id); err != nil {
+				return fmt.Errorf("cleanup orphan reservation plugin_kv %q: %w", id, err)
+			}
+			if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM source_checkpoints WHERE instance_id = ?", id); err != nil {
+				return fmt.Errorf("cleanup orphan reservation source_checkpoints %q: %w", id, err)
+			}
+			cleaned++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return cleaned, nil
+}
+
 func verifyInstallReservationTokenTx(ctx context.Context, conn *sql.Conn, instanceID, reservationToken string) error {
 	var storedToken string
 	err := conn.QueryRowContext(
@@ -654,18 +734,23 @@ func (s *SQLiteStore) PluginInstanceGet(
 	return inst, nil
 }
 
-// PluginInstanceList lists persisted plugin instances, optionally filtered by kind.
+// PluginInstanceList lists persisted finalized plugin instances, optionally filtered by kind.
+// Unfinalized Phase-1 install reservation placeholders (bearing __postperch_install_reservation__)
+// are excluded so crash leftovers never leak to callers or schedulers.
 func (s *SQLiteStore) PluginInstanceList(
 	ctx context.Context,
 	kind *domain.PluginKind,
 ) ([]domain.PluginInstance, error) {
-	query := "SELECT " + pluginInstanceSelectColumns + " FROM plugin_instances"
-	var args []any
+	query := "SELECT " + pluginInstanceSelectColumns +
+		" FROM plugin_instances WHERE NOT EXISTS (" +
+		"SELECT 1 FROM plugin_kv kv WHERE kv.instance_id = plugin_instances.instance_id AND kv.key = ?" +
+		")"
+	args := []any{installReservationKVKey}
 	if kind != nil {
 		if !kind.IsValid() {
 			return nil, domain.InvalidArgument(`kind must be "source" or "target"`)
 		}
-		query += " WHERE kind = ?"
+		query += " AND kind = ?"
 		args = append(args, string(*kind))
 	}
 	query += " ORDER BY created_at ASC, instance_id ASC"
@@ -758,6 +843,11 @@ func (s *SQLiteStore) PluginInstanceUpdateConfigAndTargets(
 		}
 		if err != nil {
 			return fmt.Errorf("load plugin instance %q: %w", in.InstanceID, err)
+		}
+		if reserved, err := isInstallReservedTx(ctx, wtx.conn, in.InstanceID); err != nil {
+			return err
+		} else if reserved {
+			return domain.Conflict(fmt.Sprintf("plugin instance %q installation is not finalized", in.InstanceID))
 		}
 
 		nowISO := domain.FormatUTC(s.clock.Now())
@@ -903,15 +993,14 @@ func (s *SQLiteStore) PluginInstanceUpdateConfigAndTargets(
 }
 
 // PluginInstanceUpdateApproval atomically replaces the approved SHA-256, manifest snapshot,
-// approval record, optional config_json, optional newArtifactPath (when non-empty), and clears
-// reapproval_required inside one BEGIN IMMEDIATE transaction.
+// approval record, optional newArtifactPath (when non-empty), and clears reapproval_required
+// inside one BEGIN IMMEDIATE transaction without mutating config_json.
 func (s *SQLiteStore) PluginInstanceUpdateApproval(
 	ctx context.Context,
 	instanceID string,
 	approvedSHA256 string,
 	approvedManifestJSON json.RawMessage,
 	approvalRecordJSON json.RawMessage,
-	configJSON json.RawMessage,
 	newArtifactPath string,
 ) (domain.PluginInstance, error) {
 	if strings.TrimSpace(instanceID) == "" {
@@ -925,11 +1014,6 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 	}
 	if len(approvalRecordJSON) == 0 || !json.Valid(approvalRecordJSON) {
 		return domain.PluginInstance{}, domain.InvalidArgument("approval_record_json must be valid JSON")
-	}
-	if len(configJSON) > 0 {
-		if err := domain.ValidateJSONObject(configJSON); err != nil {
-			return domain.PluginInstance{}, domain.InvalidArgument("config_json must be a JSON object")
-		}
 	}
 	trimmedArtifactPath := strings.TrimSpace(newArtifactPath)
 	if trimmedArtifactPath != "" && strings.ContainsRune(trimmedArtifactPath, 0) {
@@ -951,14 +1035,15 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 		if err != nil {
 			return fmt.Errorf("load plugin instance %q: %w", instanceID, err)
 		}
+		if reserved, err := isInstallReservedTx(ctx, wtx.conn, instanceID); err != nil {
+			return err
+		} else if reserved {
+			return domain.Conflict(fmt.Sprintf("plugin instance %q installation is not finalized", instanceID))
+		}
 
 		nextArtifactPath := cur.ArtifactPath
 		if trimmedArtifactPath != "" {
 			nextArtifactPath = trimmedArtifactPath
-		}
-		nextConfig := cur.ConfigJSON
-		if len(configJSON) > 0 {
-			nextConfig = append(json.RawMessage(nil), configJSON...)
 		}
 		nextStatus := derivePluginStatus(cur.Enabled, cur.Paused, domain.PluginStatusIdle)
 		nowISO := domain.FormatUTC(s.clock.Now())
@@ -970,7 +1055,6 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 			     approved_sha256 = ?,
 			     approved_manifest_json = ?,
 			     approval_record_json = ?,
-			     config_json = ?,
 			     status = ?,
 			     last_error_summary = NULL,
 			     updated_at = ?
@@ -979,7 +1063,6 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 			approvedSHA256,
 			string(approvedManifestJSON),
 			string(approvalRecordJSON),
-			string(nextConfig),
 			string(nextStatus),
 			nowISO,
 			instanceID,
@@ -1012,7 +1095,6 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 		updated.ApprovedSHA256 = approvedSHA256
 		updated.ApprovedManifestJSON = append(json.RawMessage(nil), approvedManifestJSON...)
 		updated.ApprovalRecordJSON = append(json.RawMessage(nil), approvalRecordJSON...)
-		updated.ConfigJSON = nextConfig
 		updated.Status = nextStatus
 		updated.LastErrorSummary = nil
 		updated.UpdatedAt = nowISO
@@ -1049,6 +1131,11 @@ func (s *SQLiteStore) PluginInstanceSetEnabledPaused(
 		}
 		if err != nil {
 			return fmt.Errorf("load plugin instance %q: %w", instanceID, err)
+		}
+		if reserved, err := isInstallReservedTx(ctx, wtx.conn, instanceID); err != nil {
+			return err
+		} else if reserved {
+			return domain.Conflict(fmt.Sprintf("plugin instance %q installation is not finalized", instanceID))
 		}
 
 		nextEnabled := cur.Enabled
@@ -1487,6 +1574,19 @@ func (s *SQLiteStore) PluginInstanceDelete(ctx context.Context, instanceID strin
 
 	return s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		nowISO := domain.FormatUTC(s.clock.Now())
+
+		// Capture any active bound source_key before tombstoning so we can also purge any
+		// legacy_github_obs_guard:<source_key> entry in app_settings within the same tx.
+		var boundSourceKey string
+		srcErr := wtx.conn.QueryRowContext(
+			ctx,
+			"SELECT source_key FROM sources WHERE bound_instance_id = ? AND status = 'active'",
+			instanceID,
+		).Scan(&boundSourceKey)
+		if srcErr != nil && !errors.Is(srcErr, sql.ErrNoRows) {
+			return fmt.Errorf("lookup bound source for delete %q: %w", instanceID, srcErr)
+		}
+
 		// Tombstone active bound source BEFORE deleting plugin_instances to satisfy FK constraint.
 		if _, err := wtx.conn.ExecContext(
 			ctx,
@@ -1519,6 +1619,11 @@ func (s *SQLiteStore) PluginInstanceDelete(ctx context.Context, instanceID strin
 		}
 		if _, err := wtx.conn.ExecContext(ctx, "DELETE FROM source_checkpoints WHERE instance_id = ?", instanceID); err != nil {
 			return fmt.Errorf("delete source_checkpoints for %q: %w", instanceID, err)
+		}
+		if boundSourceKey != "" {
+			if err := deleteLegacyGitHubObsGuardTx(ctx, wtx.conn, boundSourceKey); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

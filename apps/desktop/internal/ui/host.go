@@ -46,8 +46,10 @@ type Host struct {
 	opCtx      context.Context
 	opCancel   context.CancelFunc
 
-	mu         sync.Mutex
-	unsubHooks []func()
+	mu             sync.Mutex
+	unsubHooks     []func()
+	togglingPaused map[string]bool
+	syncingSource  map[string]bool
 }
 
 // FormatTrayMCPStatus formats the menu bar status line for the external MCP server
@@ -83,11 +85,13 @@ func StartHostWithOptions(svc *application.AppService, opts HostOptions) (*Host,
 
 	opCtx, opCancel := context.WithCancel(context.Background())
 	h := &Host{
-		svc:       svc,
-		navigator: NewShellNavigator(),
-		startup:   opts.Startup,
-		opCtx:     opCtx,
-		opCancel:  opCancel,
+		svc:            svc,
+		navigator:      NewShellNavigator(),
+		startup:        opts.Startup,
+		opCtx:          opCtx,
+		opCancel:       opCancel,
+		togglingPaused: make(map[string]bool),
+		syncingSource:  make(map[string]bool),
 	}
 
 	callbacks := TrayActionCallbacks{
@@ -109,20 +113,44 @@ func StartHostWithOptions(svc *application.AppService, opts HostOptions) (*Host,
 			}()
 		},
 		ToggleSourcePaused: func(instanceID string, paused bool) {
-			if h.quitting.Load() {
+			if h.quitting.Load() || instanceID == "" {
 				return
 			}
+			h.mu.Lock()
+			if h.togglingPaused[instanceID] {
+				h.mu.Unlock()
+				return
+			}
+			h.togglingPaused[instanceID] = true
+			h.mu.Unlock()
 			go func() {
+				defer func() {
+					h.mu.Lock()
+					delete(h.togglingPaused, instanceID)
+					h.mu.Unlock()
+				}()
 				ctx, cancel := context.WithTimeout(h.opCtx, trayActionTimeout)
 				defer cancel()
 				_, _ = svc.SetPluginPaused(ctx, instanceID, paused)
 			}()
 		},
 		SyncSourceNow: func(instanceID string) {
-			if h.quitting.Load() {
+			if h.quitting.Load() || instanceID == "" {
 				return
 			}
+			h.mu.Lock()
+			if h.syncingSource[instanceID] {
+				h.mu.Unlock()
+				return
+			}
+			h.syncingSource[instanceID] = true
+			h.mu.Unlock()
 			go func() {
+				defer func() {
+					h.mu.Lock()
+					delete(h.syncingSource, instanceID)
+					h.mu.Unlock()
+				}()
 				ctx, cancel := context.WithTimeout(h.opCtx, trayActionTimeout)
 				defer cancel()
 				_, _ = svc.SyncPluginNow(ctx, instanceID)

@@ -144,7 +144,11 @@ type pluginsController struct {
 }
 
 func newPluginsController(svc *application.AppService, parent *inboxController, opts MainViewOptions) *pluginsController {
-	opCtx, opCancel := context.WithCancel(context.Background())
+	baseCtx := context.Background()
+	if parent != nil && parent.bgCtx != nil {
+		baseCtx = parent.bgCtx
+	}
+	opCtx, opCancel := context.WithCancel(baseCtx)
 	return &pluginsController{
 		svc:                  svc,
 		parent:               parent,
@@ -228,9 +232,20 @@ func (p *pluginsController) init() {
 	// OnPluginStateChange is subscribed early in inboxController.init() BEFORE initial reads
 	// so plugins installed/updated during startup initialization are never missed (R3).
 	mygoui.OnCleanup(func() {
-		p.closed.Store(true)
-		p.opCancel()
+		p.Close()
 	})
+}
+
+func (p *pluginsController) Close() {
+	if p == nil {
+		return
+	}
+	if p.closed.Swap(true) {
+		return
+	}
+	if p.opCancel != nil {
+		p.opCancel()
+	}
 }
 
 func (p *pluginsController) scheduleRefreshFromEvent() {
@@ -250,7 +265,18 @@ func (p *pluginsController) drainRefreshFromEvent() {
 		return
 	}
 	p.reloadDirty.Store(false)
-	p.Refresh(false)
+	if p.parent != nil && p.parent.activeSection.Peek() != SectionPlugins {
+		// P2-15: Keep sidebar/inbox/deliveries catalogs synchronized while deferring the heavy
+		// Plugins page edit-form/Keychain reload until the user navigates to SectionPlugins.
+		if p.parent.ready.Load() {
+			p.parent.syncDerivedCatalogs(p.parent.listState.Peek().entities)
+			if p.parent.deliveries != nil {
+				p.parent.deliveries.refreshTargetCatalog()
+			}
+		}
+	} else {
+		p.Refresh(false)
+	}
 	p.reloadQueued.Store(false)
 	if !p.closed.Load() && p.reloadDirty.Load() {
 		if p.reloadQueued.CompareAndSwap(false, true) {
@@ -1393,6 +1419,9 @@ func setFlagInMapSignal(sig *mygoui.Signal[map[string]bool], key string, val boo
 // SyncNow triggers Source sync asynchronously off the UI thread with view-lifecycle cancellation
 // and per-instance duplicate-click protection (R6).
 func (p *pluginsController) SyncNow(inst domain.PluginInstance) {
+	if p.closed.Load() || (p.parent != nil && p.parent.closed.Load()) {
+		return
+	}
 	instID := inst.InstanceID
 	if p.syncingInstances.Peek()[instID] {
 		return
@@ -1401,12 +1430,20 @@ func (p *pluginsController) SyncNow(inst domain.PluginInstance) {
 	p.feedbackMsg.Set("")
 	setFlagInMapSignal(p.syncingInstances, instID, true)
 
+	p.parent.asyncInFlight.Add(1)
+	p.parent.bgWG.Add(1)
 	go func() {
+		defer p.parent.bgWG.Done()
 		ctx, cancel := context.WithTimeout(p.opCtx, manualSyncTimeout)
 		defer cancel()
 		summary, err := p.svc.SyncPluginNow(ctx, instID)
+		if p.closed.Load() || p.parent.closed.Load() {
+			p.parent.finishAsyncOp()
+			return
+		}
 		p.parent.uiCtx.Post(func() {
-			if p.closed.Load() {
+			defer p.parent.finishAsyncOp()
+			if p.closed.Load() || p.parent.closed.Load() {
 				return
 			}
 			setFlagInMapSignal(p.syncingInstances, instID, false)
@@ -1419,12 +1456,16 @@ func (p *pluginsController) SyncNow(inst domain.PluginInstance) {
 			}
 			p.Refresh(false)
 		})
+		p.parent.notifyAsyncWake()
 	}()
 }
 
 // TestConnection triggers TestPluginConnection asynchronously off the UI thread with view-lifecycle
 // cancellation and per-instance duplicate-click protection (R6).
 func (p *pluginsController) TestConnection(inst domain.PluginInstance) {
+	if p.closed.Load() || (p.parent != nil && p.parent.closed.Load()) {
+		return
+	}
 	instID := inst.InstanceID
 	if p.testingInstances.Peek()[instID] {
 		return
@@ -1433,12 +1474,20 @@ func (p *pluginsController) TestConnection(inst domain.PluginInstance) {
 	p.feedbackMsg.Set("")
 	setFlagInMapSignal(p.testingInstances, instID, true)
 
+	p.parent.asyncInFlight.Add(1)
+	p.parent.bgWG.Add(1)
 	go func() {
+		defer p.parent.bgWG.Done()
 		ctx, cancel := context.WithTimeout(p.opCtx, 30*time.Second)
 		defer cancel()
 		res, err := p.svc.TestPluginConnection(ctx, instID)
+		if p.closed.Load() || p.parent.closed.Load() {
+			p.parent.finishAsyncOp()
+			return
+		}
 		p.parent.uiCtx.Post(func() {
-			if p.closed.Load() {
+			defer p.parent.finishAsyncOp()
+			if p.closed.Load() || p.parent.closed.Load() {
 				return
 			}
 			setFlagInMapSignal(p.testingInstances, instID, false)
@@ -1456,6 +1505,7 @@ func (p *pluginsController) TestConnection(inst domain.PluginInstance) {
 			}
 			p.Refresh(false)
 		})
+		p.parent.notifyAsyncWake()
 	}()
 }
 

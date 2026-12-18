@@ -321,6 +321,9 @@ func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, erro
 		out.Label = clonePtr(in.Label)
 	}
 	if in.Query != "" {
+		if strings.ContainsRune(in.Query, 0) {
+			return ValidatedEntityListInput{}, InvalidArgument("query must not contain NUL bytes")
+		}
 		if utf8.RuneCountInString(in.Query) > MaxEntitySearchQueryRunes {
 			return ValidatedEntityListInput{}, InvalidArgument(
 				fmt.Sprintf("query exceeds maximum length of %d runes", MaxEntitySearchQueryRunes),

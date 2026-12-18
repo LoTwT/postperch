@@ -705,7 +705,9 @@ func TestPR4cExternalMCPSettingsFullLifecycleMaskCopyRotateAndRevoke(t *testing.
 	if err := tt.Click("确认轮换令牌"); err != nil {
 		t.Fatalf("click confirm rotate: %v", err)
 	}
-	tt.Frame()
+	if !waitForUIText(tt, "令牌已轮换", 3*time.Second) {
+		t.Fatalf("timed out waiting for async MCP token rotation to complete; texts=%v", tt.Texts())
+	}
 
 	tok2, err := svc.MCP().Token()
 	if err != nil || tok2 == tok1 {
@@ -744,7 +746,9 @@ func TestPR4cExternalMCPSettingsFullLifecycleMaskCopyRotateAndRevoke(t *testing.
 	if err := tt.Click("关闭外部 MCP"); err != nil {
 		t.Fatalf("click disable MCP: %v", err)
 	}
-	tt.Frame()
+	if !waitForUIText(tt, "外部 MCP 服务已关闭", 3*time.Second) {
+		t.Fatalf("timed out waiting for async MCP disable; texts=%v", tt.Texts())
+	}
 	if svc.MCPStatus().Enabled || !tt.HasText("已关闭") {
 		t.Fatalf("expected MCP disabled after toggle off")
 	}

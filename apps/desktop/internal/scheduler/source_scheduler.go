@@ -77,6 +77,14 @@ type SourceScheduler struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 
+	// Shutdown barrier for SourceScheduler SQLiteStore access: Stop() seals this gate after
+	// waiting up to ctx.Done() so lingering cleanup goroutines cannot hit a closed SQLiteStore
+	// once Manager.Close / AppService.Close closes the database (R3).
+	dbMu     sync.RWMutex
+	dbSealed bool
+	dbCtx    context.Context
+	dbCancel context.CancelFunc
+
 	mu            sync.Mutex
 	started       bool
 	stopped       bool
@@ -90,6 +98,8 @@ type SourceScheduler struct {
 	beforeMarkRunning           func(inst domain.PluginInstance)
 	beforeCommitSuccess         func(inst domain.PluginInstance, summary SourceRunSummary)
 	beforeReleaseExpiredRunning func(inst domain.PluginInstance, token uint64)
+	beforeOnResumeRearm         func()
+	onStoreCleanupErr           func(err error)
 }
 
 func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceScheduler {
@@ -139,6 +149,7 @@ func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceSchedu
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	dbCtx, dbCancel := context.WithCancel(context.Background())
 	return &SourceScheduler{
 		manager:        mgr,
 		clock:          clk,
@@ -152,9 +163,61 @@ func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceSchedu
 		randInt63n:     randFn,
 		runCtx:         ctx,
 		runCancel:      cancel,
+		dbCtx:          dbCtx,
+		dbCancel:       dbCancel,
 		slots:          make(map[string]*sourceSlot),
 		runningTokens:  make(map[string]uint64),
 	}
+}
+
+func (s *SourceScheduler) enterStoreAccess(parent context.Context, timeout time.Duration) (context.Context, func(), bool) {
+	s.dbMu.RLock()
+	if s.dbSealed {
+		s.dbMu.RUnlock()
+		return nil, func() {}, false
+	}
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if parent == nil {
+		if timeout > 0 {
+			ctx, cancel = context.WithTimeout(s.dbCtx, timeout)
+		} else {
+			ctx, cancel = context.WithCancel(s.dbCtx)
+		}
+	} else {
+		base, baseCancel := mergeCancelContexts(parent, s.dbCtx)
+		if timeout > 0 {
+			var tCancel context.CancelFunc
+			ctx, tCancel = context.WithTimeout(base, timeout)
+			cancel = func() {
+				tCancel()
+				baseCancel()
+			}
+		} else {
+			ctx, cancel = base, baseCancel
+		}
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			cancel()
+			s.dbMu.RUnlock()
+		})
+	}
+	// R3-b: Release dbMu.RLock() before synchronous post-commit hooks run.
+	ctx = store.WithBeforeCommitHooks(ctx, release)
+	return ctx, release, true
+}
+
+func (s *SourceScheduler) sealStoreAccess() {
+	if s.dbCancel != nil {
+		s.dbCancel()
+	}
+	s.dbMu.Lock()
+	s.dbSealed = true
+	s.dbMu.Unlock()
 }
 
 // Start loads all persisted enabled, unpaused Source instances and arms their independent timers.
@@ -168,16 +231,44 @@ func (s *SourceScheduler) Start(ctx context.Context) error {
 	s.mu.Unlock()
 
 	kind := domain.PluginKindSource
-	instances, err := s.manager.store.PluginInstanceList(ctx, &kind)
+	listCtx, releaseDB, ok := s.enterStoreAccess(ctx, 0)
+	if !ok {
+		return nil
+	}
+	instances, err := s.manager.store.PluginInstanceList(listCtx, &kind)
+	releaseDB()
 	if err != nil {
 		return err
 	}
 	for _, inst := range instances {
-		if inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
-			s.ScheduleInstance(inst.InstanceID)
+		if !inst.Enabled || inst.Paused || inst.Status == domain.PluginStatusReapprovalRequired {
+			continue
 		}
+		unlockLifecycle := s.manager.lockInstanceLifecycle(inst.InstanceID)
+		s.scheduleInstanceIfEligibleLocked(inst.InstanceID)
+		unlockLifecycle()
 	}
 	return nil
+}
+
+func (s *SourceScheduler) scheduleInstanceIfEligibleLocked(instanceID string) {
+	if !s.isActive() {
+		return
+	}
+	getCtx, releaseDB, ok := s.enterStoreAccess(s.runCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	latest, err := s.manager.store.PluginInstanceGet(getCtx, instanceID)
+	releaseDB()
+	if err != nil ||
+		latest.Kind != domain.PluginKindSource ||
+		!latest.Enabled ||
+		latest.Paused ||
+		latest.Status == domain.PluginStatusReapprovalRequired {
+		return
+	}
+	s.ScheduleInstance(latest.InstanceID)
 }
 
 // ScheduleInstance ensures an independent timer is armed for instanceID.
@@ -232,21 +323,76 @@ func (s *SourceScheduler) UnscheduleInstance(instanceID string) {
 	}
 }
 
+// RemoveInstance cancels any armed timer and removes per-instance slot & running token state
+// when a plugin instance is uninstalled (P2-11).
+func (s *SourceScheduler) RemoveInstance(instanceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slot, ok := s.slots[instanceID]; ok {
+		slot.scheduled = false
+		s.stopSlotTimerLocked(slot)
+		delete(s.slots, instanceID)
+	}
+	delete(s.runningTokens, instanceID)
+}
+
 // OnResume handles Power.OnResume by re-arming all enabled, unpaused Source instances
 // with bounded random jitter so the network stack can settle after wake-from-sleep.
+// Each candidate instance is re-validated under its per-instance lifecycle lock before arming
+// so stale list snapshots never resurrect uninstalled, disabled, or paused instances (R4).
 func (s *SourceScheduler) OnResume() {
 	s.mu.Lock()
 	if !s.started || s.stopped {
 		s.mu.Unlock()
 		return
 	}
+	s.wg.Add(1)
 	s.mu.Unlock()
+	defer s.wg.Done()
 
 	kind := domain.PluginKindSource
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	instances, err := s.manager.store.PluginInstanceList(ctx, &kind)
+	listCtx, releaseDB, ok := s.enterStoreAccess(s.runCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	instances, err := s.manager.store.PluginInstanceList(listCtx, &kind)
+	releaseDB()
 	if err != nil {
+		return
+	}
+
+	if hook := s.beforeOnResumeRearm; hook != nil {
+		hook()
+	}
+
+	for _, inst := range instances {
+		if !inst.Enabled || inst.Paused || inst.Status == domain.PluginStatusReapprovalRequired {
+			continue
+		}
+		if !s.isActive() {
+			return
+		}
+		unlockLifecycle := s.manager.lockInstanceLifecycle(inst.InstanceID)
+		s.rearmInstanceOnResumeLocked(inst.InstanceID)
+		unlockLifecycle()
+	}
+}
+
+func (s *SourceScheduler) rearmInstanceOnResumeLocked(instanceID string) {
+	if !s.isActive() {
+		return
+	}
+	getCtx, releaseDB, ok := s.enterStoreAccess(s.runCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	latest, err := s.manager.store.PluginInstanceGet(getCtx, instanceID)
+	releaseDB()
+	if err != nil ||
+		latest.Kind != domain.PluginKindSource ||
+		!latest.Enabled ||
+		latest.Paused ||
+		latest.Status == domain.PluginStatusReapprovalRequired {
 		return
 	}
 
@@ -255,41 +401,64 @@ func (s *SourceScheduler) OnResume() {
 	if !s.started || s.stopped {
 		return
 	}
-	for _, inst := range instances {
-		if !inst.Enabled || inst.Paused || inst.Status == domain.PluginStatusReapprovalRequired {
-			continue
-		}
-		slot := s.getOrCreateSlotLocked(inst.InstanceID)
-		slot.scheduled = true
-		jitter := s.computeResumeJitter()
-		s.armSlotLocked(inst.InstanceID, slot, jitter, "resume")
-	}
+	slot := s.getOrCreateSlotLocked(latest.InstanceID)
+	slot.scheduled = true
+	jitter := s.computeResumeJitter()
+	s.armSlotLocked(latest.InstanceID, slot, jitter, "resume")
 }
 
 // SyncNow executes a Source plugin sync synchronously. If the instance is already running,
 // SyncNow returns ErrSyncInProgress without causing concurrent overlap.
 func (s *SourceScheduler) SyncNow(ctx context.Context, instanceID string) (SourceRunSummary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
 		return SourceRunSummary{}, plugins.ErrInstanceClosed
 	}
+	s.wg.Add(1)
 	slot := s.getOrCreateSlotLocked(instanceID)
 	s.mu.Unlock()
+	defer s.wg.Done()
 
 	if !slot.runMu.TryLock() {
 		return SourceRunSummary{}, ErrSyncInProgress
 	}
 	defer slot.runMu.Unlock()
 
-	return s.executeLocked(ctx, instanceID, slot, "manual")
+	runCtx, cancelRun := mergeCancelContexts(ctx, s.runCtx)
+	defer cancelRun()
+
+	return s.executeLockedWithCaller(runCtx, ctx, instanceID, slot, "manual")
 }
 
 // SyncAllNow triggers SyncNow across all enabled, non-paused Source instances and returns
 // per-instance errors (skipping none, never overlapping active runs).
 func (s *SourceScheduler) SyncAllNow(ctx context.Context) map[string]error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return map[string]error{"": plugins.ErrInstanceClosed}
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	defer s.wg.Done()
+
+	listCtx, cancelList := mergeCancelContexts(ctx, s.runCtx)
+	defer cancelList()
+
 	kind := domain.PluginKindSource
-	instances, err := s.manager.store.PluginInstanceList(ctx, &kind)
+	storeListCtx, releaseDB, ok := s.enterStoreAccess(listCtx, 0)
+	if !ok {
+		return map[string]error{"": plugins.ErrInstanceClosed}
+	}
+	instances, err := s.manager.store.PluginInstanceList(storeListCtx, &kind)
+	releaseDB()
 	if err != nil {
 		return map[string]error{"": err}
 	}
@@ -326,6 +495,10 @@ func (s *SourceScheduler) Stop(ctx context.Context) {
 	case <-done:
 	case <-ctx.Done():
 	}
+
+	// R3: Seal SQLiteStore access before Stop returns (waiting for any already-executing short DB
+	// call to exit and rejecting any post-timeout cleanup DB call) so store.Close() never races.
+	s.sealStoreAccess()
 }
 
 func (s *SourceScheduler) onTimerFired(instanceID string, gen uint64, trigger string) {
@@ -348,11 +521,21 @@ func (s *SourceScheduler) onTimerFired(instanceID string, gen uint64, trigger st
 	}
 	defer slot.runMu.Unlock()
 
-	_, _ = s.executeLocked(s.runCtx, instanceID, slot, trigger)
+	_, _ = s.executeLockedWithCaller(s.runCtx, nil, instanceID, slot, trigger)
 }
 
 func (s *SourceScheduler) executeLocked(
 	ctx context.Context,
+	instanceID string,
+	slot *sourceSlot,
+	trigger string,
+) (SourceRunSummary, error) {
+	return s.executeLockedWithCaller(ctx, nil, instanceID, slot, trigger)
+}
+
+func (s *SourceScheduler) executeLockedWithCaller(
+	ctx context.Context,
+	callerCtx context.Context,
 	instanceID string,
 	slot *sourceSlot,
 	trigger string,
@@ -399,7 +582,6 @@ func (s *SourceScheduler) executeLocked(
 	// R2-a (Scene A): Guard entering "running" under lifecycleMu + runGen + DB snapshot match so
 	// a stale pre-upgrade run can never overwrite a newly upgraded v2 instance into "running".
 	startTime := time.Now()
-	nowISO := domain.FormatUTC(s.clock.Now())
 	runToken, markedRunning := s.markSourceRunningIfCurrent(ctx, inst.InstanceID, runGen, expect)
 	if !markedRunning {
 		s.rearmAfterRunExpired(inst.InstanceID, slot)
@@ -412,12 +594,16 @@ func (s *SourceScheduler) executeLocked(
 		cpVal any
 		cpRev int64
 	)
-	if cp, found, cpErr := s.manager.store.SourceCheckpointGet(ctx, inst.InstanceID); cpErr == nil && found {
-		cpRev = cp.Revision
-		if len(cp.CheckpointJSON) > 0 {
-			var parsed any
-			if uErr := json.Unmarshal(cp.CheckpointJSON, &parsed); uErr == nil {
-				cpVal = parsed
+	if cpCtx, releaseDB, ok := s.enterStoreAccess(ctx, 0); ok {
+		cp, found, cpErr := s.manager.store.SourceCheckpointGet(cpCtx, inst.InstanceID)
+		releaseDB()
+		if cpErr == nil && found {
+			cpRev = cp.Revision
+			if len(cp.CheckpointJSON) > 0 {
+				var parsed any
+				if uErr := json.Unmarshal(cp.CheckpointJSON, &parsed); uErr == nil {
+					cpVal = parsed
+				}
 			}
 		}
 	}
@@ -445,6 +631,24 @@ func (s *SourceScheduler) executeLocked(
 			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
 			s.rearmAfterRunExpired(inst.InstanceID, slot)
 			return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
+		}
+		// P2-13: Distinguish explicit caller cancellation (e.g. UI navigated away during manual SyncNow)
+		// or scheduler shutdown cancellation from real timeouts/errors so caller-canceled manual syncs
+		// do not mark the plugin as error or escalate backoff.
+		if s.runCtx.Err() != nil {
+			if hook := s.beforeReleaseExpiredRunning; hook != nil {
+				hook(inst.Clone(), runToken)
+			}
+			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
+			return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrInstanceClosed
+		}
+		if trigger == "manual" && callerCtx != nil && errors.Is(callerCtx.Err(), context.Canceled) {
+			if hook := s.beforeReleaseExpiredRunning; hook != nil {
+				hook(inst.Clone(), runToken)
+			}
+			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
+			s.rearmAfterRunExpired(inst.InstanceID, slot)
+			return SourceRunSummary{InstanceID: inst.InstanceID}, context.Canceled
 		}
 
 		redactedErr := safeRedactSummary(sb.Redactor(), nil, callErr, maxErrorSummaryBytes)
@@ -492,7 +696,8 @@ func (s *SourceScheduler) executeLocked(
 	// R2-a (Scene B + secret update recovery): Guard committing completion status and re-arming
 	// the timer under lifecycleMu + runGen + DB snapshot match. If superseded (e.g. SetPluginSecrets /
 	// DeletePluginSecret), reclaim our own "running" status without touching timers or newer runs.
-	if !s.commitSourceSuccessIfCurrent(inst.InstanceID, slot, runGen, runToken, expect, nowISO, finishedAt, summary.NextDelay) {
+	// P2-13: Record finishedISO as last_run_at uniformly across success and error paths.
+	if !s.commitSourceSuccessIfCurrent(inst.InstanceID, slot, runGen, runToken, expect, finishedISO, finishedAt, summary.NextDelay) {
 		if hook := s.beforeReleaseExpiredRunning; hook != nil {
 			hook(inst.Clone(), runToken)
 		}
@@ -556,11 +761,15 @@ func (s *SourceScheduler) releaseRunningIfTokenOwner(
 	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
 	cleared := false
 	if s.clearActiveRunningTokenIfMatch(instanceID, token) {
-		persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		ok, err := s.manager.store.PluginInstanceClearRunningIfMatching(persistCtx, instanceID, expect)
-		cancel()
-		if err == nil && ok {
-			cleared = true
+		if persistCtx, releaseDB, ok := s.enterStoreAccess(nil, 2*time.Second); ok {
+			clearedOK, err := s.manager.store.PluginInstanceClearRunningIfMatching(persistCtx, instanceID, expect)
+			releaseDB()
+			if err != nil && s.onStoreCleanupErr != nil {
+				s.onStoreCleanupErr(err)
+			}
+			if err == nil && clearedOK {
+				cleared = true
+			}
 		}
 	}
 	unlockLifecycle()
@@ -581,8 +790,12 @@ func (s *SourceScheduler) markSourceRunningIfCurrent(
 	if !s.manager.isInstanceGenCurrent(instanceID, runGen) {
 		return 0, false
 	}
+	dbCtx, releaseDB, ok := s.enterStoreAccess(ctx, 0)
+	if !ok {
+		return 0, false
+	}
 	_, matched, err := s.manager.store.PluginInstanceRecordRunStateIfMatching(
-		ctx,
+		dbCtx,
 		instanceID,
 		expect,
 		domain.PluginStatusRunning,
@@ -590,6 +803,7 @@ func (s *SourceScheduler) markSourceRunningIfCurrent(
 		nil,
 		nil,
 	)
+	releaseDB()
 	if err != nil || !matched {
 		return 0, false
 	}
@@ -613,7 +827,12 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 		return 0, 0, false
 	}
 
-	latest, latestErr := s.manager.store.PluginInstanceGet(context.Background(), instanceID)
+	getCtx, releaseGet, ok := s.enterStoreAccess(nil, 2*time.Second)
+	if !ok {
+		return 0, 0, false
+	}
+	latest, latestErr := s.manager.store.PluginInstanceGet(getCtx, instanceID)
+	releaseGet()
 	if latestErr != nil || !instanceMatchesExpectation(latest, expect) {
 		return 0, 0, false
 	}
@@ -630,7 +849,10 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 		nextRunPtr = &nextISO
 	}
 
-	persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	persistCtx, releasePersist, ok := s.enterStoreAccess(nil, 2*time.Second)
+	if !ok {
+		return 0, 0, false
+	}
 	_, matched, err := s.manager.store.PluginInstanceRecordRunStateIfMatching(
 		persistCtx,
 		instanceID,
@@ -640,7 +862,7 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 		&redactedErr,
 		nextRunPtr,
 	)
-	cancel()
+	releasePersist()
 	if err != nil || !matched {
 		return 0, 0, false
 	}
@@ -674,7 +896,12 @@ func (s *SourceScheduler) commitSourceSuccessIfCurrent(
 		return false
 	}
 
-	latest, latestErr := s.manager.store.PluginInstanceGet(context.Background(), instanceID)
+	getCtx, releaseGet, ok := s.enterStoreAccess(nil, 2*time.Second)
+	if !ok {
+		return false
+	}
+	latest, latestErr := s.manager.store.PluginInstanceGet(getCtx, instanceID)
+	releaseGet()
 	if latestErr != nil || !instanceMatchesExpectation(latest, expect) {
 		return false
 	}
@@ -694,7 +921,10 @@ func (s *SourceScheduler) commitSourceSuccessIfCurrent(
 		shouldRearm = true
 	}
 
-	persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	persistCtx, releasePersist, ok := s.enterStoreAccess(nil, 2*time.Second)
+	if !ok {
+		return false
+	}
 	_, matched, err := s.manager.store.PluginInstanceRecordRunStateIfMatching(
 		persistCtx,
 		instanceID,
@@ -704,7 +934,7 @@ func (s *SourceScheduler) commitSourceSuccessIfCurrent(
 		nil,
 		nextRunPtr,
 	)
-	cancel()
+	releasePersist()
 	if err != nil || !matched {
 		return false
 	}
@@ -733,9 +963,18 @@ func (s *SourceScheduler) rearmAfterRunExpired(instanceID string, slot *sourceSl
 	if !s.isActive() {
 		return
 	}
-	lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
+	defer unlockLifecycle()
+
+	if !s.isActive() {
+		return
+	}
+	lookupCtx, releaseDB, ok := s.enterStoreAccess(nil, 2*time.Second)
+	if !ok {
+		return
+	}
 	latest, err := s.manager.store.PluginInstanceGet(lookupCtx, instanceID)
-	cancel()
+	releaseDB()
 	if err != nil ||
 		latest.Kind != domain.PluginKindSource ||
 		!latest.Enabled ||
@@ -747,7 +986,7 @@ func (s *SourceScheduler) rearmAfterRunExpired(instanceID string, slot *sourceSl
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.started || s.stopped || !slot.scheduled || slot.timer != nil {
+	if !s.started || s.stopped || s.slots[instanceID] != slot || !slot.scheduled || slot.timer != nil {
 		return
 	}
 	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
@@ -911,4 +1150,19 @@ func cryptoRandInt63n(n int64) int64 {
 	}
 	v := int64(binary.LittleEndian.Uint64(buf[:]) & ((1 << 63) - 1))
 	return v % n
+}
+
+func mergeCancelContexts(a, b context.Context) (context.Context, context.CancelFunc) {
+	if a == nil {
+		a = context.Background()
+	}
+	if b == nil {
+		return context.WithCancel(a)
+	}
+	ctx, cancel := context.WithCancel(a)
+	stop := context.AfterFunc(b, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }

@@ -78,7 +78,6 @@ func TestPluginInstanceCRUDAndCleanup(t *testing.T) {
 		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		json.RawMessage(`{"id":"postperch.canary-source","role":"source","version":"1.0.1"}`),
 		json.RawMessage(`{"plugin_id":"postperch.canary-source","artifact_hash":"bbb"}`),
-		json.RawMessage(`{"feed_url":"http://127.0.0.1:9999/feed-v2"}`),
 		"",
 	)
 	if err != nil {
@@ -86,6 +85,9 @@ func TestPluginInstanceCRUDAndCleanup(t *testing.T) {
 	}
 	if reapproved.Status != domain.PluginStatusIdle || reapproved.LastErrorSummary != nil || reapproved.ArtifactPath != created.ArtifactPath {
 		t.Fatalf("expected idle, cleared error & preserved artifact_path after in-place reapproval, got %+v", reapproved)
+	}
+	if string(reapproved.ConfigJSON) != string(created.ConfigJSON) {
+		t.Fatalf("expected config preserved on approval update, got %s vs %s", reapproved.ConfigJSON, created.ConfigJSON)
 	}
 
 	// Atomically switch artifact_path during upgrade approval while preserving enabled/paused state.
@@ -97,7 +99,6 @@ func TestPluginInstanceCRUDAndCleanup(t *testing.T) {
 		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
 		json.RawMessage(`{"id":"postperch.canary-source","role":"source","version":"2.0.0"}`),
 		json.RawMessage(`{"plugin_id":"postperch.canary-source","artifact_hash":"ccc"}`),
-		nil,
 		upgradedPath,
 	)
 	if err != nil {

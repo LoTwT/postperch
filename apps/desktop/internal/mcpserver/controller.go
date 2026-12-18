@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,20 +23,22 @@ import (
 )
 
 const (
-	defaultNotifyTimeout   = 5 * time.Second
-	defaultSSEDrainTimeout = 2 * time.Second
+	defaultNotifyTimeout       = 5 * time.Second
+	defaultSSEDrainTimeout     = 2 * time.Second
+	DefaultMaxRequestBodyBytes = int64(4 << 20) // 4 MiB
 )
 
 // ControllerOptions configures a local loopback Streamable HTTP MCP Controller.
 type ControllerOptions struct {
-	Store          *store.SQLiteStore
-	EventBus       *service.ResourceEventBus
-	Secrets        secrets.SecretsStore
-	SecretKey      string
-	ServerName     string
-	ServerVersion  string
-	SessionTimeout time.Duration
-	Logger         *slog.Logger
+	Store               *store.SQLiteStore
+	EventBus            *service.ResourceEventBus
+	Secrets             secrets.SecretsStore
+	SecretKey           string
+	ServerName          string
+	ServerVersion       string
+	SessionTimeout      time.Duration
+	MaxRequestBodyBytes int64
+	Logger              *slog.Logger
 }
 
 // Status describes the observable runtime state of the external MCP server.
@@ -63,14 +66,15 @@ type statusSubEntry struct {
 // HTTP request handlers only acquire mu and epoch.mu; status callbacks are always invoked
 // after releasing lifecycleMu and mu so re-entrant lifecycle calls cannot interleave or deadlock.
 type Controller struct {
-	store          *store.SQLiteStore
-	eventBus       *service.ResourceEventBus
-	secrets        secrets.SecretsStore
-	secretKey      string
-	serverName     string
-	serverVersion  string
-	sessionTimeout time.Duration
-	logger         *slog.Logger
+	store               *store.SQLiteStore
+	eventBus            *service.ResourceEventBus
+	secrets             secrets.SecretsStore
+	secretKey           string
+	serverName          string
+	serverVersion       string
+	sessionTimeout      time.Duration
+	maxRequestBodyBytes int64
+	logger              *slog.Logger
 
 	lifecycleMu sync.Mutex
 
@@ -88,10 +92,14 @@ type Controller struct {
 	httpServer   *http.Server
 	listener     net.Listener
 	serveDone    chan struct{}
+	cleanupWG    sync.WaitGroup
 
 	statusMu     sync.RWMutex
 	nextStatusID uint64
 	statusSubs   []statusSubEntry
+
+	// Unexported deterministic test hook (nil in production).
+	beforeUnexpectedExitCleanup func()
 }
 
 // NewController constructs a disabled MCP server controller.
@@ -117,16 +125,22 @@ func NewController(opts ControllerOptions) *Controller {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
+	maxReqBytes := opts.MaxRequestBodyBytes
+	if maxReqBytes <= 0 {
+		maxReqBytes = DefaultMaxRequestBodyBytes
+	}
+
 	return &Controller{
-		store:          opts.Store,
-		eventBus:       opts.EventBus,
-		secrets:        opts.Secrets,
-		secretKey:      secretKey,
-		serverName:     serverName,
-		serverVersion:  serverVersion,
-		sessionTimeout: sessionTimeout,
-		logger:         logger,
-		path:           DefaultPath,
+		store:               opts.Store,
+		eventBus:            opts.EventBus,
+		secrets:             opts.Secrets,
+		secretKey:           secretKey,
+		serverName:          serverName,
+		serverVersion:       serverVersion,
+		sessionTimeout:      sessionTimeout,
+		maxRequestBodyBytes: maxReqBytes,
+		logger:              logger,
+		path:                DefaultPath,
 	}
 }
 
@@ -229,10 +243,79 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 	status := c.statusLocked()
 	c.mu.Unlock()
 
-	go func() {
+	go func(srv *http.Server, epEndpoint string) {
 		defer close(serveDone)
-		_ = httpSrv.Serve(ln)
-	}()
+		serveErr := srv.Serve(ln)
+		if serveErr == nil || errors.Is(serveErr, http.ErrServerClosed) {
+			return
+		}
+		c.logger.Error("mcpserver: HTTP listener exited unexpectedly", "endpoint", epEndpoint, "error", serveErr)
+
+		// Sync controller state only if this server instance is still active (without acquiring
+		// lifecycleMu here so Disable() waiting on serveDone can never deadlock).
+		var (
+			changed    bool
+			exitEpoch  uint64
+			nextStatus Status
+			staleEpoch *epochState
+		)
+		c.mu.Lock()
+		if c.httpServer == srv && c.enabled {
+			c.enabled = false
+			c.host = ""
+			c.port = 0
+			c.endpoint = ""
+			c.allowedHosts = nil
+			c.token = ""
+			c.hasToken = false
+			staleEpoch = c.activeEpoch
+			c.activeEpoch = nil
+			c.httpServer = nil
+			c.listener = nil
+			c.serveDone = nil
+			c.epochCounter++
+			exitEpoch = c.epochCounter
+			nextStatus = c.statusLocked()
+			// R5-a: Register cleanup task inside the same c.mu critical section that publishes
+			// the disabled state so a concurrent Close() can never observe enabled=false with
+			// cleanupWG == 0 and return before staleEpoch.shutdown() completes.
+			c.cleanupWG.Add(1)
+			changed = true
+		}
+		c.mu.Unlock()
+
+		if changed {
+			if hook := c.beforeUnexpectedExitCleanup; hook != nil {
+				hook()
+			}
+			go func() {
+				var doneOnce sync.Once
+				finishCleanup := func() { doneOnce.Do(c.cleanupWG.Done) }
+				defer finishCleanup()
+
+				if staleEpoch != nil {
+					staleEpoch.shutdown()
+				}
+				c.lifecycleMu.Lock()
+				c.mu.Lock()
+				stillDisabledAtExitEpoch := !c.enabled && !c.hasToken && c.epochCounter == exitEpoch
+				c.mu.Unlock()
+				if stillDisabledAtExitEpoch {
+					_ = c.deletePersistedTokenLocked()
+				}
+				c.lifecycleMu.Unlock()
+
+				// R5-b: Complete cleanupWG accounting strictly BEFORE invoking external status
+				// callbacks so a SubscribeStatus listener calling Close() synchronously never
+				// deadlocks waiting on itself.
+				finishCleanup()
+
+				if stillDisabledAtExitEpoch {
+					c.notifyStatus(nextStatus)
+				}
+			}()
+		}
+	}(httpSrv, status.Endpoint)
 
 	c.lifecycleMu.Unlock()
 
@@ -316,7 +399,9 @@ func (c *Controller) disableAndReportLocked(_ context.Context) (Status, bool, er
 
 // Close gracefully disables the MCP server and cleans up all connections and subscriptions.
 func (c *Controller) Close(ctx context.Context) error {
-	return c.Disable(ctx)
+	err := c.Disable(ctx)
+	c.cleanupWG.Wait()
+	return err
 }
 
 // RotateToken generates a new >= 256-bit random Bearer token, persists it via internal/secrets,
@@ -329,6 +414,15 @@ func (c *Controller) RotateToken(ctx context.Context) (string, error) {
 
 	c.lifecycleMu.Lock()
 
+	c.mu.Lock()
+	enabled := c.enabled
+	startEpoch := c.epochCounter
+	c.mu.Unlock()
+	if !enabled {
+		c.lifecycleMu.Unlock()
+		return "", domain.InvalidArgument("mcpserver: cannot rotate token while MCP server is disabled")
+	}
+
 	newToken, err := c.mintAndPersistTokenLocked()
 	if err != nil {
 		c.lifecycleMu.Unlock()
@@ -336,15 +430,22 @@ func (c *Controller) RotateToken(ctx context.Context) (string, error) {
 	}
 
 	c.mu.Lock()
+	if !c.enabled || c.epochCounter != startEpoch || c.activeEpoch == nil {
+		c.mu.Unlock()
+		// R5: Listener exited or epoch changed while persisting the rotated token. Roll back
+		// strictly if the currently persisted secret matches newToken so a subsequent Enable()
+		// token can never be deleted, and never leave hasToken=true while disabled.
+		_ = c.deletePersistedTokenIfMatchesLocked(newToken)
+		c.lifecycleMu.Unlock()
+		return "", domain.InvalidArgument("mcpserver: server disabled during token rotation")
+	}
+
 	c.token = newToken
 	c.hasToken = true
 	c.epochCounter++
 
-	var oldEpoch *epochState
-	if c.enabled && c.activeEpoch != nil {
-		oldEpoch = c.activeEpoch
-		c.activeEpoch = c.newEpochStateLocked(c.epochCounter, newToken)
-	}
+	oldEpoch := c.activeEpoch
+	c.activeEpoch = c.newEpochStateLocked(c.epochCounter, newToken)
 	status := c.statusLocked()
 	c.mu.Unlock()
 
@@ -468,6 +569,25 @@ func (c *Controller) deletePersistedTokenLocked() error {
 	return nil
 }
 
+// deletePersistedTokenIfMatchesLocked revokes the persisted secret only when the stored value
+// matches expectedToken, guaranteeing a rollback never deletes a newer token from a later Enable().
+func (c *Controller) deletePersistedTokenIfMatchesLocked(expectedToken string) error {
+	if c.secrets == nil || expectedToken == "" {
+		return nil
+	}
+	raw, err := c.secrets.Get(c.secretKey)
+	if err != nil {
+		if errors.Is(err, secrets.ErrSecretNotFound) {
+			return nil
+		}
+		return fmt.Errorf("mcpserver: read bearer token for conditional revoke: %w", err)
+	}
+	if subtle.ConstantTimeCompare(raw, []byte(expectedToken)) != 1 {
+		return nil
+	}
+	return c.deletePersistedTokenLocked()
+}
+
 func (c *Controller) statusLocked() Status {
 	activeSessions := 0
 	activeSubs := 0
@@ -573,6 +693,15 @@ func (c *Controller) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.URL.Path != endpointPath {
 		writeJSONError(w, http.StatusNotFound, "not_found", "Endpoint not found")
 		return
+	}
+
+	// 6. Enforce bounded request body size (default 4 MiB, P2-16).
+	if req.ContentLength > c.maxRequestBodyBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body exceeds maximum allowed size")
+		return
+	}
+	if req.Body != nil {
+		req.Body = http.MaxBytesReader(w, req.Body, c.maxRequestBodyBytes)
 	}
 
 	epoch.serveHTTP(w, req)
@@ -705,8 +834,8 @@ func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochSt
 		},
 	})
 
-	registerWhitelistedTools(mcpServer, c.store)
-	registerWhitelistedResources(mcpServer, c.store)
+	registerWhitelistedTools(mcpServer, c.store, c.logger)
+	registerWhitelistedResources(mcpServer, c.store, c.logger)
 
 	es.mcpServer = mcpServer
 	es.streamableHandler = mcp.NewStreamableHTTPHandler(

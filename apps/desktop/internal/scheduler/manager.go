@@ -26,7 +26,7 @@ const (
 	defaultDiagnosticCapacity       = 64
 	maxErrorSummaryBytes            = 512
 	defaultShutdownTimeout          = 5 * time.Second
-	safeRedactionUnavailableSummary = "plugin authorization check failed: secret backend unavailable (details redacted)"
+	safeRedactionUnavailableSummary = "plugin execution failed: secret backend unavailable (details redacted)"
 )
 
 // ErrSyncInProgress is returned when SyncNow is invoked for a Source instance that is already syncing.
@@ -159,6 +159,16 @@ type activeRunSandbox struct {
 	sandbox    *plugins.Sandbox
 }
 
+type lifecycleLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type deletedTargetRef struct {
+	targetID         string
+	targetInstanceID string
+}
+
 // Manager coordinates plugin authorization governance, SHA-256 execution gating,
 // bounded diagnostics (F17), Source scheduling, and host-managed Target delivery execution.
 type Manager struct {
@@ -181,7 +191,7 @@ type Manager struct {
 	targetRunner    *TargetRunner
 
 	mu              sync.Mutex
-	lifecycleLocks  map[string]*sync.Mutex // per-instance lifecycle serialization lock (R5)
+	lifecycleLocks  map[string]*lifecycleLockEntry // ref-counted per-instance lifecycle serialization lock (R5, R2)
 	sandboxes       map[string]*plugins.Sandbox
 	sandboxKey      map[string]string // cache key: approvedSHA256 + "|" + configJSON + "|" + secretGen + "|" + networkGen
 	secretGen       map[string]uint64
@@ -196,6 +206,16 @@ type Manager struct {
 	diags           map[string]*instanceDiagnostics
 	started         bool
 	closed          bool
+	closeCtx        context.Context
+	closeCancel     context.CancelFunc
+	probeWG         sync.WaitGroup
+
+	// Shutdown barrier for background/cleanup SQLiteStore access: sealed before Manager.Close
+	// returns so AppService.Close's store.Close() never races with lingering goroutines (R3).
+	storeAccessMu sync.RWMutex
+	storeSealed   bool
+	storeOpCtx    context.Context
+	storeOpCancel context.CancelFunc
 
 	changeMu     sync.RWMutex
 	nextChangeID uint64
@@ -204,6 +224,7 @@ type Manager struct {
 	// Unexported deterministic test hooks (always nil in production).
 	beforeInstallReserve     func(artifactPath string)
 	beforeVerifyReadArtifact func(inst domain.PluginInstance)
+	beforeReapprovalRecheck  func(inst domain.PluginInstance)
 	beforePublishSandbox     func(instanceID string)
 	beforeRegisterProbe      func(instanceID string)
 }
@@ -248,13 +269,12 @@ func NewManager(opts ManagerOptions) *Manager {
 		sysProxy = plugins.NewSystemProxyDetector(plugins.SystemProxyDetectorOptions{})
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	storeOpCtx, storeOpCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		store:           opts.Store,
 		eventBus:        opts.EventBus,
 		secProvider:     NewSecretsStoreProvider(opts.Secrets),
-		kvStore:         NewSQLiteKVStore(opts.Store),
-		committer:       NewSQLiteBatchCommitter(opts.Store),
-		entityLookup:    NewSQLiteEntityLookupStore(opts.Store),
 		clock:           clock,
 		idGen:           idGen,
 		resolver:        opts.Resolver,
@@ -263,7 +283,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		catalogStore:    catStore,
 		officialCatalog: cat,
 		diagCap:         diagCap,
-		lifecycleLocks:  make(map[string]*sync.Mutex),
+		lifecycleLocks:  make(map[string]*lifecycleLockEntry),
 		sandboxes:       make(map[string]*plugins.Sandbox),
 		sandboxKey:      make(map[string]string),
 		secretGen:       make(map[string]uint64),
@@ -273,7 +293,14 @@ func NewManager(opts ManagerOptions) *Manager {
 		activeRuns:      make(map[uint64]*activeRunSandbox),
 		activeProbes:    make(map[string]map[uint64]*activeProbe),
 		diags:           make(map[string]*instanceDiagnostics),
+		closeCtx:        closeCtx,
+		closeCancel:     closeCancel,
+		storeOpCtx:      storeOpCtx,
+		storeOpCancel:   storeOpCancel,
 	}
+	m.kvStore = &SQLiteKVStore{store: opts.Store, gate: m.enterStoreAccess}
+	m.committer = &SQLiteBatchCommitter{store: opts.Store, gate: m.enterStoreAccess}
+	m.entityLookup = &SQLiteEntityLookupStore{store: opts.Store, gate: m.enterStoreAccess}
 
 	m.sourceScheduler = newSourceScheduler(m, SourceSchedulerOptions{
 		Clock:               clock,
@@ -419,10 +446,24 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.started = true
 	m.mu.Unlock()
 
+	// P1-12: Reclaim any Phase-1 install reservation placeholders left behind by a crash.
+	if _, err := m.store.PluginInstanceCleanupOrphanReservations(ctx); err != nil {
+		m.mu.Lock()
+		m.started = false
+		m.mu.Unlock()
+		return fmt.Errorf("cleanup orphan install reservations: %w", err)
+	}
+
 	if err := m.targetRunner.Start(ctx); err != nil {
+		m.mu.Lock()
+		m.started = false
+		m.mu.Unlock()
 		return err
 	}
 	if err := m.sourceScheduler.Start(ctx); err != nil {
+		m.mu.Lock()
+		m.started = false
+		m.mu.Unlock()
 		return err
 	}
 	_, _ = m.GCCatalogArtifacts(ctx)
@@ -442,9 +483,14 @@ func (m *Manager) OnResume() {
 	m.targetRunner.WakeAll()
 }
 
-// Close gracefully shuts down TargetRunner (waiting for in-flight deliver calls within ctx),
-// SourceScheduler, and all cached sandboxes.
+// Close gracefully shuts down TargetRunner (stopping new claims immediately and waiting for
+// in-flight deliver calls within ctx), SourceScheduler, active testConnection probes, and all
+// cached sandboxes concurrently so a slow source sync cannot starve delivery shutdown.
 func (m *Manager) Close(ctx context.Context) {
+	// P1-14: Stop new target claims BEFORE setting m.closed so deliveries aren't freshly claimed
+	// right as shutdown begins.
+	m.targetRunner.BeginStop()
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -459,7 +505,12 @@ func (m *Manager) Close(ctx context.Context) {
 		}
 	}
 	m.activeProbes = make(map[string]map[uint64]*activeProbe)
+	closeCancel := m.closeCancel
 	m.mu.Unlock()
+
+	if closeCancel != nil {
+		closeCancel()
+	}
 
 	for _, p := range initialProbes {
 		if p.cancel != nil {
@@ -476,9 +527,31 @@ func (m *Manager) Close(ctx context.Context) {
 		defer cancel()
 	}
 
-	// Stop new target claims and wait for in-flight deliveries first, while stopping source timers.
-	m.sourceScheduler.Stop(ctx)
-	m.targetRunner.Stop(ctx)
+	// Stop SourceScheduler, TargetRunner, and in-flight testConnection probes concurrently
+	// so slow Source syncs cannot consume TargetRunner's graceful shutdown budget.
+	var stopWG sync.WaitGroup
+	stopWG.Add(3)
+	go func() {
+		defer stopWG.Done()
+		m.sourceScheduler.Stop(ctx)
+	}()
+	go func() {
+		defer stopWG.Done()
+		m.targetRunner.Stop(ctx)
+	}()
+	go func() {
+		defer stopWG.Done()
+		probesDone := make(chan struct{})
+		go func() {
+			m.probeWG.Wait()
+			close(probesDone)
+		}()
+		select {
+		case <-probesDone:
+		case <-ctx.Done():
+		}
+	}()
+	stopWG.Wait()
 
 	m.mu.Lock()
 	seenSB := make(map[*plugins.Sandbox]struct{}, len(m.sandboxes)+len(m.activeRuns))
@@ -521,6 +594,67 @@ func (m *Manager) Close(ctx context.Context) {
 	for _, sb := range sandboxes {
 		sb.Close()
 	}
+
+	// R3: Seal all background/cleanup SQLiteStore access AFTER workers/schedulers stop (or their
+	// shutdown budget expires) and sandboxes close, ensuring no goroutine can still access SQLite
+	// once Manager.Close returns and AppService.Close invokes store.Close().
+	m.sealStoreAccess()
+}
+
+// enterStoreAccess acquires a read lock on storeAccessMu so no background/cleanup goroutine
+// starts a SQLiteStore call after Manager.Close has sealed store access, and Manager.Close waits
+// for any already-executing SQLiteStore call to finish before returning. Callers must wrap only
+// the short SQLiteStore call itself (never lifecycleMu, hooks, or sandbox execution).
+func (m *Manager) enterStoreAccess(parent context.Context, timeout time.Duration) (context.Context, func(), bool) {
+	m.storeAccessMu.RLock()
+	if m.storeSealed {
+		m.storeAccessMu.RUnlock()
+		return nil, func() {}, false
+	}
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if parent == nil {
+		if timeout > 0 {
+			ctx, cancel = context.WithTimeout(m.storeOpCtx, timeout)
+		} else {
+			ctx, cancel = context.WithCancel(m.storeOpCtx)
+		}
+	} else {
+		base, baseCancel := mergeCancelContexts(parent, m.storeOpCtx)
+		if timeout > 0 {
+			var tCancel context.CancelFunc
+			ctx, tCancel = context.WithTimeout(base, timeout)
+			cancel = func() {
+				tCancel()
+				baseCancel()
+			}
+		} else {
+			ctx, cancel = base, baseCancel
+		}
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			cancel()
+			m.storeAccessMu.RUnlock()
+		})
+	}
+	// R3-b: Release storeAccessMu.RLock() immediately after SQLite COMMIT and strictly before
+	// synchronous post-commit EventBus callbacks run so a listener calling Manager.Close()
+	// cannot self-deadlock on storeAccessMu.
+	ctx = store.WithBeforeCommitHooks(ctx, release)
+	return ctx, release, true
+}
+
+func (m *Manager) sealStoreAccess() {
+	if m.storeOpCancel != nil {
+		m.storeOpCancel()
+	}
+	m.storeAccessMu.Lock()
+	m.storeSealed = true
+	m.storeAccessMu.Unlock()
 }
 
 // PreviewArtifact statically parses the plugin manifest and computes its SHA-256 digest
@@ -732,15 +866,15 @@ func (m *Manager) InstallPlugin(ctx context.Context, in InstallPluginInput) (dom
 			}
 			return domain.PluginInstance{}, errors.Join(activateErr, dbCleanupErr, secCleanupErr)
 		}
+		if activated.Kind == domain.PluginKindSource && activated.Enabled && !activated.Paused {
+			m.sourceScheduler.ScheduleInstance(activated.InstanceID)
+		}
 		return activated, nil
 	}()
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
 
-	if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused {
-		m.sourceScheduler.ScheduleInstance(inst.InstanceID)
-	}
 	if inst.Kind == domain.PluginKindTarget && inst.Enabled && !inst.Paused {
 		m.targetRunner.WakeAll()
 	}
@@ -849,7 +983,6 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 			approval.ArtifactHash,
 			manifestJSON,
 			approvalJSON,
-			nil,
 			newPathToStore,
 		)
 		if err != nil {
@@ -986,21 +1119,21 @@ func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigI
 		}
 
 		// N2 + R8: Advance instanceGen and invalidate cached sandboxes + active probes ONLY AFTER
-		// atomic DB commit succeeds.
+		// atomic DB commit succeeds. Keep sourceScheduler updates inside lifecycleMu (P1-15).
 		m.invalidateSandbox(inst.InstanceID)
 		m.sourceScheduler.clearRunningToken(inst.InstanceID)
+		if updated.Status != domain.PluginStatusReapprovalRequired &&
+			updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused {
+			m.sourceScheduler.EnsureScheduled(updated.InstanceID)
+		}
 		return updated, updatedTargets, nil
 	}()
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
 
-	// Wake updated target workers and ensure enabled Source instances stay scheduled outside
-	// the SQLite write lock and lifecycle lock (N3), never resuming reapproval_required plugins.
+	// Wake updated target workers outside the SQLite write lock and lifecycle lock.
 	if updated.Status != domain.PluginStatusReapprovalRequired {
-		if updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused {
-			m.sourceScheduler.EnsureScheduled(updated.InstanceID)
-		}
 		for _, targetID := range updatedTargetIDs {
 			m.targetRunner.WakeTarget(targetID)
 		}
@@ -1013,38 +1146,38 @@ func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigI
 // SetPluginSecrets stores write-only secrets for declared secret refs and refreshes the instance sandbox.
 func (m *Manager) SetPluginSecrets(ctx context.Context, instanceID string, secretValues map[string]string) error {
 	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
-	inst, err := func() (domain.PluginInstance, error) {
+	err := func() error {
 		defer unlockLifecycle()
 
 		inst, err := m.store.PluginInstanceGet(ctx, instanceID)
 		if err != nil {
-			return domain.PluginInstance{}, err
+			return err
 		}
 		var manifest plugins.Manifest
 		if err := json.Unmarshal(inst.ApprovedManifestJSON, &manifest); err != nil {
-			return domain.PluginInstance{}, fmt.Errorf("decode approved manifest: %w", err)
+			return fmt.Errorf("decode approved manifest: %w", err)
 		}
 		for ref := range secretValues {
 			if !slices.Contains(manifest.Permissions.Secrets, ref) {
-				return domain.PluginInstance{}, fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, ref)
+				return fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, ref)
 			}
 		}
 		for ref, val := range secretValues {
 			if err := m.secProvider.SetSecret(instanceID, ref, val); err != nil {
-				return domain.PluginInstance{}, fmt.Errorf("store plugin secret %q: %w", ref, err)
+				return fmt.Errorf("store plugin secret %q: %w", ref, err)
 			}
 		}
 		m.mu.Lock()
 		m.secretGen[instanceID]++
 		m.mu.Unlock()
 		m.invalidateSandbox(instanceID)
-		return inst, nil
+		if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
+			m.sourceScheduler.EnsureScheduled(inst.InstanceID)
+		}
+		return nil
 	}()
 	if err != nil {
 		return err
-	}
-	if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
-		m.sourceScheduler.EnsureScheduled(inst.InstanceID)
 	}
 	m.notifyChange()
 	return nil
@@ -1054,34 +1187,34 @@ func (m *Manager) SetPluginSecrets(ctx context.Context, instanceID string, secre
 // manifest and invalidates cached sandboxes so subsequent runs observe the cleared state.
 func (m *Manager) DeletePluginSecret(ctx context.Context, instanceID, secretRef string) error {
 	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
-	inst, err := func() (domain.PluginInstance, error) {
+	err := func() error {
 		defer unlockLifecycle()
 
 		inst, err := m.store.PluginInstanceGet(ctx, instanceID)
 		if err != nil {
-			return domain.PluginInstance{}, err
+			return err
 		}
 		var manifest plugins.Manifest
 		if err := json.Unmarshal(inst.ApprovedManifestJSON, &manifest); err != nil {
-			return domain.PluginInstance{}, fmt.Errorf("decode approved manifest: %w", err)
+			return fmt.Errorf("decode approved manifest: %w", err)
 		}
 		if !slices.Contains(manifest.Permissions.Secrets, secretRef) {
-			return domain.PluginInstance{}, fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, secretRef)
+			return fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, secretRef)
 		}
 		if err := m.secProvider.DeleteSecret(instanceID, secretRef); err != nil {
-			return domain.PluginInstance{}, fmt.Errorf("delete plugin secret %q: %w", secretRef, err)
+			return fmt.Errorf("delete plugin secret %q: %w", secretRef, err)
 		}
 		m.mu.Lock()
 		m.secretGen[instanceID]++
 		m.mu.Unlock()
 		m.invalidateSandbox(instanceID)
-		return inst, nil
+		if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
+			m.sourceScheduler.EnsureScheduled(inst.InstanceID)
+		}
+		return nil
 	}()
 	if err != nil {
 		return err
-	}
-	if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
-		m.sourceScheduler.EnsureScheduled(inst.InstanceID)
 	}
 	m.notifyChange()
 	return nil
@@ -1130,19 +1263,23 @@ func (m *Manager) SetPluginEnabled(ctx context.Context, instanceID string, enabl
 			m.sourceScheduler.UnscheduleInstance(instanceID)
 			m.sourceScheduler.clearRunningToken(instanceID)
 		}
-		return m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, &enabled, nil)
+		updated, err := m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, &enabled, nil)
+		if err != nil {
+			return domain.PluginInstance{}, err
+		}
+		if updated.Status == domain.PluginStatusReapprovalRequired {
+			m.sourceScheduler.UnscheduleInstance(updated.InstanceID)
+		} else if updated.Enabled && !updated.Paused && updated.Kind == domain.PluginKindSource {
+			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
+		}
+		return updated, nil
 	}()
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
-	if updated.Status == domain.PluginStatusReapprovalRequired {
-		m.sourceScheduler.UnscheduleInstance(updated.InstanceID)
-	} else if updated.Enabled && !updated.Paused {
-		if updated.Kind == domain.PluginKindSource {
-			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
-		} else {
-			m.targetRunner.WakeAll()
-		}
+	if updated.Status != domain.PluginStatusReapprovalRequired &&
+		updated.Enabled && !updated.Paused && updated.Kind == domain.PluginKindTarget {
+		m.targetRunner.WakeAll()
 	}
 	m.notifyChange()
 	return updated, nil
@@ -1159,19 +1296,23 @@ func (m *Manager) SetPluginPaused(ctx context.Context, instanceID string, paused
 			m.sourceScheduler.UnscheduleInstance(instanceID)
 			m.sourceScheduler.clearRunningToken(instanceID)
 		}
-		return m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, nil, &paused)
+		updated, err := m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, nil, &paused)
+		if err != nil {
+			return domain.PluginInstance{}, err
+		}
+		if updated.Status == domain.PluginStatusReapprovalRequired {
+			m.sourceScheduler.UnscheduleInstance(updated.InstanceID)
+		} else if updated.Enabled && !updated.Paused && updated.Kind == domain.PluginKindSource {
+			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
+		}
+		return updated, nil
 	}()
 	if err != nil {
 		return domain.PluginInstance{}, err
 	}
-	if updated.Status == domain.PluginStatusReapprovalRequired {
-		m.sourceScheduler.UnscheduleInstance(updated.InstanceID)
-	} else if updated.Enabled && !updated.Paused {
-		if updated.Kind == domain.PluginKindSource {
-			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
-		} else {
-			m.targetRunner.WakeAll()
-		}
+	if updated.Status != domain.PluginStatusReapprovalRequired &&
+		updated.Enabled && !updated.Paused && updated.Kind == domain.PluginKindTarget {
+		m.targetRunner.WakeAll()
 	}
 	m.notifyChange()
 	return updated, nil
@@ -1181,10 +1322,15 @@ func (m *Manager) SetPluginPaused(ctx context.Context, instanceID string, paused
 // removes plugin_instances + isolated KV + checkpoints, and deletes stored secrets.
 func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error {
 	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
-	deletedTargets, err := func() ([]string, error) {
+	deletedTargets, err := func() ([]deletedTargetRef, error) {
 		defer unlockLifecycle()
 		m.beginInstanceMutation(instanceID)
-		defer m.endInstanceMutation(instanceID)
+		mutationEnded := false
+		defer func() {
+			if !mutationEnded {
+				m.endInstanceMutation(instanceID)
+			}
+		}()
 
 		inst, err := m.store.PluginInstanceGet(ctx, instanceID)
 		if err != nil {
@@ -1193,7 +1339,7 @@ func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error 
 		m.sourceScheduler.UnscheduleInstance(instanceID)
 		m.sourceScheduler.clearRunningToken(instanceID)
 
-		var deletedTargets []string
+		var deletedTargets []deletedTargetRef
 		if inst.Kind == domain.PluginKindTarget {
 			targets, err := m.store.TargetConfigList(ctx, false)
 			if err != nil {
@@ -1204,7 +1350,10 @@ func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error 
 					if _, err := m.store.TargetConfigDelete(ctx, tc.TargetID); err != nil && !domain.IsErrorCode(err, domain.ErrCodeNotFound) {
 						return nil, err
 					}
-					deletedTargets = append(deletedTargets, tc.TargetID)
+					deletedTargets = append(deletedTargets, deletedTargetRef{
+						targetID:         tc.TargetID,
+						targetInstanceID: tc.InstanceID,
+					})
 				}
 			}
 		}
@@ -1216,10 +1365,19 @@ func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error 
 			return nil, err
 		}
 		m.deleteInstanceSecrets(instanceID, manifest.Permissions.Secrets)
+		m.sourceScheduler.RemoveInstance(instanceID)
+
+		// Finish mutation barrier before deleting per-instance map entries so uninstalled IDs
+		// do not accumulate across install/uninstall cycles (P2-11).
+		// Note: lifecycleLocks is ref-counted and reclaimed automatically when the final holder
+		// unlocks, preventing both split-mutex races and post-uninstall map leaks (R2).
+		m.endInstanceMutation(instanceID)
+		mutationEnded = true
 
 		m.mu.Lock()
 		delete(m.diags, instanceID)
 		delete(m.secretGen, instanceID)
+		delete(m.instanceGen, instanceID)
 		m.mu.Unlock()
 		return deletedTargets, nil
 	}()
@@ -1227,8 +1385,8 @@ func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error 
 		return err
 	}
 
-	for _, targetID := range deletedTargets {
-		m.targetRunner.WakeTarget(targetID)
+	for _, ref := range deletedTargets {
+		m.targetRunner.RetireTargetInstance(ref.targetID, ref.targetInstanceID)
 	}
 	_, _ = m.GCCatalogArtifacts(ctx)
 	m.notifyChange()
@@ -1341,10 +1499,19 @@ func (m *Manager) TestPluginConnection(ctx context.Context, instanceID string) (
 		m.mu.Unlock()
 		return nil, plugins.ErrRunExpired
 	}
+	if m.instanceGen[instanceID] == 0 {
+		m.instanceGen[instanceID] = 1
+	}
 	startGen := m.instanceGen[instanceID]
+	closeCtx := m.closeCtx
+	m.probeWG.Add(1)
 	m.mu.Unlock()
+	defer m.probeWG.Done()
 
-	inst, manifest, artifactBytes, approval, cfg, redactor, err := m.verifyInstanceArtifactForGen(ctx, instanceID, startGen)
+	mergedCtx, cancelMerged := mergeCancelContexts(ctx, closeCtx)
+	defer cancelMerged()
+
+	inst, manifest, artifactBytes, approval, cfg, redactor, err := m.verifyInstanceArtifactForGen(mergedCtx, instanceID, startGen)
 	if err != nil {
 		return nil, err
 	}
@@ -1356,7 +1523,7 @@ func (m *Manager) TestPluginConnection(ctx context.Context, instanceID string) (
 		hook(inst.InstanceID)
 	}
 
-	probeCtx, probeCancel := context.WithCancel(ctx)
+	probeCtx, probeCancel := context.WithCancel(mergedCtx)
 	probe := &activeProbe{cancel: probeCancel, sandbox: sb}
 
 	m.mu.Lock()
@@ -1520,7 +1687,12 @@ func (m *Manager) verifyInstanceArtifactForGen(
 	instanceID string,
 	startGen uint64,
 ) (domain.PluginInstance, *plugins.Manifest, []byte, *plugins.ApprovalRecord, map[string]any, *plugins.Redactor, error) {
-	inst, err := m.store.PluginInstanceGet(ctx, instanceID)
+	getCtx, releaseDB, ok := m.enterStoreAccess(ctx, 0)
+	if !ok {
+		return domain.PluginInstance{}, nil, nil, nil, nil, nil, plugins.ErrInstanceClosed
+	}
+	inst, err := m.store.PluginInstanceGet(getCtx, instanceID)
+	releaseDB()
 	if err != nil {
 		return domain.PluginInstance{}, nil, nil, nil, nil, nil, err
 	}
@@ -1576,14 +1748,30 @@ func (m *Manager) verifyInstanceArtifactForGen(
 		}
 		unlockLifecycle := m.lockInstanceLifecycle(inst.InstanceID)
 		stale := !m.isInstanceGenCurrent(inst.InstanceID, startGen)
+		closed := false
 		if !stale {
-			if cur, getErr := m.store.PluginInstanceGet(ctx, inst.InstanceID); getErr != nil || cur.Status != domain.PluginStatusReapprovalRequired {
-				stale = true
+			if hook := m.beforeReapprovalRecheck; hook != nil {
+				hook(inst.Clone())
+			}
+			// R3-a: Guard persisted reapproval_required re-read behind enterStoreAccess so
+			// post-shutdown verification terminates cleanly instead of hitting closed SQLite.
+			recheckCtx, releaseDB, ok := m.enterStoreAccess(ctx, 0)
+			if !ok {
+				closed = true
 			} else {
-				m.sourceScheduler.UnscheduleInstance(inst.InstanceID)
+				cur, getErr := m.store.PluginInstanceGet(recheckCtx, inst.InstanceID)
+				releaseDB()
+				if getErr != nil || cur.Status != domain.PluginStatusReapprovalRequired {
+					stale = true
+				} else {
+					m.sourceScheduler.UnscheduleInstance(inst.InstanceID)
+				}
 			}
 		}
 		unlockLifecycle()
+		if closed {
+			return inst, nil, nil, nil, nil, nil, plugins.ErrInstanceClosed
+		}
 		if stale {
 			return inst, nil, nil, nil, nil, nil, plugins.ErrRunExpired
 		}
@@ -1635,10 +1823,12 @@ func (m *Manager) handleVerificationFailure(
 }
 
 func (m *Manager) matchesPersistedReapproval(ctx context.Context, instanceID string, expect store.PluginApprovalExpectation) bool {
-	if ctx == nil {
-		ctx = context.Background()
+	getCtx, releaseDB, ok := m.enterStoreAccess(ctx, 2*time.Second)
+	if !ok {
+		return false
 	}
-	cur, err := m.store.PluginInstanceGet(ctx, instanceID)
+	cur, err := m.store.PluginInstanceGet(getCtx, instanceID)
+	releaseDB()
 	if err != nil {
 		return false
 	}
@@ -1711,6 +1901,9 @@ func (m *Manager) acquireVerifiedSandboxWithMeta(
 	if m.mutating[instanceID] > 0 {
 		m.mu.Unlock()
 		return domain.PluginInstance{}, nil, 0, store.PluginApprovalExpectation{}, func() {}, plugins.ErrRunExpired
+	}
+	if m.instanceGen[instanceID] == 0 {
+		m.instanceGen[instanceID] = 1
 	}
 	startGen := m.instanceGen[instanceID]
 	m.mu.Unlock()
@@ -1899,17 +2092,32 @@ func (m *Manager) buildSandbox(
 
 // lockInstanceLifecycle acquires the per-instance lifecycle mutex so install/uninstall/enable/
 // pause/reconfigure/reauthorize/secret updates on the same instance_id strictly serialize (R5).
+// Entries are reference-counted and deleted automatically once the last holder/waiter unlocks
+// so uninstalled instance IDs never leak even when an in-flight worker finishes afterward (R2).
 // Lock ordering invariant: ALWAYS acquire lifecycleMu BEFORE m.mu (never reverse).
 func (m *Manager) lockInstanceLifecycle(instanceID string) func() {
 	m.mu.Lock()
-	lmu, ok := m.lifecycleLocks[instanceID]
+	entry, ok := m.lifecycleLocks[instanceID]
 	if !ok {
-		lmu = &sync.Mutex{}
-		m.lifecycleLocks[instanceID] = lmu
+		entry = &lifecycleLockEntry{}
+		m.lifecycleLocks[instanceID] = entry
 	}
+	entry.refs++
 	m.mu.Unlock()
-	lmu.Lock()
-	return lmu.Unlock
+
+	entry.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+			m.mu.Lock()
+			entry.refs--
+			if entry.refs == 0 && m.lifecycleLocks[instanceID] == entry {
+				delete(m.lifecycleLocks, instanceID)
+			}
+			m.mu.Unlock()
+		})
+	}
 }
 
 func (m *Manager) beginInstanceMutation(instanceID string) {
@@ -2078,8 +2286,10 @@ func (m *Manager) markReapprovalRequired(
 ) bool {
 	summary := safeRedactSummary(redactor, redactorErr, err, maxErrorSummaryBytes)
 	nowISO := domain.FormatUTC(m.clock.Now())
-	persistCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	persistCtx, releaseDB, ok := m.enterStoreAccess(nil, 2*time.Second)
+	if !ok {
+		return false
+	}
 	marked, markErr := m.store.PluginInstanceMarkReapprovalIfMatching(
 		persistCtx,
 		instanceID,
@@ -2087,6 +2297,7 @@ func (m *Manager) markReapprovalRequired(
 		&nowISO,
 		&summary,
 	)
+	releaseDB()
 	if markErr != nil || !marked {
 		return false
 	}

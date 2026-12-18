@@ -88,6 +88,11 @@ func (d *diagnosticsController) init() {
 				if d.closed.Load() {
 					return
 				}
+				// P2-15: Skip SQLite/diagnostics rebuild while Diagnostics section is hidden;
+				// NavigateToSection(SectionDiagnostics) triggers Refresh() on demand.
+				if d.parent.activeSection.Peek() != SectionDiagnostics {
+					return
+				}
 				d.Refresh()
 			})
 		}

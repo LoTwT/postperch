@@ -9,6 +9,26 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 )
 
+type beforeCommitHooksKey struct{}
+
+// WithBeforeCommitHooks returns a derived context whose fn is invoked immediately after
+// SQLite COMMIT + writeMu release and strictly BEFORE synchronous post-commit hooks
+// (EventBus listeners) run. Callers holding an external store-access RLock across a store
+// write use this to release their lock before external callbacks execute (R3-b).
+func WithBeforeCommitHooks(ctx context.Context, fn func()) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	if prev, ok := ctx.Value(beforeCommitHooksKey{}).(func()); ok && prev != nil {
+		chained := func() {
+			fn()
+			prev()
+		}
+		return context.WithValue(ctx, beforeCommitHooksKey{}, chained)
+	}
+	return context.WithValue(ctx, beforeCommitHooksKey{}, fn)
+}
+
 type writeTx struct {
 	store  *SQLiteStore
 	conn   *sql.Conn
@@ -28,6 +48,10 @@ func (s *SQLiteStore) withImmediateTx(
 	events, err := s.execImmediateTx(ctx, fn)
 	if err != nil {
 		return err
+	}
+
+	if release, ok := ctx.Value(beforeCommitHooksKey{}).(func()); ok && release != nil {
+		release()
 	}
 
 	if len(events) > 0 {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
@@ -14,35 +15,65 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
 )
 
+type storeAccessGate func(parent context.Context, timeout time.Duration) (context.Context, func(), bool)
+
 // SQLiteKVStore backs plugins.KVStore with SQLiteStore's instance-isolated plugin_kv table
 // while re-validating the active runCtx/runGen inside BEGIN IMMEDIATE write transactions (R1-b).
 type SQLiteKVStore struct {
 	store *store.SQLiteStore
+	gate  storeAccessGate
 }
 
 func NewSQLiteKVStore(st *store.SQLiteStore) *SQLiteKVStore {
 	return &SQLiteKVStore{store: st}
 }
 
+func (k *SQLiteKVStore) enter(ctx context.Context) (context.Context, func(), error) {
+	if k.gate == nil {
+		return ctx, func() {}, nil
+	}
+	gCtx, release, ok := k.gate(ctx, 0)
+	if !ok {
+		return nil, func() {}, plugins.ErrInstanceClosed
+	}
+	return gCtx, release, nil
+}
+
 func (k *SQLiteKVStore) Get(ctx context.Context, instanceID, key string) (string, bool, error) {
 	if err := plugins.ValidateRunContext(ctx); err != nil {
 		return "", false, err
 	}
-	return k.store.PluginKVGet(ctx, instanceID, key)
+	gCtx, release, err := k.enter(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer release()
+	return k.store.PluginKVGet(gCtx, instanceID, key)
 }
 
 func (k *SQLiteKVStore) Set(ctx context.Context, instanceID, key, value string) error {
-	return k.store.PluginKVSetWithGuard(ctx, instanceID, key, value, plugins.ValidateRunContext)
+	gCtx, release, err := k.enter(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return k.store.PluginKVSetWithGuard(gCtx, instanceID, key, value, plugins.ValidateRunContext)
 }
 
 func (k *SQLiteKVStore) Delete(ctx context.Context, instanceID, key string) error {
-	return k.store.PluginKVDeleteWithGuard(ctx, instanceID, key, plugins.ValidateRunContext)
+	gCtx, release, err := k.enter(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return k.store.PluginKVDeleteWithGuard(gCtx, instanceID, key, plugins.ValidateRunContext)
 }
 
 // SQLiteEntityLookupStore backs plugins.EntityLookupStore with SQLiteStore's read-only WAL
 // lookup bound strictly to the plugin instance's active source_key.
 type SQLiteEntityLookupStore struct {
 	store *store.SQLiteStore
+	gate  storeAccessGate
 }
 
 func NewSQLiteEntityLookupStore(st *store.SQLiteStore) *SQLiteEntityLookupStore {
@@ -57,12 +88,21 @@ func (e *SQLiteEntityLookupStore) LookupEntities(
 	if err := plugins.ValidateRunContext(ctx); err != nil {
 		return nil, err
 	}
+	if e.gate != nil {
+		gCtx, release, ok := e.gate(ctx, 0)
+		if !ok {
+			return nil, plugins.ErrInstanceClosed
+		}
+		defer release()
+		ctx = gCtx
+	}
 	return e.store.LookupEntitiesByBoundInstance(ctx, instanceID, keys, plugins.ValidateRunContext)
 }
 
 // SQLiteBatchCommitter backs plugins.BatchCommitter with SQLiteStore.CommitSourceBatch (R4).
 type SQLiteBatchCommitter struct {
 	store *store.SQLiteStore
+	gate  storeAccessGate
 }
 
 func NewSQLiteBatchCommitter(st *store.SQLiteStore) *SQLiteBatchCommitter {
@@ -115,6 +155,14 @@ func (c *SQLiteBatchCommitter) CommitBatch(
 		in.ExpectedCheckpoint = &cp
 	}
 
+	if c.gate != nil {
+		gCtx, release, ok := c.gate(ctx, 0)
+		if !ok {
+			return plugins.BatchCommitResult{}, plugins.ErrInstanceClosed
+		}
+		defer release()
+		ctx = gCtx
+	}
 	out, err := c.store.CommitSourceBatch(ctx, in)
 	if err != nil {
 		return plugins.BatchCommitResult{}, err
@@ -546,7 +594,7 @@ func (p *SecretsStoreProvider) GetSecret(_ context.Context, instanceID, secretRe
 	raw, err := p.secrets.Get(pluginSecretKey(instanceID, secretRef))
 	if err != nil {
 		if errors.Is(err, secrets.ErrSecretNotFound) {
-			return "", fmt.Errorf("%w: %w: %w: secret %q not configured", plugins.ErrSecretNotAuthorized, plugins.ErrSecretNotFound, secrets.ErrSecretNotFound, secretRef)
+			return "", fmt.Errorf("%w: %w: secret %q not configured", plugins.ErrSecretNotFound, secrets.ErrSecretNotFound, secretRef)
 		}
 		return "", err
 	}

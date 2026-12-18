@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log/slog"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
@@ -125,7 +125,7 @@ type toolErrorEnvelope struct {
 	Error *domain.Error `json:"error"`
 }
 
-func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
+func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore, logger *slog.Logger) {
 	server.AddTool(&mcp.Tool{
 		Name:        ToolEntityList,
 		Description: "List inbox entities with optional filters, full-text search query, and stable keyset pagination ordered by (last_activity_at DESC, id DESC).",
@@ -150,12 +150,12 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 		}
 		out, err := st.EntityList(ctx, in)
 		if err != nil {
-			return handleStoreToolError(err)
+			return handleStoreToolError(logger, ToolEntityList, err)
 		}
 		if out.Entities == nil {
 			out.Entities = []domain.EntityListItem{}
 		}
-		return okToolResult(out)
+		return okToolResult(logger, ToolEntityList, out)
 	})
 
 	server.AddTool(&mcp.Tool{
@@ -178,12 +178,12 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 		}
 		out, err := st.EntityGet(ctx, in)
 		if err != nil {
-			return handleStoreToolError(err)
+			return handleStoreToolError(logger, ToolEntityGet, err)
 		}
 		if out.Observations == nil {
 			out.Observations = []domain.EntityObservationSummary{}
 		}
-		return okToolResult(out)
+		return okToolResult(logger, ToolEntityGet, out)
 	})
 
 	server.AddTool(&mcp.Tool{
@@ -232,9 +232,9 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 			Labels:           args.Labels,
 		})
 		if err != nil {
-			return handleStoreToolError(err)
+			return handleStoreToolError(logger, ToolEntityTriage, err)
 		}
-		return okToolResult(entityTriageOutput{Entity: ent})
+		return okToolResult(logger, ToolEntityTriage, entityTriageOutput{Entity: ent})
 	})
 
 	server.AddTool(&mcp.Tool{
@@ -255,13 +255,13 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 		}
 		out, err := st.MessageGetBoundedDeliveries(ctx, args.MessageID, domain.DefaultMessageGetDeliveriesLimit)
 		if err != nil {
-			return handleStoreToolError(err)
+			return handleStoreToolError(logger, ToolMessageGet, err)
 		}
 		summaries := make([]DeliverySummary, 0, len(out.Deliveries))
 		for _, del := range out.Deliveries {
 			summaries = append(summaries, toDeliverySummary(del))
 		}
-		return okToolResult(MessageGetMCPOutput{
+		return okToolResult(logger, ToolMessageGet, MessageGetMCPOutput{
 			Message:    out.Message,
 			Deliveries: summaries,
 			HasMore:    out.DeliveriesHasMore,
@@ -309,19 +309,27 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore) {
 		}
 		out, err := st.EventList(ctx, in)
 		if err != nil {
-			return handleStoreToolError(err)
+			return handleStoreToolError(logger, ToolEventList, err)
 		}
 		if out.Events == nil {
 			out.Events = []domain.DomainEvent{}
 		}
-		return okToolResult(out)
+		return okToolResult(logger, ToolEventList, out)
 	})
 }
 
-func okToolResult(payload any) (*mcp.CallToolResult, error) {
+var errInternalSanitized = &domain.Error{
+	Code:    domain.ErrorCode("internal_error"),
+	Message: "internal error",
+}
+
+func okToolResult(logger *slog.Logger, toolName string, payload any) (*mcp.CallToolResult, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("mcpserver: marshal tool result: %w", err)
+		if logger != nil {
+			logger.Error("mcpserver tool marshal internal error", "tool", toolName, "error", err)
+		}
+		return domainErrorToolResult(errInternalSanitized), nil
 	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
@@ -331,23 +339,26 @@ func okToolResult(payload any) (*mcp.CallToolResult, error) {
 	}, nil
 }
 
-func handleStoreToolError(err error) (*mcp.CallToolResult, error) {
+func handleStoreToolError(logger *slog.Logger, toolName string, err error) (*mcp.CallToolResult, error) {
 	var domErr *domain.Error
 	if errors.As(err, &domErr) {
 		return domainErrorToolResult(domErr), nil
 	}
-	return nil, err
+	if logger != nil {
+		logger.Error("mcpserver tool internal error", "tool", toolName, "error", err)
+	}
+	return domainErrorToolResult(errInternalSanitized), nil
 }
 
 func domainErrorToolResult(err error) *mcp.CallToolResult {
 	var domErr *domain.Error
 	if !errors.As(err, &domErr) {
-		domErr = domain.InvalidArgument(err.Error())
+		domErr = errInternalSanitized
 	}
 	envelope := toolErrorEnvelope{Error: domErr}
 	encoded, marshalErr := json.Marshal(envelope)
 	if marshalErr != nil {
-		encoded = []byte(`{"error":{"code":"invalid_argument","message":"failed to encode error"}}`)
+		encoded = []byte(`{"error":{"code":"internal_error","message":"internal error"}}`)
 	}
 	return &mcp.CallToolResult{
 		IsError: true,
