@@ -37,9 +37,7 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 go test -tags postperch_dev -count=1 ./internal/b
 
 # 2. 独立 TS MCP SDK 互操作强门禁（缺失 node/SDK 时硬失败，绝不假绿）
 #    SDK 探测优先级（严格 2 级）：POSTPERCH_MCP_SDK_DIR > apps/desktop/testdata/ts-interop/node_modules
-cd apps/desktop/testdata/ts-interop
-pnpm install --frozen-lockfile
-cd ../..
+(cd testdata/ts-interop && pnpm install --frozen-lockfile)
 POSTPERCH_REQUIRE_TS_INTEROP=1 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/mcpserver -run '^TestRealTypeScriptMCPClientInterop$'
 POSTPERCH_REQUIRE_TS_INTEROP=1 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run '^TestM5FullBaseEndToEndAcceptance$'
 ```
@@ -112,7 +110,7 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./plugins/official
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/scheduler -run 'TestOfficial(GitHubSource|WebhookTarget|RSSSource)'
 
 # 运行真实 Desktop UI 官方目录导入 / 授权同步 / 外发 E2E
-GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficial(GitHubSource|WebhookTarget|RSSSource|CatalogUI)'
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficial(GitHubSource|WebhookTarget|CatalogUI)'
 
 # 运行 M5 完整端到端验收（需 Node.js >= 26 与 @modelcontextprotocol/sdk，经
 # apps/desktop/testdata/ts-interop/node_modules 或 POSTPERCH_MCP_SDK_DIR 提供；强制不静默跳过）：
