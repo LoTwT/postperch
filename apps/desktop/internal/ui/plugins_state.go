@@ -1446,6 +1446,9 @@ func (p *pluginsController) TestConnection(inst domain.PluginInstance) {
 				if err != nil {
 					p.testConnResultOK.Set(false)
 					p.testConnResultMsg.Set("连接测试失败：" + sanitizeUserVisibleSummary(err.Error()))
+				} else if !testConnectionResultOK(res) {
+					p.testConnResultOK.Set(false)
+					p.testConnResultMsg.Set("连接测试失败：" + formatRedactedTestResult(res))
 				} else {
 					p.testConnResultOK.Set(true)
 					p.testConnResultMsg.Set("连接测试成功：" + formatRedactedTestResult(res))
@@ -1486,6 +1489,17 @@ func (p *pluginsController) ConfirmUninstall() {
 	p.testConnResultMsg.Set("")
 	p.feedbackMsg.Set(fmt.Sprintf("已卸载插件「%s」并清理相关凭据与调度任务。", name))
 	p.Refresh(true)
+}
+
+func testConnectionResultOK(res any) bool {
+	if m, ok := res.(map[string]any); ok {
+		if okVal, exists := m["ok"]; exists {
+			if b, isBool := okVal.(bool); isBool {
+				return b
+			}
+		}
+	}
+	return true
 }
 
 func formatRedactedTestResult(res any) string {

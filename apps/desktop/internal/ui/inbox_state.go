@@ -1123,7 +1123,7 @@ func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGrou
 		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(group, unreadOnly, sourceKey, label, query, cursor))
 		if err != nil {
 			return inboxListState{
-				errMsg: "读取收件箱失败：" + err.Error(),
+				errMsg: "读取收件箱失败：" + sanitizeUserVisibleSummary(err.Error()),
 			}
 		}
 		for _, item := range out.Entities {
@@ -2184,7 +2184,7 @@ func (c *inboxController) LoadMore() {
 				return
 			}
 			if err != nil {
-				c.actionError.Set("加载更多事项失败：" + err.Error())
+				c.actionError.Set("加载更多事项失败：" + sanitizeUserVisibleSummary(err.Error()))
 				return
 			}
 			latestCur := c.listState.Peek()
@@ -2788,7 +2788,7 @@ func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult,
 		c.selectedEntityID.Set(res.entityID)
 		c.detail.Set(detailState{
 			loaded: false,
-			errMsg: "加载事项详情失败：" + res.err.Error(),
+			errMsg: "加载事项详情失败：" + sanitizeUserVisibleSummary(res.err.Error()),
 		})
 		c.bodyContent.Set("")
 		return
@@ -3181,7 +3181,7 @@ func (c *inboxController) ToggleSelectedRead() {
 		Read:     wantRead,
 	})
 	if err != nil {
-		c.actionError.Set("更新已读状态失败：" + err.Error())
+		c.actionError.Set("更新已读状态失败：" + sanitizeUserVisibleSummary(err.Error()))
 		return
 	}
 	c.actionError.Set("")
@@ -3550,7 +3550,7 @@ func (c *inboxController) DiscardDraftAndReloadLatest() {
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
 	res := c.fetchDetailAsyncPayload(ctx, selID, "", defaultDetailObservationsLimit, true, knownCatalog)
 	if res.err != nil {
-		c.actionError.Set("加载最新事项失败：" + res.err.Error())
+		c.actionError.Set("加载最新事项失败：" + sanitizeUserVisibleSummary(res.err.Error()))
 		return
 	}
 	ent := res.entOut.Entity.Clone()
@@ -3674,7 +3674,7 @@ func (c *inboxController) executeTriage(input domain.EntityTriageInput, quickSta
 				return
 			}
 		}
-		c.actionError.Set("保存分拣失败：" + err.Error())
+		c.actionError.Set("保存分拣失败：" + sanitizeUserVisibleSummary(err.Error()))
 		return
 	}
 
@@ -3790,7 +3790,7 @@ func (c *inboxController) openOrUpdateConflictDialog(
 			entityTitle = out.HeadMessage.Title
 		}
 	} else {
-		c.actionError.Set("检测到并发更新，但无法读取最新事项：" + err.Error())
+		c.actionError.Set("检测到并发更新，但无法读取最新事项：" + sanitizeUserVisibleSummary(err.Error()))
 		return
 	}
 

@@ -100,8 +100,8 @@ PostPerch Desktop 详情页支持查看并向目标外发某事项实体的**历
 - `Content-Type: text/plain; charset=utf-8`
 - **正文**：优先取 `message.content`（为空时依次回退 `summary` / `title`），按 **`4000` UTF-8 字节**执行码点边界安全截断（超长附加 `...`，绝不劈裂中文或 emoji 多字节 UTF-8 序列）；
 - **`Title` 头**：清洗控制字符（`\r\n\t` 转空格，移除其余 `0x00..0x1f`/`0x7f`）并按 **`256` UTF-8 字节**安全截断；纯可打印 ASCII（且不含 `=?`）直出，非 ASCII 按 **RFC 2047 UTF-8 Base64**（`=?UTF-8?B?...?=`，每段载荷 `<= 45` UTF-8 字节以遵守单编码词 `<= 75` 字符限制）分段编码；
-- **`Tags` 头**：取 `message.labels`，逐项移除控制字符与逗号 `,`、去重并按单个 `<= 64B` / 最多 20 项 / 总长 `<= 512B` 逗号拼接，空结果省略该头；
-- **`Click` 头**：仅当 `message.original_url` 严格为无控制字符、无空白、无 userinfo（`@`）、长度 `<= 2048B` 且具备合法非空主机（域名/IPv4/方括号 IPv6）与可选有效端口（纯数字 `1..65535`）的 `http://` 或 `https://` URL 时附加，否则省略；
+- **`Tags` 头**：取 `message.labels`，逐项移除控制字符与逗号 `,`、去重并按单个 `<= 64B` / 最多 20 项 / 总长 `<= 512B` 逗号拼接，空结果省略该头；含非 ASCII 或 `=?` 时按 RFC 2047 UTF-8 Base64 安全编码；
+- **`Click` 头**：仅当 `message.original_url` 严格为无控制字符、无空白、无 userinfo（`@`）、长度 `<= 2048B` 且具备合法非空主机（域名/IPv4/方括号 IPv6）与可选有效端口（纯数字 `1..65535`）的 `http://` 或 `https://` URL 时附加，否则省略；URL 含非 ASCII 字符时对非 ASCII 字节做百分号编码确保请求头纯可打印 ASCII；
 - **`Priority` 头**：仅当 `ntfy_priority != "default"` 时附加（`min` / `low` / `high` / `urgent`）。
 
 ### 4.4 统一幂等头、HMAC 签名与 512B 脱敏回执
@@ -114,8 +114,8 @@ PostPerch Desktop 详情页支持查看并向目标外发某事项实体的**历
 
 ## 5. 无副作用只读 `testConnection`（`HEAD`）
 
-1. 先完整执行 `webhook_url`、`format`、`ntfy_priority` 与 `custom_headers` 校验（任一无效直接 `throw Error`，0 出站请求）；
-2. 仅发送只读 **`HEAD`** 请求（**绝不发 `POST`**；若已配置 `auth_secret`，宿主五元组自动注入 `Authorization: Bearer ...`）；
+1. 先完整执行 `webhook_url`、`format`、`ntfy_priority` 与 `custom_headers` 校验，并调用 `host.crypto.hasHmacSecret("hmac_secret")` 提前暴露锁定/损坏的 Keychain（任一无效直接 `throw Error`，0 出站请求）；
+2. 仅发送只读 **`HEAD`** 请求（**绝不发 `POST`**；若已配置 `auth_secret`，宿主五元组自动注入 `Authorization: Bearer ...`；网络/SSRF/重定向错误中文化包装）；
 3. 响应判定（与宿主 `Manager` / UI 报错机制严格对齐）：
    - **`2xx`** → 返回 `{ ok: true, status, note: "端点可达（HEAD 成功）" }`；
    - **`405`** → 返回 `{ ok: true, status, note: "端点可达（上游不支持 HEAD，未验证 POST 投递能力）" }`；

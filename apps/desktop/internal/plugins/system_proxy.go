@@ -207,13 +207,25 @@ func (d *SystemProxyDetector) loadMacOSSystemProxy(reqCtx context.Context) (Syst
 func (d *SystemProxyDetector) proxyFromEnv(req *http.Request) (*url.URL, error) {
 	if d.envProxyFunc != nil {
 		u, err := d.envProxyFunc(req)
-		if err != nil || u != nil {
-			return u, err
+		if err != nil {
+			return nil, err
+		}
+		if u != nil {
+			return parseResolvedProxyURL(u.String())
 		}
 	} else {
-		u, err := http.ProxyFromEnvironment(req)
-		if err != nil || u != nil {
-			return u, err
+		cfg := &httpproxy.Config{
+			HTTPProxy:  strings.TrimSpace(d.getEnvCaseInsensitive("HTTP_PROXY")),
+			HTTPSProxy: strings.TrimSpace(d.getEnvCaseInsensitive("HTTPS_PROXY")),
+			NoProxy:    d.getEnvCaseInsensitive("NO_PROXY"),
+			CGI:        d.envLookup("REQUEST_METHOD") != "",
+		}
+		u, err := cfg.ProxyFunc()(req.URL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy URL: %s", ScrubURLUserinfo(err.Error()))
+		}
+		if u != nil {
+			return parseResolvedProxyURL(u.String())
 		}
 	}
 
@@ -233,7 +245,14 @@ func (d *SystemProxyDetector) proxyFromEnv(req *http.Request) (*url.URL, error) 
 		HTTPSProxy: parsedAllProxy.String(),
 		NoProxy:    d.getEnvCaseInsensitive("NO_PROXY"),
 	}).ProxyFunc()
-	return proxyFn(req.URL)
+	u, err := proxyFn(req.URL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy URL: %s", ScrubURLUserinfo(err.Error()))
+	}
+	if u != nil {
+		return parseResolvedProxyURL(u.String())
+	}
+	return nil, nil
 }
 
 func (d *SystemProxyDetector) getEnvCaseInsensitive(upperKey string) string {
@@ -517,7 +536,7 @@ func wildcardMatch(pattern, s string) bool {
 	return pi == len(pattern)
 }
 
-var reProxyURLUserinfo = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)([^/\s@]+)@`)
+var reProxyURLUserinfo = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)([^/\s?#"'\x60<>]+)@`)
 
 // ScrubURLUserinfo masks any embedded credentials (`user:pass@` or `user@`) in proxy or HTTP URLs
 // inside error messages and diagnostic records so secrets never leak to UI or logs.

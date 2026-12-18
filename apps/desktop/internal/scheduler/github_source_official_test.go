@@ -3136,3 +3136,285 @@ func TestOfficialGitHubSourceConsecutiveNetworkSettingsUpdatesDuringInFlightSync
 		}
 	})
 }
+
+func TestOfficialGitHubSourceAuditTestConnectionAndReviewersFixes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("p13_secondary_rate_limit_anonymous_hint_and_short_circuit", func(t *testing.T) {
+		var hits atomic.Int32
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return makeMockGHResp(req, 403, `{"message":"You have exceeded a secondary rate limit."}`, map[string]string{
+				"X-RateLimit-Limit":     "60",
+				"X-RateLimit-Remaining": "50",
+				"Retry-After":           "90",
+			}), nil
+		})
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos": []string{"org/r1", "org/r2", "org/r3"},
+		}, nil)
+
+		_, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err == nil {
+			t.Fatalf("expected secondary rate limit error")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("rate limit must short-circuit repo loop after 1 request, got %d", hits.Load())
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "二级限流") || !strings.Contains(msg, "2 分钟") || !strings.Contains(msg, "github_pat") || !strings.Contains(msg, "5,000") {
+			t.Fatalf("secondary rate limit error missing expected wait/PAT guidance: %q", msg)
+		}
+	})
+
+	t.Run("p13_401_short_circuits_and_pat_secondary_rate_limit_no_anon_hint", func(t *testing.T) {
+		var (
+			mu   sync.Mutex
+			mode = "401"
+			hits int
+		)
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			m := mode
+			hits++
+			mu.Unlock()
+			if m == "401" {
+				return makeMockGHResp(req, 401, `{"message":"Bad credentials"}`, nil), nil
+			}
+			return makeMockGHResp(req, 403, `{"message":"You have exceeded a secondary rate limit"}`, map[string]string{
+				"X-RateLimit-Limit":     "5000",
+				"X-RateLimit-Remaining": "4990",
+			}), nil
+		})
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos": []string{"org/a1", "org/a2", "org/a3"},
+		}, map[string]string{"github_pat": "ghp_test_short_circuit_12345"})
+
+		_, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err == nil || !strings.Contains(err.Error(), "401") {
+			t.Fatalf("expected 401 error, got %v", err)
+		}
+		mu.Lock()
+		h1 := hits
+		hits = 0
+		mode = "secondary_pat"
+		mu.Unlock()
+		if h1 != 1 {
+			t.Fatalf("HTTP 401 must short-circuit repo loop after 1 request, got %d", h1)
+		}
+
+		_, err = h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err == nil || !strings.Contains(err.Error(), "二级限流") {
+			t.Fatalf("expected secondary rate limit error for PAT, got %v", err)
+		}
+		if strings.Contains(err.Error(), "匿名公开模式") {
+			t.Fatalf("PAT rate limit must not claim anonymous mode: %q", err.Error())
+		}
+		mu.Lock()
+		h2 := hits
+		mu.Unlock()
+		if h2 != 1 {
+			t.Fatalf("PAT secondary rate limit must short-circuit after 1 request, got %d", h2)
+		}
+	})
+
+	t.Run("p13_partial_failure_returns_ok_false_and_localized_parseRepoMeta_errors", func(t *testing.T) {
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/repos/org/good":
+				return makeMockGHResp(req, 200, `{"id":101,"full_name":"org/good","private":false}`, map[string]string{
+					"X-RateLimit-Limit":     "60",
+					"X-RateLimit-Remaining": "57",
+				}), nil
+			case "/repos/org/missing":
+				return makeMockGHResp(req, 404, `{"message":"Not Found"}`, nil), nil
+			case "/repos/org/renamed":
+				return makeMockGHResp(req, 200, `{"id":102,"full_name":"org/new-name","private":false}`, nil), nil
+			case "/repos/org/htmlproxy":
+				return makeMockGHResp(req, 200, `<html><body>Captive Portal</body></html>`, nil), nil
+			default:
+				return makeMockGHResp(req, 500, `err`, nil), nil
+			}
+		})
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos": []string{"org/good", "org/missing", "org/renamed", "org/htmlproxy"},
+		}, nil)
+
+		rawRes, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("partial failure should return structured ok=false result, got err=%v", err)
+		}
+		resMap := rawRes.(map[string]any)
+		if resMap["ok"] != false {
+			t.Fatalf("partial failure expected ok=false, got %#v", resMap)
+		}
+		msg, _ := resMap["message"].(string)
+		if !strings.Contains(msg, "不存在或为私有仓库") || !strings.Contains(msg, "更名或迁移") || !strings.Contains(msg, "非 JSON 响应") {
+			t.Fatalf("expected localized Chinese parseRepoMeta diagnostics in summary, got %q", msg)
+		}
+	})
+
+	t.Run("p120_extractReviewers_handles_object_prototype_keys", func(t *testing.T) {
+		nowISO := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/repos/org/proto-rev":
+				return makeMockGHResp(req, 200, `{"id":555,"full_name":"org/proto-rev","private":false}`, nil), nil
+			case "/repos/org/proto-rev/pulls":
+				body := fmt.Sprintf(`[{
+					"id": 9001,
+					"number": 7,
+					"state": "open",
+					"draft": false,
+					"title": "Proto Reviewer PR",
+					"body": "Testing prototype names",
+					"html_url": "https://github.com/org/proto-rev/pull/7",
+					"user": {"login": "alice", "type": "User"},
+					"requested_reviewers": [{"login": "constructor"}, {"login": "toString"}, {"login": "__proto__"}],
+					"requested_teams": [{"slug": "valueOf"}, {"slug": "hasOwnProperty"}],
+					"labels": [],
+					"created_at": %q,
+					"updated_at": %q
+				}]`, nowISO, nowISO)
+				return makeMockGHResp(req, 200, body, nil), nil
+			default:
+				return makeMockGHResp(req, 200, `[]`, nil), nil
+			}
+		})
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos":            []string{"org/proto-rev"},
+			"include_issues":   false,
+			"include_pulls":    true,
+			"include_releases": false,
+		}, nil)
+		if s, err := h.mgr.SyncNow(ctx, inst.InstanceID); err != nil || s.Committed != 1 {
+			t.Fatalf("SyncNow(proto reviewers): s=%+v err=%v", s, err)
+		}
+		msgs := listAllSourceMessages(t, h.store, inst.InstanceID)
+		if len(msgs) != 1 {
+			t.Fatalf("expected 1 PR message, got %d", len(msgs))
+		}
+		for _, want := range []string{"@constructor", "@tostring", "@__proto__", "team:valueof", "team:hasownproperty"} {
+			if !strings.Contains(msgs[0].Content, want) {
+				t.Fatalf("PR content missing prototype-named reviewer/team %q in:\n%s", want, msgs[0].Content)
+			}
+		}
+	})
+
+	t.Run("r1_short_circuit_on_second_repo_reports_actual_checked_count", func(t *testing.T) {
+		resetUnix := fmt.Sprintf("%d", time.Now().UTC().Add(2*time.Minute).Unix())
+		cases := []struct {
+			name     string
+			status   int
+			body     string
+			headers  map[string]string
+			wantHint string
+		}{
+			{
+				name:     "401_unauthorized",
+				status:   401,
+				body:     `{"message":"Bad credentials"}`,
+				wantHint: "HTTP 401",
+			},
+			{
+				name:   "403_primary_rate_limit",
+				status: 403,
+				body:   `{"message":"API rate limit exceeded"}`,
+				headers: map[string]string{
+					"X-RateLimit-Limit":     "60",
+					"X-RateLimit-Remaining": "0",
+					"X-RateLimit-Reset":     resetUnix,
+				},
+				wantHint: "HTTP 403",
+			},
+			{
+				name:   "429_too_many_requests",
+				status: 429,
+				body:   `{"message":"Too Many Requests"}`,
+				headers: map[string]string{
+					"Retry-After": "30",
+				},
+				wantHint: "HTTP 429",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var (
+					mu    sync.Mutex
+					paths []string
+				)
+				transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					mu.Lock()
+					paths = append(paths, req.URL.Path)
+					mu.Unlock()
+					switch req.URL.Path {
+					case "/repos/org/s1":
+						return makeMockGHResp(req, 200, `{"id":301,"full_name":"org/s1","private":false}`, map[string]string{
+							"X-RateLimit-Limit":     "60",
+							"X-RateLimit-Remaining": "59",
+						}), nil
+					case "/repos/org/s2":
+						return makeMockGHResp(req, tc.status, tc.body, tc.headers), nil
+					default:
+						return makeMockGHResp(req, 200, `{"id":303,"full_name":"org/s3","private":false}`, nil), nil
+					}
+				})
+				h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+					"repos": []string{"org/s1", "org/s2", "org/s3"},
+				}, nil)
+
+				rawRes, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+				if err != nil {
+					t.Fatalf("expected structured ok=false after 1 verified + 1 short-circuit, got err=%v", err)
+				}
+				mu.Lock()
+				gotPaths := append([]string(nil), paths...)
+				mu.Unlock()
+				if len(gotPaths) != 2 || gotPaths[0] != "/repos/org/s1" || gotPaths[1] != "/repos/org/s2" {
+					t.Fatalf("expected short-circuit after 2 requests (skipping org/s3), got %v", gotPaths)
+				}
+
+				resMap := rawRes.(map[string]any)
+				if resMap["ok"] != false ||
+					int(extractNumber(resMap["verified_count"])) != 1 ||
+					int(extractNumber(resMap["checked_count"])) != 2 ||
+					int(extractNumber(resMap["total_configured"])) != 3 {
+					t.Fatalf("unexpected short-circuit counts: %#v", resMap)
+				}
+				msg, _ := resMap["message"].(string)
+				if !strings.Contains(msg, "已核验 1/2 个公开仓（共配置 3 个）") || strings.Contains(msg, "1/3") || !strings.Contains(msg, tc.wantHint) {
+					t.Fatalf("unexpected short-circuit summary: %q", msg)
+				}
+			})
+		}
+	})
+
+	t.Run("r2_pat_429_without_ratelimit_limit_header_omits_anonymous_hint", func(t *testing.T) {
+		var hits atomic.Int32
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return makeMockGHResp(req, 429, `{"message":"Too Many Requests"}`, map[string]string{
+				"Retry-After": "45",
+			}), nil
+		})
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos": []string{"org/pat-429-a", "org/pat-429-b"},
+		}, map[string]string{"github_pat": "ghp_pat_missing_limit_header_429"})
+
+		_, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err == nil {
+			t.Fatalf("expected HTTP 429 error")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("HTTP 429 must short-circuit after 1 request, got %d", hits.Load())
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "HTTP 429") || !strings.Contains(msg, "45 秒") {
+			t.Fatalf("expected HTTP 429 and 45s wait hint, got %q", msg)
+		}
+		if strings.Contains(msg, "匿名公开模式") || strings.Contains(msg, "github_pat") {
+			t.Fatalf("unknown auth_mode (PAT configured, missing X-RateLimit-Limit) must not claim anonymous mode: %q", msg)
+		}
+	})
+}

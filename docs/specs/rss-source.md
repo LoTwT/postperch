@@ -48,17 +48,17 @@
   2. HTTP `Content-Type` 响应头中的 `charset` 参数；
   3. 原始字节前 512 字节内线性嗅探的 XML 声明 `<?xml ... encoding="..."?>`；
   4. 默认回退 `utf-8`。
-- 统一调用宿主 **`host.text.decode(rawBytes, charset)`** 完成安全转码（完整覆盖 UTF-8、GBK、GB18030、Shift_JIS、ISO-8859-1 等编码，并剥离前导 BOM）。不支持的编码直接抛错，不推进 checkpoint。
+- 统一调用宿主 **`host.text.decode(rawBytes, charset)`** 完成安全转码（完整覆盖 UTF-8、GBK、GB18030、Shift_JIS、ISO-8859-1 等编码，并剥离前导 BOM）。当上游 `Content-Type` 声明非法/不支持的 charset 名称时，按候选编码顺序回退至 XML 声明或 `utf-8` 容错解码。
 
 ### 4.2 线性无回溯 XML 解析器与安全预算
 
 - 采用单遍 `O(N)` 字符扫描解析器（禁止易灾难性回溯的复杂正则）：
   - **支持格式**：
-    - **RSS 2.0**（`<rss>/<channel>/<item>`）：`<guid>`（含 `isPermaLink`）、`<link>`、`<title>`、`<description>`、`<content:encoded>`、`<pubDate>`、`<dc:date>`、`<category>`、`<author>` / `<dc:creator>`；
-    - **Atom 1.0**（`<feed>/<entry>`）：`<id>`、`<link rel="alternate" href="...">`（缺省 `rel` 按 `alternate` 处理，相对链接严格按最终响应 URL 及可选 `xml:base` 依 RFC 3986 解析）、`<title>`、`<summary>`、`<content>`（支持 `text` / `html` / `xhtml` 嵌套子树）、`<updated>`、`<published>`、`<category term="...">`、`<author><name>`。
-  - **实体与内容净化**：完整处理 CDATA、XML 注释、命名实体与十进制/十六进制数字字符实体；危险块（`<script>`、`<style>`、`<noscript>`、`<iframe>`、`<object>`、`<embed>`、`<template>`、`<head>`、`<svg>`）连同内部文本彻底剥离；`javascript:` / `data:` 等非 HTTP(S) 链接降级为纯文本；`<img>` 仅保留 `alt` 文本、绝不输出自动外联图片的 Markdown 语法；输出干净纯文本或安全 Markdown（`content_type` 为 `text/plain` 或 `text/markdown`）。
+    - **RSS 2.0**（`<rss>/<channel>/<item>`）：`<guid>`（含 `isPermaLink`）、`<link>`、`<title>`（纯文本中的 `<` / `>` 不被误当作 HTML 剥离）、`<description>`、`<content:encoded>`、`<pubDate>`（含带冒号时区偏移如 `+08:00`）、`<dc:date>`、`<category>`、`<author>` / `<dc:creator>`，完整支持元素级 `xml:base` 相对 URL 解析；
+    - **Atom 1.0**（`<feed>/<entry>`）：`<id>`、`<link rel="alternate" href="...">`（缺省 `rel` 按 `alternate` 处理，相对链接严格按最终响应 URL 及元素级 `xml:base` 依 RFC 3986 解析，覆盖 `<feed>`/`<entry>`/`<link>`/`<content>`/`<summary>`/`<title>` 与嵌套 XHTML 元素）、`<title>`、`<summary>`、`<content>`（支持 `text` / `html` / `xhtml` 嵌套子树）、`<updated>`、`<published>`、`<category term="...">`、`<author><name>`。
+  - **实体与内容净化**：完整处理 CDATA、XML 注释、命名实体与十进制/十六进制数字字符实体；危险块（`<script>`、`<style>`、`<noscript>`、`<iframe>`、`<object>`、`<embed>`、`<template>`、`<head>`、`<svg>`）连同内部文本彻底剥离；`javascript:` / `data:` 等非 HTTP(S) 链接降级为纯文本；`<img>` 仅保留 `alt` 文本、绝不输出自动外联图片的 Markdown 语法；无条件转义文本节点中的反斜杠并跨片段检查尾部 `!`，对 XHTML `<blockquote>`/`<li>` 续行补齐前缀/缩进并防止交错 `<a><pre>` 逃逸代码围栏；输出干净纯文本或安全 Markdown（`content_type` 为 `text/plain` 或 `text/markdown`）。
   - **防爆与防注入护栏**：
-    - 严禁 DTD 实体扩展与外部实体（遇 `<!DOCTYPE` / `<!ENTITY` 立即拒绝）；
+    - 严禁 DTD 实体扩展与外部实体（遇 XML `<!DOCTYPE` / `<!ENTITY` 立即以安全策略拒绝；对普通 HTML 网页 `<!DOCTYPE html>` 给出明确的“返回普通 HTML 网页而非 RSS/Atom 订阅源”提示）；
     - 未闭合标签、标签不匹配、未闭合 CDATA / 注释 / PI 立即抛错，**绝不推进 checkpoint**；
     - 嵌套深度上限 `64`、DOM 节点上限 `30,000`、总标签扫描上限 `250,000`、单条标题上限 `512B` UTF-8、单条正文上限 `32 KiB` UTF-8；
     - 单次最多处理前 **`500` 条**；若 Feed 超出 `500` 条，在校验完 XML 结构的同时精确计数截断条数，通过 `host.log("warn", ...)` 与 `sync` 返回诊断字段（`total_items` / `processed_items` / `truncated_items` / `truncated: true`）显式报告，绝不静默宣称全量无截断。
@@ -121,5 +121,5 @@
 ## 7. 只读 `testConnection` 契约
 
 - 仅校验配置并执行单次只读 `GET`（不携带 `If-None-Match` / `If-Modified-Since`，**严禁**调用 `host.entities.lookup` 或 `host.commitBatch`）；
-- 仅当响应状态码为 `HTTP 200` 且成功通过线性 RSS 2.0 / Atom 1.0 解析时返回 `{ ok: true, format, feed_title, item_count }`（若超 500 条附带 `processed_items` 与 `truncated_items`）；
-- 任意非 `200` 状态码（含 `304`/`404`/`500`）、畸形 XML、DTD 拒绝或网络/跨主机重定向拦截均明确 `throw Error`，确保 UI 准确展示连接测试失败原因。
+- 仅当响应状态码为 `HTTP 200` 且成功通过线性 RSS 2.0 / Atom 1.0 解析时返回 `{ ok: true, status: 200, format, feed_title, item_count, message }`（其中 `message` 包含可读格式、Feed 标题、条目数及截断提示；若超 500 条附带 `processed_items` 与 `truncated_items`）；
+- 任意非 `200` 状态码（含 `304`/`404`/`429` 解析 `Retry-After`/`500`）、畸形 XML、普通 HTML 网页、DTD 拒绝或网络/跨主机重定向拦截均明确 `throw Error`（不自带重复“连接测试失败：”前缀），确保 UI 准确展示连接测试失败原因。

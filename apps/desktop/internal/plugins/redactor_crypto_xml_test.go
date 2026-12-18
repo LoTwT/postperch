@@ -364,12 +364,15 @@ export async function asyncReject(payload) {
 		t.Fatalf("expected RedactedError preserving Unwrap(), got %T", syncErr)
 	}
 
-	// 7. Async JS rejection redaction + Unwrap() preservation
+	// 7. Async JS rejection redaction + Unwrap() preservation + no duplicate message (P1-1)
 	_, asyncErr := sb.Call(context.Background(), "asyncReject", allVariants)
 	if asyncErr == nil {
 		t.Fatalf("expected error from asyncReject")
 	}
 	assertClean("asyncReject", asyncErr.Error())
+	if strings.Count(asyncErr.Error(), "async-fail") != 1 {
+		t.Fatalf("expected asyncReject error not to duplicate message, got %q", asyncErr.Error())
+	}
 	if !errors.As(asyncErr, &redErr) || redErr.Unwrap() == nil {
 		t.Fatalf("expected RedactedError preserving Unwrap() on async rejection, got %T", asyncErr)
 	}

@@ -1361,3 +1361,142 @@ func TestOfficialWebhookTargetConfigChangeInFlightDestBHitsZero(t *testing.T) {
 		t.Fatalf("expected exactly 1 hit on dest B for new delivery, got %d", destBHits.Load())
 	}
 }
+
+func TestOfficialWebhookTargetAuditProbeAndNtfyHeaderFixes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("p120_testConnection_checks_hmac_keychain_and_localizes_network_errors", func(t *testing.T) {
+		const webhookURL = "https://hooks.example.com/audit-probe"
+		var (
+			mu      sync.Mutex
+			headCnt int
+			errMode error
+		)
+		transport := whRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			headCnt++
+			em := errMode
+			mu.Unlock()
+			if em != nil {
+				return nil, em
+			}
+			return makeWHResp(req, http.StatusOK, "", nil), nil
+		})
+		faultSec := &faultSecretsStore{base: newMemSecretsStore()}
+		_, mgr := newWebhookTestHarnessWithSecrets(t, faultSec, transport, nil)
+		artPath := materializeOfficialWebhookTarget(t, mgr)
+		mustPreviewAndInstall(t, mgr, InstallPluginInput{
+			InstanceID:        "wh-audit-probe",
+			ArtifactPath:      artPath,
+			Config:            map[string]any{"webhook_url": webhookURL, "format": "envelope"},
+			TargetID:          "tgt-audit-probe",
+			TargetIdempotency: domain.TargetIdempotencyUnknown,
+			TargetMaxAttempts: 1,
+		})
+
+		// 1. Corrupt/locked Keychain during testConnection fails fast BEFORE sending any HEAD request!
+		faultSec.SetFailErr(fmt.Errorf("keychain locked"))
+		_, err := mgr.TestPluginConnection(ctx, "wh-audit-probe")
+		if err == nil {
+			t.Fatalf("expected Keychain error during testConnection")
+		}
+		mu.Lock()
+		hc1 := headCnt
+		mu.Unlock()
+		if hc1 != 0 {
+			t.Fatalf("locked Keychain must fail before sending HEAD, got %d HEAD requests", hc1)
+		}
+
+		// 2. Restore Keychain and verify DNS failure returns localized Chinese message.
+		faultSec.SetFailErr(nil)
+		mu.Lock()
+		errMode = &net.DNSError{Err: "no such host", Name: "hooks.example.com", IsNotFound: true}
+		mu.Unlock()
+		_, err = mgr.TestPluginConnection(ctx, "wh-audit-probe")
+		if err == nil || !strings.Contains(err.Error(), "DNS 解析失败") {
+			t.Fatalf("expected localized Chinese DNS error, got %v", err)
+		}
+	})
+
+	t.Run("p214c_ntfy_tags_and_click_headers_are_pure_ascii_safe", func(t *testing.T) {
+		const ntfyURL = "https://ntfy.example.com/alerts"
+		var (
+			mu       sync.Mutex
+			captured []capturedWHReq
+		)
+		transport := whRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			b, _ := io.ReadAll(req.Body)
+			mu.Lock()
+			captured = append(captured, capturedWHReq{
+				Method:  req.Method,
+				URL:     req.URL.String(),
+				Headers: req.Header.Clone(),
+				Body:    b,
+			})
+			mu.Unlock()
+			return makeWHResp(req, http.StatusOK, `{"id":"ok"}`, nil), nil
+		})
+		st, mgr := newWebhookTestHarnessWithSecrets(t, newMemSecretsStore(), transport, nil)
+		artPath := materializeOfficialWebhookTarget(t, mgr)
+		mustPreviewAndInstall(t, mgr, InstallPluginInput{
+			InstanceID:        "wh-ntfy-ascii",
+			ArtifactPath:      artPath,
+			Config:            map[string]any{"webhook_url": ntfyURL, "format": "ntfy"},
+			TargetID:          "tgt-ntfy-ascii",
+			TargetIdempotency: domain.TargetIdempotencyDeliveryID,
+			TargetMaxAttempts: 1,
+		})
+
+		origURL := "https://example.com/文章/测试?q=告警"
+		msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID:    "src-ntfy",
+			ExternalID:  "ext-ntfy-ascii-1",
+			Kind:        "rss.item",
+			Title:       "中文标题",
+			Content:     "正文",
+			ContentType: domain.ContentTypePlain,
+			OriginalURL: &origURL,
+		})
+		if err != nil {
+			t.Fatalf("MessageCreate: %v", err)
+		}
+		if _, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+			EntityID:         msgOut.Message.EntityID,
+			ExpectedRevision: 0,
+			Actor:            domain.TriageActorHuman,
+			TriageStatus:     domain.TriageStatusTriaged,
+			Labels:           domain.Set([]string{"告警", "重要"}),
+		}); err != nil {
+			t.Fatalf("EntityTriage: %v", err)
+		}
+		delOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+			MessageID: msgOut.Message.ID,
+			TargetID:  "tgt-ntfy-ascii",
+			RequestID: "req-ntfy-ascii-1",
+		})
+		if err != nil {
+			t.Fatalf("DeliveryCreate: %v", err)
+		}
+		waitForDeliveryStatus(t, st, delOut.Delivery.ID, domain.DeliveryStatusDelivered)
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(captured) != 1 {
+			t.Fatalf("expected 1 ntfy POST, got %d", len(captured))
+		}
+		tagsHdr := captured[0].Headers.Get("Tags")
+		clickHdr := captured[0].Headers.Get("Click")
+		if !strings.HasPrefix(tagsHdr, "=?UTF-8?B?") {
+			t.Fatalf("non-ASCII Tags header expected RFC 2047 encoding, got %q", tagsHdr)
+		}
+		for i := 0; i < len(tagsHdr); i++ {
+			if tagsHdr[i] < 0x20 || tagsHdr[i] > 0x7e {
+				t.Fatalf("Tags header contains non-ASCII byte 0x%02x in %q", tagsHdr[i], tagsHdr)
+			}
+		}
+		wantClick := "https://example.com/%E6%96%87%E7%AB%A0/%E6%B5%8B%E8%AF%95?q=%E5%91%8A%E8%AD%A6"
+		if clickHdr != wantClick {
+			t.Fatalf("Click header = %q, want %q", clickHdr, wantClick)
+		}
+	})
+}

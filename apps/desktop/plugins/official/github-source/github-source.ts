@@ -1679,13 +1679,13 @@ function extractReviewers(
   rawReviewers: unknown,
   rawTeams: unknown
 ): { reviewers: string[]; teams: string[]; display: string[] } {
-  const revSeen: Record<string, boolean> = {};
+  const revSeen = newNullProtoMap();
   const reviewers: string[] = [];
   if (Array.isArray(rawReviewers)) {
     for (let i = 0; i < rawReviewers.length; i++) {
       const entry = rawReviewers[i] as Record<string, unknown> | null;
       const login = entry ? truncateCodePoints(sanitizeInline(entry["login"]).toLowerCase(), MAX_REVIEWER_CHARS, "") : "";
-      if (login && !revSeen[login]) {
+      if (login && !hasOwnTrue(revSeen, login)) {
         revSeen[login] = true;
         reviewers.push(login);
       }
@@ -1693,7 +1693,7 @@ function extractReviewers(
   }
   reviewers.sort();
 
-  const teamSeen: Record<string, boolean> = {};
+  const teamSeen = newNullProtoMap();
   const teams: string[] = [];
   if (Array.isArray(rawTeams)) {
     for (let i = 0; i < rawTeams.length; i++) {
@@ -1701,7 +1701,7 @@ function extractReviewers(
       const slug = entry
         ? truncateCodePoints(sanitizeInline(entry["slug"] || entry["name"]).toLowerCase(), MAX_REVIEWER_CHARS, "")
         : "";
-      if (slug && !teamSeen[slug]) {
+      if (slug && !hasOwnTrue(teamSeen, slug)) {
         teamSeen[slug] = true;
         teams.push(slug);
       }
@@ -2042,24 +2042,42 @@ function doGitHubGet(run: RunState, url: string): HttpResponse {
 }
 
 function parseRepoMeta(resp: HttpResponse, canonicalRepo: string): GitHubRepoMeta {
-  if (resp.status !== 200) {
-    throw new Error("metadata HTTP " + resp.status);
+  if (resp.status === 404) {
+    throw new Error("仓库 " + canonicalRepo + " 不存在或为私有仓库（HTTP 404），请确认仓库名拼写且为公开仓库");
   }
-  const doc = JSON.parse(resp.body) as Record<string, unknown>;
-  if (!doc || typeof doc !== "object") {
-    throw new Error("metadata response is not a JSON object");
+  if (resp.status === 403) {
+    throw new Error("访问仓库 " + canonicalRepo + " 被拒绝（HTTP 403）");
+  }
+  if (resp.status !== 200) {
+    throw new Error("仓库 " + canonicalRepo + " 元数据请求异常（HTTP " + resp.status + "）");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(resp.body);
+  } catch (_err) {
+    throw new Error("仓库 " + canonicalRepo + " 返回了非 JSON 响应（可能被网络代理或拦截页改写）");
+  }
+  const doc = parsed as Record<string, unknown>;
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new Error("仓库 " + canonicalRepo + " 元数据响应不是有效的 JSON 对象");
   }
   const id = doc["id"];
   const fullName = doc["full_name"];
   const isPrivate = doc["private"];
   if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) {
-    throw new Error("metadata missing valid numeric id");
+    throw new Error("仓库 " + canonicalRepo + " 元数据缺少有效的数字 ID");
   }
   if (typeof fullName !== "string" || fullName.toLowerCase() !== canonicalRepo) {
-    throw new Error("metadata full_name mismatch for " + canonicalRepo);
+    throw new Error(
+      "仓库 " +
+        canonicalRepo +
+        " 可能已更名或迁移（实际返回 " +
+        String(fullName || "未知") +
+        "），请更新 repos 配置"
+    );
   }
   if (isPrivate !== false) {
-    throw new Error("repository " + canonicalRepo + " is not public");
+    throw new Error("仓库 " + canonicalRepo + " 不是公开仓库（仅支持只读公开仓库）");
   }
   return { id, full_name: fullName, private: false };
 }
@@ -3427,19 +3445,58 @@ function syncReleasesStream(
 
 // --- Exported Hooks ---
 
+function formatRateLimitWaitLabel(retryAfterMs: number): string {
+  const totalSec = Math.max(1, Math.ceil(retryAfterMs / 1000));
+  if (totalSec >= 60) {
+    const mins = Math.ceil(totalSec / 60);
+    return "约 " + mins + " 分钟后重试";
+  }
+  return "约 " + totalSec + " 秒后重试";
+}
+
+function buildTestConnRateLimitMessage(rl: RateLimitSignal, authMode: string): string {
+  const kindLabel =
+    rl.reason === "secondary_rate_limit_header" || rl.reason === "secondary_rate_limit_body"
+      ? "二级限流"
+      : "限流";
+  let msg = "GitHub API 触发" + kindLabel + "（HTTP " + rl.status + "），建议" + formatRateLimitWaitLabel(rl.retryAfterMs);
+  if (authMode === "anonymous") {
+    msg += "；当前为匿名公开模式（60 次/小时），建议配置可选 github_pat 提额至 5,000 次/小时";
+  }
+  return msg;
+}
+
+function formatTestConnRepoError(repo: string, err: unknown): string {
+  const raw = String(err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err);
+  const lower = raw.toLowerCase();
+  if (lower.indexOf("does not match approved repository") >= 0) {
+    return "仓库 " + repo + " 可能已更名或迁移，请更新 repos 配置";
+  }
+  if (lower.indexOf("invalid repository metadata json") >= 0) {
+    return "仓库 " + repo + " 返回了非 JSON 响应（可能被网络代理或拦截页改写）";
+  }
+  if (lower.indexOf("private repository is forbidden") >= 0) {
+    return "仓库 " + repo + " 为私有仓库（仅支持只读公开仓库）";
+  }
+  return raw;
+}
+
 export async function testConnection(_ctx?: Record<string, unknown>): Promise<Record<string, unknown>> {
   const cfg = loadConfig();
-  const checkCount = cfg.repos.length < TEST_CONN_MAX_REPOS ? cfg.repos.length : TEST_CONN_MAX_REPOS;
+  const plannedCheckCount = cfg.repos.length < TEST_CONN_MAX_REPOS ? cfg.repos.length : TEST_CONN_MAX_REPOS;
+  let checkedCount = 0;
   const verified: string[] = [];
   const failed: string[] = [];
   let authMode = "unknown";
   let rateLimitRemaining = "";
   let rateLimitLimit = "";
   let lastError: unknown = null;
+  let shortCircuitError: Error | null = null;
 
-  for (let i = 0; i < checkCount; i++) {
+  for (let i = 0; i < plannedCheckCount; i++) {
     const repo = cfg.repos[i];
     const url = API_BASE + "/repos/" + repo;
+    checkedCount += 1;
     try {
       const resp = host.http.request({
         url,
@@ -3461,16 +3518,23 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
       }
 
       if (resp.status === 401) {
-        throw new Error("GitHub 认证失败（HTTP 401），请检查 PAT 是否有效");
+        shortCircuitError = new Error("GitHub 认证失败（HTTP 401），请检查 PAT 是否有效");
+        lastError = shortCircuitError;
+        failed.push(repo + ": " + shortCircuitError.message);
+        break;
       }
-      if (resp.status === 429 || (resp.status === 403 && remHdr === "0")) {
-        throw new Error("GitHub API 触发限流（HTTP " + resp.status + "）");
+      const rl = detectRateLimit(resp, Date.now());
+      if (rl !== null) {
+        shortCircuitError = new Error(buildTestConnRateLimitMessage(rl, authMode));
+        lastError = shortCircuitError;
+        failed.push(repo + ": " + shortCircuitError.message);
+        break;
       }
       const meta = parseRepoMeta(resp, repo);
       verified.push(meta.full_name);
     } catch (err) {
-      lastError = err;
-      const msg = String(err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err);
+      const msg = formatTestConnRepoError(repo, err);
+      lastError = msg !== String(err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err) ? new Error(msg) : err;
       failed.push(repo + ": " + msg);
     }
   }
@@ -3488,7 +3552,7 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
     "github-source testConnection verified=" +
       verified.length +
       "/" +
-      checkCount +
+      checkedCount +
       " auth_mode=" +
       authMode +
       " remaining=" +
@@ -3496,7 +3560,10 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
   );
 
   if (verified.length === 0) {
-    if (checkCount === 1 && lastError) {
+    if (shortCircuitError) {
+      throw shortCircuitError;
+    }
+    if (checkedCount === 1 && lastError) {
       throw lastError;
     }
     throw new Error("全部测试仓库核验失败：" + failed.join("; "));
@@ -3506,7 +3573,7 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
     "已核验 " +
     verified.length +
     "/" +
-    checkCount +
+    checkedCount +
     " 个公开仓（共配置 " +
     cfg.repos.length +
     " 个）· 鉴权模式: " +
@@ -3519,7 +3586,7 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
     ok: failed.length === 0,
     status: 200,
     verified_count: verified.length,
-    checked_count: checkCount,
+    checked_count: checkedCount,
     total_configured: cfg.repos.length,
     auth_mode: authMode,
     rate_limit_remaining: rateLimitRemaining || null,

@@ -1042,8 +1042,10 @@ func shortDigest(hexStr string) string {
 	return s[:12] + "…" + s[len(s)-6:]
 }
 
-// sanitizeUserVisibleSummary strips internal protocol URIs and raw field names from
-// runtime diagnostic strings before rendering them in user-facing UI surfaces.
+const maxUserVisibleSummaryRunes = 600
+
+// sanitizeUserVisibleSummary strips internal protocol URIs, raw field names, embedded credentials,
+// and control characters from runtime diagnostic strings before rendering them in user-facing UI surfaces.
 func sanitizeUserVisibleSummary(raw string) string {
 	if raw == "" {
 		return ""
@@ -1055,5 +1057,10 @@ func sanitizeUserVisibleSummary(raw string) string {
 		"request_id", "外发请求编号",
 		"delivery_id", "交付编号",
 	)
-	return replacer.Replace(raw)
+	clean := sanitizeUntrustedText(replacer.Replace(raw))
+	runes := []rune(clean)
+	if len(runes) > maxUserVisibleSummaryRunes {
+		return string(runes[:maxUserVisibleSummaryRunes]) + "…"
+	}
+	return clean
 }

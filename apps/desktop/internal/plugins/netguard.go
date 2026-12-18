@@ -225,6 +225,9 @@ func NewNetworkGuard(policy NetworkPolicy) (*NetworkGuard, error) {
 			continue
 		}
 		if strings.HasPrefix(h, "*.") {
+			if err := validateAllowlistHostPattern(h); err != nil {
+				return nil, fmt.Errorf("%w: invalid allowed host %q: %v", ErrManifestInvalid, h, err)
+			}
 			g.wildcardSuffixes = append(g.wildcardSuffixes, h[1:])
 		} else {
 			g.exactHosts[h] = struct{}{}
@@ -1106,7 +1109,11 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// Re-check runCtx & runGen before exposing response to JS/webapi.
 	if err := checkRunValidator(outReq.Context()); err != nil {
-		return nil, g.recordAndWrapError(req, err)
+		return nil, g.recordAndWrapError(req, &NetworkError{
+			Phase:       PhaseTimeout,
+			MayHaveSent: true,
+			Err:         err,
+		})
 	}
 
 	// Redact statusText, all response headers, and decompressed body BEFORE exposure to JS/webapi.
@@ -1155,7 +1162,11 @@ func (g *NetworkGuard) guardedDialContext(ctx context.Context, dialer *net.Diale
 			if !ok {
 				return nil, fmt.Errorf("%w: invalid resolved IP for %q", ErrSSRFBlocked, host)
 			}
-			resolvedIPs = append(resolvedIPs, a.Unmap())
+			a = a.Unmap()
+			if ipAddr.Zone != "" {
+				a = a.WithZone(ipAddr.Zone)
+			}
+			resolvedIPs = append(resolvedIPs, a)
 		}
 	}
 
@@ -1219,7 +1230,7 @@ func (g *NetworkGuard) validateDialIP(
 		if allowTUNFakeIP && hasMeta && meta.scheme == "https" && origIsAllowlistedDomain {
 			return nil
 		}
-		if !allowTUNFakeIP && origIsAllowlistedDomain {
+		if !allowTUNFakeIP && hasMeta && meta.scheme == "https" && origIsAllowlistedDomain {
 			return fmt.Errorf(
 				"%w: 目标域名 %s 解析到了 %s（疑似本机 TUN Fake-IP 网段 198.18.0.0/15），可在「通用设置 → 网络与代理」开启 Fake-IP 放行或配置代理",
 				ErrSSRFBlocked,
@@ -1227,7 +1238,7 @@ func (g *NetworkGuard) validateDialIP(
 				ip.String(),
 			)
 		}
-		if allowTUNFakeIP && hasMeta && meta.scheme != "https" {
+		if hasMeta && meta.scheme != "https" && origIsAllowlistedDomain {
 			return fmt.Errorf(
 				"%w: target %s resolved to TUN Fake-IP range %s (only allowlisted HTTPS domains are permitted)",
 				ErrSSRFBlocked,
@@ -1253,15 +1264,16 @@ func (g *NetworkGuard) isIPAllowed(origHost string, ip netip.Addr, port string) 
 		return true
 	}
 	// Restricted IP: ONLY explicitly authorized exact loopback ip:port is permitted.
-	if !g.allowLoopbackConfig || !ip.IsLoopback() {
+	if !g.allowLoopbackConfig || !ip.IsLoopback() || ip.Zone() != "" {
 		return false
 	}
 	if _, ok := g.allowedLoopbackAddrs[net.JoinHostPort(ip.String(), port)]; ok {
 		return true
 	}
-	// Also allow localhost:<port> when origHost was "localhost" and user explicitly approved localhost:<port>.
-	if strings.EqualFold(origHost, "localhost") {
-		if _, ok := g.allowedLoopbackAddrs[net.JoinHostPort("localhost", port)]; ok {
+	// Also allow localhost / *.localhost:<port> when user explicitly approved that exact host:port.
+	normHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(origHost)), ".")
+	if isLocalhostName(normHost) {
+		if _, ok := g.allowedLoopbackAddrs[net.JoinHostPort(normHost, port)]; ok {
 			return true
 		}
 	}
@@ -1277,6 +1289,7 @@ var restrictedIPPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("172.16.0.0/12"),   // RFC 1918
 	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
 	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("192.88.99.0/24"),  // 6to4 Relay Anycast (RFC 7526)
 	netip.MustParsePrefix("192.168.0.0/16"),  // RFC 1918
 	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
 	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
@@ -1288,16 +1301,20 @@ var restrictedIPPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
 	netip.MustParsePrefix("100::/64"),        // Discard-only
+	netip.MustParsePrefix("2001::/23"),       // IETF protocol assignments (RFC 2928)
+	netip.MustParsePrefix("2001::/32"),       // Teredo (RFC 4380)
 	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
+	netip.MustParsePrefix("2002::/16"),       // 6to4 (RFC 3056)
 	netip.MustParsePrefix("fc00::/7"),        // IPv6 ULA
 	netip.MustParsePrefix("fe80::/10"),       // IPv6 link-local
+	netip.MustParsePrefix("fec0::/10"),       // Deprecated site-local (RFC 3879)
 	netip.MustParsePrefix("ff00::/8"),        // IPv6 multicast
 }
 
 // isRestrictedIP reports whether ip must be blocked by default SSRF policy.
 func isRestrictedIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	if !ip.IsValid() {
+	if !ip.IsValid() || ip.Zone() != "" {
 		return true
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
@@ -1355,9 +1372,26 @@ func (g *NetworkGuard) requestHasCredentials(req *http.Request) bool {
 		return true
 	}
 	for _, b := range g.allBindingsSnapshot() {
-		if authBindingMatchesRequest(b, req) {
-			return true
+		if !authBindingMatchesRequest(b, req) {
+			continue
 		}
+		if b.Optional {
+			if g.secrets == nil {
+				continue
+			}
+			secretVal, err := g.secrets.GetSecret(req.Context(), g.instanceID, b.SecretRef)
+			if err != nil {
+				if errors.Is(err, ErrSecretNotFound) || errors.Is(err, secrets.ErrSecretNotFound) {
+					continue
+				}
+				// Fail closed on unexpected secret backend errors.
+				return true
+			}
+			if secretVal == "" {
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -1540,20 +1574,20 @@ func (g *NetworkGuard) checkPublicRepoPreSend(req *http.Request) error {
 	// /repos/<owner>/<repo> (exact metadata) and /repos/<owner>/<repo>/<stream> (stream paths).
 	if owner, repo, rest, ok := splitRepoAPIPath(lowerPath); ok {
 		matchedBase := g.findRequirePublicBindingLocked(scheme, host, port, owner, repo)
+		if matchedBase == nil {
+			return fmt.Errorf("%w: repository %s/%s is not an approved verified public repository", ErrRepoNotVerifiedPublic, owner, repo)
+		}
 		if rest == "" {
-			if matchedBase != nil && !authBindingMatchesExact(*matchedBase, req) {
+			if !authBindingMatchesExact(*matchedBase, req) {
 				return fmt.Errorf("%w: metadata request %s %s violates approved public-only binding", ErrRepoNotVerifiedPublic, req.Method, req.URL.Path)
 			}
 			return nil
 		}
-		if matchedBase != nil {
-			repoKey := canonicalRepoKey(scheme, host, port, owner, repo)
-			if !g.verifiedPublic[repoKey] {
-				return fmt.Errorf("%w: repository %s/%s must be verified public via GET /repos/%s/%s before stream request %q", ErrRepoNotVerifiedPublic, owner, repo, owner, repo, req.URL.Path)
-			}
-			return nil
+		repoKey := canonicalRepoKey(scheme, host, port, owner, repo)
+		if !g.verifiedPublic[repoKey] {
+			return fmt.Errorf("%w: repository %s/%s must be verified public via GET /repos/%s/%s before stream request %q", ErrRepoNotVerifiedPublic, owner, repo, owner, repo, req.URL.Path)
 		}
-		return fmt.Errorf("%w: repository %s/%s is not an approved verified public repository", ErrRepoNotVerifiedPublic, owner, repo)
+		return nil
 	}
 
 	return nil
@@ -1861,12 +1895,12 @@ func normalizeAllowedLoopbackEntry(entry string) (string, error) {
 	if port == "" {
 		return "", fmt.Errorf("%w: allowed loopback entry %q missing port", ErrManifestInvalid, entry)
 	}
-	h := strings.ToLower(host)
-	if h == "localhost" {
-		return net.JoinHostPort("localhost", port), nil
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	if isLocalhostName(h) {
+		return net.JoinHostPort(h, port), nil
 	}
 	addr, err := netip.ParseAddr(h)
-	if err != nil || !addr.Unmap().IsLoopback() {
+	if err != nil || !addr.Unmap().IsLoopback() || addr.Zone() != "" {
 		return "", fmt.Errorf("%w: allowed loopback entry %q is not a loopback address", ErrManifestInvalid, entry)
 	}
 	return net.JoinHostPort(addr.Unmap().String(), port), nil

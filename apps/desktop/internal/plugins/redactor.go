@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
+
+	"github.com/MoeForge/moejs/engine"
 )
 
 const RedactedPlaceholder = "[REDACTED]"
@@ -207,12 +212,15 @@ func (r *Redactor) RedactJSON(raw json.RawMessage) json.RawMessage {
 	return json.RawMessage(r.RedactBytes(raw))
 }
 
-// RedactValue recursively redacts strings, map keys/values, slices, and json.RawMessage.
+// RedactValue recursively redacts strings, map keys/values, slices, JS Map pairs,
+// Symbols, and unknown values so secrets cannot bypass exit redaction.
 func (r *Redactor) RedactValue(v any) any {
 	if r == nil || v == nil {
 		return v
 	}
 	switch x := v.(type) {
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number, time.Time, *big.Int:
+		return x
 	case string:
 		return r.RedactString(x)
 	case []byte:
@@ -231,6 +239,24 @@ func (r *Redactor) RedactValue(v any) any {
 			out[i] = r.RedactString(elem)
 		}
 		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(x))
+		for i, elem := range x {
+			if elem == nil {
+				continue
+			}
+			m, _ := r.RedactValue(elem).(map[string]any)
+			out[i] = m
+		}
+		return out
+	case [][2]any:
+		out := make([][2]any, len(x))
+		for i, pair := range x {
+			out[i] = [2]any{r.RedactValue(pair[0]), r.RedactValue(pair[1])}
+		}
+		return out
+	case [2]any:
+		return [2]any{r.RedactValue(x[0]), r.RedactValue(x[1])}
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
@@ -243,8 +269,34 @@ func (r *Redactor) RedactValue(v any) any {
 			out[r.RedactString(k)] = r.RedactString(val)
 		}
 		return out
+	case map[string][]string:
+		out := make(map[string][]string, len(x))
+		for k, vals := range x {
+			outVals := make([]string, len(vals))
+			for i, item := range vals {
+				outVals[i] = r.RedactString(item)
+			}
+			out[r.RedactString(k)] = outVals
+		}
+		return out
+	case *engine.Symbol:
+		if x == nil {
+			return nil
+		}
+		desc := ""
+		if d := x.Description(); d != nil {
+			desc = r.RedactString(d.String())
+		}
+		if desc == "" {
+			return "Symbol()"
+		}
+		return "Symbol(" + desc + ")"
+	case *engine.Object:
+		return "[Function]"
+	case error:
+		return r.RedactError(x)
 	default:
-		return v
+		return r.RedactString(fmt.Sprint(x))
 	}
 }
 
@@ -315,6 +367,8 @@ func bytesEqualMode(a, b byte, foldASCII bool) bool {
 // matchEncodedPatternMode matches pat against src starting at pos, allowing each byte of pat
 // to appear literally, as single percent-encoding (%XX, case-insensitive), or as double
 // percent-encoding (%25XX, case-insensitive). Also allows '+' for literal space 0x20.
+// When want == '%' and src[cur] == '%', backtracking with memoization handles secrets that
+// themselves contain literal "%25" sequences without exponential blowup.
 func matchEncodedPatternMode(src []byte, pos int, pat []byte, foldASCII bool) (int, bool) {
 	if len(pat) == 0 || pos >= len(src) {
 		return 0, false
@@ -325,12 +379,16 @@ func matchEncodedPatternMode(src []byte, pos int, pat []byte, foldASCII bool) (i
 		return 0, false
 	}
 	cur := pos
-	for _, want := range pat {
+	for pi, want := range pat {
 		if cur >= len(src) {
 			return 0, false
 		}
 		b := src[cur]
 		if b == '%' {
+			if want == '%' {
+				var failed map[uint64]struct{}
+				return matchEncodedBacktrack(src, cur, pat, pi, foldASCII, &failed)
+			}
 			// Check double percent-encoding: %25XX
 			if cur+4 < len(src) && src[cur+1] == '2' && src[cur+2] == '5' {
 				if decoded, ok := parseHexByte(src[cur+3], src[cur+4]); ok && bytesEqualMode(decoded, want, foldASCII) {
@@ -352,6 +410,66 @@ func matchEncodedPatternMode(src []byte, pos int, pat []byte, foldASCII bool) (i
 		}
 		if want == ' ' && b == '+' {
 			cur++
+			continue
+		}
+		return 0, false
+	}
+	return cur, true
+}
+
+func matchEncodedBacktrack(src []byte, cur int, pat []byte, pi int, foldASCII bool, failed *map[uint64]struct{}) (int, bool) {
+	for pi < len(pat) {
+		if cur >= len(src) {
+			return 0, false
+		}
+		want := pat[pi]
+		b := src[cur]
+		if b == '%' && want == '%' {
+			stateKey := (uint64(pi) << 32) | uint64(cur)
+			if *failed != nil {
+				if _, seen := (*failed)[stateKey]; seen {
+					return 0, false
+				}
+			}
+			// Prefer longest encoding match first (%2525 -> %25 -> literal %), backtracking on mismatch.
+			if cur+4 < len(src) && src[cur+1] == '2' && src[cur+2] == '5' && src[cur+3] == '2' && src[cur+4] == '5' {
+				if end, ok := matchEncodedBacktrack(src, cur+5, pat, pi+1, foldASCII, failed); ok {
+					return end, true
+				}
+			}
+			if cur+2 < len(src) && src[cur+1] == '2' && src[cur+2] == '5' {
+				if end, ok := matchEncodedBacktrack(src, cur+3, pat, pi+1, foldASCII, failed); ok {
+					return end, true
+				}
+			}
+			if end, ok := matchEncodedBacktrack(src, cur+1, pat, pi+1, foldASCII, failed); ok {
+				return end, true
+			}
+			if *failed == nil {
+				*failed = make(map[uint64]struct{})
+			}
+			(*failed)[stateKey] = struct{}{}
+			return 0, false
+		}
+		if b == '%' {
+			if cur+4 < len(src) && src[cur+1] == '2' && src[cur+2] == '5' {
+				if decoded, ok := parseHexByte(src[cur+3], src[cur+4]); ok && bytesEqualMode(decoded, want, foldASCII) {
+					cur += 5
+					pi++
+					continue
+				}
+			}
+			if cur+2 < len(src) {
+				if decoded, ok := parseHexByte(src[cur+1], src[cur+2]); ok && bytesEqualMode(decoded, want, foldASCII) {
+					cur += 3
+					pi++
+					continue
+				}
+			}
+		}
+		if bytesEqualMode(b, want, foldASCII) || (want == ' ' && b == '+') {
+			cur++
+			pi++
 			continue
 		}
 		return 0, false
