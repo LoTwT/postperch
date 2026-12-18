@@ -143,6 +143,9 @@ func NewCatalogFromSources(defs ...SourceDef) (*Catalog, error) {
 //go:embed github-source/github-source.ts
 var embeddedGitHubSourceTS []byte
 
+//go:embed rss-source/rss-source.ts
+var embeddedRSSSourceTS []byte
+
 //go:embed webhook-target/webhook-target.ts
 var embeddedWebhookTargetTS []byte
 
@@ -154,6 +157,11 @@ func mustBuildDefaultProductionCatalog() *Catalog {
 			Summary:       "只读同步公开 GitHub 仓库的 Issues、Pull Requests 与 Releases 状态变更（v1.2.0 基于宿主持久化实体无界跟踪、默认仅开放项、跳过草稿 PR/机器人并抑制元数据噪音，支持标签过滤与可选 PAT 提额，严格仅限公开仓库）。",
 			EntryFilename: "github-source.ts",
 			SourceBytes:   embeddedGitHubSourceTS,
+		},
+		SourceDef{
+			Summary:       "只读订阅公网 RSS 2.0 与 Atom 1.0 Feed（支持多编码安全转码、线性无回溯 XML 解析、Feed 命名空间实体键、首次截断抑制基线、终批原子发布 ETag/Last-Modified 条件 GET 与可选内容更新提醒）。",
+			EntryFilename: "rss-source.ts",
+			SourceBytes:   embeddedRSSSourceTS,
 		},
 		SourceDef{
 			Summary:       "将收件箱消息或历史快照外发至公网 HTTP/HTTPS Webhook 或 ntfy 端点（支持标准 JSON envelope 与 ntfy 双格式、可选 Bearer 认证与可选 HMAC-SHA256 签名、无副作用 HEAD 连接探测及严格幂等投递语义）。",
