@@ -30,7 +30,6 @@ const (
 var (
 	ProductVersion = ""
 	CommitSHA      = ""
-	BuildTime      = ""
 )
 
 // semverRe follows SemVer 2.0.0 strictly, including forbidding leading zeros on numeric
@@ -58,7 +57,6 @@ type Info struct {
 	ProductVersion string
 	ShortVersion   string
 	CommitSHA      string
-	BuildTime      string
 	Injected       bool
 	IsDevBuild     bool
 }
@@ -92,7 +90,6 @@ func Current() Info {
 		ProductVersion: version,
 		ShortVersion:   shortVersion,
 		CommitSHA:      commit,
-		BuildTime:      strings.TrimSpace(BuildTime),
 		Injected:       injected,
 		IsDevBuild:     isDevBuild,
 	}
@@ -146,23 +143,6 @@ func ReadDesktopVersion(desktopDir string) (string, error) {
 		return "", fmt.Errorf("buildinfo: desktop VERSION invalid: %w", err)
 	}
 	return parsed.Raw, nil
-}
-
-// ValidateInjectedVersion verifies that ProductVersion was explicitly injected via -ldflags
-// and matches the expected authoritative version.
-func ValidateInjectedVersion(expected string) error {
-	expectedSemVer, err := ParseSemVer(expected)
-	if err != nil {
-		return err
-	}
-	actual, injected := resolveInjectedProductVersion()
-	if !injected {
-		return fmt.Errorf("buildinfo: ProductVersion was not injected via -ldflags (expected %q)", expectedSemVer.Raw)
-	}
-	if actual != expectedSemVer.Raw {
-		return fmt.Errorf("buildinfo: injected ProductVersion %q does not match expected %q", actual, expectedSemVer.Raw)
-	}
-	return nil
 }
 
 func resolveInjectedProductVersion() (string, bool) {

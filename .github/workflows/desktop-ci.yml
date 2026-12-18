@@ -1,12 +1,21 @@
 name: Desktop Go CI
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
     branches:
       - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    paths:
+      - 'apps/desktop/**'
+      - '.github/workflows/desktop-ci.yml'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,7 +27,9 @@ concurrency:
 jobs:
   desktop-go-pure:
     name: Desktop Pure Go Gate
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
+    timeout-minutes: 30
     env:
       GOTOOLCHAIN: auto
     defaults:
@@ -34,6 +45,9 @@ jobs:
           go-version-file: apps/desktop/go.mod
           cache-dependency-path: apps/desktop/go.sum
 
+      - name: Verify Go modules
+        run: go mod verify
+
       - name: Check gofmt
         run: |
           unformatted="$(gofmt -l .)"
@@ -45,6 +59,9 @@ jobs:
 
       - name: Run go vet
         run: CGO_ENABLED=0 go vet ./...
+
+      - name: Run go vet (postperch_dev)
+        run: CGO_ENABLED=0 go vet -tags postperch_dev ./...
 
       - name: Run mygo vet
         run: CGO_ENABLED=0 go tool mygo vet
@@ -58,12 +75,26 @@ jobs:
       - name: Run postperch_dev tag tests
         run: CGO_ENABLED=0 go test -tags postperch_dev -count=1 ./internal/buildinfo ./internal/secrets ./internal/application
 
-      - name: Verify desktop VERSION via build-macos.sh
-        run: ./scripts/build-macos.sh --print-version
+      - name: Smoke test ad-hoc macOS .app packaging and --verify-binary
+        run: |
+          ./scripts/build-macos.sh --print-version
+          out_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/postperch-app-smoke.XXXXXX")"
+          trap 'rm -rf "${out_dir}"' EXIT
+          ./scripts/build-macos.sh --out "${out_dir}" --sign -
+          host_arch="$(go env GOARCH)"
+          app_path="${out_dir}/darwin-${host_arch}/PostPerch.app"
+          bin_rel="./darwin-${host_arch}/PostPerch.app/Contents/MacOS/PostPerch"
+          test -d "${app_path}"
+          test -f "${app_path}/Contents/Info.plist"
+          test -f "${app_path}/Contents/Resources/THIRD_PARTY_NOTICES"
+          test -x "${out_dir}/darwin-${host_arch}/PostPerch.app/Contents/MacOS/PostPerch"
+          (cd "${out_dir}" && "${GITHUB_WORKSPACE}/apps/desktop/scripts/build-macos.sh" --verify-binary "${bin_rel}")
 
   desktop-mcp-ts-interop:
     name: Desktop MCP TS SDK Interop
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
+    timeout-minutes: 20
     env:
       GOTOOLCHAIN: auto
       POSTPERCH_REQUIRE_TS_INTEROP: "1"
@@ -95,8 +126,28 @@ jobs:
 
       - name: Run MCP server TS SDK interop test
         working-directory: apps/desktop
-        run: CGO_ENABLED=0 go test -v -count=1 ./internal/mcpserver -run '^TestRealTypeScriptMCPClientInterop$'
+        run: |
+          set -o pipefail
+          out="$(CGO_ENABLED=0 go test -v -count=1 ./internal/mcpserver -run '^TestRealTypeScriptMCPClientInterop$' 2>&1 | tee /dev/stderr)"
+          if printf '%s\n' "${out}" | grep -q 'testing: warning: no tests to run'; then
+            echo "error: zero tests matched TestRealTypeScriptMCPClientInterop" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "${out}" | grep -q '^--- PASS: TestRealTypeScriptMCPClientInterop '; then
+            echo "error: expected PASS line for TestRealTypeScriptMCPClientInterop" >&2
+            exit 1
+          fi
 
       - name: Run M5 UI + MCP TS SDK end-to-end acceptance test
         working-directory: apps/desktop
-        run: CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run '^TestM5FullBaseEndToEndAcceptance$'
+        run: |
+          set -o pipefail
+          out="$(CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run '^TestM5FullBaseEndToEndAcceptance$' 2>&1 | tee /dev/stderr)"
+          if printf '%s\n' "${out}" | grep -q 'testing: warning: no tests to run'; then
+            echo "error: zero tests matched TestM5FullBaseEndToEndAcceptance" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "${out}" | grep -q '^--- PASS: TestM5FullBaseEndToEndAcceptance '; then
+            echo "error: expected PASS line for TestM5FullBaseEndToEndAcceptance" >&2
+            exit 1
+          fi

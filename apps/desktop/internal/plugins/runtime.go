@@ -158,14 +158,14 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 	effectiveAuthBindings = append(effectiveAuthBindings, derivedAuthBindings...)
 	allAllowedHosts := mergeUniqueSorted(manifestCopy.Permissions.Network.Hosts, derivedHosts)
 
-	runTimeout := resolveDurationLimit(opts.RunTimeout, time.Duration(manifestCopy.Limits.RunTimeoutMS)*time.Millisecond, DefaultRunTimeout, MaxRunTimeout)
-	memLimit := resolveInt64Limit(opts.MemoryLimitBytes, manifestCopy.Limits.MemoryLimitBytes, DefaultMemoryLimitBytes, MaxMemoryLimitBytes)
-	maxRespBytes := resolveInt64Limit(opts.MaxResponseBytes, manifestCopy.Limits.MaxResponseBytes, DefaultMaxResponseBytes, MaxResponseBytesCeiling)
+	runTimeout := resolveLimit(opts.RunTimeout, time.Duration(manifestCopy.Limits.RunTimeoutMS)*time.Millisecond, DefaultRunTimeout, MaxRunTimeout)
+	memLimit := resolveLimit(opts.MemoryLimitBytes, manifestCopy.Limits.MemoryLimitBytes, DefaultMemoryLimitBytes, MaxMemoryLimitBytes)
+	maxRespBytes := resolveLimit(opts.MaxResponseBytes, manifestCopy.Limits.MaxResponseBytes, DefaultMaxResponseBytes, MaxResponseBytesCeiling)
 	maxCompBytes := opts.MaxCompressedBytes
 	if maxCompBytes <= 0 || maxCompBytes > maxRespBytes {
 		maxCompBytes = maxRespBytes
 	}
-	maxReturnBytes := resolveIntLimit(opts.MaxReturnBytes, manifestCopy.Limits.MaxReturnBytes, DefaultMaxReturnBytes, MaxReturnBytesCeiling)
+	maxReturnBytes := resolveLimit(opts.MaxReturnBytes, manifestCopy.Limits.MaxReturnBytes, DefaultMaxReturnBytes, MaxReturnBytesCeiling)
 	maxDecodeBytes := opts.MaxDecodeBytes
 	if maxDecodeBytes <= 0 {
 		maxDecodeBytes = DefaultMaxDecodeBytes
@@ -652,7 +652,7 @@ func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, pro
 	return nil
 }
 
-func resolveDurationLimit(hostOverride, manifestReq, def, ceil time.Duration) time.Duration {
+func resolveLimit[T ~int | ~int64](hostOverride, manifestReq, def, ceil T) T {
 	limit := def
 	if manifestReq > 0 {
 		limit = manifestReq
@@ -661,58 +661,7 @@ func resolveDurationLimit(hostOverride, manifestReq, def, ceil time.Duration) ti
 		limit = ceil
 	}
 	if hostOverride > 0 {
-		clamped := hostOverride
-		if clamped > ceil {
-			clamped = ceil
-		}
-		if manifestReq > 0 {
-			if clamped < limit {
-				limit = clamped
-			}
-		} else {
-			limit = clamped
-		}
-	}
-	return limit
-}
-
-func resolveInt64Limit(hostOverride, manifestReq, def, ceil int64) int64 {
-	limit := def
-	if manifestReq > 0 {
-		limit = manifestReq
-	}
-	if limit > ceil {
-		limit = ceil
-	}
-	if hostOverride > 0 {
-		clamped := hostOverride
-		if clamped > ceil {
-			clamped = ceil
-		}
-		if manifestReq > 0 {
-			if clamped < limit {
-				limit = clamped
-			}
-		} else {
-			limit = clamped
-		}
-	}
-	return limit
-}
-
-func resolveIntLimit(hostOverride, manifestReq, def, ceil int) int {
-	limit := def
-	if manifestReq > 0 {
-		limit = manifestReq
-	}
-	if limit > ceil {
-		limit = ceil
-	}
-	if hostOverride > 0 {
-		clamped := hostOverride
-		if clamped > ceil {
-			clamped = ceil
-		}
+		clamped := min(hostOverride, ceil)
 		if manifestReq > 0 {
 			if clamped < limit {
 				limit = clamped

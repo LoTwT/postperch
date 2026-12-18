@@ -382,23 +382,92 @@ func parseStrictNonNegativeIntGo(v any, fieldName string) (int64, error) {
 	}
 }
 
+type jsCommonMessageFields struct {
+	kind        string
+	title       string
+	content     string
+	contentType domain.ContentType
+	occurredAt  *string
+	originalURL *string
+	metadata    json.RawMessage
+}
+
+func extractJSStringField(m map[string]any, prefix, key string) (string, bool, error) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return "", false, nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", true, domain.InvalidArgument(fmt.Sprintf("%s%s must be a string", prefix, key))
+	}
+	return s, true, nil
+}
+
+func extractJSCommonMessageFields(m map[string]any, fieldPrefix, metaErrPrefix string) (jsCommonMessageFields, error) {
+	kind, hasKind, err := extractJSStringField(m, fieldPrefix, "kind")
+	if err != nil {
+		return jsCommonMessageFields{}, err
+	}
+	if !hasKind {
+		kind = "item"
+	}
+	title, _, err := extractJSStringField(m, fieldPrefix, "title")
+	if err != nil {
+		return jsCommonMessageFields{}, err
+	}
+	content, _, err := extractJSStringField(m, fieldPrefix, "content")
+	if err != nil {
+		return jsCommonMessageFields{}, err
+	}
+	ctRaw, hasCT, err := extractJSStringField(m, fieldPrefix, "content_type")
+	if err != nil {
+		return jsCommonMessageFields{}, err
+	}
+	contentType := domain.ContentTypePlain
+	if hasCT {
+		contentType = domain.ContentType(ctRaw)
+	}
+
+	var occurredAt *string
+	if v, ok, err := extractJSStringField(m, fieldPrefix, "occurred_at"); err != nil {
+		return jsCommonMessageFields{}, err
+	} else if ok && strings.TrimSpace(v) != "" {
+		occurredAt = &v
+	}
+
+	var originalURL *string
+	if v, ok, err := extractJSStringField(m, fieldPrefix, "original_url"); err != nil {
+		return jsCommonMessageFields{}, err
+	} else if ok && strings.TrimSpace(v) != "" {
+		originalURL = &v
+	}
+
+	var metadata json.RawMessage
+	if rawMeta, ok := m["metadata"]; ok && rawMeta != nil {
+		b, err := json.Marshal(rawMeta)
+		if err != nil {
+			return jsCommonMessageFields{}, domain.InvalidArgument(fmt.Sprintf("%s: %v", metaErrPrefix, err))
+		}
+		metadata = json.RawMessage(b)
+	}
+
+	return jsCommonMessageFields{
+		kind:        kind,
+		title:       title,
+		content:     content,
+		contentType: contentType,
+		occurredAt:  occurredAt,
+		originalURL: originalURL,
+		metadata:    metadata,
+	}, nil
+}
+
 func convertJSEntityEmitMap(m map[string]any) (*domain.EntityObserveEmit, error) {
 	for k := range m {
 		if !isEntityEmitKey(k) {
 			return nil, domain.InvalidArgument(fmt.Sprintf("emit: unknown field %q", k))
 		}
-	}
-
-	strField := func(key string) (string, bool, error) {
-		v, ok := m[key]
-		if !ok || v == nil {
-			return "", false, nil
-		}
-		s, ok := v.(string)
-		if !ok {
-			return "", true, domain.InvalidArgument(fmt.Sprintf("emit.%s must be a string", key))
-		}
-		return s, true, nil
 	}
 
 	rawChange, hasChange := m["change"]
@@ -414,78 +483,34 @@ func convertJSEntityEmitMap(m map[string]any) (*domain.EntityObserveEmit, error)
 		return nil, domain.InvalidArgument(`emit.change must be one of "created", "terminal", "revive", "lifecycle_other", or "update"`)
 	}
 
-	var externalID string
-	if rawExt, hasExt := m["external_id"]; hasExt && rawExt != nil {
-		s, ok := rawExt.(string)
-		if !ok {
-			return nil, domain.InvalidArgument("emit.external_id must be a string")
-		}
-		if strings.TrimSpace(s) == "" {
+	externalID, hasExt, err := extractJSStringField(m, "emit.", "external_id")
+	if err != nil {
+		return nil, err
+	}
+	if hasExt {
+		if strings.TrimSpace(externalID) == "" {
 			return nil, domain.InvalidArgument("emit.external_id must not be empty when provided")
 		}
-		if strings.HasPrefix(s, domain.ReservedObservationExternalIDPrefix) {
+		if strings.HasPrefix(externalID, domain.ReservedObservationExternalIDPrefix) {
 			return nil, domain.InvalidArgument(fmt.Sprintf("emit.external_id must not use reserved prefix %q", domain.ReservedObservationExternalIDPrefix))
 		}
-		externalID = s
 	}
 
-	kind, hasKind, err := strField("kind")
+	fields, err := extractJSCommonMessageFields(m, "emit.", "emit.metadata")
 	if err != nil {
 		return nil, err
-	}
-	if !hasKind {
-		kind = "item"
-	}
-	title, _, err := strField("title")
-	if err != nil {
-		return nil, err
-	}
-	content, _, err := strField("content")
-	if err != nil {
-		return nil, err
-	}
-	ctRaw, hasCT, err := strField("content_type")
-	if err != nil {
-		return nil, err
-	}
-	contentType := domain.ContentTypePlain
-	if hasCT {
-		contentType = domain.ContentType(ctRaw)
-	}
-
-	var occurredAt *string
-	if v, ok, err := strField("occurred_at"); err != nil {
-		return nil, err
-	} else if ok && strings.TrimSpace(v) != "" {
-		occurredAt = &v
-	}
-
-	var originalURL *string
-	if v, ok, err := strField("original_url"); err != nil {
-		return nil, err
-	} else if ok && strings.TrimSpace(v) != "" {
-		originalURL = &v
-	}
-
-	var metadata json.RawMessage
-	if rawMeta, ok := m["metadata"]; ok && rawMeta != nil {
-		b, err := json.Marshal(rawMeta)
-		if err != nil {
-			return nil, domain.InvalidArgument(fmt.Sprintf("emit.metadata: %v", err))
-		}
-		metadata = json.RawMessage(b)
 	}
 
 	return &domain.EntityObserveEmit{
 		ExternalID:  externalID,
 		Change:      change,
-		Kind:        kind,
-		Title:       title,
-		Content:     content,
-		ContentType: contentType,
-		OccurredAt:  occurredAt,
-		OriginalURL: originalURL,
-		Metadata:    metadata,
+		Kind:        fields.kind,
+		Title:       fields.title,
+		Content:     fields.content,
+		ContentType: fields.contentType,
+		OccurredAt:  fields.occurredAt,
+		OriginalURL: fields.originalURL,
+		Metadata:    fields.metadata,
 	}, nil
 }
 
@@ -494,80 +519,26 @@ func convertJSMessageMap(instanceID string, m map[string]any) (domain.MessageCre
 		return domain.MessageCreateInput{}, domain.InvalidArgument("message entry must be an object")
 	}
 
-	strField := func(key string) (string, bool, error) {
-		v, ok := m[key]
-		if !ok || v == nil {
-			return "", false, nil
-		}
-		s, ok := v.(string)
-		if !ok {
-			return "", true, domain.InvalidArgument(fmt.Sprintf("%s must be a string", key))
-		}
-		return s, true, nil
-	}
-
-	externalID, _, err := strField("external_id")
+	externalID, _, err := extractJSStringField(m, "", "external_id")
 	if err != nil {
 		return domain.MessageCreateInput{}, err
 	}
-	kind, hasKind, err := strField("kind")
+	fields, err := extractJSCommonMessageFields(m, "", "invalid metadata")
 	if err != nil {
 		return domain.MessageCreateInput{}, err
-	}
-	if !hasKind {
-		kind = "item"
-	}
-	title, _, err := strField("title")
-	if err != nil {
-		return domain.MessageCreateInput{}, err
-	}
-	content, _, err := strField("content")
-	if err != nil {
-		return domain.MessageCreateInput{}, err
-	}
-	ctRaw, hasCT, err := strField("content_type")
-	if err != nil {
-		return domain.MessageCreateInput{}, err
-	}
-	contentType := domain.ContentTypePlain
-	if hasCT {
-		contentType = domain.ContentType(ctRaw)
-	}
-
-	var occurredAt *string
-	if v, ok, err := strField("occurred_at"); err != nil {
-		return domain.MessageCreateInput{}, err
-	} else if ok && strings.TrimSpace(v) != "" {
-		occurredAt = &v
-	}
-
-	var originalURL *string
-	if v, ok, err := strField("original_url"); err != nil {
-		return domain.MessageCreateInput{}, err
-	} else if ok && strings.TrimSpace(v) != "" {
-		originalURL = &v
-	}
-
-	var metadata json.RawMessage
-	if rawMeta, ok := m["metadata"]; ok && rawMeta != nil {
-		b, err := json.Marshal(rawMeta)
-		if err != nil {
-			return domain.MessageCreateInput{}, domain.InvalidArgument(fmt.Sprintf("invalid metadata: %v", err))
-		}
-		metadata = json.RawMessage(b)
 	}
 
 	// Hard-bind SourceID to instanceID regardless of any source_id field in JS payload.
 	return domain.MessageCreateInput{
 		SourceID:    instanceID,
 		ExternalID:  externalID,
-		Kind:        kind,
-		Title:       title,
-		Content:     content,
-		ContentType: contentType,
-		OccurredAt:  occurredAt,
-		OriginalURL: originalURL,
-		Metadata:    metadata,
+		Kind:        fields.kind,
+		Title:       fields.title,
+		Content:     fields.content,
+		ContentType: fields.contentType,
+		OccurredAt:  fields.occurredAt,
+		OriginalURL: fields.originalURL,
+		Metadata:    fields.metadata,
 	}, nil
 }
 

@@ -304,15 +304,20 @@ func (m *Manifest) normalize() {
 	}
 
 	m.Exports = normalizeStringList(m.Exports, false)
-	m.Permissions.Network.Hosts = normalizeHostList(m.Permissions.Network.Hosts)
-	m.Permissions.Network.DeriveHostsFromConfig = normalizeStringList(m.Permissions.Network.DeriveHostsFromConfig, false)
-	m.Permissions.Secrets = normalizeStringList(m.Permissions.Secrets, false)
-	m.Permissions.OptionalSecrets = normalizeStringList(m.Permissions.OptionalSecrets, false)
-	m.Permissions.CryptoHMACSecrets = normalizeStringList(m.Permissions.CryptoHMACSecrets, false)
+	m.Permissions = normalizeManifestPermissions(m.Permissions)
+}
 
-	for i := range m.Permissions.AuthBindings {
-		m.Permissions.AuthBindings[i] = normalizeAuthBinding(m.Permissions.AuthBindings[i])
+func normalizeManifestPermissions(p ManifestPermissions) ManifestPermissions {
+	p = cloneManifestPermissions(p)
+	p.Network.Hosts = normalizeHostList(p.Network.Hosts)
+	p.Network.DeriveHostsFromConfig = normalizeStringList(p.Network.DeriveHostsFromConfig, false)
+	p.Secrets = normalizeStringList(p.Secrets, false)
+	p.OptionalSecrets = normalizeStringList(p.OptionalSecrets, false)
+	p.CryptoHMACSecrets = normalizeStringList(p.CryptoHMACSecrets, false)
+	for i := range p.AuthBindings {
+		p.AuthBindings[i] = normalizeAuthBinding(p.AuthBindings[i])
 	}
+	return p
 }
 
 func normalizeAuthBinding(b AuthBinding) AuthBinding {
@@ -1039,15 +1044,7 @@ func UpdateApprovalDerivedTargets(
 		return nil, fmt.Errorf("%w: %w: static manifest changed (expected hash %s, got %s); full re-authorization required", ErrApprovalRequired, ErrPermissionExpanded, current.ManifestHash, actualManifestHash)
 	}
 
-	approvedPerms := cloneManifestPermissions(current.ApprovedPermissions)
-	approvedPerms.Network.Hosts = normalizeHostList(approvedPerms.Network.Hosts)
-	approvedPerms.Network.DeriveHostsFromConfig = normalizeStringList(approvedPerms.Network.DeriveHostsFromConfig, false)
-	approvedPerms.Secrets = normalizeStringList(approvedPerms.Secrets, false)
-	approvedPerms.OptionalSecrets = normalizeStringList(approvedPerms.OptionalSecrets, false)
-	approvedPerms.CryptoHMACSecrets = normalizeStringList(approvedPerms.CryptoHMACSecrets, false)
-	for i := range approvedPerms.AuthBindings {
-		approvedPerms.AuthBindings[i] = normalizeAuthBinding(approvedPerms.AuthBindings[i])
-	}
+	approvedPerms := normalizeManifestPermissions(current.ApprovedPermissions)
 	if reason, expanded := checkPermissionsExpanded(approvedPerms, cp.Permissions); expanded {
 		return nil, fmt.Errorf("%w: %w: %s", ErrApprovalRequired, ErrPermissionExpanded, reason)
 	}
@@ -1099,15 +1096,7 @@ func VerifyApproval(m *Manifest, artifactBytes []byte, config map[string]any, ap
 		return fmt.Errorf("%w: %w: expected %s, got %s", ErrApprovalRequired, ErrArtifactHashMismatch, approval.ArtifactHash, actualHash)
 	}
 
-	approvedPerms := cloneManifestPermissions(approval.ApprovedPermissions)
-	approvedPerms.Network.Hosts = normalizeHostList(approvedPerms.Network.Hosts)
-	approvedPerms.Network.DeriveHostsFromConfig = normalizeStringList(approvedPerms.Network.DeriveHostsFromConfig, false)
-	approvedPerms.Secrets = normalizeStringList(approvedPerms.Secrets, false)
-	approvedPerms.OptionalSecrets = normalizeStringList(approvedPerms.OptionalSecrets, false)
-	approvedPerms.CryptoHMACSecrets = normalizeStringList(approvedPerms.CryptoHMACSecrets, false)
-	for i := range approvedPerms.AuthBindings {
-		approvedPerms.AuthBindings[i] = normalizeAuthBinding(approvedPerms.AuthBindings[i])
-	}
+	approvedPerms := normalizeManifestPermissions(approval.ApprovedPermissions)
 
 	if reason, expanded := checkPermissionsExpanded(approvedPerms, cp.Permissions); expanded {
 		return fmt.Errorf("%w: %w: %s", ErrApprovalRequired, ErrPermissionExpanded, reason)

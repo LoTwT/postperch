@@ -910,7 +910,7 @@ func TestR9TargetRunnerHandlesReportPersistenceFailuresAndClaimNotActive(t *test
 			stOpts.LeaseTTL = 2 * time.Second
 			mOpts.Clock = clk
 			mOpts.LeaseTTL = 2 * time.Second
-			mOpts.BeforeSubmitReport = func(del domain.Delivery) {
+			mOpts.beforeSubmitReport = func(del domain.Delivery) {
 				// Advance store clock past lease_expires_at right before DeliveryReport runs,
 				// so DeliveryReport commits expired-lease settlement and returns claim_not_active!
 				clk.Advance(10 * time.Second)
@@ -1012,7 +1012,7 @@ func TestR9TargetRunnerHandlesReportPersistenceFailuresAndClaimNotActive(t *test
 			EventBus: bus,
 			Secrets:  sec,
 			LeaseTTL: 4 * time.Second,
-			BeforeSubmitReport: func(del domain.Delivery) {
+			beforeSubmitReport: func(del domain.Delivery) {
 				// Close underlying SQLite DB right before DeliveryReport to inject real DB error!
 				closeOnce.Do(func() {
 					_ = st.Close()
@@ -1921,10 +1921,10 @@ func TestR5ConcurrentUninstallAndReinstallCannotClobberNewInstanceOrSecrets(t *t
 	if err := st.PluginInstanceRollbackReserved(ctx, "inst-r5-token-check-v2", oldResToken); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
 		t.Fatalf("R5 violation: wrong reservation token rollback must return conflict, got %v", err)
 	}
-	if _, _, err := st.PluginInstanceActivateWithTarget(ctx, "inst-r5-token-check-v2", oldResToken, true, false, nil); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
+	if _, _, err := st.PluginInstanceActivateWithSourceAndTarget(ctx, "inst-r5-token-check-v2", oldResToken, true, false, "", nil); !domain.IsErrorCode(err, domain.ErrCodeConflict) {
 		t.Fatalf("R5 violation: wrong reservation token activate must return conflict, got %v", err)
 	}
-	if _, _, err := st.PluginInstanceActivateWithTarget(ctx, "inst-r5-token-check-v2", newResToken, true, false, nil); err != nil {
+	if _, _, err := st.PluginInstanceActivateWithSourceAndTarget(ctx, "inst-r5-token-check-v2", newResToken, true, false, "", nil); err != nil {
 		t.Fatalf("Activate #2: %v", err)
 	}
 	if err := st.PluginInstanceRollbackReserved(ctx, "inst-r5-token-check-v2", newResToken); !domain.IsErrorCode(err, domain.ErrCodeConflict) {

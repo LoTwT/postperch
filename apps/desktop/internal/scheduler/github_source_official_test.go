@@ -1862,8 +1862,32 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 		// Then unchanged rescan -> 0 duplicates; then reopen at newer T3 -> committed=1, deduplicated=0!
 		repos := []string{"org/g1", "org/g2", "org/g3", "org/g4"}
 		phase := "seed"
+		const totalPerStream = 260
+		const pageSize = 100
+		pageBounds := func(req *http.Request) (int, int, int) {
+			page := 1
+			if rawPage := req.URL.Query().Get("page"); rawPage != "" {
+				if parsed, err := strconv.Atoi(rawPage); err == nil && parsed > 0 {
+					page = parsed
+				}
+			}
+			start := (page - 1) * pageSize
+			if start > totalPerStream {
+				start = totalPerStream
+			}
+			end := start + pageSize
+			if end > totalPerStream {
+				end = totalPerStream
+			}
+			return page, start, end
+		}
 		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4800"}
+			if phase == "initial" {
+				// Use realistic anonymous-mode rate-limit header (requestBudget=16) with per_page=100 pagination
+				// so each SyncNow yields cleanly between pages well within the 30s manifest timeout even under -race on slow CI runners.
+				hdrs = map[string]string{"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "50"}
+			}
 			for rIdx, r := range repos {
 				repoID := 7400 + rIdx
 				if req.URL.Path == "/repos/"+r {
@@ -1882,19 +1906,25 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 						}
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
-					items := make([]map[string]any, 260)
+					page, start, end := pageBounds(req)
+					items := make([]map[string]any, 0, end-start)
 					state := "open"
 					if rIdx == 0 {
 						state = "closed" // repo g1 issues are closed -> evicted first when global 3000 cap hits!
 					}
-					for i := 0; i < 260; i++ {
-						items[i] = map[string]any{
+					for i := start; i < end; i++ {
+						items = append(items, map[string]any{
 							"number":     i + 1,
 							"state":      state,
 							"title":      fmt.Sprintf("Issue %d", i+1),
 							"updated_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
 							"html_url":   fmt.Sprintf("https://github.com/%s/issues/%d", r, i+1),
-						}
+						})
+					}
+					if end < totalPerStream {
+						nextQ := req.URL.Query()
+						nextQ.Set("page", strconv.Itoa(page+1))
+						hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/%d/issues?%s>; rel="next"`, repoID, nextQ.Encode())
 					}
 					body, _ := json.Marshal(items)
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
@@ -1903,16 +1933,22 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 					if phase == "seed" || phase == "reopen" {
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
-					items := make([]map[string]any, 260)
-					for i := 0; i < 260; i++ {
-						items[i] = map[string]any{
+					page, start, end := pageBounds(req)
+					items := make([]map[string]any, 0, end-start)
+					for i := start; i < end; i++ {
+						items = append(items, map[string]any{
 							"number":     i + 1,
 							"state":      "open",
 							"draft":      false,
 							"title":      fmt.Sprintf("PR %d", i+1),
 							"updated_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
 							"html_url":   fmt.Sprintf("https://github.com/%s/pull/%d", r, i+1),
-						}
+						})
+					}
+					if end < totalPerStream {
+						nextQ := req.URL.Query()
+						nextQ.Set("page", strconv.Itoa(page+1))
+						hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/%d/pulls?%s>; rel="next"`, repoID, nextQ.Encode())
 					}
 					body, _ := json.Marshal(items)
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
@@ -1921,9 +1957,10 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 					if phase == "seed" || phase == "reopen" {
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
-					items := make([]map[string]any, 260)
-					for i := 0; i < 260; i++ {
-						items[i] = map[string]any{
+					page, start, end := pageBounds(req)
+					items := make([]map[string]any, 0, end-start)
+					for i := start; i < end; i++ {
+						items = append(items, map[string]any{
 							"id":           rIdx*10000 + i + 1,
 							"tag_name":     fmt.Sprintf("v0.%d.%d", rIdx, i+1),
 							"name":         fmt.Sprintf("v0.%d.%d", rIdx, i+1),
@@ -1932,7 +1969,12 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 							"published_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
 							"created_at":   now.Add(-10 * time.Minute).Format(time.RFC3339),
 							"html_url":     fmt.Sprintf("https://github.com/%s/releases/tag/v0.%d.%d", r, rIdx, i+1),
-						}
+						})
+					}
+					if end < totalPerStream {
+						nextQ := req.URL.Query()
+						nextQ.Set("page", strconv.Itoa(page+1))
+						hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/%d/releases?%s>; rel="next"`, repoID, nextQ.Encode())
 					}
 					body, _ := json.Marshal(items)
 					return makeMockGHResp(req, 200, string(body), hdrs), nil
@@ -1954,7 +1996,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 		phase = "initial"
 
 		totalCommitted := 0
-		for round := 0; round < 5; round++ {
+		for round := 0; round < 10; round++ {
 			sum, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 			if err != nil {
 				t.Fatalf("global 3000 cap run %d failed: %v", round+1, err)
@@ -1990,7 +2032,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 
 		// Unchanged rescan of all 3120 items (120 of which were evicted!) -> MUST commit 0 duplicates!
 		rescanCommitted := 0
-		for round := 0; round < 5; round++ {
+		for round := 0; round < 10; round++ {
 			sumR, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 			if err != nil {
 				t.Fatalf("unchanged global rescan run %d failed: %v", round+1, err)
@@ -3135,6 +3177,40 @@ func TestOfficialGitHubSourceConsecutiveNetworkSettingsUpdatesDuringInFlightSync
 			t.Fatalf("TestPluginConnection with register race failed: %v", err)
 		}
 	})
+}
+
+func (m *Manager) activeNetworkGuardsSnapshot() []*plugins.NetworkGuard {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := make(map[*plugins.NetworkGuard]struct{})
+	var out []*plugins.NetworkGuard
+	add := func(sb *plugins.Sandbox) {
+		if sb == nil {
+			return
+		}
+		if ng := sb.NetworkGuard(); ng != nil {
+			if _, ok := seen[ng]; !ok {
+				seen[ng] = struct{}{}
+				out = append(out, ng)
+			}
+		}
+	}
+	for _, sb := range m.sandboxes {
+		add(sb)
+	}
+	for _, run := range m.activeRuns {
+		if run != nil {
+			add(run.sandbox)
+		}
+	}
+	for _, instProbes := range m.activeProbes {
+		for _, p := range instProbes {
+			if p != nil {
+				add(p.sandbox)
+			}
+		}
+	}
+	return out
 }
 
 func TestOfficialGitHubSourceAuditTestConnectionAndReviewersFixes(t *testing.T) {

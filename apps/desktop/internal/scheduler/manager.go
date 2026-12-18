@@ -139,8 +139,8 @@ type ManagerOptions struct {
 
 	// Target runner tuning (optional).
 	TargetRetryDelay        time.Duration
-	BeforeMarkSendAttempted func(del domain.Delivery)
-	BeforeSubmitReport      func(del domain.Delivery)
+	beforeMarkSendAttempted func(del domain.Delivery)
+	beforeSubmitReport      func(del domain.Delivery)
 }
 
 type instanceDiagnostics struct {
@@ -193,8 +193,7 @@ type Manager struct {
 	mu              sync.Mutex
 	lifecycleLocks  map[string]*lifecycleLockEntry // ref-counted per-instance lifecycle serialization lock (R5, R2)
 	sandboxes       map[string]*plugins.Sandbox
-	sandboxKey      map[string]string // cache key: approvedSHA256 + "|" + configJSON + "|" + secretGen + "|" + networkGen
-	secretGen       map[string]uint64
+	sandboxKey      map[string]string // cache key: approvedSHA256 + "|" + configJSON + "|" + networkGen + "|" + runTimeout
 	instanceGen     map[string]uint64
 	networkSettings domain.NetworkSettings
 	networkGen      uint64
@@ -286,7 +285,6 @@ func NewManager(opts ManagerOptions) *Manager {
 		lifecycleLocks:  make(map[string]*lifecycleLockEntry),
 		sandboxes:       make(map[string]*plugins.Sandbox),
 		sandboxKey:      make(map[string]string),
-		secretGen:       make(map[string]uint64),
 		instanceGen:     make(map[string]uint64),
 		networkSettings: netSettings,
 		mutating:        make(map[string]int),
@@ -316,8 +314,8 @@ func NewManager(opts ManagerOptions) *Manager {
 	m.targetRunner = newTargetRunner(m, TargetRunnerOptions{
 		LeaseTTL:                opts.LeaseTTL,
 		DefaultRetryDelay:       opts.TargetRetryDelay,
-		BeforeMarkSendAttempted: opts.BeforeMarkSendAttempted,
-		BeforeSubmitReport:      opts.BeforeSubmitReport,
+		beforeMarkSendAttempted: opts.beforeMarkSendAttempted,
+		beforeSubmitReport:      opts.beforeSubmitReport,
 	})
 	return m
 }
@@ -393,42 +391,6 @@ func (m *Manager) UpdateNetworkSettings(settings domain.NetworkSettings) error {
 	}
 	m.notifyChange()
 	return nil
-}
-
-// activeNetworkGuardsSnapshot returns all currently tracked live NetworkGuards (cached, in-flight
-// Source/Target runs, and active testConnection probes) for deterministic concurrency tests.
-func (m *Manager) activeNetworkGuardsSnapshot() []*plugins.NetworkGuard {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	seen := make(map[*plugins.NetworkGuard]struct{})
-	var out []*plugins.NetworkGuard
-	add := func(sb *plugins.Sandbox) {
-		if sb == nil {
-			return
-		}
-		if ng := sb.NetworkGuard(); ng != nil {
-			if _, ok := seen[ng]; !ok {
-				seen[ng] = struct{}{}
-				out = append(out, ng)
-			}
-		}
-	}
-	for _, sb := range m.sandboxes {
-		add(sb)
-	}
-	for _, run := range m.activeRuns {
-		if run != nil {
-			add(run.sandbox)
-		}
-	}
-	for _, instProbes := range m.activeProbes {
-		for _, p := range instProbes {
-			if p != nil {
-				add(p.sandbox)
-			}
-		}
-	}
-	return out
 }
 
 // Start loads persisted plugin instances (0 on a fresh install) and starts the Source scheduler
@@ -1167,9 +1129,6 @@ func (m *Manager) SetPluginSecrets(ctx context.Context, instanceID string, secre
 				return fmt.Errorf("store plugin secret %q: %w", ref, err)
 			}
 		}
-		m.mu.Lock()
-		m.secretGen[instanceID]++
-		m.mu.Unlock()
 		m.invalidateSandbox(instanceID)
 		if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
 			m.sourceScheduler.EnsureScheduled(inst.InstanceID)
@@ -1204,9 +1163,6 @@ func (m *Manager) DeletePluginSecret(ctx context.Context, instanceID, secretRef 
 		if err := m.secProvider.DeleteSecret(instanceID, secretRef); err != nil {
 			return fmt.Errorf("delete plugin secret %q: %w", secretRef, err)
 		}
-		m.mu.Lock()
-		m.secretGen[instanceID]++
-		m.mu.Unlock()
 		m.invalidateSandbox(instanceID)
 		if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
 			m.sourceScheduler.EnsureScheduled(inst.InstanceID)
@@ -1254,49 +1210,26 @@ func (m *Manager) PluginSecretStatus(ctx context.Context, instanceID string) (ma
 
 // SetPluginEnabled enables or disables an installed plugin instance.
 func (m *Manager) SetPluginEnabled(ctx context.Context, instanceID string, enabled bool) (domain.PluginInstance, error) {
-	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
-	updated, err := func() (domain.PluginInstance, error) {
-		defer unlockLifecycle()
-		if !enabled {
-			m.beginInstanceMutation(instanceID)
-			defer m.endInstanceMutation(instanceID)
-			m.sourceScheduler.UnscheduleInstance(instanceID)
-			m.sourceScheduler.clearRunningToken(instanceID)
-		}
-		updated, err := m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, &enabled, nil)
-		if err != nil {
-			return domain.PluginInstance{}, err
-		}
-		if updated.Status == domain.PluginStatusReapprovalRequired {
-			m.sourceScheduler.UnscheduleInstance(updated.InstanceID)
-		} else if updated.Enabled && !updated.Paused && updated.Kind == domain.PluginKindSource {
-			m.sourceScheduler.ScheduleInstance(updated.InstanceID)
-		}
-		return updated, nil
-	}()
-	if err != nil {
-		return domain.PluginInstance{}, err
-	}
-	if updated.Status != domain.PluginStatusReapprovalRequired &&
-		updated.Enabled && !updated.Paused && updated.Kind == domain.PluginKindTarget {
-		m.targetRunner.WakeAll()
-	}
-	m.notifyChange()
-	return updated, nil
+	return m.setPluginEnabledPaused(ctx, instanceID, &enabled, nil)
 }
 
 // SetPluginPaused pauses or resumes an installed plugin instance.
 func (m *Manager) SetPluginPaused(ctx context.Context, instanceID string, paused bool) (domain.PluginInstance, error) {
+	return m.setPluginEnabledPaused(ctx, instanceID, nil, &paused)
+}
+
+func (m *Manager) setPluginEnabledPaused(ctx context.Context, instanceID string, enabled, paused *bool) (domain.PluginInstance, error) {
+	revoking := (enabled != nil && !*enabled) || (paused != nil && *paused)
 	unlockLifecycle := m.lockInstanceLifecycle(instanceID)
 	updated, err := func() (domain.PluginInstance, error) {
 		defer unlockLifecycle()
-		if paused {
+		if revoking {
 			m.beginInstanceMutation(instanceID)
 			defer m.endInstanceMutation(instanceID)
 			m.sourceScheduler.UnscheduleInstance(instanceID)
 			m.sourceScheduler.clearRunningToken(instanceID)
 		}
-		updated, err := m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, nil, &paused)
+		updated, err := m.store.PluginInstanceSetEnabledPaused(ctx, instanceID, enabled, paused)
 		if err != nil {
 			return domain.PluginInstance{}, err
 		}
@@ -1376,7 +1309,6 @@ func (m *Manager) UninstallPlugin(ctx context.Context, instanceID string) error 
 
 		m.mu.Lock()
 		delete(m.diags, instanceID)
-		delete(m.secretGen, instanceID)
 		delete(m.instanceGen, instanceID)
 		m.mu.Unlock()
 		return deletedTargets, nil
@@ -1873,18 +1805,6 @@ func approvalExpectationFromInstance(inst domain.PluginInstance) store.PluginApp
 	}
 }
 
-// loadVerifiedSandbox enforces the artifact SHA-256 & approval gate, shares the exact
-// instanceGen & revoking-mutation barrier with TestPluginConnection (R8), injects the verified
-// Redactor into the sandbox (R6), and returns a cached or freshly compiled Sandbox.
-func (m *Manager) loadVerifiedSandbox(
-	ctx context.Context,
-	instanceID string,
-	runTimeoutOverride time.Duration,
-) (domain.PluginInstance, *plugins.Sandbox, error) {
-	inst, sb, _, _, err := m.loadVerifiedSandboxWithMeta(ctx, instanceID, runTimeoutOverride)
-	return inst, sb, err
-}
-
 // acquireVerifiedSandboxWithMeta returns the verified sandbox together with the exact startGen,
 // persisted approval expectation, and a release func that tracks the sandbox as an active in-flight
 // run until completion so consecutive UpdateNetworkSettings calls always refresh it (R2).
@@ -1924,9 +1844,8 @@ func (m *Manager) acquireVerifiedSandboxWithMeta(
 		m.mu.Unlock()
 		return inst, nil, startGen, expect, func() {}, plugins.ErrRunExpired
 	}
-	sGen := m.secretGen[inst.InstanceID]
 	nGen := m.networkGen
-	cacheKey := fmt.Sprintf("%s|%s|%d|%d|%d", actualHash, string(inst.ConfigJSON), sGen, nGen, runTimeoutOverride.Nanoseconds())
+	cacheKey := fmt.Sprintf("%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), nGen, runTimeoutOverride.Nanoseconds())
 	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == cacheKey {
 		release := m.registerActiveRunLocked(inst.InstanceID, existing)
 		m.mu.Unlock()
@@ -1957,9 +1876,8 @@ func (m *Manager) acquireVerifiedSandboxWithMeta(
 		sb.Close()
 		return inst, nil, startGen, expect, func() {}, plugins.ErrRunExpired
 	}
-	curSGen := m.secretGen[inst.InstanceID]
 	latestGen := m.networkGen
-	latestKey := fmt.Sprintf("%s|%s|%d|%d|%d", actualHash, string(inst.ConfigJSON), curSGen, latestGen, runTimeoutOverride.Nanoseconds())
+	latestKey := fmt.Sprintf("%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), latestGen, runTimeoutOverride.Nanoseconds())
 	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == latestKey {
 		release = m.registerActiveRunLocked(inst.InstanceID, existing)
 		m.mu.Unlock()
@@ -2020,19 +1938,6 @@ func (m *Manager) isSandboxInActiveRunsLocked(target *plugins.Sandbox) bool {
 		}
 	}
 	return false
-}
-
-// loadVerifiedSandboxWithMeta retains compatibility for callers/tests not tracking an active run.
-func (m *Manager) loadVerifiedSandboxWithMeta(
-	ctx context.Context,
-	instanceID string,
-	runTimeoutOverride time.Duration,
-) (domain.PluginInstance, *plugins.Sandbox, uint64, store.PluginApprovalExpectation, error) {
-	inst, sb, startGen, expect, release, err := m.acquireVerifiedSandboxWithMeta(ctx, instanceID, runTimeoutOverride)
-	if release != nil {
-		release()
-	}
-	return inst, sb, startGen, expect, err
 }
 
 func (m *Manager) buildSandbox(

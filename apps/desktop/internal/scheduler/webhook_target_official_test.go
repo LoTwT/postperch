@@ -1274,7 +1274,7 @@ func TestOfficialWebhookTargetConfigChangeInFlightDestBHitsZero(t *testing.T) {
 	resumeMarkCh := make(chan struct{}, 4)
 
 	st, mgr := newWebhookTestHarnessWithSecrets(t, newMemSecretsStore(), transport, func(o *ManagerOptions) {
-		o.BeforeMarkSendAttempted = func(del domain.Delivery) {
+		o.beforeMarkSendAttempted = func(del domain.Delivery) {
 			if del.RequestID == "req-inflight-presend" {
 				beforeMarkCh <- del
 				<-resumeMarkCh

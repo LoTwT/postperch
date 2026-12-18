@@ -291,7 +291,6 @@ interface IssuesResume {
   direction?: "asc" | "desc";
   logical_since: string;
   next_url: string | null;
-  page_count: number;
   anchor_pages: number;
   pass_ids: number[];
   pass_ids_overflow: boolean;
@@ -302,34 +301,22 @@ interface IssuesResume {
   last_accepted_ms?: number | null;
 }
 
-interface PullsResume {
-  kind: "pulls";
+interface DescCursorResume {
+  kind: "pulls" | "releases";
   stop_before: string;
   candidate_watermark: string | null;
   next_url: string | null;
-  page_count: number;
   initial_emitted?: number;
   last_accepted_ms?: number | null;
 }
 
-interface ReleasesResume {
-  kind: "releases";
-  stop_before: string;
-  candidate_watermark: string | null;
-  next_url: string | null;
-  page_count: number;
-  initial_emitted?: number;
-  last_accepted_ms?: number | null;
-}
-
-type StreamResume = IssuesResume | PullsResume | ReleasesResume;
+type StreamResume = IssuesResume | DescCursorResume;
 
 interface StreamState {
   watermark: string | null;
   candidate_watermark: string | null;
   resume: StreamResume | null;
   history_floor: string | null;
-  scan_anchor: string | null;
 }
 
 interface RepoState {
@@ -361,7 +348,6 @@ interface PendingEntityUpdate {
 interface GitHubRepoMeta {
   id: number;
   full_name: string;
-  private: boolean;
 }
 
 interface RateLimitSignal {
@@ -872,7 +858,6 @@ function emptyStreamState(): StreamState {
     candidate_watermark: null,
     resume: null,
     history_floor: null,
-    scan_anchor: null,
   };
 }
 
@@ -894,13 +879,14 @@ function cloneResume(r: StreamResume | null): StreamResume | null {
     typeof r.initial_emitted === "number" && Number.isFinite(r.initial_emitted)
       ? Math.max(0, Math.floor(r.initial_emitted))
       : 0;
+  const lastAccepted =
+    typeof r.last_accepted_ms === "number" && Number.isFinite(r.last_accepted_ms) ? r.last_accepted_ms : null;
   if (r.kind === "issues") {
     return {
       kind: "issues",
       direction: r.direction === "desc" ? "desc" : "asc",
       logical_since: r.logical_since,
       next_url: r.next_url,
-      page_count: r.page_count,
       anchor_pages: r.anchor_pages,
       pass_ids: r.pass_ids.slice(),
       pass_ids_overflow: r.pass_ids_overflow,
@@ -908,31 +894,16 @@ function cloneResume(r: StreamResume | null): StreamResume | null {
       has_later: r.has_later,
       max_updated_at: r.max_updated_at,
       initial_emitted: initEmitted,
-      last_accepted_ms:
-        typeof r.last_accepted_ms === "number" && Number.isFinite(r.last_accepted_ms) ? r.last_accepted_ms : null,
-    };
-  }
-  if (r.kind === "pulls") {
-    return {
-      kind: "pulls",
-      stop_before: r.stop_before,
-      candidate_watermark: r.candidate_watermark,
-      next_url: r.next_url,
-      page_count: r.page_count,
-      initial_emitted: initEmitted,
-      last_accepted_ms:
-        typeof r.last_accepted_ms === "number" && Number.isFinite(r.last_accepted_ms) ? r.last_accepted_ms : null,
+      last_accepted_ms: lastAccepted,
     };
   }
   return {
-    kind: "releases",
+    kind: r.kind,
     stop_before: r.stop_before,
     candidate_watermark: r.candidate_watermark,
     next_url: r.next_url,
-    page_count: r.page_count,
     initial_emitted: initEmitted,
-    last_accepted_ms:
-      typeof r.last_accepted_ms === "number" && Number.isFinite(r.last_accepted_ms) ? r.last_accepted_ms : null,
+    last_accepted_ms: lastAccepted,
   };
 }
 
@@ -942,7 +913,6 @@ function cloneStreamState(st: StreamState): StreamState {
     candidate_watermark: st.candidate_watermark,
     resume: cloneResume(st.resume),
     history_floor: st.history_floor,
-    scan_anchor: st.scan_anchor,
   };
 }
 
@@ -1015,7 +985,6 @@ function normalizeStreamState(raw: unknown): StreamState {
         direction: r["direction"] === "desc" ? "desc" : "asc",
         logical_since: r["logical_since"] as string,
         next_url: typeof r["next_url"] === "string" ? (r["next_url"] as string) : null,
-        page_count: typeof r["page_count"] === "number" ? Math.max(0, Math.floor(r["page_count"] as number)) : 0,
         anchor_pages: typeof r["anchor_pages"] === "number" ? Math.max(0, Math.floor(r["anchor_pages"] as number)) : 0,
         pass_ids: passIds,
         pass_ids_overflow: Boolean(r["pass_ids_overflow"]),
@@ -1031,29 +1000,12 @@ function normalizeStreamState(raw: unknown): StreamState {
             ? (r["last_accepted_ms"] as number)
             : null,
       };
-    } else if (r["kind"] === "pulls" && typeof r["stop_before"] === "string") {
+    } else if ((r["kind"] === "pulls" || r["kind"] === "releases") && typeof r["stop_before"] === "string") {
       resume = {
-        kind: "pulls",
+        kind: r["kind"],
         stop_before: r["stop_before"] as string,
         candidate_watermark: typeof r["candidate_watermark"] === "string" ? (r["candidate_watermark"] as string) : null,
         next_url: typeof r["next_url"] === "string" ? (r["next_url"] as string) : null,
-        page_count: typeof r["page_count"] === "number" ? Math.max(0, Math.floor(r["page_count"] as number)) : 0,
-        initial_emitted:
-          typeof r["initial_emitted"] === "number" && Number.isFinite(r["initial_emitted"])
-            ? Math.max(0, Math.floor(r["initial_emitted"] as number))
-            : 0,
-        last_accepted_ms:
-          typeof r["last_accepted_ms"] === "number" && Number.isFinite(r["last_accepted_ms"])
-            ? (r["last_accepted_ms"] as number)
-            : null,
-      };
-    } else if (r["kind"] === "releases" && typeof r["stop_before"] === "string") {
-      resume = {
-        kind: "releases",
-        stop_before: r["stop_before"] as string,
-        candidate_watermark: typeof r["candidate_watermark"] === "string" ? (r["candidate_watermark"] as string) : null,
-        next_url: typeof r["next_url"] === "string" ? (r["next_url"] as string) : null,
-        page_count: typeof r["page_count"] === "number" ? Math.max(0, Math.floor(r["page_count"] as number)) : 0,
         initial_emitted:
           typeof r["initial_emitted"] === "number" && Number.isFinite(r["initial_emitted"])
             ? Math.max(0, Math.floor(r["initial_emitted"] as number))
@@ -1072,7 +1024,6 @@ function normalizeStreamState(raw: unknown): StreamState {
     candidate_watermark: typeof obj["candidate_watermark"] === "string" ? (obj["candidate_watermark"] as string) : null,
     resume,
     history_floor: typeof obj["history_floor"] === "string" ? (obj["history_floor"] as string) : null,
-    scan_anchor: typeof obj["scan_anchor"] === "string" ? (obj["scan_anchor"] as string) : null,
   };
 }
 
@@ -2079,7 +2030,7 @@ function parseRepoMeta(resp: HttpResponse, canonicalRepo: string): GitHubRepoMet
   if (isPrivate !== false) {
     throw new Error("仓库 " + canonicalRepo + " 不是公开仓库（仅支持只读公开仓库）");
   }
-  return { id, full_name: fullName, private: false };
+  return { id, full_name: fullName };
 }
 
 // --- Issues Stream Sync ---
@@ -2138,6 +2089,225 @@ function numberArraysEqual(a: number[] | null, b: number[] | null): boolean {
   return true;
 }
 
+function makeExpectClause(prev: EntityLookupSnapshot | null): EntityExpectPayload {
+  return prev ? { exists: true, state: prev.state, hash: prev.hash, seq: prev.seq } : { exists: false };
+}
+
+function pushSilentObservedUpdate(
+  updates: PendingEntityUpdate[],
+  entityKey: string,
+  state: string,
+  hash: string,
+  prev: EntityLookupSnapshot
+): void {
+  updates.push({
+    entry: {
+      entity_key: entityKey,
+      observed: { state, hash },
+      expect: { exists: true, state: prev.state, hash: prev.hash, seq: prev.seq },
+    },
+  });
+}
+
+type ValidatedNextLink = Exclude<NextLinkResult, { kind: "invalid" }>;
+type StreamPageTransition<R extends StreamResume> =
+  | { done: true; nextResume?: undefined }
+  | { done: false; nextResume: R };
+
+interface StreamPageResult<R extends StreamResume> {
+  updates: PendingEntityUpdate[];
+  linkOpts: {
+    stream: StreamName;
+    expectedSinceISO?: string;
+    expectedDirection?: "asc" | "desc";
+  };
+  applyPreSplit: (cp: CheckpointState) => void;
+  onValidatedLink: (linkRes: ValidatedNextLink) => StreamPageTransition<R>;
+}
+
+function runStreamPaginationLoop<R extends StreamResume>(
+  run: RunState,
+  canonicalRepo: string,
+  meta: GitHubRepoMeta,
+  streamName: StreamName,
+  initialResume: R,
+  processPage: (workResume: R, pageStartResume: R, rawItems: unknown[]) => StreamPageResult<R>
+): void {
+  let workResume: R = initialResume;
+  let pagesThisRun = 0;
+
+  while (pagesThisRun < MAX_PAGES_PER_STREAM) {
+    if (isBudgetExhausted(run)) {
+      run.budgetYielded = true;
+      run.hasMoreWork = true;
+      return;
+    }
+
+    const reqUrl = workResume.next_url as string;
+    const pageStartResume = cloneResume(workResume) as R;
+    const resp = doGitHubGet(run, reqUrl);
+    const rl = detectRateLimit(resp, Date.now());
+    if (rl) {
+      run.rateLimited = rl;
+      return;
+    }
+    if (resp.status !== 200) {
+      throw new Error(streamName + " HTTP " + resp.status);
+    }
+
+    const rawItems = JSON.parse(resp.body);
+    if (!Array.isArray(rawItems)) {
+      throw new Error(streamName + " response is not an array");
+    }
+
+    const pageRes = processPage(workResume, pageStartResume, rawItems);
+
+    // R6: ALWAYS validate Link: rel="next" on the response BEFORE committing or stopping on initial cap!
+    const linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, pageRes.linkOpts);
+    if (linkRes.kind === "invalid") {
+      host.log(
+        "warn",
+        "github-source rejected invalid " + streamName + " pagination link on " + canonicalRepo + ": " + linkRes.reason
+      );
+      throw new Error("invalid pagination link (" + streamName + "): " + linkRes.reason);
+    }
+
+    pagesThisRun += 1;
+    const transition = pageRes.onValidatedLink(linkRes);
+    if (transition.done) {
+      return;
+    }
+    const committedResume = run.committedCheckpoint.repos[canonicalRepo][streamName].resume;
+    workResume =
+      committedResume && committedResume.kind === streamName
+        ? (cloneResume(committedResume) as R)
+        : transition.nextResume;
+  }
+
+  if (run.committedCheckpoint.repos[canonicalRepo][streamName].resume !== null) {
+    run.hasMoreWork = true;
+  }
+}
+
+interface DescPageOutcome {
+  updates: PendingEntityUpdate[];
+  stopReached: boolean;
+  nextCandidateWM: string | null;
+  reachedInitialCap: boolean;
+  lastAcceptedMs: number;
+}
+
+function runDescCursorStream(
+  run: RunState,
+  cfg: PluginConfig,
+  canonicalRepo: string,
+  meta: GitHubRepoMeta,
+  streamName: "pulls" | "releases",
+  buildPage1URL: (canonicalRepo: string) => string,
+  processDescPage: (
+    rawItems: unknown[],
+    workResume: DescCursorResume,
+    historyFloorMs: number,
+    isInitialScan: boolean,
+    emittedBeforePage: number
+  ) => DescPageOutcome
+): void {
+  const initSt = run.committedCheckpoint.repos[canonicalRepo][streamName];
+  const historyFloorISO =
+    initSt.history_floor || formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
+  const historyFloorMs = parseISOMs(historyFloorISO);
+
+  let initResume: DescCursorResume;
+  if (initSt.resume && initSt.resume.kind === streamName && initSt.resume.next_url) {
+    initResume = cloneResume(initSt.resume) as DescCursorResume;
+  } else {
+    let stopBeforeMs = historyFloorMs;
+    if (initSt.watermark) {
+      const wmMs = parseISOMs(initSt.watermark);
+      if (Number.isFinite(wmMs)) {
+        stopBeforeMs = computeIncrementalScanFloorMs(wmMs, historyFloorMs);
+      }
+    }
+    initResume = {
+      kind: streamName,
+      stop_before: formatISOSeconds(stopBeforeMs),
+      candidate_watermark: null,
+      next_url: buildPage1URL(canonicalRepo),
+      initial_emitted: 0,
+    };
+  }
+
+  runStreamPaginationLoop<DescCursorResume>(
+    run,
+    canonicalRepo,
+    meta,
+    streamName,
+    initResume,
+    (workResume, pageStartResume, rawItems) => {
+      const committedSt = run.committedCheckpoint.repos[canonicalRepo][streamName];
+      const isInitialScan = committedSt.watermark === null;
+      const emittedBeforePage =
+        isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
+
+      const outcome = processDescPage(rawItems, workResume, historyFloorMs, isInitialScan, emittedBeforePage);
+
+      const applyPreSplit = (cp: CheckpointState): void => {
+        applyRepoMetaToCandidate(cp, canonicalRepo, meta);
+        const st = cp.repos[canonicalRepo][streamName];
+        st.history_floor = historyFloorISO;
+        // Preserve current page URL (pageStartResume) so any mid-page failure resumes THIS page!
+        const stayResume = cloneResume(pageStartResume) as DescCursorResume;
+        stayResume.candidate_watermark = outcome.nextCandidateWM;
+        st.candidate_watermark = outcome.nextCandidateWM;
+        st.resume = stayResume;
+      };
+
+      return {
+        updates: outcome.updates,
+        linkOpts: { stream: streamName },
+        applyPreSplit,
+        onValidatedLink: (linkRes) => {
+          if (outcome.stopReached || linkRes.kind === "none") {
+            const nextWatermark = maxISO(
+              run.committedCheckpoint.repos[canonicalRepo][streamName].watermark,
+              outcome.nextCandidateWM || workResume.stop_before
+            );
+            const finalHistoryFloor = outcome.reachedInitialCap
+              ? computeCappedHistoryFloor(historyFloorISO, nextWatermark, outcome.lastAcceptedMs)
+              : historyFloorISO;
+            commitPageUpdates(run, canonicalRepo, streamName, outcome.updates, applyPreSplit, (cp) => {
+              applyRepoMetaToCandidate(cp, canonicalRepo, meta);
+              const st = cp.repos[canonicalRepo][streamName];
+              st.history_floor = finalHistoryFloor;
+              st.watermark = nextWatermark;
+              st.candidate_watermark = null;
+              st.resume = null;
+            });
+            return { done: true };
+          }
+
+          const nextResume: DescCursorResume = {
+            kind: streamName,
+            stop_before: workResume.stop_before,
+            candidate_watermark: outcome.nextCandidateWM,
+            next_url: linkRes.url,
+            initial_emitted: emittedBeforePage,
+            last_accepted_ms: Number.isFinite(outcome.lastAcceptedMs) ? outcome.lastAcceptedMs : null,
+          };
+          commitPageUpdates(run, canonicalRepo, streamName, outcome.updates, applyPreSplit, (cp) => {
+            applyRepoMetaToCandidate(cp, canonicalRepo, meta);
+            const st = cp.repos[canonicalRepo][streamName];
+            st.history_floor = historyFloorISO;
+            st.candidate_watermark = outcome.nextCandidateWM;
+            st.resume = cloneResume(nextResume);
+          });
+          return { done: false, nextResume };
+        },
+      };
+    }
+  );
+}
+
 function syncIssuesStream(
   run: RunState,
   cfg: PluginConfig,
@@ -2149,8 +2319,7 @@ function syncIssuesStream(
     initSt.history_floor || formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
   const historyFloorMs = parseISOMs(historyFloorISO);
 
-  let workResume: IssuesResume;
-  let scanAnchorISO = initSt.scan_anchor;
+  let initResume: IssuesResume;
   const hasLegacyAscInitialResume =
     initSt.watermark === null &&
     initSt.resume !== null &&
@@ -2158,12 +2327,12 @@ function syncIssuesStream(
     initSt.resume.direction !== "desc";
 
   if (initSt.resume && initSt.resume.kind === "issues" && !hasLegacyAscInitialResume) {
-    workResume = cloneResume(initSt.resume) as IssuesResume;
-    const dir: "asc" | "desc" = workResume.direction === "desc" ? "desc" : "asc";
-    workResume.direction = dir;
-    if (!workResume.next_url) {
-      const lsMs = parseISOMs(workResume.logical_since);
-      workResume.next_url = buildIssuesPage1URL(canonicalRepo, Number.isFinite(lsMs) ? lsMs : historyFloorMs, dir);
+    initResume = cloneResume(initSt.resume) as IssuesResume;
+    const dir: "asc" | "desc" = initResume.direction === "desc" ? "desc" : "asc";
+    initResume.direction = dir;
+    if (!initResume.next_url) {
+      const lsMs = parseISOMs(initResume.logical_since);
+      initResume.next_url = buildIssuesPage1URL(canonicalRepo, Number.isFinite(lsMs) ? lsMs : historyFloorMs, dir);
     }
   } else if (initSt.watermark === null) {
     if (hasLegacyAscInitialResume) {
@@ -2173,14 +2342,11 @@ function syncIssuesStream(
       );
     }
     // Initial baseline scan: fetch newest first (direction=desc) up to max_initial_items_per_stream.
-    const logicalSinceISO = historyFloorISO;
-    scanAnchorISO = logicalSinceISO;
-    workResume = {
+    initResume = {
       kind: "issues",
       direction: "desc",
-      logical_since: logicalSinceISO,
+      logical_since: historyFloorISO,
       next_url: buildIssuesPage1URL(canonicalRepo, historyFloorMs, "desc"),
-      page_count: 0,
       anchor_pages: 0,
       pass_ids: [],
       pass_ids_overflow: false,
@@ -2195,14 +2361,11 @@ function syncIssuesStream(
     if (Number.isFinite(wmMs)) {
       logicalSinceMs = computeIncrementalScanFloorMs(wmMs, historyFloorMs);
     }
-    const logicalSinceISO = formatISOSeconds(logicalSinceMs);
-    scanAnchorISO = logicalSinceISO;
-    workResume = {
+    initResume = {
       kind: "issues",
       direction: "asc",
-      logical_since: logicalSinceISO,
+      logical_since: formatISOSeconds(logicalSinceMs),
       next_url: buildIssuesPage1URL(canonicalRepo, logicalSinceMs, "asc"),
-      page_count: 0,
       anchor_pages: 0,
       pass_ids: [],
       pass_ids_overflow: false,
@@ -2213,473 +2376,402 @@ function syncIssuesStream(
     };
   }
 
-  let pagesThisRun = 0;
-  while (pagesThisRun < MAX_PAGES_PER_STREAM) {
-    if (isBudgetExhausted(run)) {
-      run.budgetYielded = true;
-      run.hasMoreWork = true;
-      return;
-    }
+  runStreamPaginationLoop<IssuesResume>(
+    run,
+    canonicalRepo,
+    meta,
+    "issues",
+    initResume,
+    (workResume, pageStartResume, rawItems) => {
+      const reqDir: "asc" | "desc" = workResume.direction === "desc" ? "desc" : "asc";
+      const isInitialDesc = reqDir === "desc";
+      const committedSt = run.committedCheckpoint.repos[canonicalRepo].issues;
+      const isInitialScan = committedSt.watermark === null && isInitialDesc;
+      const emittedBeforePage =
+        isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
+      let newInitialMatched = 0;
+      let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
+      let reachedHistoryFloor = false;
+      let lastAcceptedMs =
+        typeof workResume.last_accepted_ms === "number" && Number.isFinite(workResume.last_accepted_ms)
+          ? workResume.last_accepted_ms
+          : NaN;
 
-    const reqDir: "asc" | "desc" = workResume.direction === "desc" ? "desc" : "asc";
-    const isInitialDesc = reqDir === "desc";
-    const reqUrl = workResume.next_url as string;
-    const pageStartResume = cloneResume(workResume) as IssuesResume;
-    const resp = doGitHubGet(run, reqUrl);
-    const rl = detectRateLimit(resp, Date.now());
-    if (rl) {
-      run.rateLimited = rl;
-      return;
-    }
-    if (resp.status !== 200) {
-      throw new Error("issues HTTP " + resp.status);
-    }
-
-    const rawItems = JSON.parse(resp.body);
-    if (!Array.isArray(rawItems)) {
-      throw new Error("issues response is not an array");
-    }
-
-    const committedSt = run.committedCheckpoint.repos[canonicalRepo].issues;
-    const isInitialScan = committedSt.watermark === null && isInitialDesc;
-    const emittedBeforePage =
-      isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
-    let newInitialMatched = 0;
-    let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
-    let reachedHistoryFloor = false;
-    let lastAcceptedMs =
-      typeof workResume.last_accepted_ms === "number" && Number.isFinite(workResume.last_accepted_ms)
-        ? workResume.last_accepted_ms
-        : NaN;
-
-    const logicalSinceMs = parseISOMs(workResume.logical_since);
-    const expectedSinceISO = formatISOSeconds(logicalSinceMs - 1000);
-    const updates: PendingEntityUpdate[] = [];
-    const seenPassIds: Record<number, boolean> = {};
-    if (!isInitialDesc) {
-      for (let i = 0; i < workResume.pass_ids.length; i++) {
-        seenPassIds[workResume.pass_ids[i]] = true;
-      }
-    }
-    let pageHadAnchorItem = false;
-
-    // Collect candidate entity keys on this page and fetch durable host states in <=100 batches.
-    // Even after reaching max_initial_items_per_stream, continue looking up existing entities
-    // within the lookback window so restored sources never miss tracked state transitions (R2).
-    const candidateKeys: string[] = [];
-    for (let i = 0; i < rawItems.length; i++) {
-      const item = rawItems[i] as Record<string, unknown> | null;
-      if (!item || typeof item !== "object") continue;
-      const num = item["number"];
-      if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-      const rawUpdatedMs = parseISOMs(item["updated_at"]);
-      const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(item["created_at"]);
-      if (!Number.isFinite(updatedMs)) continue;
-      if (isInitialDesc && updatedMs < historyFloorMs) break;
-      if (item["pull_request"] != null) continue;
-      candidateKeys.push("github:" + meta.id + ":issue:" + num);
-    }
-    const existingEntities = lookupEntitiesBatched(candidateKeys);
-    const seenOnPage = newNullProtoMap();
-
-    for (let i = 0; i < rawItems.length; i++) {
-      const item = rawItems[i] as Record<string, unknown> | null;
-      if (!item || typeof item !== "object") continue;
-      const num = item["number"];
-      if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-      const rawUpdatedMs = parseISOMs(item["updated_at"]);
-      const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(item["created_at"]);
-      if (!Number.isFinite(updatedMs)) continue;
-      const updatedISO = formatISOSeconds(updatedMs);
-
+      const logicalSinceMs = parseISOMs(workResume.logical_since);
+      const expectedSinceISO = formatISOSeconds(logicalSinceMs - 1000);
+      const updates: PendingEntityUpdate[] = [];
+      const seenPassIds: Record<number, boolean> = {};
       if (!isInitialDesc) {
-        if (updatedMs <= logicalSinceMs) {
-          pageHadAnchorItem = true;
-          if (!seenPassIds[num]) {
-            if (workResume.pass_ids.length < MAX_PASS_IDS) {
-              seenPassIds[num] = true;
-              workResume.pass_ids.push(num);
-            } else if (!workResume.pass_ids_overflow) {
-              workResume.pass_ids_overflow = true;
-              host.log("warn", "github-source issues pass_ids reached cap (" + MAX_PASS_IDS + ") on " + canonicalRepo);
+        for (let i = 0; i < workResume.pass_ids.length; i++) {
+          seenPassIds[workResume.pass_ids[i]] = true;
+        }
+      }
+      let pageHadAnchorItem = false;
+
+      // Collect candidate entity keys on this page and fetch durable host states in <=100 batches.
+      // Even after reaching max_initial_items_per_stream, continue looking up existing entities
+      // within the lookback window so restored sources never miss tracked state transitions (R2).
+      const candidateKeys: string[] = [];
+      for (let i = 0; i < rawItems.length; i++) {
+        const item = rawItems[i] as Record<string, unknown> | null;
+        if (!item || typeof item !== "object") continue;
+        const num = item["number"];
+        if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
+        const rawUpdatedMs = parseISOMs(item["updated_at"]);
+        const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(item["created_at"]);
+        if (!Number.isFinite(updatedMs)) continue;
+        if (isInitialDesc && updatedMs < historyFloorMs) break;
+        if (item["pull_request"] != null) continue;
+        candidateKeys.push("github:" + meta.id + ":issue:" + num);
+      }
+      const existingEntities = lookupEntitiesBatched(candidateKeys);
+      const seenOnPage = newNullProtoMap();
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const item = rawItems[i] as Record<string, unknown> | null;
+        if (!item || typeof item !== "object") continue;
+        const num = item["number"];
+        if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
+        const rawUpdatedMs = parseISOMs(item["updated_at"]);
+        const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(item["created_at"]);
+        if (!Number.isFinite(updatedMs)) continue;
+        const updatedISO = formatISOSeconds(updatedMs);
+
+        if (!isInitialDesc) {
+          if (updatedMs <= logicalSinceMs) {
+            pageHadAnchorItem = true;
+            if (!seenPassIds[num]) {
+              if (workResume.pass_ids.length < MAX_PASS_IDS) {
+                seenPassIds[num] = true;
+                workResume.pass_ids.push(num);
+              } else if (!workResume.pass_ids_overflow) {
+                workResume.pass_ids_overflow = true;
+                host.log("warn", "github-source issues pass_ids reached cap (" + MAX_PASS_IDS + ") on " + canonicalRepo);
+              }
             }
+          } else {
+            workResume.has_later = true;
           }
-        } else {
-          workResume.has_later = true;
         }
-      }
-      workResume.max_updated_at = maxISO(workResume.max_updated_at, updatedISO);
+        workResume.max_updated_at = maxISO(workResume.max_updated_at, updatedISO);
 
-      if (isInitialDesc && updatedMs < historyFloorMs) {
-        reachedHistoryFloor = true;
-        break;
-      }
-      if (item["pull_request"] != null) {
-        continue;
-      }
-
-      const entityKey = "github:" + meta.id + ":issue:" + num;
-      if (hasOwnTrue(seenOnPage, entityKey)) {
-        continue;
-      }
-      seenOnPage[entityKey] = true;
-
-      const state = truncateCodePoints(sanitizeInline(item["state"]).toLowerCase(), 32, "") || "open";
-      const stateReason = truncateCodePoints(sanitizeInline(item["state_reason"]).toLowerCase(), 32, "");
-      const closed = state === "closed";
-      const currentState = issueObservedState(closed, stateReason);
-      const rawTitle = sanitizeInline(item["title"]) || "(无标题)";
-      const ghLabels = extractGitHubLabels(item["labels"]);
-      const labelSet = extractRawLowerLabelSet(item["labels"]);
-      const sortedLabels = sortedLowerLabelKeys(labelSet);
-      const isBot = cfg.ignore_bots && isBotAccount(item["user"]);
-
-      const canonicalSnap = JSON.stringify({
-        k: "issue",
-        s: state,
-        r: stateReason,
-        ti: rawTitle,
-        lb: sortedLabels,
-      });
-      const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
-      const prev = hasOwnEntity(existingEntities, entityKey) ? existingEntities[entityKey] : null;
-
-      let change: ObservationChange = "created";
-      let reasonText = "新 Issue";
-
-      if (!prev) {
-        if (reachedInitialCap) continue;
-        if (updatedMs < historyFloorMs) continue;
-        if (isBot) continue;
-        if (cfg.issue_state === "open" && closed) continue;
-        if (!passesLabelFilter(labelSet, cfg)) continue;
-        change = "created";
-        if (closed) {
-          reasonText = stateReason ? "已关闭（" + stateReason + "）" : "已关闭";
+        if (isInitialDesc && updatedMs < historyFloorMs) {
+          reachedHistoryFloor = true;
+          break;
         }
-      } else {
-        const prevClosed = isIssueClosedState(prev.state);
-        const expectPrev: EntityExpectPayload = {
-          exists: true,
-          state: prev.state,
-          hash: prev.hash,
-          seq: prev.seq,
-        };
-
-        if (prev.hash === snapHash12) {
-          if (prev.state !== currentState) {
-            updates.push({
-              entry: {
-                entity_key: entityKey,
-                observed: { state: currentState, hash: snapHash12 },
-                expect: expectPrev,
-              },
-            });
-          }
+        if (item["pull_request"] != null) {
           continue;
         }
 
-        // Legacy v1.0.0 migrated entity hash compatibility: upgrade hash silently if lifecycle unchanged.
-        if (
-          prev.hash !== "" &&
-          prevClosed === closed &&
-          (!closed || canonicalIssueCloseReason(prev.state) === canonicalIssueCloseReason(currentState))
-        ) {
-          const legacySnap = JSON.stringify({ k: "issue", s: state, r: stateReason });
-          const legacyHash12 = host.crypto.sha256(legacySnap).slice(0, 12);
-          if (prev.hash === legacyHash12) {
-            updates.push({
-              entry: {
-                entity_key: entityKey,
-                observed: { state: currentState, hash: snapHash12 },
-                expect: expectPrev,
-              },
-            });
+        const entityKey = "github:" + meta.id + ":issue:" + num;
+        if (hasOwnTrue(seenOnPage, entityKey)) {
+          continue;
+        }
+        seenOnPage[entityKey] = true;
+
+        const state = truncateCodePoints(sanitizeInline(item["state"]).toLowerCase(), 32, "") || "open";
+        const stateReason = truncateCodePoints(sanitizeInline(item["state_reason"]).toLowerCase(), 32, "");
+        const closed = state === "closed";
+        const currentState = issueObservedState(closed, stateReason);
+        const rawTitle = sanitizeInline(item["title"]) || "(无标题)";
+        const ghLabels = extractGitHubLabels(item["labels"]);
+        const labelSet = extractRawLowerLabelSet(item["labels"]);
+        const sortedLabels = sortedLowerLabelKeys(labelSet);
+        const isBot = cfg.ignore_bots && isBotAccount(item["user"]);
+
+        const canonicalSnap = JSON.stringify({
+          k: "issue",
+          s: state,
+          r: stateReason,
+          ti: rawTitle,
+          lb: sortedLabels,
+        });
+        const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
+        const prev = hasOwnEntity(existingEntities, entityKey) ? existingEntities[entityKey] : null;
+
+        let change: ObservationChange = "created";
+        let reasonText = "新 Issue";
+
+        if (!prev) {
+          if (reachedInitialCap) continue;
+          if (updatedMs < historyFloorMs) continue;
+          if (isBot) continue;
+          if (cfg.issue_state === "open" && closed) continue;
+          if (!passesLabelFilter(labelSet, cfg)) continue;
+          change = "created";
+          if (closed) {
+            reasonText = stateReason ? "已关闭（" + stateReason + "）" : "已关闭";
+          }
+        } else {
+          const prevClosed = isIssueClosedState(prev.state);
+          if (prev.hash === snapHash12) {
+            if (prev.state !== currentState) {
+              pushSilentObservedUpdate(updates, entityKey, currentState, snapHash12, prev);
+            }
+            continue;
+          }
+
+          // Legacy v1.0.0 migrated entity hash compatibility: upgrade hash silently if lifecycle unchanged.
+          if (
+            prev.hash !== "" &&
+            prevClosed === closed &&
+            (!closed || canonicalIssueCloseReason(prev.state) === canonicalIssueCloseReason(currentState))
+          ) {
+            const legacySnap = JSON.stringify({ k: "issue", s: state, r: stateReason });
+            const legacyHash12 = host.crypto.sha256(legacySnap).slice(0, 12);
+            if (prev.hash === legacyHash12) {
+              pushSilentObservedUpdate(updates, entityKey, currentState, snapHash12, prev);
+              continue;
+            }
+          }
+
+          let shouldEmit = false;
+          if (!prevClosed && closed) {
+            change = "terminal";
+            reasonText = stateReason ? "已关闭（" + stateReason + "）" : "已关闭";
+            shouldEmit =
+              cfg.tracked_close_action === "update_entity" &&
+              !isBot &&
+              !hasExcludedLabel(labelSet, cfg.exclude_labels);
+          } else if (prevClosed && !closed) {
+            change = "revive";
+            reasonText = "已重新打开";
+            shouldEmit = !isBot && passesLabelFilter(labelSet, cfg);
+          } else if (
+            prevClosed &&
+            closed &&
+            canonicalIssueCloseReason(prev.state) !== canonicalIssueCloseReason(currentState)
+          ) {
+            change = "lifecycle_other";
+            reasonText = stateReason ? "关闭原因变更（" + stateReason + "）" : "状态变更";
+            shouldEmit =
+              cfg.tracked_close_action === "update_entity" &&
+              !isBot &&
+              !hasExcludedLabel(labelSet, cfg.exclude_labels);
+          } else {
+            change = "update";
+            reasonText = "元数据变更（标题/标签）";
+            shouldEmit =
+              cfg.notify_on_metadata_changes &&
+              !isBot &&
+              passesLabelFilter(labelSet, cfg) &&
+              (!closed || cfg.issue_state === "all");
+          }
+
+          if (!shouldEmit) {
+            pushSilentObservedUpdate(updates, entityKey, currentState, snapHash12, prev);
             continue;
           }
         }
 
-        let shouldEmit = false;
-        if (!prevClosed && closed) {
-          change = "terminal";
-          reasonText = stateReason ? "已关闭（" + stateReason + "）" : "已关闭";
-          shouldEmit =
-            cfg.tracked_close_action === "update_entity" &&
-            !isBot &&
-            !hasExcludedLabel(labelSet, cfg.exclude_labels);
-        } else if (prevClosed && !closed) {
-          change = "revive";
-          reasonText = "已重新打开";
-          shouldEmit = !isBot && passesLabelFilter(labelSet, cfg);
-        } else if (
-          prevClosed &&
-          closed &&
-          canonicalIssueCloseReason(prev.state) !== canonicalIssueCloseReason(currentState)
-        ) {
-          change = "lifecycle_other";
-          reasonText = stateReason ? "关闭原因变更（" + stateReason + "）" : "状态变更";
-          shouldEmit =
-            cfg.tracked_close_action === "update_entity" &&
-            !isBot &&
-            !hasExcludedLabel(labelSet, cfg.exclude_labels);
-        } else {
-          change = "update";
-          reasonText = "元数据变更（标题/标签）";
-          shouldEmit =
-            cfg.notify_on_metadata_changes &&
-            !isBot &&
-            passesLabelFilter(labelSet, cfg) &&
-            (!closed || cfg.issue_state === "all");
-        }
+        const statusLabel = closed && stateReason ? state + "/" + stateReason : state;
+        const msgTitle = truncateCodePoints(
+          meta.full_name + "#" + num + " [Issue/" + statusLabel + "] " + rawTitle,
+          MAX_TITLE_CHARS,
+          "…"
+        );
 
-        if (!shouldEmit) {
-          updates.push({
-            entry: {
-              entity_key: entityKey,
-              observed: { state: currentState, hash: snapHash12 },
-              expect: expectPrev,
-            },
-          });
-          continue;
-        }
-      }
+        const userObj = item["user"] as Record<string, unknown> | null;
+        const author = userObj ? truncateCodePoints(sanitizeInline(userObj["login"]), MAX_AUTHOR_CHARS, "…") : "";
+        const fallbackUrl = "https://github.com/" + meta.full_name + "/issues/" + num;
+        const originalUrl = validateSafeGitHubHtmlURL(item["html_url"], canonicalRepo, fallbackUrl);
+        const content = buildMessageContent({
+          displayRepo: meta.full_name,
+          itemType: "Issue",
+          refLabel: "#" + num,
+          statusText: statusLabel,
+          reasonText,
+          author,
+          githubLabels: ghLabels,
+          reviewersDisplay: [],
+          originalUrl,
+          rawBody: typeof item["body"] === "string" ? (item["body"] as string) : "",
+          maxContentBytes: cfg.max_content_bytes,
+        });
 
-      const statusLabel = closed && stateReason ? state + "/" + stateReason : state;
-      const msgTitle = truncateCodePoints(
-        meta.full_name + "#" + num + " [Issue/" + statusLabel + "] " + rawTitle,
-        MAX_TITLE_CHARS,
-        "…"
-      );
-
-      const userObj = item["user"] as Record<string, unknown> | null;
-      const author = userObj ? truncateCodePoints(sanitizeInline(userObj["login"]), MAX_AUTHOR_CHARS, "…") : "";
-      const fallbackUrl = "https://github.com/" + meta.full_name + "/issues/" + num;
-      const originalUrl = validateSafeGitHubHtmlURL(item["html_url"], canonicalRepo, fallbackUrl);
-      const content = buildMessageContent({
-        displayRepo: meta.full_name,
-        itemType: "Issue",
-        refLabel: "#" + num,
-        statusText: statusLabel,
-        reasonText,
-        author,
-        githubLabels: ghLabels,
-        reviewersDisplay: [],
-        originalUrl,
-        rawBody: typeof item["body"] === "string" ? (item["body"] as string) : "",
-        maxContentBytes: cfg.max_content_bytes,
-      });
-
-      const expectClause: EntityExpectPayload = prev
-        ? { exists: true, state: prev.state, hash: prev.hash, seq: prev.seq }
-        : { exists: false };
-
-      const isInitialNew = isInitialScan && !prev;
-      updates.push({
-        isInitialNew,
-        initialAcceptedMs: isInitialNew ? updatedMs : undefined,
-        entry: {
-          entity_key: entityKey,
-          observed: { state: currentState, hash: snapHash12 },
-          expect: expectClause,
-          emit: {
-            change,
-            kind: "github.issue",
-            title: msgTitle,
-            content,
-            content_type: "text/markdown",
-            occurred_at: updatedISO,
-            original_url: originalUrl,
-            metadata: {
-              provider: "github",
-              repo_id: meta.id,
-              repo: meta.full_name,
-              stream: "issues",
-              number: num,
-              state,
-              state_reason: stateReason || null,
-              observed_state: currentState,
+        const isInitialNew = isInitialScan && !prev;
+        updates.push({
+          isInitialNew,
+          initialAcceptedMs: isInitialNew ? updatedMs : undefined,
+          entry: {
+            entity_key: entityKey,
+            observed: { state: currentState, hash: snapHash12 },
+            expect: makeExpectClause(prev),
+            emit: {
               change,
-              author: author || null,
-              github_labels: ghLabels,
+              kind: "github.issue",
+              title: msgTitle,
+              content,
+              content_type: "text/markdown",
+              occurred_at: updatedISO,
+              original_url: originalUrl,
+              metadata: {
+                provider: "github",
+                repo_id: meta.id,
+                repo: meta.full_name,
+                stream: "issues",
+                number: num,
+                state,
+                state_reason: stateReason || null,
+                observed_state: currentState,
+                change,
+                author: author || null,
+                github_labels: ghLabels,
+              },
             },
           },
-        },
-      });
+        });
 
-      if (isInitialNew) {
-        newInitialMatched += 1;
-        lastAcceptedMs = updatedMs;
-        if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
-          reachedInitialCap = true;
+        if (isInitialNew) {
+          newInitialMatched += 1;
+          lastAcceptedMs = updatedMs;
+          if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
+            reachedInitialCap = true;
+          }
         }
       }
-    }
 
-    // R6: ALWAYS validate Link: rel="next" on the response BEFORE committing or stopping on initial cap!
-    const linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
-      stream: "issues",
-      expectedSinceISO,
-      expectedDirection: reqDir,
-    });
-    if (linkRes.kind === "invalid") {
-      host.log("warn", "github-source rejected invalid issues pagination link on " + canonicalRepo + ": " + linkRes.reason);
-      throw new Error("invalid pagination link (issues): " + linkRes.reason);
-    }
-
-    workResume.page_count += 1;
-    if (pageHadAnchorItem) {
-      workResume.anchor_pages += 1;
-    }
-    pagesThisRun += 1;
-
-    const applyPreSplit = (cp: CheckpointState): void => {
-      applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-      const st = cp.repos[canonicalRepo].issues;
-      st.history_floor = historyFloorISO;
-      st.scan_anchor = scanAnchorISO;
-      const stayResume = cloneResume(pageStartResume) as IssuesResume;
-      stayResume.max_updated_at = maxISO(stayResume.max_updated_at, workResume.max_updated_at);
-      st.candidate_watermark = stayResume.max_updated_at;
-      st.resume = stayResume;
-    };
-
-    if (isInitialDesc) {
-      if (reachedHistoryFloor || rawItems.length === 0 || linkRes.kind === "none") {
-        const nextWatermark = maxISO(
-          run.committedCheckpoint.repos[canonicalRepo].issues.watermark,
-          workResume.max_updated_at || workResume.logical_since
-        );
-        const finalHistoryFloor = reachedInitialCap
-          ? computeCappedHistoryFloor(historyFloorISO, nextWatermark, lastAcceptedMs)
-          : historyFloorISO;
-        commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
-          applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-          const st = cp.repos[canonicalRepo].issues;
-          st.history_floor = finalHistoryFloor;
-          st.scan_anchor = scanAnchorISO;
-          st.watermark = nextWatermark;
-          st.candidate_watermark = null;
-          st.resume = null;
-        });
-        return;
+      if (pageHadAnchorItem) {
+        workResume.anchor_pages += 1;
       }
 
-      const nextDescResume = cloneResume(workResume) as IssuesResume;
-      nextDescResume.next_url = linkRes.url;
-      nextDescResume.last_accepted_ms = Number.isFinite(lastAcceptedMs) ? lastAcceptedMs : null;
-      commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+      const applyPreSplit = (cp: CheckpointState): void => {
         applyRepoMetaToCandidate(cp, canonicalRepo, meta);
         const st = cp.repos[canonicalRepo].issues;
         st.history_floor = historyFloorISO;
-        st.scan_anchor = scanAnchorISO;
-        st.candidate_watermark = nextDescResume.max_updated_at;
-        st.resume = cloneResume(nextDescResume);
-      });
-      const committedDescResume = run.committedCheckpoint.repos[canonicalRepo].issues.resume;
-      workResume =
-        committedDescResume && committedDescResume.kind === "issues"
-          ? (cloneResume(committedDescResume) as IssuesResume)
-          : nextDescResume;
-      continue;
+        const stayResume = cloneResume(pageStartResume) as IssuesResume;
+        stayResume.max_updated_at = maxISO(stayResume.max_updated_at, workResume.max_updated_at);
+        st.candidate_watermark = stayResume.max_updated_at;
+        st.resume = stayResume;
+      };
+
+      return {
+        updates,
+        linkOpts: {
+          stream: "issues",
+          expectedSinceISO,
+          expectedDirection: reqDir,
+        },
+        applyPreSplit,
+        onValidatedLink: (linkRes) => {
+          if (isInitialDesc) {
+            if (reachedHistoryFloor || rawItems.length === 0 || linkRes.kind === "none") {
+              const nextWatermark = maxISO(
+                run.committedCheckpoint.repos[canonicalRepo].issues.watermark,
+                workResume.max_updated_at || workResume.logical_since
+              );
+              const finalHistoryFloor = reachedInitialCap
+                ? computeCappedHistoryFloor(historyFloorISO, nextWatermark, lastAcceptedMs)
+                : historyFloorISO;
+              commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+                applyRepoMetaToCandidate(cp, canonicalRepo, meta);
+                const st = cp.repos[canonicalRepo].issues;
+                st.history_floor = finalHistoryFloor;
+                st.watermark = nextWatermark;
+                st.candidate_watermark = null;
+                st.resume = null;
+              });
+              return { done: true };
+            }
+
+            const nextDescResume = cloneResume(workResume) as IssuesResume;
+            nextDescResume.next_url = linkRes.url;
+            nextDescResume.last_accepted_ms = Number.isFinite(lastAcceptedMs) ? lastAcceptedMs : null;
+            commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+              applyRepoMetaToCandidate(cp, canonicalRepo, meta);
+              const st = cp.repos[canonicalRepo].issues;
+              st.history_floor = historyFloorISO;
+              st.candidate_watermark = nextDescResume.max_updated_at;
+              st.resume = cloneResume(nextDescResume);
+            });
+            return { done: false, nextResume: nextDescResume };
+          }
+
+          if (linkRes.kind === "valid") {
+            const nextResume = cloneResume(workResume) as IssuesResume;
+            nextResume.next_url = linkRes.url;
+            commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+              applyRepoMetaToCandidate(cp, canonicalRepo, meta);
+              const st = cp.repos[canonicalRepo].issues;
+              st.history_floor = historyFloorISO;
+              st.candidate_watermark = nextResume.max_updated_at;
+              st.resume = cloneResume(nextResume);
+            });
+            return { done: false, nextResume };
+          }
+
+          // Reached end of pagination for this asc pass (linkRes.kind === "none")
+          if (workResume.anchor_pages > 1) {
+            const currentPassIds = sortedUniqueNumbers(workResume.pass_ids);
+            const converged =
+              workResume.prev_pass_ids !== null && numberArraysEqual(currentPassIds, workResume.prev_pass_ids);
+
+            if (!converged && !workResume.pass_ids_overflow) {
+              const verifyResume: IssuesResume = {
+                kind: "issues",
+                direction: "asc",
+                logical_since: workResume.logical_since,
+                next_url: buildIssuesPage1URL(canonicalRepo, logicalSinceMs, "asc"),
+                anchor_pages: 0,
+                pass_ids: [],
+                pass_ids_overflow: false,
+                prev_pass_ids: currentPassIds,
+                has_later: false,
+                max_updated_at: null,
+              };
+              commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+                applyRepoMetaToCandidate(cp, canonicalRepo, meta);
+                const st = cp.repos[canonicalRepo].issues;
+                st.history_floor = historyFloorISO;
+                st.candidate_watermark = workResume.max_updated_at;
+                st.resume = cloneResume(verifyResume);
+              });
+              return { done: false, nextResume: verifyResume };
+            }
+
+            if (workResume.has_later) {
+              const nextAnchorISO = formatISOSeconds(logicalSinceMs + 1000);
+              const reanchorResume: IssuesResume = {
+                kind: "issues",
+                direction: "asc",
+                logical_since: nextAnchorISO,
+                next_url: buildIssuesPage1URL(canonicalRepo, logicalSinceMs + 1000, "asc"),
+                anchor_pages: 0,
+                pass_ids: [],
+                pass_ids_overflow: false,
+                prev_pass_ids: null,
+                has_later: false,
+                max_updated_at: null,
+              };
+              commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+                applyRepoMetaToCandidate(cp, canonicalRepo, meta);
+                const st = cp.repos[canonicalRepo].issues;
+                st.history_floor = historyFloorISO;
+                st.candidate_watermark = workResume.max_updated_at;
+                st.resume = cloneResume(reanchorResume);
+              });
+              return { done: false, nextResume: reanchorResume };
+            }
+          }
+
+          // Complete! Advance watermark and clear resume.
+          const nextWatermark = maxISO(
+            run.committedCheckpoint.repos[canonicalRepo].issues.watermark,
+            workResume.max_updated_at || workResume.logical_since
+          );
+          commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
+            applyRepoMetaToCandidate(cp, canonicalRepo, meta);
+            const st = cp.repos[canonicalRepo].issues;
+            st.history_floor = historyFloorISO;
+            st.watermark = nextWatermark;
+            st.candidate_watermark = null;
+            st.resume = null;
+          });
+          return { done: true };
+        },
+      };
     }
-
-    if (linkRes.kind === "valid") {
-      const nextResume = cloneResume(workResume) as IssuesResume;
-      nextResume.next_url = linkRes.url;
-      commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
-        applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-        const st = cp.repos[canonicalRepo].issues;
-        st.history_floor = historyFloorISO;
-        st.scan_anchor = scanAnchorISO;
-        st.candidate_watermark = nextResume.max_updated_at;
-        st.resume = cloneResume(nextResume);
-      });
-      workResume = nextResume;
-      continue;
-    }
-
-    // Reached end of pagination for this asc pass (linkRes.kind === "none")
-    const multiPageAnchor = workResume.anchor_pages > 1;
-    if (multiPageAnchor) {
-      const currentPassIds = sortedUniqueNumbers(workResume.pass_ids);
-      const converged =
-        workResume.prev_pass_ids !== null && numberArraysEqual(currentPassIds, workResume.prev_pass_ids);
-
-      if (!converged && !workResume.pass_ids_overflow) {
-        const verifyResume: IssuesResume = {
-          kind: "issues",
-          direction: "asc",
-          logical_since: workResume.logical_since,
-          next_url: buildIssuesPage1URL(canonicalRepo, logicalSinceMs, "asc"),
-          page_count: 0,
-          anchor_pages: 0,
-          pass_ids: [],
-          pass_ids_overflow: false,
-          prev_pass_ids: currentPassIds,
-          has_later: false,
-          max_updated_at: null,
-        };
-        commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
-          applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-          const st = cp.repos[canonicalRepo].issues;
-          st.history_floor = historyFloorISO;
-          st.scan_anchor = scanAnchorISO;
-          st.candidate_watermark = workResume.max_updated_at;
-          st.resume = cloneResume(verifyResume);
-        });
-        workResume = verifyResume;
-        continue;
-      }
-
-      if (workResume.has_later) {
-        const nextAnchorISO = formatISOSeconds(logicalSinceMs + 1000);
-        const reanchorResume: IssuesResume = {
-          kind: "issues",
-          direction: "asc",
-          logical_since: nextAnchorISO,
-          next_url: buildIssuesPage1URL(canonicalRepo, logicalSinceMs + 1000, "asc"),
-          page_count: 0,
-          anchor_pages: 0,
-          pass_ids: [],
-          pass_ids_overflow: false,
-          prev_pass_ids: null,
-          has_later: false,
-          max_updated_at: null,
-        };
-        scanAnchorISO = nextAnchorISO;
-        commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
-          applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-          const st = cp.repos[canonicalRepo].issues;
-          st.history_floor = historyFloorISO;
-          st.scan_anchor = nextAnchorISO;
-          st.candidate_watermark = workResume.max_updated_at;
-          st.resume = cloneResume(reanchorResume);
-        });
-        workResume = reanchorResume;
-        continue;
-      }
-    }
-
-    // Complete! Advance watermark and clear resume.
-    const nextWatermark = maxISO(
-      run.committedCheckpoint.repos[canonicalRepo].issues.watermark,
-      workResume.max_updated_at || workResume.logical_since
-    );
-    commitPageUpdates(run, canonicalRepo, "issues", updates, applyPreSplit, (cp) => {
-      applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-      const st = cp.repos[canonicalRepo].issues;
-      st.history_floor = historyFloorISO;
-      st.scan_anchor = scanAnchorISO;
-      st.watermark = nextWatermark;
-      st.candidate_watermark = null;
-      st.resume = null;
-    });
-    return;
-  }
-
-  if (run.committedCheckpoint.repos[canonicalRepo].issues.resume !== null) {
-    run.hasMoreWork = true;
-  }
+  );
 }
 
 // --- Pull Requests Stream Sync ---
@@ -2711,386 +2803,252 @@ function syncPullsStream(
   canonicalRepo: string,
   meta: GitHubRepoMeta
 ): void {
-  const initSt = run.committedCheckpoint.repos[canonicalRepo].pulls;
-  const historyFloorISO =
-    initSt.history_floor || formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
-  const historyFloorMs = parseISOMs(historyFloorISO);
+  runDescCursorStream(
+    run,
+    cfg,
+    canonicalRepo,
+    meta,
+    "pulls",
+    buildPullsPage1URL,
+    (rawItems, workResume, historyFloorMs, isInitialScan, emittedBeforePage) => {
+      let newInitialMatched = 0;
+      let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
+      let lastAcceptedMs =
+        typeof workResume.last_accepted_ms === "number" && Number.isFinite(workResume.last_accepted_ms)
+          ? workResume.last_accepted_ms
+          : NaN;
 
-  let workResume: PullsResume;
-  let scanAnchorISO = initSt.scan_anchor;
-  if (initSt.resume && initSt.resume.kind === "pulls" && initSt.resume.next_url) {
-    workResume = cloneResume(initSt.resume) as PullsResume;
-  } else {
-    let stopBeforeMs = historyFloorMs;
-    if (initSt.watermark) {
-      const wmMs = parseISOMs(initSt.watermark);
-      if (Number.isFinite(wmMs)) {
-        stopBeforeMs = computeIncrementalScanFloorMs(wmMs, historyFloorMs);
+      const stopBeforeMs = parseISOMs(workResume.stop_before);
+      const updates: PendingEntityUpdate[] = [];
+      let reachedStopBefore = false;
+      let nextCandidateWM = workResume.candidate_watermark;
+
+      const candidateKeys: string[] = [];
+      for (let i = 0; i < rawItems.length; i++) {
+        const pr = rawItems[i] as Record<string, unknown> | null;
+        if (!pr || typeof pr !== "object") continue;
+        const num = pr["number"];
+        if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
+        const rawUpdatedMs = parseISOMs(pr["updated_at"]);
+        const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(pr["created_at"]);
+        if (!Number.isFinite(updatedMs)) continue;
+        if (updatedMs < stopBeforeMs) break;
+        candidateKeys.push("github:" + meta.id + ":pr:" + num);
       }
-    }
-    const stopBeforeISO = formatISOSeconds(stopBeforeMs);
-    scanAnchorISO = stopBeforeISO;
-    workResume = {
-      kind: "pulls",
-      stop_before: stopBeforeISO,
-      candidate_watermark: null,
-      next_url: buildPullsPage1URL(canonicalRepo),
-      page_count: 0,
-      initial_emitted: 0,
-    };
-  }
+      const existingEntities = lookupEntitiesBatched(candidateKeys);
+      const seenOnPage = newNullProtoMap();
 
-  let pagesThisRun = 0;
-  while (pagesThisRun < MAX_PAGES_PER_STREAM) {
-    if (isBudgetExhausted(run)) {
-      run.budgetYielded = true;
-      run.hasMoreWork = true;
-      return;
-    }
+      for (let i = 0; i < rawItems.length; i++) {
+        const pr = rawItems[i] as Record<string, unknown> | null;
+        if (!pr || typeof pr !== "object") continue;
+        const num = pr["number"];
+        if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
+        const rawUpdatedMs = parseISOMs(pr["updated_at"]);
+        const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(pr["created_at"]);
+        if (!Number.isFinite(updatedMs)) continue;
+        const updatedISO = formatISOSeconds(updatedMs);
 
-    const reqUrl = workResume.next_url as string;
-    const pageStartResume = cloneResume(workResume) as PullsResume;
-    const resp = doGitHubGet(run, reqUrl);
-    const rl = detectRateLimit(resp, Date.now());
-    if (rl) {
-      run.rateLimited = rl;
-      return;
-    }
-    if (resp.status !== 200) {
-      throw new Error("pulls HTTP " + resp.status);
-    }
+        nextCandidateWM = maxISO(nextCandidateWM, updatedISO);
 
-    const rawItems = JSON.parse(resp.body);
-    if (!Array.isArray(rawItems)) {
-      throw new Error("pulls response is not an array");
-    }
-
-    const committedSt = run.committedCheckpoint.repos[canonicalRepo].pulls;
-    const isInitialScan = committedSt.watermark === null;
-    const emittedBeforePage =
-      isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
-    let newInitialMatched = 0;
-    let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
-    let lastAcceptedMs =
-      typeof workResume.last_accepted_ms === "number" && Number.isFinite(workResume.last_accepted_ms)
-        ? workResume.last_accepted_ms
-        : NaN;
-
-    const stopBeforeMs = parseISOMs(workResume.stop_before);
-    const updates: PendingEntityUpdate[] = [];
-    let reachedStopBefore = false;
-    let nextCandidateWM = workResume.candidate_watermark;
-
-    const candidateKeys: string[] = [];
-    for (let i = 0; i < rawItems.length; i++) {
-      const pr = rawItems[i] as Record<string, unknown> | null;
-      if (!pr || typeof pr !== "object") continue;
-      const num = pr["number"];
-      if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-      const rawUpdatedMs = parseISOMs(pr["updated_at"]);
-      const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(pr["created_at"]);
-      if (!Number.isFinite(updatedMs)) continue;
-      if (updatedMs < stopBeforeMs) break;
-      candidateKeys.push("github:" + meta.id + ":pr:" + num);
-    }
-    const existingEntities = lookupEntitiesBatched(candidateKeys);
-    const seenOnPage = newNullProtoMap();
-
-    for (let i = 0; i < rawItems.length; i++) {
-      const pr = rawItems[i] as Record<string, unknown> | null;
-      if (!pr || typeof pr !== "object") continue;
-      const num = pr["number"];
-      if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) continue;
-      const rawUpdatedMs = parseISOMs(pr["updated_at"]);
-      const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs : parseISOMs(pr["created_at"]);
-      if (!Number.isFinite(updatedMs)) continue;
-      const updatedISO = formatISOSeconds(updatedMs);
-
-      nextCandidateWM = maxISO(nextCandidateWM, updatedISO);
-
-      if (updatedMs < stopBeforeMs) {
-        reachedStopBefore = true;
-        break;
-      }
-
-      const entityKey = "github:" + meta.id + ":pr:" + num;
-      if (hasOwnTrue(seenOnPage, entityKey)) {
-        continue;
-      }
-      seenOnPage[entityKey] = true;
-
-      const state = truncateCodePoints(sanitizeInline(pr["state"]).toLowerCase(), 32, "") || "open";
-      const draft = Boolean(pr["draft"]);
-      const merged = Boolean(pr["merged_at"]);
-      const closed = state === "closed" || merged;
-      const currentState = prObservedState(merged, closed, draft);
-      const rawTitle = sanitizeInline(pr["title"]) || "(无标题)";
-      const ghLabels = extractGitHubLabels(pr["labels"]);
-      const labelSet = extractRawLowerLabelSet(pr["labels"]);
-      const sortedLabels = sortedLowerLabelKeys(labelSet);
-      const revInfo = extractReviewers(pr["requested_reviewers"], pr["requested_teams"]);
-      const isBot = cfg.ignore_bots && isBotAccount(pr["user"]);
-
-      const canonicalSnap = JSON.stringify({
-        k: "pr",
-        s: state,
-        d: draft,
-        m: merged,
-        ti: rawTitle,
-        lb: sortedLabels,
-        r: revInfo.reviewers,
-        t: revInfo.teams,
-      });
-      const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
-      const prev = hasOwnEntity(existingEntities, entityKey) ? existingEntities[entityKey] : null;
-
-      let change: ObservationChange = "created";
-      let reasonText = draft ? "新草稿 PR" : "新 PR";
-
-      if (!prev) {
-        if (reachedInitialCap) continue;
-        if (updatedMs < historyFloorMs) continue;
-        if (isBot) continue;
-        if (draft && !cfg.include_draft_prs) continue;
-        if (cfg.pr_state === "open" && closed) continue;
-        if (!passesLabelFilter(labelSet, cfg)) continue;
-        change = "created";
-        if (merged) {
-          reasonText = "已合并";
-        } else if (closed) {
-          reasonText = "已关闭（未合并）";
+        if (updatedMs < stopBeforeMs) {
+          reachedStopBefore = true;
+          break;
         }
-      } else {
-        const prevTerminal = isPRTerminalState(prev.state);
-        const curTerminal = isPRTerminalState(currentState);
-        const expectPrev: EntityExpectPayload = {
-          exists: true,
-          state: prev.state,
-          hash: prev.hash,
-          seq: prev.seq,
-        };
 
-        if (prev.hash === snapHash12 && prev.state === currentState) {
+        const entityKey = "github:" + meta.id + ":pr:" + num;
+        if (hasOwnTrue(seenOnPage, entityKey)) {
           continue;
         }
+        seenOnPage[entityKey] = true;
 
-        // Legacy v1.0.0 migrated entity hash compatibility: upgrade hash silently if lifecycle unchanged.
-        if (prev.hash !== "" && prev.state === currentState) {
-          const legacySnap = JSON.stringify({
-            k: "pr",
-            s: state,
-            d: draft,
-            m: merged,
-            r: revInfo.reviewers,
-            t: revInfo.teams,
-          });
-          const legacyHash12 = host.crypto.sha256(legacySnap).slice(0, 12);
-          if (prev.hash === legacyHash12) {
-            updates.push({
-              entry: {
-                entity_key: entityKey,
-                observed: { state: currentState, hash: snapHash12 },
-                expect: expectPrev,
-              },
+        const state = truncateCodePoints(sanitizeInline(pr["state"]).toLowerCase(), 32, "") || "open";
+        const draft = Boolean(pr["draft"]);
+        const merged = Boolean(pr["merged_at"]);
+        const closed = state === "closed" || merged;
+        const currentState = prObservedState(merged, closed, draft);
+        const rawTitle = sanitizeInline(pr["title"]) || "(无标题)";
+        const ghLabels = extractGitHubLabels(pr["labels"]);
+        const labelSet = extractRawLowerLabelSet(pr["labels"]);
+        const sortedLabels = sortedLowerLabelKeys(labelSet);
+        const revInfo = extractReviewers(pr["requested_reviewers"], pr["requested_teams"]);
+        const isBot = cfg.ignore_bots && isBotAccount(pr["user"]);
+
+        const canonicalSnap = JSON.stringify({
+          k: "pr",
+          s: state,
+          d: draft,
+          m: merged,
+          ti: rawTitle,
+          lb: sortedLabels,
+          r: revInfo.reviewers,
+          t: revInfo.teams,
+        });
+        const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
+        const prev = hasOwnEntity(existingEntities, entityKey) ? existingEntities[entityKey] : null;
+
+        let change: ObservationChange = "created";
+        let reasonText = draft ? "新草稿 PR" : "新 PR";
+
+        if (!prev) {
+          if (reachedInitialCap) continue;
+          if (updatedMs < historyFloorMs) continue;
+          if (isBot) continue;
+          if (draft && !cfg.include_draft_prs) continue;
+          if (cfg.pr_state === "open" && closed) continue;
+          if (!passesLabelFilter(labelSet, cfg)) continue;
+          change = "created";
+          if (merged) {
+            reasonText = "已合并";
+          } else if (closed) {
+            reasonText = "已关闭（未合并）";
+          }
+        } else {
+          const prevTerminal = isPRTerminalState(prev.state);
+          const curTerminal = isPRTerminalState(currentState);
+          if (prev.hash === snapHash12 && prev.state === currentState) {
+            continue;
+          }
+
+          // Legacy v1.0.0 migrated entity hash compatibility: upgrade hash silently if lifecycle unchanged.
+          if (prev.hash !== "" && prev.state === currentState) {
+            const legacySnap = JSON.stringify({
+              k: "pr",
+              s: state,
+              d: draft,
+              m: merged,
+              r: revInfo.reviewers,
+              t: revInfo.teams,
             });
+            const legacyHash12 = host.crypto.sha256(legacySnap).slice(0, 12);
+            if (prev.hash === legacyHash12) {
+              pushSilentObservedUpdate(updates, entityKey, currentState, snapHash12, prev);
+              continue;
+            }
+          }
+
+          let shouldEmit = false;
+          if (!prevTerminal && curTerminal) {
+            change = "terminal";
+            reasonText = merged ? "已合并" : "已关闭（未合并）";
+            shouldEmit =
+              cfg.tracked_close_action === "update_entity" &&
+              !isBot &&
+              !hasExcludedLabel(labelSet, cfg.exclude_labels);
+          } else if (prevTerminal && !curTerminal) {
+            change = "revive";
+            reasonText = "已重新打开";
+            shouldEmit = (!draft || cfg.include_draft_prs) && !isBot && passesLabelFilter(labelSet, cfg);
+          } else if (prev.state === "draft" && currentState === "open") {
+            change = "lifecycle_other";
+            reasonText = "草稿转为就绪";
+            shouldEmit = !isBot && passesLabelFilter(labelSet, cfg);
+          } else if (prev.state === "open" && currentState === "draft") {
+            change = "lifecycle_other";
+            reasonText = "转为草稿";
+            shouldEmit = cfg.include_draft_prs && !isBot && passesLabelFilter(labelSet, cfg);
+          } else if (prevTerminal && curTerminal && prev.state !== currentState) {
+            change = "lifecycle_other";
+            reasonText = merged ? "已合并" : "已关闭（未合并）";
+            shouldEmit =
+              cfg.tracked_close_action === "update_entity" &&
+              !isBot &&
+              !hasExcludedLabel(labelSet, cfg.exclude_labels);
+          } else {
+            change = "update";
+            reasonText = "元数据变更（标题/标签/评审人）";
+            shouldEmit =
+              cfg.notify_on_metadata_changes &&
+              !isBot &&
+              passesLabelFilter(labelSet, cfg) &&
+              (!draft || cfg.include_draft_prs) &&
+              (!closed || cfg.pr_state === "all");
+          }
+
+          if (!shouldEmit) {
+            pushSilentObservedUpdate(updates, entityKey, currentState, snapHash12, prev);
             continue;
           }
         }
 
-        let shouldEmit = false;
-        if (!prevTerminal && curTerminal) {
-          change = "terminal";
-          reasonText = merged ? "已合并" : "已关闭（未合并）";
-          shouldEmit =
-            cfg.tracked_close_action === "update_entity" &&
-            !isBot &&
-            !hasExcludedLabel(labelSet, cfg.exclude_labels);
-        } else if (prevTerminal && !curTerminal) {
-          change = "revive";
-          reasonText = "已重新打开";
-          shouldEmit = (!draft || cfg.include_draft_prs) && !isBot && passesLabelFilter(labelSet, cfg);
-        } else if (prev.state === "draft" && currentState === "open") {
-          change = "lifecycle_other";
-          reasonText = "草稿转为就绪";
-          shouldEmit = !isBot && passesLabelFilter(labelSet, cfg);
-        } else if (prev.state === "open" && currentState === "draft") {
-          change = "lifecycle_other";
-          reasonText = "转为草稿";
-          shouldEmit = cfg.include_draft_prs && !isBot && passesLabelFilter(labelSet, cfg);
-        } else if (prevTerminal && curTerminal && prev.state !== currentState) {
-          change = "lifecycle_other";
-          reasonText = merged ? "已合并" : "已关闭（未合并）";
-          shouldEmit =
-            cfg.tracked_close_action === "update_entity" &&
-            !isBot &&
-            !hasExcludedLabel(labelSet, cfg.exclude_labels);
-        } else {
-          change = "update";
-          reasonText = "元数据变更（标题/标签/评审人）";
-          shouldEmit =
-            cfg.notify_on_metadata_changes &&
-            !isBot &&
-            passesLabelFilter(labelSet, cfg) &&
-            (!draft || cfg.include_draft_prs) &&
-            (!closed || cfg.pr_state === "all");
-        }
+        const effectiveStatus = currentState;
+        const msgTitle = truncateCodePoints(
+          meta.full_name + "#" + num + " [PR/" + effectiveStatus + "] " + rawTitle,
+          MAX_TITLE_CHARS,
+          "…"
+        );
 
-        if (!shouldEmit) {
-          updates.push({
-            entry: {
-              entity_key: entityKey,
-              observed: { state: currentState, hash: snapHash12 },
-              expect: expectPrev,
-            },
-          });
-          continue;
-        }
-      }
+        const userObj = pr["user"] as Record<string, unknown> | null;
+        const author = userObj ? truncateCodePoints(sanitizeInline(userObj["login"]), MAX_AUTHOR_CHARS, "…") : "";
+        const fallbackUrl = "https://github.com/" + meta.full_name + "/pull/" + num;
+        const originalUrl = validateSafeGitHubHtmlURL(pr["html_url"], canonicalRepo, fallbackUrl);
+        const content = buildMessageContent({
+          displayRepo: meta.full_name,
+          itemType: "Pull Request",
+          refLabel: "#" + num,
+          statusText: effectiveStatus,
+          reasonText,
+          author,
+          githubLabels: ghLabels,
+          reviewersDisplay: revInfo.display,
+          originalUrl,
+          rawBody: typeof pr["body"] === "string" ? (pr["body"] as string) : "",
+          maxContentBytes: cfg.max_content_bytes,
+        });
 
-      const effectiveStatus = currentState;
-      const msgTitle = truncateCodePoints(
-        meta.full_name + "#" + num + " [PR/" + effectiveStatus + "] " + rawTitle,
-        MAX_TITLE_CHARS,
-        "…"
-      );
-
-      const userObj = pr["user"] as Record<string, unknown> | null;
-      const author = userObj ? truncateCodePoints(sanitizeInline(userObj["login"]), MAX_AUTHOR_CHARS, "…") : "";
-      const fallbackUrl = "https://github.com/" + meta.full_name + "/pull/" + num;
-      const originalUrl = validateSafeGitHubHtmlURL(pr["html_url"], canonicalRepo, fallbackUrl);
-      const content = buildMessageContent({
-        displayRepo: meta.full_name,
-        itemType: "Pull Request",
-        refLabel: "#" + num,
-        statusText: effectiveStatus,
-        reasonText,
-        author,
-        githubLabels: ghLabels,
-        reviewersDisplay: revInfo.display,
-        originalUrl,
-        rawBody: typeof pr["body"] === "string" ? (pr["body"] as string) : "",
-        maxContentBytes: cfg.max_content_bytes,
-      });
-
-      const expectClause: EntityExpectPayload = prev
-        ? { exists: true, state: prev.state, hash: prev.hash, seq: prev.seq }
-        : { exists: false };
-
-      const isInitialNew = isInitialScan && !prev;
-      updates.push({
-        isInitialNew,
-        initialAcceptedMs: isInitialNew ? updatedMs : undefined,
-        entry: {
-          entity_key: entityKey,
-          observed: { state: currentState, hash: snapHash12 },
-          expect: expectClause,
-          emit: {
-            change,
-            kind: "github.pull_request",
-            title: msgTitle,
-            content,
-            content_type: "text/markdown",
-            occurred_at: updatedISO,
-            original_url: originalUrl,
-            metadata: {
-              provider: "github",
-              repo_id: meta.id,
-              repo: meta.full_name,
-              stream: "pulls",
-              number: num,
-              state,
-              effective_status: effectiveStatus,
-              observed_state: currentState,
+        const isInitialNew = isInitialScan && !prev;
+        updates.push({
+          isInitialNew,
+          initialAcceptedMs: isInitialNew ? updatedMs : undefined,
+          entry: {
+            entity_key: entityKey,
+            observed: { state: currentState, hash: snapHash12 },
+            expect: makeExpectClause(prev),
+            emit: {
               change,
-              draft,
-              merged,
-              author: author || null,
-              github_labels: ghLabels,
-              requested_reviewers: revInfo.display,
+              kind: "github.pull_request",
+              title: msgTitle,
+              content,
+              content_type: "text/markdown",
+              occurred_at: updatedISO,
+              original_url: originalUrl,
+              metadata: {
+                provider: "github",
+                repo_id: meta.id,
+                repo: meta.full_name,
+                stream: "pulls",
+                number: num,
+                state,
+                effective_status: effectiveStatus,
+                observed_state: currentState,
+                change,
+                draft,
+                merged,
+                author: author || null,
+                github_labels: ghLabels,
+                requested_reviewers: revInfo.display,
+              },
             },
           },
-        },
-      });
+        });
 
-      if (isInitialNew) {
-        newInitialMatched += 1;
-        lastAcceptedMs = updatedMs;
-        if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
-          reachedInitialCap = true;
+        if (isInitialNew) {
+          newInitialMatched += 1;
+          lastAcceptedMs = updatedMs;
+          if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
+            reachedInitialCap = true;
+          }
         }
       }
+
+      return {
+        updates,
+        stopReached: reachedStopBefore,
+        nextCandidateWM,
+        reachedInitialCap,
+        lastAcceptedMs,
+      };
     }
-
-    // R6: ALWAYS validate Link: rel="next" on the response BEFORE committing or stopping on initial cap!
-    const linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
-      stream: "pulls",
-    });
-    if (linkRes.kind === "invalid") {
-      host.log("warn", "github-source rejected invalid pulls pagination link on " + canonicalRepo + ": " + linkRes.reason);
-      throw new Error("invalid pagination link (pulls): " + linkRes.reason);
-    }
-
-    pagesThisRun += 1;
-
-    const applyPreSplit = (cp: CheckpointState): void => {
-      applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-      const st = cp.repos[canonicalRepo].pulls;
-      st.history_floor = historyFloorISO;
-      st.scan_anchor = scanAnchorISO;
-      // Preserve current page URL (pageStartResume) so any mid-page failure resumes THIS page!
-      const stayResume = cloneResume(pageStartResume) as PullsResume;
-      stayResume.candidate_watermark = nextCandidateWM;
-      st.candidate_watermark = nextCandidateWM;
-      st.resume = stayResume;
-    };
-
-    if (reachedStopBefore || linkRes.kind === "none") {
-      const nextWatermark = maxISO(
-        run.committedCheckpoint.repos[canonicalRepo].pulls.watermark,
-        nextCandidateWM || workResume.stop_before
-      );
-      const finalHistoryFloor = reachedInitialCap
-        ? computeCappedHistoryFloor(historyFloorISO, nextWatermark, lastAcceptedMs)
-        : historyFloorISO;
-      commitPageUpdates(run, canonicalRepo, "pulls", updates, applyPreSplit, (cp) => {
-        applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-        const st = cp.repos[canonicalRepo].pulls;
-        st.history_floor = finalHistoryFloor;
-        st.scan_anchor = scanAnchorISO;
-        st.watermark = nextWatermark;
-        st.candidate_watermark = null;
-        st.resume = null;
-      });
-      return;
-    }
-
-    const nextResume: PullsResume = {
-      kind: "pulls",
-      stop_before: workResume.stop_before,
-      candidate_watermark: nextCandidateWM,
-      next_url: linkRes.url,
-      page_count: workResume.page_count + 1,
-      initial_emitted: emittedBeforePage,
-      last_accepted_ms: Number.isFinite(lastAcceptedMs) ? lastAcceptedMs : null,
-    };
-    commitPageUpdates(run, canonicalRepo, "pulls", updates, applyPreSplit, (cp) => {
-      applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-      const st = cp.repos[canonicalRepo].pulls;
-      st.history_floor = historyFloorISO;
-      st.scan_anchor = scanAnchorISO;
-      st.candidate_watermark = nextCandidateWM;
-      st.resume = cloneResume(nextResume);
-    });
-    const committedPullsResume = run.committedCheckpoint.repos[canonicalRepo].pulls.resume;
-    workResume =
-      committedPullsResume && committedPullsResume.kind === "pulls"
-        ? (cloneResume(committedPullsResume) as PullsResume)
-        : nextResume;
-  }
-
-  if (run.committedCheckpoint.repos[canonicalRepo].pulls.resume !== null) {
-    run.hasMoreWork = true;
-  }
+  );
 }
 
 // --- Releases Stream Sync ---
@@ -3115,335 +3073,211 @@ function syncReleasesStream(
   canonicalRepo: string,
   meta: GitHubRepoMeta
 ): void {
-  const initSt = run.committedCheckpoint.repos[canonicalRepo].releases;
-  const historyFloorISO =
-    initSt.history_floor || formatISOSeconds(run.nowMs - cfg.initial_lookback_hours * 3600 * 1000);
-  const historyFloorMs = parseISOMs(historyFloorISO);
+  runDescCursorStream(
+    run,
+    cfg,
+    canonicalRepo,
+    meta,
+    "releases",
+    buildReleasesPage1URL,
+    (rawItems, workResume, historyFloorMs, isInitialScan, emittedBeforePage) => {
+      let newInitialMatched = 0;
+      let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
+      let lastAcceptedMs =
+        typeof workResume.last_accepted_ms === "number" && Number.isFinite(workResume.last_accepted_ms)
+          ? workResume.last_accepted_ms
+          : NaN;
 
-  let workResume: ReleasesResume;
-  let scanAnchorISO = initSt.scan_anchor;
-  if (initSt.resume && initSt.resume.kind === "releases" && initSt.resume.next_url) {
-    workResume = cloneResume(initSt.resume) as ReleasesResume;
-  } else {
-    let stopBeforeMs = historyFloorMs;
-    if (initSt.watermark) {
-      const wmMs = parseISOMs(initSt.watermark);
-      if (Number.isFinite(wmMs)) {
-        stopBeforeMs = computeIncrementalScanFloorMs(wmMs, historyFloorMs);
+      const stopBeforeMs = parseISOMs(workResume.stop_before);
+      const updates: PendingEntityUpdate[] = [];
+      let nextCandidateWM = workResume.candidate_watermark;
+
+      const candidateKeys: string[] = [];
+      for (let i = 0; i < rawItems.length; i++) {
+        const rel = rawItems[i] as Record<string, unknown> | null;
+        if (!rel || typeof rel !== "object") continue;
+        const relId = rel["id"];
+        if (typeof relId !== "number" || !Number.isInteger(relId) || relId <= 0) continue;
+        if (rel["draft"] === true) continue;
+        const isPrerelease = rel["prerelease"] === true;
+        if (!cfg.include_prereleases && isPrerelease) continue;
+        candidateKeys.push("github:" + meta.id + ":release:" + relId);
       }
-    }
-    const stopBeforeISO = formatISOSeconds(stopBeforeMs);
-    scanAnchorISO = stopBeforeISO;
-    workResume = {
-      kind: "releases",
-      stop_before: stopBeforeISO,
-      candidate_watermark: null,
-      next_url: buildReleasesPage1URL(canonicalRepo),
-      page_count: 0,
-      initial_emitted: 0,
-    };
-  }
+      const existingEntities = lookupEntitiesBatched(candidateKeys);
+      const seenOnPage = newNullProtoMap();
 
-  let pagesThisRun = 0;
-  while (pagesThisRun < MAX_PAGES_PER_STREAM) {
-    if (isBudgetExhausted(run)) {
-      run.budgetYielded = true;
-      run.hasMoreWork = true;
-      return;
-    }
+      let validCount = 0;
+      let allValidOlderThanStopBefore = true;
 
-    const reqUrl = workResume.next_url as string;
-    const pageStartResume = cloneResume(workResume) as ReleasesResume;
-    const resp = doGitHubGet(run, reqUrl);
-    const rl = detectRateLimit(resp, Date.now());
-    if (rl) {
-      run.rateLimited = rl;
-      return;
-    }
-    if (resp.status !== 200) {
-      throw new Error("releases HTTP " + resp.status);
-    }
+      for (let i = 0; i < rawItems.length; i++) {
+        const rel = rawItems[i] as Record<string, unknown> | null;
+        if (!rel || typeof rel !== "object") continue;
 
-    const rawItems = JSON.parse(resp.body);
-    if (!Array.isArray(rawItems)) {
-      throw new Error("releases response is not an array");
-    }
+        const relId = rel["id"];
+        if (typeof relId !== "number" || !Number.isInteger(relId) || relId <= 0) continue;
 
-    const committedSt = run.committedCheckpoint.repos[canonicalRepo].releases;
-    const isInitialScan = committedSt.watermark === null;
-    const emittedBeforePage =
-      isInitialScan && typeof workResume.initial_emitted === "number" ? workResume.initial_emitted : 0;
-    let newInitialMatched = 0;
-    let reachedInitialCap = isInitialScan && emittedBeforePage >= cfg.max_initial_items_per_stream;
-    let lastAcceptedMs =
-      typeof workResume.last_accepted_ms === "number" && Number.isFinite(workResume.last_accepted_ms)
-        ? workResume.last_accepted_ms
-        : NaN;
+        if (rel["draft"] === true) continue;
+        const isPrerelease = rel["prerelease"] === true;
+        if (!cfg.include_prereleases && isPrerelease) continue;
 
-    const stopBeforeMs = parseISOMs(workResume.stop_before);
-    const updates: PendingEntityUpdate[] = [];
-    let nextCandidateWM = workResume.candidate_watermark;
+        const effectiveRaw =
+          typeof rel["published_at"] === "string" && (rel["published_at"] as string).trim() !== ""
+            ? rel["published_at"]
+            : rel["created_at"];
+        const effectiveMs = parseISOMs(effectiveRaw);
+        if (!Number.isFinite(effectiveMs)) continue;
+        const effectiveISO = formatISOSeconds(effectiveMs);
 
-    const candidateKeys: string[] = [];
-    for (let i = 0; i < rawItems.length; i++) {
-      const rel = rawItems[i] as Record<string, unknown> | null;
-      if (!rel || typeof rel !== "object") continue;
-      const relId = rel["id"];
-      if (typeof relId !== "number" || !Number.isInteger(relId) || relId <= 0) continue;
-      if (rel["draft"] === true) continue;
-      const isPrerelease = rel["prerelease"] === true;
-      if (!cfg.include_prereleases && isPrerelease) continue;
-      candidateKeys.push("github:" + meta.id + ":release:" + relId);
-    }
-    const existingEntities = lookupEntitiesBatched(candidateKeys);
-    const seenOnPage = newNullProtoMap();
-
-    let validCount = 0;
-    let allValidOlderThanStopBefore = true;
-
-    for (let i = 0; i < rawItems.length; i++) {
-      const rel = rawItems[i] as Record<string, unknown> | null;
-      if (!rel || typeof rel !== "object") continue;
-
-      const relId = rel["id"];
-      if (typeof relId !== "number" || !Number.isInteger(relId) || relId <= 0) continue;
-
-      if (rel["draft"] === true) continue;
-      const isPrerelease = rel["prerelease"] === true;
-      if (!cfg.include_prereleases && isPrerelease) continue;
-
-      const effectiveRaw =
-        typeof rel["published_at"] === "string" && (rel["published_at"] as string).trim() !== ""
-          ? rel["published_at"]
-          : rel["created_at"];
-      const effectiveMs = parseISOMs(effectiveRaw);
-      if (!Number.isFinite(effectiveMs)) continue;
-      const effectiveISO = formatISOSeconds(effectiveMs);
-
-      const entityKey = "github:" + meta.id + ":release:" + relId;
-      if (hasOwnTrue(seenOnPage, entityKey)) {
-        continue;
-      }
-      seenOnPage[entityKey] = true;
-
-      const prev = hasOwnEntity(existingEntities, entityKey) ? existingEntities[entityKey] : null;
-
-      validCount += 1;
-      if (effectiveMs < stopBeforeMs) {
-        if (!prev) {
+        const entityKey = "github:" + meta.id + ":release:" + relId;
+        if (hasOwnTrue(seenOnPage, entityKey)) {
           continue;
         }
-      } else {
-        allValidOlderThanStopBefore = false;
-        nextCandidateWM = maxISO(nextCandidateWM, effectiveISO);
-      }
+        seenOnPage[entityKey] = true;
 
-      const tagName = truncateCodePoints(sanitizeInline(rel["tag_name"]), MAX_TAG_CHARS, "…");
-      const releaseName = truncateCodePoints(sanitizeInline(rel["name"]), MAX_RELEASE_NAME_CHARS, "…");
-      const canonicalSnap = JSON.stringify({
-        k: "release",
-        p: isPrerelease,
-        t: tagName,
-      });
-      const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
-      const currentState = isPrerelease ? "prerelease" : "published";
-      const isBot = cfg.ignore_bots && isBotAccount(rel["author"]);
+        const prev = hasOwnEntity(existingEntities, entityKey) ? existingEntities[entityKey] : null;
 
-      let change: ObservationChange = "created";
-      let reasonText = isPrerelease ? "新预发布版本" : "新正式发布";
-
-      if (!prev) {
-        if (reachedInitialCap) continue;
-        if (effectiveMs < historyFloorMs) continue;
-        if (isBot) continue;
-        change = "created";
-      } else {
-        const expectPrev: EntityExpectPayload = {
-          exists: true,
-          state: prev.state,
-          hash: prev.hash,
-          seq: prev.seq,
-        };
-        if (prev.hash === snapHash12 && prev.state === currentState) {
-          continue;
-        }
-        if (isBot) {
-          updates.push({
-            entry: {
-              entity_key: entityKey,
-              observed: { state: currentState, hash: snapHash12 },
-              expect: expectPrev,
-            },
-          });
-          continue;
-        }
-        if (prev.state !== currentState) {
-          change = "lifecycle_other";
-          reasonText = !isPrerelease && prev.state === "prerelease" ? "预发布转为正式版" : "发布状态变更";
-        } else {
-          if (!cfg.notify_on_metadata_changes) {
-            updates.push({
-              entry: {
-                entity_key: entityKey,
-                observed: { state: currentState, hash: snapHash12 },
-                expect: expectPrev,
-              },
-            });
+        validCount += 1;
+        if (effectiveMs < stopBeforeMs) {
+          if (!prev) {
             continue;
           }
-          change = "update";
-          reasonText = "元数据变更（标签）";
+        } else {
+          allValidOlderThanStopBefore = false;
+          nextCandidateWM = maxISO(nextCandidateWM, effectiveISO);
         }
-      }
 
-      const statusText = isPrerelease ? "prerelease" : "stable";
-      const displayLabel = formatReleaseDisplayLabel(tagName, releaseName, relId);
-      const msgTitle = truncateCodePoints(
-        meta.full_name + " [Release/" + statusText + "] " + displayLabel,
-        MAX_TITLE_CHARS,
-        "…"
-      );
+        const tagName = truncateCodePoints(sanitizeInline(rel["tag_name"]), MAX_TAG_CHARS, "…");
+        const releaseName = truncateCodePoints(sanitizeInline(rel["name"]), MAX_RELEASE_NAME_CHARS, "…");
+        const canonicalSnap = JSON.stringify({
+          k: "release",
+          p: isPrerelease,
+          t: tagName,
+        });
+        const snapHash12 = host.crypto.sha256(canonicalSnap).slice(0, 12);
+        const currentState = isPrerelease ? "prerelease" : "published";
+        const isBot = cfg.ignore_bots && isBotAccount(rel["author"]);
 
-      const authorObj = rel["author"] as Record<string, unknown> | null;
-      const author = authorObj ? truncateCodePoints(sanitizeInline(authorObj["login"]), MAX_AUTHOR_CHARS, "…") : "";
-      const fallbackUrl = tagName
-        ? "https://github.com/" + meta.full_name + "/releases/tag/" + encodeURIComponent(tagName)
-        : "https://github.com/" + meta.full_name + "/releases";
-      const originalUrl = validateSafeGitHubHtmlURL(rel["html_url"], canonicalRepo, fallbackUrl);
-      const content = buildMessageContent({
-        displayRepo: meta.full_name,
-        itemType: "Release",
-        refLabel: tagName || "#" + relId,
-        statusText,
-        reasonText,
-        author,
-        githubLabels: [],
-        reviewersDisplay: [],
-        originalUrl,
-        rawBody: typeof rel["body"] === "string" ? (rel["body"] as string) : "",
-        maxContentBytes: cfg.max_content_bytes,
-      });
+        let change: ObservationChange = "created";
+        let reasonText = isPrerelease ? "新预发布版本" : "新正式发布";
 
-      const expectClause: EntityExpectPayload = prev
-        ? { exists: true, state: prev.state, hash: prev.hash, seq: prev.seq }
-        : { exists: false };
+        if (!prev) {
+          if (reachedInitialCap) continue;
+          if (effectiveMs < historyFloorMs) continue;
+          if (isBot) continue;
+          change = "created";
+        } else {
+          if (prev.hash === snapHash12 && prev.state === currentState) {
+            continue;
+          }
+          if (isBot) {
+            pushSilentObservedUpdate(updates, entityKey, currentState, snapHash12, prev);
+            continue;
+          }
+          if (prev.state !== currentState) {
+            change = "lifecycle_other";
+            reasonText = !isPrerelease && prev.state === "prerelease" ? "预发布转为正式版" : "发布状态变更";
+          } else {
+            if (!cfg.notify_on_metadata_changes) {
+              pushSilentObservedUpdate(updates, entityKey, currentState, snapHash12, prev);
+              continue;
+            }
+            change = "update";
+            reasonText = "元数据变更（标签）";
+          }
+        }
 
-      const isInitialNew = isInitialScan && !prev;
-      updates.push({
-        isInitialNew,
-        initialAcceptedMs: isInitialNew ? effectiveMs : undefined,
-        entry: {
-          entity_key: entityKey,
-          observed: { state: currentState, hash: snapHash12 },
-          expect: expectClause,
-          emit: {
-            change,
-            kind: "github.release",
-            title: msgTitle,
-            content,
-            content_type: "text/markdown",
-            occurred_at: effectiveISO,
-            original_url: originalUrl,
-            metadata: {
-              provider: "github",
-              repo_id: meta.id,
-              repo: meta.full_name,
-              stream: "releases",
-              release_id: relId,
-              tag_name: tagName || null,
-              name: releaseName || null,
-              prerelease: isPrerelease,
-              observed_state: currentState,
+        const statusText = isPrerelease ? "prerelease" : "stable";
+        const displayLabel = formatReleaseDisplayLabel(tagName, releaseName, relId);
+        const msgTitle = truncateCodePoints(
+          meta.full_name + " [Release/" + statusText + "] " + displayLabel,
+          MAX_TITLE_CHARS,
+          "…"
+        );
+
+        const authorObj = rel["author"] as Record<string, unknown> | null;
+        const author = authorObj ? truncateCodePoints(sanitizeInline(authorObj["login"]), MAX_AUTHOR_CHARS, "…") : "";
+        const fallbackUrl = tagName
+          ? "https://github.com/" + meta.full_name + "/releases/tag/" + encodeURIComponent(tagName)
+          : "https://github.com/" + meta.full_name + "/releases";
+        const originalUrl = validateSafeGitHubHtmlURL(rel["html_url"], canonicalRepo, fallbackUrl);
+        const content = buildMessageContent({
+          displayRepo: meta.full_name,
+          itemType: "Release",
+          refLabel: tagName || "#" + relId,
+          statusText,
+          reasonText,
+          author,
+          githubLabels: [],
+          reviewersDisplay: [],
+          originalUrl,
+          rawBody: typeof rel["body"] === "string" ? (rel["body"] as string) : "",
+          maxContentBytes: cfg.max_content_bytes,
+        });
+
+        const isInitialNew = isInitialScan && !prev;
+        updates.push({
+          isInitialNew,
+          initialAcceptedMs: isInitialNew ? effectiveMs : undefined,
+          entry: {
+            entity_key: entityKey,
+            observed: { state: currentState, hash: snapHash12 },
+            expect: makeExpectClause(prev),
+            emit: {
               change,
-              author: author || null,
+              kind: "github.release",
+              title: msgTitle,
+              content,
+              content_type: "text/markdown",
+              occurred_at: effectiveISO,
+              original_url: originalUrl,
+              metadata: {
+                provider: "github",
+                repo_id: meta.id,
+                repo: meta.full_name,
+                stream: "releases",
+                release_id: relId,
+                tag_name: tagName || null,
+                name: releaseName || null,
+                prerelease: isPrerelease,
+                observed_state: currentState,
+                change,
+                author: author || null,
+              },
             },
           },
-        },
-      });
+        });
 
-      if (isInitialNew) {
-        newInitialMatched += 1;
-        lastAcceptedMs = effectiveMs;
-        if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
-          reachedInitialCap = true;
+        if (isInitialNew) {
+          newInitialMatched += 1;
+          lastAcceptedMs = effectiveMs;
+          if (emittedBeforePage + newInitialMatched >= cfg.max_initial_items_per_stream) {
+            reachedInitialCap = true;
+          }
         }
       }
+
+      const wholePageOlder = validCount > 0 && allValidOlderThanStopBefore;
+      return {
+        updates,
+        stopReached: wholePageOlder || rawItems.length === 0,
+        nextCandidateWM,
+        reachedInitialCap,
+        lastAcceptedMs,
+      };
     }
-
-    const wholePageOlder = validCount > 0 && allValidOlderThanStopBefore;
-    const emptyRawPage = rawItems.length === 0;
-    // R6: ALWAYS validate Link: rel="next" on the response BEFORE committing or stopping on initial cap!
-    const linkRes = parseNextLink(getHeaderCI(resp.headers, "link"), reqUrl, canonicalRepo, meta.id, {
-      stream: "releases",
-    });
-    if (linkRes.kind === "invalid") {
-      host.log("warn", "github-source rejected invalid releases pagination link on " + canonicalRepo + ": " + linkRes.reason);
-      throw new Error("invalid pagination link (releases): " + linkRes.reason);
-    }
-
-    pagesThisRun += 1;
-
-    const applyPreSplit = (cp: CheckpointState): void => {
-      applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-      const st = cp.repos[canonicalRepo].releases;
-      st.history_floor = historyFloorISO;
-      st.scan_anchor = scanAnchorISO;
-      const stayResume = cloneResume(pageStartResume) as ReleasesResume;
-      stayResume.candidate_watermark = nextCandidateWM;
-      st.candidate_watermark = nextCandidateWM;
-      st.resume = stayResume;
-    };
-
-    if (wholePageOlder || emptyRawPage || linkRes.kind === "none") {
-      const nextWatermark = maxISO(
-        run.committedCheckpoint.repos[canonicalRepo].releases.watermark,
-        nextCandidateWM || workResume.stop_before
-      );
-      const finalHistoryFloor = reachedInitialCap
-        ? computeCappedHistoryFloor(historyFloorISO, nextWatermark, lastAcceptedMs)
-        : historyFloorISO;
-      commitPageUpdates(run, canonicalRepo, "releases", updates, applyPreSplit, (cp) => {
-        applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-        const st = cp.repos[canonicalRepo].releases;
-        st.history_floor = finalHistoryFloor;
-        st.scan_anchor = scanAnchorISO;
-        st.watermark = nextWatermark;
-        st.candidate_watermark = null;
-        st.resume = null;
-      });
-      return;
-    }
-
-    const nextResume: ReleasesResume = {
-      kind: "releases",
-      stop_before: workResume.stop_before,
-      candidate_watermark: nextCandidateWM,
-      next_url: linkRes.url,
-      page_count: workResume.page_count + 1,
-      initial_emitted: emittedBeforePage,
-      last_accepted_ms: Number.isFinite(lastAcceptedMs) ? lastAcceptedMs : null,
-    };
-    commitPageUpdates(run, canonicalRepo, "releases", updates, applyPreSplit, (cp) => {
-      applyRepoMetaToCandidate(cp, canonicalRepo, meta);
-      const st = cp.repos[canonicalRepo].releases;
-      st.history_floor = historyFloorISO;
-      st.scan_anchor = scanAnchorISO;
-      st.candidate_watermark = nextCandidateWM;
-      st.resume = cloneResume(nextResume);
-    });
-    const committedRelResume = run.committedCheckpoint.repos[canonicalRepo].releases.resume;
-    workResume =
-      committedRelResume && committedRelResume.kind === "releases"
-        ? (cloneResume(committedRelResume) as ReleasesResume)
-        : nextResume;
-  }
-
-  if (run.committedCheckpoint.repos[canonicalRepo].releases.resume !== null) {
-    run.hasMoreWork = true;
-  }
+  );
 }
 
 // --- Exported Hooks ---
+
+function recordRepoFailureBackoff(run: RunState, canonicalRepo: string, prevFailures: number): void {
+  const nextFails = prevFailures + 1;
+  const backoffMs = Math.min(30 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(5, nextFails - 1)));
+  run.pendingBackoffs[canonicalRepo] = {
+    consecutive_failures: nextFails,
+    backoff_until: Date.now() + backoffMs,
+  };
+}
 
 function formatRateLimitWaitLabel(retryAfterMs: number): string {
   const totalSec = Math.max(1, Math.ceil(retryAfterMs / 1000));
@@ -3688,12 +3522,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
         const authErr = new Error("GitHub 认证失败（HTTP 401），请检查或更新 PAT");
         failedReposThisRun += 1;
         lastFatalErr = authErr;
-        const nextFails = committedRepoState.consecutive_failures + 1;
-        const backoffMs = Math.min(30 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(5, nextFails - 1)));
-        run.pendingBackoffs[canonicalRepo] = {
-          consecutive_failures: nextFails,
-          backoff_until: Date.now() + backoffMs,
-        };
+        recordRepoFailureBackoff(run, canonicalRepo, committedRepoState.consecutive_failures);
         run.diagErrors.push(canonicalRepo + ": HTTP 401");
         host.log("warn", "github-source auth failed (401) on " + canonicalRepo);
         delete sweepDoneStreams[canonicalRepo];
@@ -3708,12 +3537,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       const errMsg = String(err && (err as { message?: unknown }).message ? (err as { message?: unknown }).message : err);
       failedReposThisRun += 1;
       lastFatalErr = err;
-      const nextFails = committedRepoState.consecutive_failures + 1;
-      const backoffMs = Math.min(30 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(5, nextFails - 1)));
-      run.pendingBackoffs[canonicalRepo] = {
-        consecutive_failures: nextFails,
-        backoff_until: Date.now() + backoffMs,
-      };
+      recordRepoFailureBackoff(run, canonicalRepo, committedRepoState.consecutive_failures);
       run.diagErrors.push(canonicalRepo + ": " + errMsg);
       host.log("warn", "github-source skipping repo " + canonicalRepo + " after preflight failure: " + errMsg);
       delete sweepDoneStreams[canonicalRepo];
@@ -3821,12 +3645,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     } else if (streamFailures > 0) {
       failedReposThisRun += 1;
       lastFatalErr = lastStreamErr;
-      const nextFails = run.committedCheckpoint.repos[canonicalRepo].consecutive_failures + 1;
-      const backoffMs = Math.min(30 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(5, nextFails - 1)));
-      run.pendingBackoffs[canonicalRepo] = {
-        consecutive_failures: nextFails,
-        backoff_until: Date.now() + backoffMs,
-      };
+      recordRepoFailureBackoff(run, canonicalRepo, run.committedCheckpoint.repos[canonicalRepo].consecutive_failures);
     }
 
     delete sweepDoneStreams[canonicalRepo];

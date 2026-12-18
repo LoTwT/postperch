@@ -24,11 +24,6 @@ type SingleInstanceGuard interface {
 	Release() error
 }
 
-type secondInstanceEntry struct {
-	id uint64
-	fn SecondInstanceHandler
-}
-
 // FileSingleInstanceGuard enforces single-instance exclusion per DataDir via an OS file lock.
 type FileSingleInstanceGuard struct {
 	lockPath string
@@ -36,9 +31,7 @@ type FileSingleInstanceGuard struct {
 	mu       sync.Mutex
 	lockFile *os.File
 
-	handlerMu sync.RWMutex
-	nextID    uint64
-	handlers  []secondInstanceEntry
+	handlers callbackList[SecondInstanceHandler]
 }
 
 // NewFileSingleInstanceGuard creates a file-lock-backed SingleInstanceGuard at lockPath.
@@ -80,37 +73,12 @@ func (g *FileSingleInstanceGuard) OnSecondInstance(fn SecondInstanceHandler) fun
 	if fn == nil {
 		return func() {}
 	}
-	g.handlerMu.Lock()
-	g.nextID++
-	id := g.nextID
-	g.handlers = append(g.handlers, secondInstanceEntry{id: id, fn: fn})
-	g.handlerMu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			g.handlerMu.Lock()
-			defer g.handlerMu.Unlock()
-			for i, entry := range g.handlers {
-				if entry.id == id {
-					g.handlers = append(g.handlers[:i], g.handlers[i+1:]...)
-					break
-				}
-			}
-		})
-	}
+	return g.handlers.add(fn)
 }
 
 // NotifySecondInstance invokes registered second-instance callbacks (useful in tests and forwarding).
 func (g *FileSingleInstanceGuard) NotifySecondInstance(args []string, workingDir string) {
-	g.handlerMu.RLock()
-	snapshot := make([]SecondInstanceHandler, len(g.handlers))
-	for i, entry := range g.handlers {
-		snapshot[i] = entry.fn
-	}
-	g.handlerMu.RUnlock()
-
-	for _, fn := range snapshot {
+	for _, fn := range g.handlers.snapshot() {
 		invokeSafe(func() { fn(args, workingDir) })
 	}
 }

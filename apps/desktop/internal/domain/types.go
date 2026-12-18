@@ -152,18 +152,11 @@ func (f FinalizedBy) IsValid() bool {
 type PendingDispatchStatus string
 
 const (
-	PendingDispatchStatusPending   PendingDispatchStatus = "pending"
-	PendingDispatchStatusResolved  PendingDispatchStatus = "resolved"
-	PendingDispatchStatusAbandoned PendingDispatchStatus = "abandoned"
+	PendingDispatchStatusPending PendingDispatchStatus = "pending"
 )
 
 func (s PendingDispatchStatus) IsValid() bool {
-	switch s {
-	case PendingDispatchStatusPending, PendingDispatchStatusResolved, PendingDispatchStatusAbandoned:
-		return true
-	default:
-		return false
-	}
+	return s == PendingDispatchStatusPending
 }
 
 const (

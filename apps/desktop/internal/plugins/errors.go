@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -243,11 +242,6 @@ func ClassifyNetworkError(err error) (NetworkErrorPhase, bool) {
 		return PhaseReadInterrupted, true
 	}
 
-	var uErr *url.Error
-	if errors.As(err, &uErr) && uErr.Err != nil && uErr.Err != err {
-		return ClassifyNetworkError(uErr.Err)
-	}
-
 	return PhaseNetworkError, true
 }
 
@@ -341,28 +335,4 @@ func (r *RingBuffer[T]) Snapshot() []T {
 		out[i] = r.items[(r.start+i)%r.cap]
 	}
 	return out
-}
-
-// Len returns the number of items currently stored.
-func (r *RingBuffer[T]) Len() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.count
-}
-
-// Cap returns the fixed capacity of the ring buffer.
-func (r *RingBuffer[T]) Cap() int {
-	return r.cap
-}
-
-// Clear resets the ring buffer without reallocating its backing slice.
-func (r *RingBuffer[T]) Clear() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var zero T
-	for i := range r.items {
-		r.items[i] = zero
-	}
-	r.start = 0
-	r.count = 0
 }

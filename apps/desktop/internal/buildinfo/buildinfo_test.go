@@ -60,7 +60,7 @@ func TestParseSemVerAndShortBundleVersion(t *testing.T) {
 	}
 }
 
-func TestCurrentAndValidateInjectedVersion(t *testing.T) {
+func TestCurrentVersionResolution(t *testing.T) {
 	origVersion, origCommit := ProductVersion, CommitSHA
 	t.Cleanup(func() {
 		ProductVersion, CommitSHA = origVersion, origCommit
@@ -78,9 +78,6 @@ func TestCurrentAndValidateInjectedVersion(t *testing.T) {
 	if info.ProductVersion == "0.1.0" {
 		t.Fatalf("fallback version must never hardcode 0.1.0")
 	}
-	if err := ValidateInjectedVersion("0.0.1-dev.0"); err == nil {
-		t.Fatalf("expected ValidateInjectedVersion to reject uninjected build")
-	}
 
 	ProductVersion = "0.0.1-dev.0"
 	CommitSHA = "deadbeef"
@@ -88,21 +85,12 @@ func TestCurrentAndValidateInjectedVersion(t *testing.T) {
 	if !info.Injected || info.ProductVersion != "0.0.1-dev.0" || info.ShortVersion != "0.0.1" || info.CommitSHA != "deadbeef" {
 		t.Fatalf("unexpected injected Info: %+v", info)
 	}
-	if err := ValidateInjectedVersion("0.0.1-dev.0"); err != nil {
-		t.Fatalf("ValidateInjectedVersion unexpected error: %v", err)
-	}
-	if err := ValidateInjectedVersion("0.0.2"); err == nil {
-		t.Fatalf("expected ValidateInjectedVersion mismatch error")
-	}
 
 	// Stamped ProductVersion used by build-macos.sh strips its prefix cleanly.
 	ProductVersion = versionStampPrefix + "0.0.1-dev.0"
 	info = Current()
 	if !info.Injected || info.ProductVersion != "0.0.1-dev.0" || info.ShortVersion != "0.0.1" {
 		t.Fatalf("unexpected stamped Info: %+v", info)
-	}
-	if err := ValidateInjectedVersion("0.0.1-dev.0"); err != nil {
-		t.Fatalf("ValidateInjectedVersion stamped unexpected error: %v", err)
 	}
 
 	// Bare stamp prefix without version must be treated as uninjected.
@@ -367,6 +355,49 @@ func TestBuildScriptRejectsUninjectedVersionAndAcceptsInjectedBinary(t *testing.
 		t.Fatalf("expected --verify-binary to accept injected binary: %v\n%s", err, out)
 	}
 
+	// 2b. Relative path passed to --verify-binary from a working directory OUTSIDE apps/desktop must succeed.
+	verifyRel := exec.Command("/bin/bash", scriptPath, "--verify-binary", "./"+filepath.Base(injectedBin))
+	verifyRel.Dir = tmpDir
+	if out, err := verifyRel.CombinedOutput(); err != nil {
+		t.Fatalf("expected --verify-binary to accept relative path from outside desktopDir: %v\n%s", err, out)
+	}
+
+	// 2c. Reject comma-separated multi-target --platform and empty --verify-binary argument.
+	multiPlat := exec.Command("/bin/bash", scriptPath, "--platform", "darwin/arm64,darwin/amd64", "--verify-binary", injectedBin)
+	if out, err := multiPlat.CombinedOutput(); err == nil {
+		t.Fatalf("expected --platform with comma-separated targets to be rejected:\n%s", out)
+	}
+	emptyVerify := exec.Command("/bin/bash", scriptPath, "--verify-binary", "")
+	if out, err := emptyVerify.CombinedOutput(); err == nil {
+		t.Fatalf("expected empty --verify-binary argument to be rejected:\n%s", out)
+	}
+
+	// 2d. Reject production verification of a binary built with -tags postperch_dev.
+	devBin := filepath.Join(tmpDir, "postperch-dev-tag")
+	buildDev := exec.Command("go", "build", "-tags", "postperch_dev", "-ldflags", ldflags, "-o", devBin, "./cmd/postperch")
+	buildDev.Dir = desktopDir
+	buildDev.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=auto")
+	if out, err := buildDev.CombinedOutput(); err != nil {
+		t.Fatalf("build postperch_dev binary: %v\n%s", err, out)
+	}
+	verifyDev := exec.Command("/bin/bash", scriptPath, "--verify-binary", devBin)
+	if out, err := verifyDev.CombinedOutput(); err == nil {
+		t.Fatalf("expected --verify-binary to reject postperch_dev binary:\n%s", out)
+	}
+
+	// 2e. Reject production verification of a binary built with CGO_ENABLED=1.
+	cgoBin := filepath.Join(tmpDir, "postperch-cgo1")
+	buildCGO := exec.Command("go", "build", "-ldflags", ldflags, "-o", cgoBin, "./cmd/postperch")
+	buildCGO.Dir = desktopDir
+	buildCGO.Env = append(os.Environ(), "CGO_ENABLED=1", "GOTOOLCHAIN=auto")
+	if out, err := buildCGO.CombinedOutput(); err != nil {
+		t.Fatalf("build CGO_ENABLED=1 binary: %v\n%s", err, out)
+	}
+	verifyCGO := exec.Command("/bin/bash", scriptPath, "--verify-binary", cgoBin)
+	if out, err := verifyCGO.CombinedOutput(); err == nil {
+		t.Fatalf("expected --verify-binary to reject CGO_ENABLED=1 binary:\n%s", out)
+	}
+
 	// 3. Cross-architecture negative & positive tests: simulate a misspelled ProductVersion
 	//    symbol even while mygo.packageVersion carries the exact version string.
 	crossArch := "amd64"
@@ -444,9 +475,11 @@ func TestThirdPartyNoticesCoversAllLinkedModules(t *testing.T) {
 		t.Fatalf("expected non-empty linked module list")
 	}
 
+	goModVersion := readGoModVersion(t, filepath.Join(desktopDir, "go.mod"))
+
 	// Verify key upstream embedded data/code notices required by desktop.md §7.2 are present.
 	for _, required := range []string{
-		"go1.27.3",
+		"go" + goModVersion,
 		"Unicode CLDR 48.0",
 		"Unicode Character Database & IDNA 17.0.0",
 		"ICU 78.3",
@@ -461,4 +494,20 @@ func TestThirdPartyNoticesCoversAllLinkedModules(t *testing.T) {
 			t.Errorf("THIRD_PARTY_NOTICES missing required upstream notice %q", required)
 		}
 	}
+}
+
+func readGoModVersion(t *testing.T, goModPath string) string {
+	t.Helper()
+	raw, err := os.ReadFile(goModPath)
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "go" {
+			return fields[1]
+		}
+	}
+	t.Fatalf("go.mod at %s missing 'go <version>' directive", goModPath)
+	return ""
 }

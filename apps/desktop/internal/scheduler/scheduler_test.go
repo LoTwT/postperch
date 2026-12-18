@@ -412,6 +412,10 @@ export async function sync(ctx: any) {
 		ArtifactPath: pluginFile,
 		Config:       map[string]any{"mode": "cas_mismatch", "test_mode": "ok"},
 	})
+	// Pause background auto-polling so UpdatePluginConfig reschedules never race with manual SyncNow calls below.
+	if _, err := h.mgr.SetPluginPaused(ctx, inst.InstanceID, true); err != nil {
+		t.Fatalf("SetPluginPaused(src-honest): %v", err)
+	}
 
 	// 1. testConnection is strictly read-only: host.commitBatch is not exposed, host.kv.set is rejected.
 	res, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
@@ -819,7 +823,7 @@ func TestTargetRunnerFourStatesRedactionAndStructuredErrorPhases(t *testing.T) {
 		t.Fatalf("expected retry to succeed on attempt 2, got attempt_count=%d", done3.AttemptCount)
 	}
 
-	// Case 4: Pre-send policy error (302 redirect_blocked) -> failed.
+	// Case 4: Post-send 302 redirect_blocked (may_have_sent=true per PR-C2) -> unknown (never failed!).
 	mu.Lock()
 	mode = "redirect_302"
 	mu.Unlock()
@@ -831,7 +835,7 @@ func TestTargetRunnerFourStatesRedactionAndStructuredErrorPhases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeliveryCreate #4: %v", err)
 	}
-	done4 := waitForDeliveryStatus(t, h.store, d4.Delivery.ID, domain.DeliveryStatusFailed)
+	done4 := waitForDeliveryStatus(t, h.store, d4.Delivery.ID, domain.DeliveryStatusUnknown)
 	if !strings.Contains(string(done4.ErrorJSON), "redirect_blocked") {
 		t.Fatalf("expected redirect_blocked error phase, got %s", string(done4.ErrorJSON))
 	}
@@ -911,7 +915,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 		var switched atomic.Bool
 
 		h := newTestHarness(t, func(mOpts *ManagerOptions, _ *store.Options) {
-			mOpts.BeforeMarkSendAttempted = func(del domain.Delivery) {
+			mOpts.beforeMarkSendAttempted = func(del domain.Delivery) {
 				if switched.CompareAndSwap(false, true) {
 					nextCfg := map[string]any{"webhook_url": destB.URL + "/hook"}
 					fp, _ := derivedFingerprintForInstance(context.Background(), mgrRef, "tgt-pre-change", nextCfg)
@@ -970,7 +974,7 @@ func TestTargetRunnerR5aR5bPreSendAndCrossRetryZeroMisdelivery(t *testing.T) {
 
 		h := newTestHarness(t, func(mOpts *ManagerOptions, _ *store.Options) {
 			mOpts.TargetRetryDelay = 15 * time.Millisecond
-			mOpts.BeforeMarkSendAttempted = func(del domain.Delivery) {
+			mOpts.beforeMarkSendAttempted = func(del domain.Delivery) {
 				// Let attempt 1 hit Dest A (503 -> abandon -> pending with send_attempted=true).
 				// Right before attempt 2's MarkDeliverySendAttempted, switch config to Dest B!
 				if del.AttemptCount == 2 && switched.CompareAndSwap(false, true) {

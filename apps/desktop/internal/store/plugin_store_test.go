@@ -56,16 +56,21 @@ func TestPluginInstanceCRUDAndCleanup(t *testing.T) {
 	// Update run state -> reapproval_required, then reapprove -> idle.
 	errSummary := "artifact hash mismatch"
 	runAt := domain.FormatUTC(clk.Now())
-	recorded, err := st.PluginInstanceRecordRunState(
+	recorded, matched, err := st.PluginInstanceRecordRunStateIfMatching(
 		ctx,
 		created.InstanceID,
+		PluginApprovalExpectation{
+			ArtifactPath:       created.ArtifactPath,
+			ApprovedSHA256:     created.ApprovedSHA256,
+			ApprovalRecordJSON: created.ApprovalRecordJSON,
+		},
 		domain.PluginStatusReapprovalRequired,
 		&runAt,
 		&errSummary,
 		nil,
 	)
-	if err != nil {
-		t.Fatalf("PluginInstanceRecordRunState: %v", err)
+	if err != nil || !matched {
+		t.Fatalf("PluginInstanceRecordRunStateIfMatching: matched=%v err=%v", matched, err)
 	}
 	if recorded.Status != domain.PluginStatusReapprovalRequired || recorded.LastErrorSummary == nil || *recorded.LastErrorSummary != errSummary {
 		t.Fatalf("unexpected recorded state: %+v", recorded)

@@ -38,7 +38,7 @@
 | 1 | `webhook_url` | `string` (`uri`) | 是 | - | 公网 `http://` 或 `https://` 端点（用于派生允许域名与五元组凭据绑定；不允许首尾空白与控制字符） |
 | 2 | `format` | `string` (`enum`) | 否 | `"envelope"` | 枚举 `["envelope", "ntfy"]`（`x-enum-labels`：`标准 JSON 信封 (envelope)` / `ntfy 文本推送 (ntfy)`） |
 | 3 | `ntfy_priority` | `string` (`enum`) | 否 | `"default"` | 枚举 `["default", "min", "low", "high", "urgent"]`（中文 `x-enum-labels`）；仅 `format == "ntfy"` 时生效，`"default"` 不附加 `Priority` 头 |
-| 4 | `custom_headers` | `string[]` | 否 | `[]` | 最多 `20` 条，每行 `Key: Value`（复用多行 `TextArea`）；**严禁在 `custom_headers` 中存放任何凭据或 Token**（敏感凭据必须写入 `auth_secret` / `hmac_secret` 槽位以享受五元组限定与全出口脱敏） |
+| 4 | `custom_headers` | `string[]` | 否 | 未声明（省略时按 `[]` 处理） | 最多 `20` 条，每行 `Key: Value`（复用多行 `TextArea`）；**严禁在 `custom_headers` 中存放任何凭据或 Token**（敏感凭据必须写入 `auth_secret` / `hmac_secret` 槽位以享受五元组限定与全出口脱敏） |
 
 ### 3.1 `custom_headers` 校验、清洗与屏蔽规则
 

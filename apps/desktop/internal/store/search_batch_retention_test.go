@@ -432,7 +432,7 @@ func TestFTS5MaintainedDuringLegacyGitHubConsolidation(t *testing.T) {
 		t.Fatalf("CommitSourceBatch: %v", err)
 	}
 
-	if err := st.ConsolidateLegacyGitHubEntities(ctx, inst.InstanceID); err != nil {
+	if err := st.consolidateLegacyGitHubEntities(ctx, inst.InstanceID); err != nil {
 		t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
 	}
 

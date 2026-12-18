@@ -902,11 +902,7 @@ func (g *NetworkGuard) CheckRedirect(req *http.Request, via []*http.Request) err
 	}
 	mayHaveSent := len(via) > 0
 	wrapRedirectErr := func(err error) error {
-		return g.recordAndWrapError(req, &NetworkError{
-			Phase:       PhaseRedirectBlocked,
-			MayHaveSent: mayHaveSent,
-			Err:         err,
-		})
+		return g.recordAndWrapPhaseError(req, PhaseRedirectBlocked, mayHaveSent, err)
 	}
 	if !g.allowPublicRedirects {
 		return wrapRedirectErr(fmt.Errorf("%w: redirects are disabled for this plugin", ErrRedirectBlocked))
@@ -1028,29 +1024,17 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 			if resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			return nil, g.recordAndWrapError(req, &NetworkError{
-				Phase:       PhaseRedirectBlocked,
-				MayHaveSent: true,
-				Err:         fmt.Errorf("%w: HTTP %d blocked on public-only metadata request", ErrRedirectBlocked, resp.StatusCode),
-			})
+			return nil, g.recordAndWrapPhaseError(req, PhaseRedirectBlocked, true, fmt.Errorf("%w: HTTP %d blocked on public-only metadata request", ErrRedirectBlocked, resp.StatusCode))
 		case hasCredentials:
 			if resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			return nil, g.recordAndWrapError(req, &NetworkError{
-				Phase:       PhaseRedirectBlocked,
-				MayHaveSent: true,
-				Err:         fmt.Errorf("%w: HTTP %d blocked on credentialed request", ErrRedirectBlocked, resp.StatusCode),
-			})
+			return nil, g.recordAndWrapPhaseError(req, PhaseRedirectBlocked, true, fmt.Errorf("%w: HTTP %d blocked on credentialed request", ErrRedirectBlocked, resp.StatusCode))
 		case !g.allowPublicRedirects:
 			if resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			return nil, g.recordAndWrapError(req, &NetworkError{
-				Phase:       PhaseRedirectBlocked,
-				MayHaveSent: true,
-				Err:         fmt.Errorf("%w: HTTP %d blocked (allow_public_redirects is false)", ErrRedirectBlocked, resp.StatusCode),
-			})
+			return nil, g.recordAndWrapPhaseError(req, PhaseRedirectBlocked, true, fmt.Errorf("%w: HTTP %d blocked (allow_public_redirects is false)", ErrRedirectBlocked, resp.StatusCode))
 		default:
 			// Public source with allow_public_redirects == true and no credentials:
 			// Only standard redirect statuses with Location may proceed to http.Client.CheckRedirect.
@@ -1058,11 +1042,7 @@ func (g *NetworkGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 				if resp.Body != nil {
 					_ = resp.Body.Close()
 				}
-				return nil, g.recordAndWrapError(req, &NetworkError{
-					Phase:       PhaseRedirectBlocked,
-					MayHaveSent: true,
-					Err:         fmt.Errorf("%w: HTTP %d is not an allowed redirect", ErrRedirectBlocked, resp.StatusCode),
-				})
+				return nil, g.recordAndWrapPhaseError(req, PhaseRedirectBlocked, true, fmt.Errorf("%w: HTTP %d is not an allowed redirect", ErrRedirectBlocked, resp.StatusCode))
 			}
 		}
 	}
@@ -1249,20 +1229,14 @@ func (g *NetworkGuard) validateDialIP(
 		return fmt.Errorf("%w: target %s resolved to restricted IP %s", ErrSSRFBlocked, host, ip.String())
 	}
 
-	if g.isIPAllowed(host, ip, port) {
+	if g.isAllowedLoopbackIP(host, ip, port) {
 		return nil
 	}
 	return fmt.Errorf("%w: target %s resolved to restricted IP %s", ErrSSRFBlocked, host, ip.String())
 }
 
-func (g *NetworkGuard) isIPAllowed(origHost string, ip netip.Addr, port string) bool {
-	ip = ip.Unmap()
-	if !ip.IsValid() {
-		return false
-	}
-	if !isRestrictedIP(ip) {
-		return true
-	}
+func (g *NetworkGuard) isAllowedLoopbackIP(origHost string, ip netip.Addr, port string) bool {
+	// Caller (validateDialIP) already unmapped, validated, and confirmed isRestrictedIP(ip).
 	// Restricted IP: ONLY explicitly authorized exact loopback ip:port is permitted.
 	if !g.allowLoopbackConfig || !ip.IsLoopback() || ip.Zone() != "" {
 		return false
@@ -1646,18 +1620,19 @@ func authBindingMatchesTargetAndMethod(b AuthBinding, req *http.Request) bool {
 	return true
 }
 
-func authBindingMatchesExact(b AuthBinding, req *http.Request) bool {
-	if !authBindingMatchesTargetAndMethod(b, req) {
-		return false
-	}
+func normalizedAuthBindingPath(b AuthBinding, req *http.Request) string {
 	reqPath := req.URL.Path
 	if reqPath == "" {
 		reqPath = "/"
 	}
-	matchPath := reqPath
 	if b.RequirePublicOnly {
-		matchPath = strings.ToLower(reqPath)
+		return strings.ToLower(reqPath)
 	}
+	return reqPath
+}
+
+func authBindingMatchesExactPath(b AuthBinding, req *http.Request) (matchedExact bool, allowed bool) {
+	matchPath := normalizedAuthBindingPath(b, req)
 	for _, exact := range b.ExactPaths {
 		target := exact
 		if b.RequirePublicOnly {
@@ -1665,15 +1640,23 @@ func authBindingMatchesExact(b AuthBinding, req *http.Request) bool {
 		}
 		if matchPath == target {
 			if b.DisallowQueryExact && req.URL.RawQuery != "" {
-				return false
+				return true, false
 			}
 			if !queryParamsAllowed(req.URL.RawQuery, b.AllowedQueryParams) {
-				return false
+				return true, false
 			}
-			return true
+			return true, true
 		}
 	}
-	return false
+	return false, false
+}
+
+func authBindingMatchesExact(b AuthBinding, req *http.Request) bool {
+	if !authBindingMatchesTargetAndMethod(b, req) {
+		return false
+	}
+	_, allowed := authBindingMatchesExactPath(b, req)
+	return allowed
 }
 
 // authBindingMatchesRequest enforces exact 5-tuple matching:
@@ -1682,40 +1665,18 @@ func authBindingMatchesRequest(b AuthBinding, req *http.Request) bool {
 	if !authBindingMatchesTargetAndMethod(b, req) {
 		return false
 	}
-
-	reqPath := req.URL.Path
-	if reqPath == "" {
-		reqPath = "/"
-	}
-	matchPath := reqPath
-	if b.RequirePublicOnly {
-		matchPath = strings.ToLower(reqPath)
+	if matchedExact, allowed := authBindingMatchesExactPath(b, req); matchedExact {
+		return allowed
 	}
 
-	// 1. Check ExactPaths
-	for _, exact := range b.ExactPaths {
-		target := exact
-		if b.RequirePublicOnly {
-			target = strings.ToLower(exact)
-		}
-		if matchPath == target {
-			if b.DisallowQueryExact && req.URL.RawQuery != "" {
-				return false
-			}
-			if !queryParamsAllowed(req.URL.RawQuery, b.AllowedQueryParams) {
-				return false
-			}
-			return true
-		}
-	}
-
+	reqPath := normalizedAuthBindingPath(b, req)
 	// 2. Check PathPrefixes with strict path-segment boundary protection.
 	for _, prefix := range b.PathPrefixes {
 		target := prefix
 		if b.RequirePublicOnly {
 			target = strings.ToLower(prefix)
 		}
-		if pathMatchesPrefixBoundary(matchPath, target) {
+		if pathMatchesPrefixBoundary(reqPath, target) {
 			if !queryParamsAllowed(req.URL.RawQuery, b.AllowedQueryParams) {
 				return false
 			}
@@ -1806,7 +1767,27 @@ func (g *NetworkGuard) recordAndWrapError(req *http.Request, err error) error {
 		if existing.Message != "" {
 			rawMsg = existing.Message
 		}
+		if existing.Err != nil {
+			err = existing.Err
+		}
 	}
+	return g.recordAndWrapResolvedError(req, phase, mayHaveSent, rawMsg, err)
+}
+
+func (g *NetworkGuard) recordAndWrapPhaseError(req *http.Request, phase NetworkErrorPhase, mayHaveSent bool, err error) error {
+	if err == nil {
+		return nil
+	}
+	return g.recordAndWrapResolvedError(req, phase, mayHaveSent, err.Error(), err)
+}
+
+func (g *NetworkGuard) recordAndWrapResolvedError(
+	req *http.Request,
+	phase NetworkErrorPhase,
+	mayHaveSent bool,
+	rawMsg string,
+	err error,
+) error {
 	redactedMsg := cleanNetworkErrorMessage(phase, g.redactor.RedactString(ScrubURLUserinfo(rawMsg)))
 
 	var method, rawURL string

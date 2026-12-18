@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -199,8 +200,8 @@ func (p *pluginsController) init() {
 	p.approveDerived = mygoui.NewSignal(false)
 	p.approvedDerivedFingerprint = mygoui.NewSignal("")
 	p.derivedDiff = mygoui.NewSignalFunc(derivedTargetsDiff{}, derivedTargetsDiffEqual)
-	p.syncingInstances = mygoui.NewSignalFunc(map[string]bool{}, stringBoolMapEqual)
-	p.testingInstances = mygoui.NewSignalFunc(map[string]bool{}, stringBoolMapEqual)
+	p.syncingInstances = mygoui.NewSignalFunc(map[string]bool{}, maps.Equal)
+	p.testingInstances = mygoui.NewSignalFunc(map[string]bool{}, maps.Equal)
 
 	p.sourceAutoArchive = mygoui.NewSignal(initSourceAutoArchive)
 	p.targetIdemSig = mygoui.NewSignal(initTargetIdem)
@@ -285,7 +286,7 @@ func (p *pluginsController) drainRefreshFromEvent() {
 	}
 }
 
-func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *pluginDetailEditState {
+func (p *pluginsController) loadPluginEditSnapshot(inst domain.PluginInstance) *pluginDetailEditState {
 	manifest := decodePluginManifest(inst.ApprovedManifestJSON)
 	approval := decodeApprovalRecord(inst.ApprovalRecordJSON)
 	baseCfg := decodePluginConfigMap(inst.ConfigJSON)
@@ -322,20 +323,6 @@ func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *p
 		secretPresence = make(map[string]bool)
 	}
 
-	strVals, boolVals := configValuesToDraft(specs, baseCfg)
-	for _, sp := range specs {
-		if sp.Type == configFieldBoolean {
-			p.cfgBoolSignals[sp.Key] = mygoui.NewSignal(boolVals[sp.Key])
-		} else {
-			p.cfgStrSignals[sp.Key] = mygoui.NewSignal(strVals[sp.Key])
-		}
-	}
-	if manifest != nil {
-		for _, ref := range manifest.Permissions.Secrets {
-			_ = p.getOrCreateSecretInput(inst.InstanceID, ref)
-		}
-	}
-
 	var targetRev int64
 	if boundTC != nil {
 		targetRev = boundTC.ConfigRevision
@@ -356,6 +343,24 @@ func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *p
 		InFlightCount:  inFlight,
 		SecretPresence: secretPresence,
 	}
+}
+
+func (p *pluginsController) buildInitialEditState(inst domain.PluginInstance) *pluginDetailEditState {
+	snap := p.loadPluginEditSnapshot(inst)
+	strVals, boolVals := configValuesToDraft(snap.ConfigSpecs, snap.BaseConfig)
+	for _, sp := range snap.ConfigSpecs {
+		if sp.Type == configFieldBoolean {
+			p.cfgBoolSignals[sp.Key] = mygoui.NewSignal(boolVals[sp.Key])
+		} else {
+			p.cfgStrSignals[sp.Key] = mygoui.NewSignal(strVals[sp.Key])
+		}
+	}
+	if snap.Manifest != nil {
+		for _, ref := range snap.Manifest.Permissions.Secrets {
+			_ = p.getOrCreateSecretInput(inst.InstanceID, ref)
+		}
+	}
+	return snap
 }
 
 func formatSecretPresenceKey(presence map[string]bool) string {
@@ -478,96 +483,43 @@ func (p *pluginsController) SelectedInstancePeek() *domain.PluginInstance {
 }
 
 func (p *pluginsController) loadEditState(inst domain.PluginInstance, resetForm bool) {
-	manifest := decodePluginManifest(inst.ApprovedManifestJSON)
-	approval := decodeApprovalRecord(inst.ApprovalRecordJSON)
-	baseCfg := decodePluginConfigMap(inst.ConfigJSON)
+	snap := p.loadPluginEditSnapshot(inst)
 
-	var specs []configFieldSpec
-	if manifest != nil {
-		specs = parseConfigSchemaForManifest(manifest)
-	}
-
-	var boundSource *domain.Source
-	if inst.Kind == domain.PluginKindSource {
-		boundSource = p.loadBoundSourceForInstance(inst.InstanceID)
-	}
-
-	var boundTC *domain.TargetConfig
-	var inFlight int
-	if inst.Kind == domain.PluginKindTarget {
-		if tcs, err := p.svc.ListTargetConfigs(context.Background(), false); err == nil {
-			for i := range tcs {
-				if tcs[i].PluginInstanceID == inst.InstanceID {
-					tc := tcs[i]
-					boundTC = &tc
-					break
-				}
-			}
-		}
-		if boundTC != nil {
-			inFlight = p.countInFlightDeliveries(boundTC.TargetID)
-		}
-	}
-
-	secretPresence, err := p.svc.PluginSecretStatus(context.Background(), inst.InstanceID)
-	if err != nil {
-		secretPresence = make(map[string]bool)
-	}
-
-	if boundSource != nil {
-		p.sourceAutoArchive.Set(boundSource.AutoArchiveOnTerminal)
+	if snap.BoundSource != nil {
+		p.sourceAutoArchive.Set(snap.BoundSource.AutoArchiveOnTerminal)
 	} else {
 		p.sourceAutoArchive.Set(false)
 	}
 
 	if resetForm {
-		strVals, boolVals := configValuesToDraft(specs, baseCfg)
-		for _, sp := range specs {
+		strVals, boolVals := configValuesToDraft(snap.ConfigSpecs, snap.BaseConfig)
+		for _, sp := range snap.ConfigSpecs {
 			if sp.Type == configFieldBoolean {
 				p.getOrCreateCfgBoolSignal(sp.Key).Set(boolVals[sp.Key])
 			} else {
 				p.getOrCreateCfgStrSignal(sp.Key).Set(strVals[sp.Key])
 			}
 		}
-		if boundTC != nil {
-			p.targetIdemSig.Set(string(boundTC.Idempotency))
-			p.targetMaxAttemptsSig.Set(strconv.Itoa(boundTC.MaxAttempts))
+		if snap.TargetConfig != nil {
+			p.targetIdemSig.Set(string(snap.TargetConfig.Idempotency))
+			p.targetMaxAttemptsSig.Set(strconv.Itoa(snap.TargetConfig.MaxAttempts))
 		}
 		p.cfgDirty.Set(false)
 		p.resetDerivedApproval()
 		p.derivedDiff.Set(derivedTargetsDiff{})
 	} else {
-		p.recomputeDerivedDiff(manifest, approval, specs, baseCfg)
+		p.recomputeDerivedDiff(snap.Manifest, snap.Approval, snap.ConfigSpecs, snap.BaseConfig)
 	}
 
 	// Ensure write-only secret input signals exist for THIS instance only (R4).
-	if manifest != nil {
-		for _, ref := range manifest.Permissions.Secrets {
+	if snap.Manifest != nil {
+		for _, ref := range snap.Manifest.Permissions.Secrets {
 			_ = p.getOrCreateSecretInput(inst.InstanceID, ref)
 		}
 	}
 
-	var targetRev int64
-	if boundTC != nil {
-		targetRev = boundTC.ConfigRevision
-	}
-	sourceKeyPart := ""
-	if boundSource != nil {
-		sourceKeyPart = fmt.Sprintf("%s:%t", boundSource.SourceKey, boundSource.AutoArchiveOnTerminal)
-	}
-	p.editState.Set(&pluginDetailEditState{
-		InstanceID:     inst.InstanceID,
-		RevisionKey:    fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s", inst.InstanceID, inst.ApprovedSHA256, inst.UpdatedAt, targetRev, inFlight, sourceKeyPart, formatSecretPresenceKey(secretPresence)),
-		Manifest:       manifest,
-		Approval:       approval,
-		BaseConfig:     baseCfg,
-		ConfigSpecs:    specs,
-		BoundSource:    boundSource,
-		TargetConfig:   boundTC,
-		InFlightCount:  inFlight,
-		SecretPresence: secretPresence,
-		DerivedDiff:    p.derivedDiff.Peek(),
-	})
+	snap.DerivedDiff = p.derivedDiff.Peek()
+	p.editState.Set(snap)
 }
 
 func (p *pluginsController) countInFlightDeliveries(targetID string) int {
@@ -1770,24 +1722,14 @@ func pluginInstancesEqual(a, b []domain.PluginInstance) bool {
 			a[i].Status != b[i].Status ||
 			a[i].ApprovedSHA256 != b[i].ApprovedSHA256 ||
 			a[i].UpdatedAt != b[i].UpdatedAt ||
-			!optionalStringEqual(a[i].LastRunAt, b[i].LastRunAt) ||
-			!optionalStringEqual(a[i].LastErrorSummary, b[i].LastErrorSummary) ||
-			!optionalStringEqual(a[i].NextRunAt, b[i].NextRunAt) ||
+			!equalPtr(a[i].LastRunAt, b[i].LastRunAt) ||
+			!equalPtr(a[i].LastErrorSummary, b[i].LastErrorSummary) ||
+			!equalPtr(a[i].NextRunAt, b[i].NextRunAt) ||
 			string(a[i].ConfigJSON) != string(b[i].ConfigJSON) {
 			return false
 		}
 	}
 	return true
-}
-
-func optionalStringEqual(a, b *string) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
 }
 
 func derivedTargetsDiffEqual(a, b derivedTargetsDiff) bool {
@@ -1819,18 +1761,6 @@ func catalogItemsEqual(a, b []official.CatalogItem) bool {
 
 func reviewDerivedPreviewEqual(a, b reviewDerivedPreviewState) bool {
 	return a.Fingerprint == b.Fingerprint && a.Error == b.Error
-}
-
-func stringBoolMapEqual(a, b map[string]bool) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, va := range a {
-		if vb, ok := b[k]; !ok || va != vb {
-			return false
-		}
-	}
-	return true
 }
 
 func formatArtifactBasename(p string) string {

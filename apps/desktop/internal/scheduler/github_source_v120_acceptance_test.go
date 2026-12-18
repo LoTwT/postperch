@@ -1376,9 +1376,13 @@ export async function testConnection() { return { ok: true }; }
 		t.Fatalf("EntityGet(#12): obs=%d err=%v", len(eg12.Observations), err)
 	}
 
-	// Verify strict idempotency: repeating ConsolidateLegacyGitHubEntities is a zero-change no-op!
-	if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
-		t.Fatalf("second ConsolidateLegacyGitHubEntities call failed: %v", err)
+	// Verify strict idempotency: reopening via store.Open is a zero-change no-op!
+	stIdem, err := store.Open(ctx, store.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("idempotency store.Open failed: %v", err)
+	}
+	if err := stIdem.Close(); err != nil {
+		t.Fatalf("idempotency store.Close failed: %v", err)
 	}
 
 	// Verify PRAGMA foreign_key_check reports 0 violations!
@@ -2474,11 +2478,7 @@ func TestOfficialGitHubSourceV120R1b1SilentObservedProtectedAcrossReopenAndUncha
 		t.Fatalf("silent CommitSourceBatch: %v", err)
 	}
 
-	// 4. Repeat consolidation + reopen DB via store.Open -> MUST preserve {open, h10Fresh}.
-	if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
-		_ = st.Close()
-		t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
-	}
+	// 4. Reopen DB via store.Open (triggers consolidation check) -> MUST preserve {open, h10Fresh}.
 	if err := st.Close(); err != nil {
 		t.Fatalf("st.Close: %v", err)
 	}

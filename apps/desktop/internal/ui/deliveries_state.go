@@ -1350,7 +1350,7 @@ func deliveryRowItemsEqual(a, b []deliveryRowItem) bool {
 
 func deliveriesListStateEqual(a, b deliveriesListState) bool {
 	return a.errMsg == b.errMsg &&
-		equalOptString(a.nextCursor, b.nextCursor) &&
+		equalPtr(a.nextCursor, b.nextCursor) &&
 		deliveryRowItemsEqual(a.items, b.items)
 }
 
@@ -1366,20 +1366,13 @@ func deliveryEqual(a, b domain.Delivery) bool {
 		a.AttemptCount == b.AttemptCount &&
 		a.MaxAttempts == b.MaxAttempts &&
 		a.SendAttempted == b.SendAttempted &&
-		equalOptString(a.ClaimID, b.ClaimID) &&
-		equalOptString(a.LeaseExpiresAt, b.LeaseExpiresAt) &&
-		equalOptFinalizedBy(a.FinalizedBy, b.FinalizedBy) &&
+		equalPtr(a.ClaimID, b.ClaimID) &&
+		equalPtr(a.LeaseExpiresAt, b.LeaseExpiresAt) &&
+		equalPtr(a.FinalizedBy, b.FinalizedBy) &&
 		bytes.Equal(a.ReceiptJSON, b.ReceiptJSON) &&
 		bytes.Equal(a.ErrorJSON, b.ErrorJSON) &&
 		a.CreatedAt == b.CreatedAt &&
 		a.UpdatedAt == b.UpdatedAt
-}
-
-func equalOptFinalizedBy(a, b *domain.FinalizedBy) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 func deliveryDetailStateEqual(a, b deliveryDetailState) bool {

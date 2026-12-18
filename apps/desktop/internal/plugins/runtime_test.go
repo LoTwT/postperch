@@ -408,7 +408,7 @@ export async function slow() {
 `, srv.URL, srv.URL)
 
 	sb := buildApprovedSandbox(t, src, map[string]any{"endpoint": srv.URL}, func(o *SandboxOptions) {
-		o.RunTimeout = 40 * time.Millisecond
+		o.RunTimeout = 150 * time.Millisecond
 		o.LogCapacity = 8
 		o.DiagnosticCapacity = 8
 	})

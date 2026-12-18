@@ -63,19 +63,64 @@ func WithOfficialCatalog(cat *official.Catalog) Option {
 	}
 }
 
-type resumeHookEntry struct {
+type callbackEntry[T any] struct {
 	id uint64
-	fn func()
+	fn T
 }
 
-type shutdownHookEntry struct {
-	id uint64
-	fn func(context.Context)
+type callbackList[T any] struct {
+	mu      sync.RWMutex
+	nextID  uint64
+	entries []callbackEntry[T]
 }
 
-type retentionPrunedHookEntry struct {
-	id uint64
-	fn func(domain.RetentionRunSummary)
+func (l *callbackList[T]) add(fn T) func() {
+	l.mu.Lock()
+	l.nextID++
+	id := l.nextID
+	l.entries = append(l.entries, callbackEntry[T]{id: id, fn: fn})
+	l.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			for i, entry := range l.entries {
+				if entry.id == id {
+					l.entries = append(l.entries[:i], l.entries[i+1:]...)
+					break
+				}
+			}
+		})
+	}
+}
+
+func (l *callbackList[T]) snapshot() []T {
+	l.mu.RLock()
+	out := make([]T, len(l.entries))
+	for i, entry := range l.entries {
+		out[i] = entry.fn
+	}
+	l.mu.RUnlock()
+	return out
+}
+
+func (l *callbackList[T]) takeAndClear() []T {
+	l.mu.Lock()
+	out := make([]T, len(l.entries))
+	for i, entry := range l.entries {
+		out[i] = entry.fn
+	}
+	l.entries = nil
+	l.mu.Unlock()
+	return out
+}
+
+func (l *callbackList[T]) clear() {
+	l.mu.Lock()
+	l.entries = nil
+	l.mu.Unlock()
 }
 
 // AppService is the single-process composition root owning PostPerch Desktop's SQLite store,
@@ -86,7 +131,6 @@ type AppService struct {
 	paths          DataPaths
 	idGen          domain.IDGenerator
 	store          *store.SQLiteStore
-	entityService  *service.EntityService
 	eventBus       *service.ResourceEventBus
 	leaseTimer     *service.NextDeadlineTimer
 	retention      *retentionRunner
@@ -103,12 +147,10 @@ type AppService struct {
 	unsubSecondInstance func()
 	releaseKeepRunning  func()
 
-	hookMu             sync.RWMutex
-	nextHookID         uint64
-	resumeHooks        []resumeHookEntry
-	shutdownHooks      []shutdownHookEntry
-	secondInstanceSubs []secondInstanceEntry
-	retentionHooks     []retentionPrunedHookEntry
+	resumeHooks        callbackList[func()]
+	shutdownHooks      callbackList[func(context.Context)]
+	secondInstanceSubs callbackList[SecondInstanceHandler]
+	retentionHooks     callbackList[func(domain.RetentionRunSummary)]
 
 	closeOnce sync.Once
 	closeErr  error
@@ -247,72 +289,28 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 		return nil, fmt.Errorf("application: load network settings: %w", err)
 	}
 
-	mgrOpts := scheduler.ManagerOptions{
-		Store:           st,
-		EventBus:        bus,
-		Secrets:         secStore,
-		Clock:           opts.Clock,
-		IDGenerator:     opts.IDGenerator,
-		TimerScheduler:  opts.TimerScheduler,
-		Resolver:        opts.PluginResolver,
-		NetworkSettings: &persistedNetSettings,
-		CatalogRootDir:  paths.PluginCatalogDir,
-		OfficialCatalog: opts.OfficialCatalog,
-		LeaseTTL:        opts.LeaseTTL,
-	}
+	var mgrOpts scheduler.ManagerOptions
 	if opts.PluginSchedulerOptions != nil {
-		override := *opts.PluginSchedulerOptions
-		if override.DiagnosticCapacity > 0 {
-			mgrOpts.DiagnosticCapacity = override.DiagnosticCapacity
-		}
-		if override.DefaultPollInterval > 0 {
-			mgrOpts.DefaultPollInterval = override.DefaultPollInterval
-		}
-		if override.MinPollDelay > 0 {
-			mgrOpts.MinPollDelay = override.MinPollDelay
-		}
-		if override.MaxPollDelay > 0 {
-			mgrOpts.MaxPollDelay = override.MaxPollDelay
-		}
-		if override.InitialBackoff > 0 {
-			mgrOpts.InitialBackoff = override.InitialBackoff
-		}
-		if override.MaxBackoff > 0 {
-			mgrOpts.MaxBackoff = override.MaxBackoff
-		}
-		if override.ResumeJitterMax > 0 {
-			mgrOpts.ResumeJitterMax = override.ResumeJitterMax
-		}
-		if override.RandInt63n != nil {
-			mgrOpts.RandInt63n = override.RandInt63n
-		}
-		if override.TargetRetryDelay > 0 {
-			mgrOpts.TargetRetryDelay = override.TargetRetryDelay
-		}
-		if override.BeforeMarkSendAttempted != nil {
-			mgrOpts.BeforeMarkSendAttempted = override.BeforeMarkSendAttempted
-		}
-		if override.BeforeSubmitReport != nil {
-			mgrOpts.BeforeSubmitReport = override.BeforeSubmitReport
-		}
-		if override.Resolver != nil {
-			mgrOpts.Resolver = override.Resolver
-		}
-		if override.BaseTransport != nil {
-			mgrOpts.BaseTransport = override.BaseTransport
-		}
-		if override.NetworkSettings != nil {
-			mgrOpts.NetworkSettings = override.NetworkSettings
-		}
-		if override.SystemProxyDetector != nil {
-			mgrOpts.SystemProxyDetector = override.SystemProxyDetector
-		}
-		if override.CatalogRootDir != "" {
-			mgrOpts.CatalogRootDir = override.CatalogRootDir
-		}
-		if override.OfficialCatalog != nil {
-			mgrOpts.OfficialCatalog = override.OfficialCatalog
-		}
+		mgrOpts = *opts.PluginSchedulerOptions
+	}
+	mgrOpts.Store = st
+	mgrOpts.EventBus = bus
+	mgrOpts.Secrets = secStore
+	mgrOpts.Clock = opts.Clock
+	mgrOpts.IDGenerator = opts.IDGenerator
+	mgrOpts.TimerScheduler = opts.TimerScheduler
+	mgrOpts.LeaseTTL = opts.LeaseTTL
+	if mgrOpts.Resolver == nil {
+		mgrOpts.Resolver = opts.PluginResolver
+	}
+	if mgrOpts.NetworkSettings == nil {
+		mgrOpts.NetworkSettings = &persistedNetSettings
+	}
+	if mgrOpts.CatalogRootDir == "" {
+		mgrOpts.CatalogRootDir = paths.PluginCatalogDir
+	}
+	if mgrOpts.OfficialCatalog == nil {
+		mgrOpts.OfficialCatalog = opts.OfficialCatalog
 	}
 	pluginMgr := scheduler.NewManager(mgrOpts)
 
@@ -338,7 +336,6 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 		paths:              paths,
 		idGen:              idGen,
 		store:              st,
-		entityService:      service.NewEntityService(st),
 		eventBus:           bus,
 		leaseTimer:         leaseTimer,
 		pluginManager:      pluginMgr,
@@ -386,7 +383,6 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 func (a *AppService) BuildInfo() buildinfo.Info              { return a.buildInfo }
 func (a *AppService) Paths() DataPaths                       { return a.paths }
 func (a *AppService) Store() *store.SQLiteStore              { return a.store }
-func (a *AppService) Entities() *service.EntityService       { return a.entityService }
 func (a *AppService) EventBus() *service.ResourceEventBus    { return a.eventBus }
 func (a *AppService) LeaseTimer() *service.NextDeadlineTimer { return a.leaseTimer }
 func (a *AppService) Plugins() *scheduler.Manager            { return a.pluginManager }
@@ -695,52 +691,52 @@ func (a *AppService) TriageMessage(ctx context.Context, in domain.MessageTriageI
 
 // GetSource retrieves a source identity record by source_key.
 func (a *AppService) GetSource(ctx context.Context, sourceKey string) (domain.Source, error) {
-	return a.entityService.GetSource(ctx, sourceKey)
+	return a.store.SourceGet(ctx, sourceKey)
 }
 
 // ListSources lists active and/or tombstoned logical sources.
 func (a *AppService) ListSources(ctx context.Context, in domain.SourceListInput) ([]domain.Source, error) {
-	return a.entityService.ListSources(ctx, in)
+	return a.store.ListSources(ctx, in)
 }
 
 // ListTombstonedSources lists restorable tombstoned sources (excluding unknown plugin_id="" orphans).
 func (a *AppService) ListTombstonedSources(ctx context.Context, pluginID string) ([]domain.Source, error) {
-	return a.entityService.ListTombstonedSources(ctx, pluginID)
+	return a.store.ListTombstonedSources(ctx, pluginID)
 }
 
 // SetSourceAutoArchiveOnTerminal toggles the opt-in terminal auto-archive setting for a source.
 func (a *AppService) SetSourceAutoArchiveOnTerminal(ctx context.Context, sourceKey string, enabled bool) (domain.Source, error) {
-	return a.entityService.SetSourceAutoArchiveOnTerminal(ctx, sourceKey, enabled)
+	return a.store.SetSourceAutoArchiveOnTerminal(ctx, sourceKey, enabled)
 }
 
 // ListEntities queries inbox entities with filters and stable (last_activity_at DESC, id DESC) keyset pagination.
 func (a *AppService) ListEntities(ctx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
-	return a.entityService.ListEntities(ctx, in)
+	return a.store.EntityList(ctx, in)
 }
 
 // GetEntity retrieves an entity, its head snapshot, and bounded recent observation summaries.
 func (a *AppService) GetEntity(ctx context.Context, in domain.EntityGetInput) (domain.EntityGetOutput, error) {
-	return a.entityService.GetEntity(ctx, in)
+	return a.store.EntityGet(ctx, in)
 }
 
 // SetEntityRead marks an entity read or unread.
 func (a *AppService) SetEntityRead(ctx context.Context, in domain.EntitySetReadInput) (domain.Entity, error) {
-	return a.entityService.SetEntityRead(ctx, in)
+	return a.store.EntitySetRead(ctx, in)
 }
 
 // TriageEntity executes an atomic entity triage update with human protection, CAS, and optional based_on_seq.
 func (a *AppService) TriageEntity(ctx context.Context, in domain.EntityTriageInput) (domain.Entity, error) {
-	return a.entityService.TriageEntity(ctx, in)
+	return a.store.EntityTriage(ctx, in)
 }
 
 // BatchTriageEntities executes a human-only multi-select batch triage update inside one transaction.
 func (a *AppService) BatchTriageEntities(ctx context.Context, in domain.EntityBatchTriageInput) (domain.EntityBatchResult, error) {
-	return a.entityService.BatchTriageEntities(ctx, in)
+	return a.store.EntityBatchTriage(ctx, in)
 }
 
 // BatchSetEntitiesRead executes a human-only multi-select batch read/unread update inside one transaction.
 func (a *AppService) BatchSetEntitiesRead(ctx context.Context, in domain.EntityBatchSetReadInput) (domain.EntityBatchResult, error) {
-	return a.entityService.BatchSetEntitiesRead(ctx, in)
+	return a.store.EntityBatchSetRead(ctx, in)
 }
 
 // GetRetentionSettings reads the persisted controlled retention & pruning policy.
@@ -773,47 +769,21 @@ func (a *AppService) OnRetentionPruned(fn func(domain.RetentionRunSummary)) func
 	if a == nil || fn == nil {
 		return func() {}
 	}
-	a.hookMu.Lock()
-	a.nextHookID++
-	id := a.nextHookID
-	a.retentionHooks = append(a.retentionHooks, retentionPrunedHookEntry{id: id, fn: fn})
-	a.hookMu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			a.hookMu.Lock()
-			defer a.hookMu.Unlock()
-			for i, entry := range a.retentionHooks {
-				if entry.id == id {
-					a.retentionHooks = append(a.retentionHooks[:i], a.retentionHooks[i+1:]...)
-					break
-				}
-			}
-		})
-	}
+	return a.retentionHooks.add(fn)
 }
 
 func (a *AppService) handleRetentionPruned(summary domain.RetentionRunSummary) {
 	if a.eventBus != nil && (summary.EntitiesDeleted > 0 || summary.MessagesDeleted > 0) {
 		a.eventBus.NotifyResourceURIs(domain.ResourceURIInbox)
 	}
-
-	a.hookMu.RLock()
-	hooks := make([]func(domain.RetentionRunSummary), len(a.retentionHooks))
-	for i, entry := range a.retentionHooks {
-		hooks[i] = entry.fn
-	}
-	a.hookMu.RUnlock()
-
-	for _, fn := range hooks {
+	for _, fn := range a.retentionHooks.snapshot() {
 		invokeSafe(func() { fn(summary) })
 	}
 }
 
 // ObserveEntity applies either a silent observed update or appends a new observation with 7x4 triage linkage.
 func (a *AppService) ObserveEntity(ctx context.Context, in domain.EntityObserveInput) (domain.EntityObserveOutput, error) {
-	return a.entityService.ObserveEntity(ctx, in)
+	return a.store.EntityObserve(ctx, in)
 }
 
 // ListEvents reads durable domain events inside a single read-only snapshot transaction.
@@ -827,25 +797,7 @@ func (a *AppService) RegisterResumeHook(fn func()) func() {
 	if fn == nil {
 		return func() {}
 	}
-	a.hookMu.Lock()
-	a.nextHookID++
-	id := a.nextHookID
-	a.resumeHooks = append(a.resumeHooks, resumeHookEntry{id: id, fn: fn})
-	a.hookMu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			a.hookMu.Lock()
-			defer a.hookMu.Unlock()
-			for i, entry := range a.resumeHooks {
-				if entry.id == id {
-					a.resumeHooks = append(a.resumeHooks[:i], a.resumeHooks[i+1:]...)
-					break
-				}
-			}
-		})
-	}
+	return a.resumeHooks.add(fn)
 }
 
 // RegisterShutdownHook registers a pre-core cleanup callback executed in LIFO order at the start
@@ -854,25 +806,7 @@ func (a *AppService) RegisterShutdownHook(fn func(context.Context)) func() {
 	if fn == nil {
 		return func() {}
 	}
-	a.hookMu.Lock()
-	a.nextHookID++
-	id := a.nextHookID
-	a.shutdownHooks = append(a.shutdownHooks, shutdownHookEntry{id: id, fn: fn})
-	a.hookMu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			a.hookMu.Lock()
-			defer a.hookMu.Unlock()
-			for i, entry := range a.shutdownHooks {
-				if entry.id == id {
-					a.shutdownHooks = append(a.shutdownHooks[:i], a.shutdownHooks[i+1:]...)
-					break
-				}
-			}
-		})
-	}
+	return a.shutdownHooks.add(fn)
 }
 
 // OnSecondInstance registers a callback invoked when a second launch forwards to this instance.
@@ -880,53 +814,20 @@ func (a *AppService) OnSecondInstance(fn SecondInstanceHandler) func() {
 	if fn == nil {
 		return func() {}
 	}
-	a.hookMu.Lock()
-	a.nextHookID++
-	id := a.nextHookID
-	a.secondInstanceSubs = append(a.secondInstanceSubs, secondInstanceEntry{id: id, fn: fn})
-	a.hookMu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			a.hookMu.Lock()
-			defer a.hookMu.Unlock()
-			for i, entry := range a.secondInstanceSubs {
-				if entry.id == id {
-					a.secondInstanceSubs = append(a.secondInstanceSubs[:i], a.secondInstanceSubs[i+1:]...)
-					break
-				}
-			}
-		})
-	}
+	return a.secondInstanceSubs.add(fn)
 }
 
 func (a *AppService) handleResume() {
 	if a.leaseTimer != nil {
 		invokeSafe(a.leaseTimer.OnResume)
 	}
-
-	a.hookMu.RLock()
-	hooks := make([]func(), len(a.resumeHooks))
-	for i, entry := range a.resumeHooks {
-		hooks[i] = entry.fn
-	}
-	a.hookMu.RUnlock()
-
-	for _, fn := range hooks {
+	for _, fn := range a.resumeHooks.snapshot() {
 		invokeSafe(fn)
 	}
 }
 
 func (a *AppService) handleSecondInstance(args []string, workingDir string) {
-	a.hookMu.RLock()
-	subs := make([]SecondInstanceHandler, len(a.secondInstanceSubs))
-	for i, entry := range a.secondInstanceSubs {
-		subs[i] = entry.fn
-	}
-	a.hookMu.RUnlock()
-
-	for _, fn := range subs {
+	for _, fn := range a.secondInstanceSubs.snapshot() {
 		invokeSafe(func() { fn(args, workingDir) })
 	}
 }
@@ -945,16 +846,10 @@ func (a *AppService) Close() error {
 	a.closeOnce.Do(func() {
 		var errs []error
 
-		a.hookMu.Lock()
-		shutdownHooks := make([]func(context.Context), len(a.shutdownHooks))
-		for i, entry := range a.shutdownHooks {
-			shutdownHooks[i] = entry.fn
-		}
-		a.shutdownHooks = nil
-		a.resumeHooks = nil
-		a.secondInstanceSubs = nil
-		a.retentionHooks = nil
-		a.hookMu.Unlock()
+		shutdownHooks := a.shutdownHooks.takeAndClear()
+		a.resumeHooks.clear()
+		a.secondInstanceSubs.clear()
+		a.retentionHooks.clear()
 
 		if len(shutdownHooks) > 0 {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownHookTTL)

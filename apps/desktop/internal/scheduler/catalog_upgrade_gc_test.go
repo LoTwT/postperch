@@ -452,8 +452,8 @@ func TestReauthorizeUpgradeRejectsIdentityMismatchAndRollsBackOnFailure(t *testi
 	// Put instance into reapproval_required to ensure failed upgrades NEVER clear the redline.
 	errSum := "simulated hash mismatch"
 	nowISO := domain.FormatUTC(time.Now().UTC())
-	if _, err := st.PluginInstanceRecordRunState(ctx, inst.InstanceID, domain.PluginStatusReapprovalRequired, &nowISO, &errSum, nil); err != nil {
-		t.Fatalf("mark reapproval_required: %v", err)
+	if _, matched, err := st.PluginInstanceRecordRunStateIfMatching(ctx, inst.InstanceID, approvalExpectationFromInstance(inst), domain.PluginStatusReapprovalRequired, &nowISO, &errSum, nil); err != nil || !matched {
+		t.Fatalf("mark reapproval_required: matched=%v err=%v", matched, err)
 	}
 
 	// Case 1: Different manifest.ID must be rejected.
@@ -1568,7 +1568,7 @@ export async function deliver(delivery, message) {
 			mgrV2 := NewManager(ManagerOptions{
 				Store: st, EventBus: bus, Secrets: newMemSecretsStore(),
 				CatalogRootDir: catalogRoot, OfficialCatalog: catV2,
-				BeforeMarkSendAttempted: func(del domain.Delivery) {
+				beforeMarkSendAttempted: func(del domain.Delivery) {
 					if del.ID == delOut.Delivery.ID && hooked.CompareAndSwap(false, true) {
 						close(paused)
 						<-resume
@@ -2080,8 +2080,8 @@ export async function sync(ctx) {
 				case "reapproval_required":
 					nowISO := domain.FormatUTC(time.Now().UTC())
 					errSum := "tampered"
-					if _, err := st.PluginInstanceRecordRunState(ctx, inst.InstanceID, domain.PluginStatusReapprovalRequired, &nowISO, &errSum, nil); err != nil {
-						t.Fatalf("mark reapproval_required: %v", err)
+					if _, matched, err := st.PluginInstanceRecordRunStateIfMatching(ctx, inst.InstanceID, approvalExpectationFromInstance(inst), domain.PluginStatusReapprovalRequired, &nowISO, &errSum, nil); err != nil || !matched {
+						t.Fatalf("mark reapproval_required: matched=%v err=%v", matched, err)
 					}
 					wantStatus = domain.PluginStatusReapprovalRequired
 				}

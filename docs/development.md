@@ -22,14 +22,16 @@
 
 ### 2.1 Go 质量门禁与 CI（[`.github/workflows/desktop-ci.yml`](../.github/workflows/desktop-ci.yml)）
 
-仓库配置的桌面端 CI [`.github/workflows/desktop-ci.yml`](../.github/workflows/desktop-ci.yml) 包含两个独立 job：**`desktop-go-pure`**（无 Node / 无 `node_modules` 的纯 Go 门禁）与 **`desktop-mcp-ts-interop`**（基于 `apps/desktop/testdata/ts-interop/pnpm-lock.yaml` 与 `POSTPERCH_REQUIRE_TS_INTEROP=1` 强制运行真实 TS SDK 互操作测试）。凡修改 `apps/desktop/` 均必须在本地跑通全套门禁。
+仓库配置的桌面端 CI [`.github/workflows/desktop-ci.yml`](../.github/workflows/desktop-ci.yml) 包含两个独立 job：**`desktop-go-pure`**（无 Node / 无 `node_modules` 的纯 Go 门禁）与 **`desktop-mcp-ts-interop`**（基于 `apps/desktop/testdata/ts-interop/pnpm-lock.yaml` 与 `POSTPERCH_REQUIRE_TS_INTEROP=1` 强制运行真实 TS SDK 互操作测试）。CI 仅对触及 `apps/desktop/**` 或 `.github/workflows/desktop-ci.yml` 的 Ready-for-Review PR（自动跳过 Draft 与纯文档 PR）、`v*` 发版 tag 及手动 `workflow_dispatch` 触发，避免合并后重复双跑。凡修改 `apps/desktop/` 均必须在本地跑通全套门禁。
 
 ```bash
 # 1. 纯 Go 洁净门禁（零 Node / 零 node_modules；TS 互操作子测在缺失 SDK 时自动 skip，不阻断纯 Go 验收）
 cd apps/desktop
 gofmt -l .                                         # 必须输出为空
 GOTOOLCHAIN=auto CGO_ENABLED=0 go vet ./...
+GOTOOLCHAIN=auto CGO_ENABLED=0 go vet -tags postperch_dev ./...
 GOTOOLCHAIN=auto CGO_ENABLED=0 go tool mygo vet
+GOTOOLCHAIN=auto go mod verify
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -count=1 ./...
 GOTOOLCHAIN=auto CGO_ENABLED=1 go test -race -p 2 -timeout 15m -count=1 ./...
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -tags postperch_dev -count=1 ./internal/buildinfo ./internal/secrets ./internal/application
@@ -110,7 +112,7 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./plugins/official
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/scheduler -run 'TestOfficial(GitHubSource|WebhookTarget|RSSSource)'
 
 # 运行真实 Desktop UI 官方目录导入 / 授权同步 / 外发 E2E
-GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficial(GitHubSource|WebhookTarget|CatalogUI)'
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficial(GitHubSource|WebhookTarget|RSSSource|CatalogUI)'
 
 # 运行 M5 完整端到端验收（需 Node.js >= 26 与 @modelcontextprotocol/sdk，经
 # apps/desktop/testdata/ts-interop/node_modules 或 POSTPERCH_MCP_SDK_DIR 提供；强制不静默跳过）：
@@ -188,7 +190,7 @@ POSTPERCH_DATA_DIR=/private/tmp/postperch-manual-check \
 - `apps/desktop/internal/buildinfo/`：`apps/desktop/VERSION` 解析与 SemVer/短版本号派生、`mygo.json` 禁含 `version` 校验、`build-macos.sh` 独立环境参数/产物校验、`THIRD_PARTY_NOTICES` 覆盖全部链接模块校验。
 - `apps/desktop/internal/domain/`：时间格式、游标编解码、三态补丁、高精度 JSON 等价比较、全文搜索与批量分拣校验、网络代理与数据保留策略校验、目标配置失配与重试矩阵单元测试。
 - `apps/desktop/internal/store/`：独立 Schema v5 初始化（含 `sources`、`entities`、`used_instance_ids`、`app_settings`、`entity_search_docs`、`entity_search_fts` 表）、v1/v2/v3/v4 → v5 单事务有序无损升级与 `verifyDesktopSchemaV5` 校验、全部 7 处写路径 FTS5 强一致与防注入搜索、人工单事务批量分拣、全程 `foreign_keys = ON` 的循环外键破环微批清理与 `events_pruned_through_seq`/`gap_detected` 事件清理、`application_id` 校验与拒开非空 v0 / 旧非 Desktop v1 / 高版本库、`R1-a` 独立清理上下文回滚与坏连接丢弃、7×4 分拣联动矩阵与 `human_dismiss_protected` 防多步绕过保护、`R5-a`/`R5-b` 交付状态机、单调 `resource_watermarks` 与 `pending_dispatches` 测试。
-- `apps/desktop/internal/service/`：`EntityService` 实体门面、`F9` 释放写锁后逐监听器 `recover()` 异常隔离 EventBus 与 `NextDeadlineTimer` 单闹钟测试。
+- `apps/desktop/internal/service/`：`F9` 释放写锁后逐监听器 `recover()` 异常隔离 EventBus 与 `NextDeadlineTimer` 单闹钟测试。
 - `apps/desktop/internal/secrets/`：编译期隔离测试（默认生产构建拒绝/忽略 `POSTPERCH_DEV_SECRETS_FILE`；`-tags postperch_dev` 验证 `0600` 与拒 symlink）。
 - `apps/desktop/internal/mcpserver/`：回环/`Host`/`Origin`/Bearer Token/精确 5 工具（`entity_list` 含 `query`、`entity_get`、`entity_triage`、`message_get`、`event_list` 含 `pruned_through_seq`/`gap_detected`）与 2 资源白名单/轮换断 SSE（`F12`）及受 `POSTPERCH_REQUIRE_TS_INTEROP=1` 门控的真实 TS `@modelcontextprotocol/sdk` Client 互操作测试（严格 2 级 SDK 探测：`POSTPERCH_MCP_SDK_DIR` > `apps/desktop/testdata/ts-interop/node_modules`）。
 - `apps/desktop/plugins/official/`：只读官方插件目录（`catalog.go`）、三款内嵌单文件官方插件源码（`github-source v1.2.0`、`webhook-target v1.0.0`、`rss-source v1.0.0`）与静态 Manifest / `moejs.CompileTS` 校验测试。

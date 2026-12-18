@@ -146,15 +146,6 @@ func IsValidRFC3339(value string) bool {
 	return err == nil
 }
 
-// ParseRFC3339 strictly parses an RFC 3339 timestamp with timezone into UTC time.
-func ParseRFC3339(value string) (time.Time, error) {
-	parsed, err := parseRFC3339Strict(value)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return parsed.exact, nil
-}
-
 // NormalizeRFC3339UTC parses an RFC 3339 timestamp with timezone and formats it as a fixed
 // 3-digit millisecond UTC timestamp (2006-01-02T15:04:05.000Z), flooring sub-millisecond digits.
 func NormalizeRFC3339UTC(value string) (string, error) {

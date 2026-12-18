@@ -106,27 +106,6 @@ func (s *SQLiteStore) SourceGet(ctx context.Context, sourceKey string) (domain.S
 	return src, nil
 }
 
-// SourceGetByBoundInstance fetches the active source bound to a source plugin instance.
-func (s *SQLiteStore) SourceGetByBoundInstance(ctx context.Context, instanceID string) (domain.Source, error) {
-	if strings.TrimSpace(instanceID) == "" {
-		return domain.Source{}, domain.InvalidArgument("instance_id must be a non-empty string")
-	}
-	src, err := scanSource(
-		s.db.QueryRowContext(
-			ctx,
-			"SELECT "+sourceSelectColumns+" FROM sources WHERE bound_instance_id = ? AND status = 'active'",
-			instanceID,
-		),
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Source{}, domain.NotFound(fmt.Sprintf("active source for instance %q not found", instanceID))
-	}
-	if err != nil {
-		return domain.Source{}, fmt.Errorf("query source by bound instance %q: %w", instanceID, err)
-	}
-	return src, nil
-}
-
 // ListSources lists persisted sources with optional status and plugin_id filters.
 func (s *SQLiteStore) ListSources(ctx context.Context, in domain.SourceListInput) ([]domain.Source, error) {
 	var conditions []string
