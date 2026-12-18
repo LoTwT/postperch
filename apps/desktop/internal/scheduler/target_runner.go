@@ -203,7 +203,9 @@ func (r *TargetRunner) RetireTargetInstance(targetID, targetInstanceID string) {
 	stopping := r.stopping.Load()
 	w, ok := r.workers[targetID]
 	if ok {
-		delete(r.workers, targetID)
+		// R2-a.1: Keep w registered in r.workers[targetID] until w finishes its current
+		// in-flight delivery and detaches itself in runWorker() so at most one worker ever
+		// runs concurrently for targetID (preserving strict per-target serial delivery).
 		if targetInstanceID != "" {
 			w.mu.Lock()
 			w.retiredInstances = append(w.retiredInstances, targetInstanceID)
@@ -218,21 +220,18 @@ func (r *TargetRunner) RetireTargetInstance(targetID, targetInstanceID string) {
 		return
 	}
 	if targetInstanceID != "" {
-		// Always settle orphaned pending rows for this soft-deleted target_instance_id immediately
-		// (even while an active worker finishes an in-flight delivery, and also re-checked idempotently
-		// on worker exit) without ever touching any newly reinstalled instance for targetID.
+		// Always settle orphaned pending rows for this soft-deleted target_instance_id
+		// strictly scoped to targetInstanceID (never touching a reinstalled target).
 		r.settleOrphanedTargetInstance(targetInstanceID)
-		// R2-a: If a new Target plugin reusing targetID was concurrently installed and queued
-		// deliveries while the old worker was still registered in r.workers, spawn a fresh worker
-		// so the new instance's wakeup is never swallowed by old worker retirement.
-		r.wakeTargetIfActiveWorkRemains(targetID)
+		// R2-a.1: Only spawn a fresh worker here when NO live worker exists for targetID.
+		// If a live worker exists, runWorker() hands off to a new worker strictly after
+		// finishing its in-flight delivery and removing itself from r.workers[targetID].
+		if !ok {
+			r.wakeTargetIfActiveWorkRemains(targetID)
+		}
 		return
 	}
-	if ok {
-		r.wakeTargetIfActiveWorkRemains(targetID)
-		return
-	}
-	if !started {
+	if ok || !started {
 		return
 	}
 	// Legacy fallback when caller did not provide targetInstanceID: only settle if targetID has no
@@ -412,7 +411,7 @@ func (r *TargetRunner) BeginStop() {
 }
 
 // Stop stops claiming new deliveries immediately, waits for all in-flight deliver calls
-// and their DeliveryReport/DeliveryAbandon commits within ctx, and cancels only if ctx expires.
+// and their DeliveryReport/DeliveryAbandon commits within ctx, and cancels & returns if ctx expires.
 func (r *TargetRunner) Stop(ctx context.Context) {
 	r.BeginStop()
 
@@ -422,22 +421,37 @@ func (r *TargetRunner) Stop(ctx context.Context) {
 		close(done)
 	}()
 
+	if ctx == nil {
+		<-done
+		r.inflightCancel()
+		return
+	}
+
 	select {
 	case <-done:
 		r.inflightCancel()
 	case <-ctx.Done():
+		// R3-b.1: Honor the shutdown ctx budget rather than blocking unconditionally on <-done
+		// (which would self-deadlock if a synchronous EventBus listener on a worker goroutine
+		// re-entrantly called Manager.Close). Manager.Close subsequently closes sandboxes and
+		// seals SQLiteStore access so resuming workers exit cleanly without DB errors.
 		r.inflightCancel()
-		<-done
 	}
 }
 
 func (r *TargetRunner) runWorker(w *targetWorker) {
 	defer func() {
+		retired := w.retired.Load()
 		r.mu.Lock()
 		if r.workers[w.targetID] == w {
 			delete(r.workers, w.targetID)
 		}
 		r.mu.Unlock()
+		// R2-a.1: Hand off to a fresh worker strictly AFTER removing w from r.workers[targetID]
+		// so at most one worker ever executes for targetID at any moment.
+		if retired && !r.stopping.Load() {
+			r.wakeTargetIfActiveWorkRemains(w.targetID)
+		}
 		r.workerWG.Done()
 	}()
 	for {
@@ -447,7 +461,6 @@ func (r *TargetRunner) runWorker(w *targetWorker) {
 		case <-w.retireCh:
 			if !r.stopping.Load() {
 				r.settleRetiredTargetInstances(w)
-				r.wakeTargetIfActiveWorkRemains(w.targetID)
 			}
 			return
 		case <-w.wakeCh:
@@ -458,7 +471,6 @@ func (r *TargetRunner) runWorker(w *targetWorker) {
 			if w.retired.Load() {
 				if !r.stopping.Load() {
 					r.settleRetiredTargetInstances(w)
-					r.wakeTargetIfActiveWorkRemains(w.targetID)
 				}
 				return
 			}

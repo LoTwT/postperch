@@ -618,9 +618,17 @@ export async function deliver(delivery) {
 			t.Fatalf("UninstallPlugin: %v", err)
 		}
 		tr := h.mgr.TargetRunner()
-		tr.mu.Lock()
-		_, hasWorker := tr.workers["tgt-p210"]
-		tr.mu.Unlock()
+		workerDeadline := time.Now().Add(2 * time.Second)
+		hasWorker := true
+		for time.Now().Before(workerDeadline) {
+			tr.mu.Lock()
+			_, hasWorker = tr.workers["tgt-p210"]
+			tr.mu.Unlock()
+			if !hasWorker {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		if hasWorker {
 			t.Fatal("P2-11: expected retired target worker removed from r.workers")
 		}
@@ -1759,4 +1767,544 @@ export async function deliver() { return { outcome: "delivered" }; }
 	if err := st.Close(); err != nil {
 		t.Fatalf("store.Close: %v", err)
 	}
+}
+
+// TestAuditPR2_R2a1_ConcurrentReinstallPreservesSingleWorkerSerialOrder deterministically
+// reproduces R2-a.1:
+//  1. Old Target inst1 has an active idle worker in r.workers[target_id].
+//  2. UninstallPlugin(inst1) commits DB deletion and blocks inside SecretsStore.Delete().
+//  3. A new Target inst2 reusing the SAME target_id is installed; its 1st delivery d1 is picked up
+//     by the still-registered worker and blocks in BeforeMarkSendAttempted.
+//  4. A 2nd delivery d2 for inst2 is created, then UninstallPlugin(inst1) resumes and completes
+//     while d1 remains blocked.
+//  5. While d1 is blocked, ONLY 1 worker may exist for target_id and d2 MUST remain pending
+//     (never overtaking d1). Once d1 is released, d1 and d2 must complete strictly in order [d1, d2].
+func TestAuditPR2_R2a1_ConcurrentReinstallPreservesSingleWorkerSerialOrder(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		orderMu    sync.Mutex
+		order      []string
+		hits2      atomic.Int32
+		d1IDRef    atomic.Value
+		d1Blocked  = make(chan struct{})
+		d1Release  = make(chan struct{})
+		d1BlockOne sync.Once
+	)
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		orderMu.Lock()
+		order = append(order, body.ID)
+		orderMu.Unlock()
+		hits2.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv2.Close()
+
+	st, err := store.Open(ctx, store.Options{
+		DBPath:   filepath.Join(t.TempDir(), "r2a1.sqlite"),
+		LeaseTTL: 4 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	bus := service.NewResourceEventBus()
+	detachBus := bus.AttachStore(st)
+
+	blockSec := &blockingDeleteSecretsStore{
+		SecretsStore: newMemSecretsStore(),
+		enteredCh:    make(chan struct{}),
+		releaseCh:    make(chan struct{}),
+	}
+	mgr := NewManager(ManagerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  blockSec,
+		LeaseTTL: 4 * time.Second,
+		BeforeMarkSendAttempted: func(del domain.Delivery) {
+			if targetID, _ := d1IDRef.Load().(string); targetID != "" && del.ID == targetID {
+				d1BlockOne.Do(func() {
+					close(d1Blocked)
+					<-d1Release
+				})
+			}
+		},
+	})
+	if err := mgr.Start(ctx); err != nil {
+		detachBus()
+		bus.Close()
+		_ = st.Close()
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		mgr.Close(closeCtx)
+		detachBus()
+		bus.Close()
+		_ = st.Close()
+	})
+
+	tgtPath := writeAuditPluginFile(t, "r2a1-tgt.ts", `/* @postperch-manifest
+{
+  "id": "postperch.audit-r2a1-tgt",
+  "name": "R2-a.1 Target",
+  "version": "1.0.0",
+  "role": "target",
+  "entry": "r2a1-tgt.ts",
+  "permissions": {
+    "secrets": ["api_key"],
+    "network": { "allow_loopback_config": true, "derive_hosts_from_config": ["url"] }
+  },
+  "config_schema": { "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] }
+}
+*/
+export async function deliver(delivery, message) {
+  await host.http.request({ method: "POST", url: host.config.get("url"), body: JSON.stringify({ id: delivery.delivery_id }) });
+  return { outcome: "delivered", receipt: { ok: true } };
+}
+`)
+	preview, err := mgr.PreviewArtifact(tgtPath, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	inst1, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		ArtifactPath:           tgtPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"url": srv1.URL + "/send"},
+		Secrets:                map[string]string{"api_key": "old-secret"},
+		TargetID:               "tgt-r2a1",
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin inst1: %v", err)
+	}
+
+	// Warm up worker for tgt-r2a1 so w1 is registered and idle in r.workers["tgt-r2a1"].
+	m0, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID: "src-r2a1", ExternalID: "ext-r2a1-0", Kind: "note", Title: "M0", Content: "C0", ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate m0: %v", err)
+	}
+	d0Out, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: m0.Message.ID,
+		TargetID:  "tgt-r2a1",
+		RequestID: "req-r2a1-0",
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreate d0: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, _ := st.DeliveryGet(ctx, d0Out.Delivery.ID); got.Status == domain.DeliveryStatusDelivered {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Start UninstallPlugin(inst1): commits DB delete, pauses in SecretsStore.Delete().
+	uninstallErrCh := make(chan error, 1)
+	go func() {
+		uninstallErrCh <- mgr.UninstallPlugin(context.Background(), inst1.InstanceID)
+	}()
+	select {
+	case <-blockSec.enteredCh:
+	case <-time.After(3 * time.Second):
+		close(blockSec.releaseCh)
+		t.Fatal("timed out waiting for UninstallPlugin to enter SecretsStore.Delete")
+	}
+
+	// Reinstall inst2 with the SAME target_id="tgt-r2a1".
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		ArtifactPath:           tgtPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"url": srv2.URL + "/send"},
+		Secrets:                map[string]string{"api_key": "new-secret"},
+		TargetID:               "tgt-r2a1",
+	}); err != nil {
+		close(blockSec.releaseCh)
+		t.Fatalf("InstallPlugin inst2: %v", err)
+	}
+
+	// Create inst2's 1st delivery d1 and block it in BeforeMarkSendAttempted on the existing worker.
+	m1, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID: "src-r2a1", ExternalID: "ext-r2a1-1", Kind: "note", Title: "M1", Content: "C1", ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		close(blockSec.releaseCh)
+		t.Fatalf("MessageCreate m1: %v", err)
+	}
+	d1Out, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: m1.Message.ID,
+		TargetID:  "tgt-r2a1",
+		RequestID: "req-r2a1-1",
+	})
+	if err != nil {
+		close(blockSec.releaseCh)
+		t.Fatalf("DeliveryCreate d1: %v", err)
+	}
+	d1IDRef.Store(d1Out.Delivery.ID)
+	mgr.TargetRunner().WakeTarget("tgt-r2a1")
+	select {
+	case <-d1Blocked:
+	case <-time.After(3 * time.Second):
+		close(blockSec.releaseCh)
+		close(d1Release)
+		t.Fatal("timed out waiting for d1 to block in BeforeMarkSendAttempted")
+	}
+
+	// Create inst2's 2nd delivery d2 while d1 is still blocked.
+	m2, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID: "src-r2a1", ExternalID: "ext-r2a1-2", Kind: "note", Title: "M2", Content: "C2", ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		close(blockSec.releaseCh)
+		close(d1Release)
+		t.Fatalf("MessageCreate m2: %v", err)
+	}
+	d2Out, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: m2.Message.ID,
+		TargetID:  "tgt-r2a1",
+		RequestID: "req-r2a1-2",
+	})
+	if err != nil {
+		close(blockSec.releaseCh)
+		close(d1Release)
+		t.Fatalf("DeliveryCreate d2: %v", err)
+	}
+
+	// Resume old inst1 uninstall while keeping d1 STILL blocked.
+	close(blockSec.releaseCh)
+	if uErr := <-uninstallErrCh; uErr != nil {
+		close(d1Release)
+		t.Fatalf("UninstallPlugin inst1: %v", uErr)
+	}
+
+	// Keep d1 blocked briefly and verify NO second worker overtakes d1 to deliver d2!
+	time.Sleep(120 * time.Millisecond)
+
+	d1Mid, err := st.DeliveryGet(ctx, d1Out.Delivery.ID)
+	if err != nil {
+		close(d1Release)
+		t.Fatalf("DeliveryGet d1Mid: %v", err)
+	}
+	d2Mid, err := st.DeliveryGet(ctx, d2Out.Delivery.ID)
+	if err != nil {
+		close(d1Release)
+		t.Fatalf("DeliveryGet d2Mid: %v", err)
+	}
+	tr := mgr.TargetRunner()
+	tr.mu.Lock()
+	workerCount := len(tr.workers)
+	tr.mu.Unlock()
+	if workerCount != 1 {
+		close(d1Release)
+		t.Fatalf("R2-a.1: expected strictly 1 worker for tgt-r2a1 while d1 is in-flight, got %d", workerCount)
+	}
+	if d1Mid.Status != domain.DeliveryStatusClaimed {
+		close(d1Release)
+		t.Fatalf("R2-a.1: expected d1 still claimed while blocked, got %s", d1Mid.Status)
+	}
+	if d2Mid.Status != domain.DeliveryStatusPending || hits2.Load() != 0 {
+		close(d1Release)
+		t.Fatalf("R2-a.1: d2 overtook blocked d1 (double-worker race): d2=%s hits2=%d", d2Mid.Status, hits2.Load())
+	}
+
+	// Release d1: both d1 and d2 must finish strictly in serial order [d1, d2].
+	close(d1Release)
+
+	deadline = time.Now().Add(4 * time.Second)
+	var d1Final, d2Final domain.Delivery
+	for time.Now().Before(deadline) {
+		d1Final, _ = st.DeliveryGet(ctx, d1Out.Delivery.ID)
+		d2Final, _ = st.DeliveryGet(ctx, d2Out.Delivery.ID)
+		if d1Final.Status == domain.DeliveryStatusDelivered && d2Final.Status == domain.DeliveryStatusDelivered {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if d1Final.Status != domain.DeliveryStatusDelivered || d2Final.Status != domain.DeliveryStatusDelivered {
+		t.Fatalf("R2-a.1: expected both d1 and d2 delivered, got d1=%s d2=%s", d1Final.Status, d2Final.Status)
+	}
+	orderMu.Lock()
+	gotOrder := append([]string(nil), order...)
+	orderMu.Unlock()
+	if len(gotOrder) != 2 || gotOrder[0] != d1Out.Delivery.ID || gotOrder[1] != d2Out.Delivery.ID {
+		t.Fatalf("R2-a.1: expected strict serial delivery order [%s %s], got %v",
+			d1Out.Delivery.ID, d2Out.Delivery.ID, gotOrder)
+	}
+}
+
+// TestAuditPR2_R3b1_WorkerSyncDeliveryFailedReentrantCloseDoesNotDeadlock deterministically
+// reproduces R3-b.1 across BOTH worker-side synchronous delivery.failed paths:
+//  1. Normal failed DeliveryReport inside a TargetRunner worker goroutine.
+//  2. Retired TargetRunner worker settling an orphaned pending delivery on exit.
+//
+// In both cases, a synchronous EventBus delivery.failed listener calling Manager.Close(100ms)
+// MUST return within budget without self-deadlocking on TargetRunner.Stop's workerWG.Wait(),
+// and subsequent store.Close() must succeed cleanly with zero "sql: database is closed" errors.
+func TestAuditPR2_R3b1_WorkerSyncDeliveryFailedReentrantCloseDoesNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("failed_delivery_report_worker", func(t *testing.T) {
+		st, err := store.Open(ctx, store.Options{
+			DBPath:   filepath.Join(t.TempDir(), "r3b1-report.sqlite"),
+			LeaseTTL: 4 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		bus := service.NewResourceEventBus()
+		detachBus := bus.AttachStore(st)
+		defer func() {
+			detachBus()
+			bus.Close()
+		}()
+
+		mgr := NewManager(ManagerOptions{
+			Store:    st,
+			EventBus: bus,
+			Secrets:  newMemSecretsStore(),
+			LeaseTTL: 4 * time.Second,
+		})
+		if err := mgr.Start(ctx); err != nil {
+			_ = st.Close()
+			t.Fatalf("mgr.Start: %v", err)
+		}
+
+		tgtPath := writeAuditPluginFile(t, "r3b1-fail-tgt.ts", `/* @postperch-manifest
+{
+  "id": "postperch.audit-r3b1-fail",
+  "name": "R3-b.1 Fail Target",
+  "version": "1.0.0",
+  "role": "target",
+  "entry": "r3b1-fail-tgt.ts"
+}
+*/
+export async function deliver() {
+  return { outcome: "failed", error: { code: "bad_request", message: "permanent failure" } };
+}
+`)
+		installAuditPlugin(t, mgr, tgtPath, nil, "tgt-r3b1-report")
+
+		closeDone := make(chan time.Duration, 1)
+		var closeOnce sync.Once
+		unsub := bus.SubscribeEvents(func(events []domain.DomainEvent) {
+			for _, ev := range events {
+				if ev.Type == domain.EventDeliveryFailed && ev.TargetID != nil && *ev.TargetID == "tgt-r3b1-report" {
+					closeOnce.Do(func() {
+						start := time.Now()
+						closeCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+						defer cancel()
+						mgr.Close(closeCtx)
+						closeDone <- time.Since(start)
+					})
+				}
+			}
+		})
+		defer unsub()
+
+		msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID: "src-r3b1", ExternalID: "ext-r3b1-report", Kind: "note", Title: "T", Content: "C", ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("MessageCreate: %v", err)
+		}
+		delOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+			MessageID: msgOut.Message.ID,
+			TargetID:  "tgt-r3b1-report",
+			RequestID: "req-r3b1-report",
+		})
+		if err != nil {
+			t.Fatalf("DeliveryCreate: %v", err)
+		}
+
+		select {
+		case elapsed := <-closeDone:
+			if elapsed > 2*time.Second {
+				t.Fatalf("R3-b.1(report): Manager.Close took too long (%v)", elapsed)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("R3-b.1(report): worker-stack synchronous delivery.failed listener calling Manager.Close deadlocked")
+		}
+
+		// Close SQLiteStore immediately after Manager.Close returns (AppService.Close order),
+		// then verify the worker exits cleanly without hitting closed SQLite.
+		gotDel, err := st.DeliveryGet(ctx, delOut.Delivery.ID)
+		if err != nil || gotDel.Status != domain.DeliveryStatusFailed {
+			t.Fatalf("R3-b.1(report): expected failed delivery before store.Close, got %+v (err=%v)", gotDel, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("store.Close: %v", err)
+		}
+
+		tr := mgr.TargetRunner()
+		workersDone := make(chan struct{})
+		go func() {
+			tr.workerWG.Wait()
+			close(workersDone)
+		}()
+		select {
+		case <-workersDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("R3-b.1(report): worker did not exit cleanly after re-entrant Manager.Close")
+		}
+	})
+
+	t.Run("retired_worker_settlement", func(t *testing.T) {
+		st, err := store.Open(ctx, store.Options{
+			DBPath:   filepath.Join(t.TempDir(), "r3b1-retire.sqlite"),
+			LeaseTTL: 4 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		bus := service.NewResourceEventBus()
+		detachBus := bus.AttachStore(st)
+		defer func() {
+			detachBus()
+			bus.Close()
+		}()
+
+		d1Paused := make(chan struct{})
+		d1Release := make(chan struct{})
+		var pauseOnce sync.Once
+
+		mgr := NewManager(ManagerOptions{
+			Store:    st,
+			EventBus: bus,
+			Secrets:  newMemSecretsStore(),
+			LeaseTTL: 4 * time.Second,
+			BeforeSubmitReport: func(_ domain.Delivery) {
+				pauseOnce.Do(func() {
+					close(d1Paused)
+					<-d1Release
+				})
+			},
+		})
+		if err := mgr.Start(ctx); err != nil {
+			_ = st.Close()
+			t.Fatalf("mgr.Start: %v", err)
+		}
+
+		tgtPath := writeAuditPluginFile(t, "r3b1-retire-tgt.ts", `/* @postperch-manifest
+{
+  "id": "postperch.audit-r3b1-retire",
+  "name": "R3-b.1 Retire Target",
+  "version": "1.0.0",
+  "role": "target",
+  "entry": "r3b1-retire-tgt.ts"
+}
+*/
+export async function deliver() {
+  return { outcome: "delivered", receipt: { ok: true } };
+}
+`)
+		installAuditPlugin(t, mgr, tgtPath, nil, "tgt-r3b1-retire")
+
+		m1, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID: "src-r3b1", ExternalID: "ext-r3b1-retire-1", Kind: "note", Title: "M1", Content: "C1", ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("MessageCreate m1: %v", err)
+		}
+		if _, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+			MessageID: m1.Message.ID,
+			TargetID:  "tgt-r3b1-retire",
+			RequestID: "req-r3b1-retire-1",
+		}); err != nil {
+			t.Fatalf("DeliveryCreate d1: %v", err)
+		}
+		select {
+		case <-d1Paused:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for d1 to pause in BeforeSubmitReport")
+		}
+
+		m2, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID: "src-r3b1", ExternalID: "ext-r3b1-retire-2", Kind: "note", Title: "M2", Content: "C2", ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			close(d1Release)
+			t.Fatalf("MessageCreate m2: %v", err)
+		}
+		d2Out, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+			MessageID: m2.Message.ID,
+			TargetID:  "tgt-r3b1-retire",
+			RequestID: "req-r3b1-retire-2",
+		})
+		if err != nil {
+			close(d1Release)
+			t.Fatalf("DeliveryCreate d2: %v", err)
+		}
+
+		closeDone := make(chan time.Duration, 1)
+		var closeOnce sync.Once
+		unsub := bus.SubscribeEvents(func(events []domain.DomainEvent) {
+			for _, ev := range events {
+				if ev.Type == domain.EventDeliveryFailed && ev.EntityID == d2Out.Delivery.ID {
+					closeOnce.Do(func() {
+						start := time.Now()
+						closeCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+						defer cancel()
+						mgr.Close(closeCtx)
+						closeDone <- time.Since(start)
+					})
+				}
+			}
+		})
+		defer unsub()
+
+		// Soft-delete target config and retire active worker via legacy RetireTarget(targetID)
+		// so d2 is settled directly by the retiring worker goroutine's settleRetiredTargetInstances!
+		if _, err := st.TargetConfigDelete(ctx, "tgt-r3b1-retire"); err != nil {
+			close(d1Release)
+			t.Fatalf("TargetConfigDelete: %v", err)
+		}
+		mgr.TargetRunner().RetireTarget("tgt-r3b1-retire")
+
+		// Release d1 so the retired worker runs settleRetiredTargetInstances -> delivery.failed -> Manager.Close(100ms).
+		close(d1Release)
+
+		select {
+		case elapsed := <-closeDone:
+			if elapsed > 2*time.Second {
+				t.Fatalf("R3-b.1(retire): Manager.Close took too long (%v)", elapsed)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("R3-b.1(retire): retired worker settlement delivery.failed listener calling Manager.Close deadlocked")
+		}
+
+		gotD2, err := st.DeliveryGet(ctx, d2Out.Delivery.ID)
+		if err != nil || gotD2.Status != domain.DeliveryStatusFailed {
+			t.Fatalf("R3-b.1(retire): expected d2 failed before store.Close, got %+v (err=%v)", gotD2, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("store.Close: %v", err)
+		}
+
+		tr := mgr.TargetRunner()
+		workersDone := make(chan struct{})
+		go func() {
+			tr.workerWG.Wait()
+			close(workersDone)
+		}()
+		select {
+		case <-workersDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("R3-b.1(retire): retired worker did not exit cleanly after re-entrant Manager.Close")
+		}
+	})
 }
