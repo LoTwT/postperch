@@ -243,6 +243,40 @@ func TestCatalogConstructionCloningAndValidation(t *testing.T) {
 	if _, err := NewCatalog(tampered); !errors.Is(err, ErrCatalogItemInvalid) {
 		t.Fatalf("expected ErrCatalogItemInvalid for mismatched sha256, got %v", err)
 	}
+
+	// P2-14(a): EntryFilename must match Manifest.Entry in both NewCatalogFromSources and NewCatalog.
+	if _, err := NewCatalogFromSources(SourceDef{
+		Summary:       "Mismatched entry",
+		EntryFilename: "other-name.ts",
+		SourceBytes:   []byte(sampleCatalogSourceV1),
+	}); !errors.Is(err, ErrCatalogItemInvalid) {
+		t.Fatalf("expected ErrCatalogItemInvalid for mismatched EntryFilename vs Manifest.Entry, got %v", err)
+	}
+	badEntry := fresh.Clone()
+	badEntry.EntryFilename = "other-name.ts"
+	if _, err := NewCatalog(badEntry); !errors.Is(err, ErrCatalogItemInvalid) {
+		t.Fatalf("expected ErrCatalogItemInvalid for mismatched EntryFilename in NewCatalog, got %v", err)
+	}
+
+	// P2-14(a): Declared Name and Version must match embedded manifest.
+	badName := fresh.Clone()
+	badName.Name = "Different Name"
+	if _, err := NewCatalog(badName); !errors.Is(err, ErrCatalogItemInvalid) {
+		t.Fatalf("expected ErrCatalogItemInvalid for mismatched Name, got %v", err)
+	}
+	badVersion := fresh.Clone()
+	badVersion.Version = "9.9.9"
+	if _, err := NewCatalog(badVersion); !errors.Is(err, ErrCatalogItemInvalid) {
+		t.Fatalf("expected ErrCatalogItemInvalid for mismatched Version, got %v", err)
+	}
+
+	// Duplicate ID rejected in NewCatalogFromSources as well.
+	if _, err := NewCatalogFromSources(
+		SourceDef{Summary: "First", EntryFilename: "sample-source.ts", SourceBytes: []byte(sampleCatalogSourceV1)},
+		SourceDef{Summary: "Second", EntryFilename: "sample-source.ts", SourceBytes: []byte(sampleCatalogSourceV1)},
+	); !errors.Is(err, ErrCatalogItemInvalid) {
+		t.Fatalf("expected ErrCatalogItemInvalid for duplicate id in NewCatalogFromSources, got %v", err)
+	}
 }
 
 func TestCatalogPathComponentValidation(t *testing.T) {

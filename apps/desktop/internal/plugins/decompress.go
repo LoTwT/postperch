@@ -193,9 +193,6 @@ func decompressAndLimitResponse(resp *http.Response, maxCompressedBytes, maxDeco
 				return nil, ErrResponseTooLarge
 			}
 			if probeErr != nil && !errors.Is(probeErr, io.EOF) {
-				if isTransportOrContextErr(probeErr) {
-					return nil, probeErr
-				}
 				return nil, probeErr
 			}
 		}

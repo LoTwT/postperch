@@ -65,28 +65,6 @@ func ClaimNotActive(message string) *Error {
 	return &Error{Code: ErrCodeClaimNotActive, Message: message}
 }
 
-func TriageConflict(message string, current Message) *Error {
-	snapshot := current.Clone()
-	return &Error{
-		Code:    ErrCodeTriageConflict,
-		Message: message,
-		Current: &snapshot,
-	}
-}
-
-func HumanTriageProtected(message string, current *Message) *Error {
-	var snapshot *Message
-	if current != nil {
-		cloned := current.Clone()
-		snapshot = &cloned
-	}
-	return &Error{
-		Code:    ErrCodeHumanTriageProtected,
-		Message: message,
-		Current: snapshot,
-	}
-}
-
 func EntityTriageConflict(message string, current Entity) *Error {
 	snapshot := current.Clone()
 	return &Error{

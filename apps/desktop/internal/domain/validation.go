@@ -863,7 +863,7 @@ func ValidatePendingDispatchListInput(in PendingDispatchListInput) error {
 		}
 	}
 	if in.Status != nil && !in.Status.IsValid() {
-		return InvalidArgument(`status must be "pending", "resolved", or "abandoned"`)
+		return InvalidArgument(`status must be "pending"`)
 	}
 	return nil
 }

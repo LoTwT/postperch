@@ -36,7 +36,7 @@ EOF
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o|--out)
-      if [ "$#" -lt 2 ]; then
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "error: missing argument for $1" >&2
         exit 1
       fi
@@ -44,7 +44,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --platform)
-      if [ "$#" -lt 2 ]; then
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "error: missing argument for $1" >&2
         exit 1
       fi
@@ -52,7 +52,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --sign)
-      if [ "$#" -lt 2 ]; then
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "error: missing argument for $1" >&2
         exit 1
       fi
@@ -64,7 +64,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --verify-binary)
-      if [ "$#" -lt 2 ]; then
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "error: missing argument for $1" >&2
         exit 1
       fi
@@ -108,10 +108,40 @@ read_desktop_version() {
   printf '%s' "${found}"
 }
 
-if [ ! -f "${NOTICES_SRC}" ]; then
-  echo "error: THIRD_PARTY_NOTICES not found at ${NOTICES_SRC}" >&2
-  exit 1
-fi
+resolve_abs_path() {
+  local raw="$1"
+  local dir=""
+  local base=""
+  case "${raw}" in
+    /*)
+      printf '%s' "${raw}"
+      return 0
+      ;;
+  esac
+  dir="$(dirname "${raw}")"
+  base="$(basename "${raw}")"
+  if [ -d "${dir}" ]; then
+    printf '%s/%s' "$(cd "${dir}" && pwd)" "${base}"
+  else
+    printf '%s/%s' "$(pwd)" "${raw}"
+  fi
+}
+
+validate_platform() {
+  local target="$1"
+  case "${target}" in
+    *,*)
+      echo "error: --platform must specify a single target, not a comma-separated list (got '${target}')" >&2
+      exit 1
+      ;;
+    darwin/arm64|darwin/amd64|darwin/universal)
+      ;;
+    *)
+      echo "error: --platform must be one of darwin/arm64, darwin/amd64, or darwin/universal (got '${target}')" >&2
+      exit 1
+      ;;
+  esac
+}
 
 verify_ldflags_symbols() {
   if ! (cd "${DESKTOP_DIR}" && GOTOOLCHAIN=auto go doc "${BUILDINFO_PKG}.ProductVersion" >/dev/null 2>&1); then
@@ -136,7 +166,9 @@ verify_built_binary() {
   local expected_exact=""
   local expected_prefix=""
 
-  if [ ! -x "${bin_path}" ]; then
+  bin_path="$(resolve_abs_path "${bin_path}")"
+
+  if [ ! -f "${bin_path}" ] || [ ! -x "${bin_path}" ]; then
     echo "error: built binary is missing or not executable: ${bin_path}" >&2
     exit 1
   fi
@@ -217,6 +249,9 @@ if [ "${PRINT_VERSION}" -eq 1 ]; then
 fi
 
 if [ -n "${VERIFY_BINARY}" ]; then
+  if [ -n "${PLATFORM}" ]; then
+    validate_platform "${PLATFORM}"
+  fi
   verify_built_binary "${VERIFY_BINARY}" "${PLATFORM}" "" "0"
   exit 0
 fi
@@ -245,14 +280,7 @@ if [ -z "${PLATFORM}" ]; then
   PLATFORM="darwin/${HOST_ARCH}"
 fi
 
-case "${PLATFORM}" in
-  darwin/*)
-    ;;
-  *)
-    echo "error: --platform must target darwin/* (got '${PLATFORM}')" >&2
-    exit 1
-    ;;
-esac
+validate_platform "${PLATFORM}"
 
 COMMIT_SHA="$(git -C "${DESKTOP_DIR}" rev-parse HEAD 2>/dev/null || echo "unknown")"
 
@@ -277,7 +305,7 @@ MYGO_LDFLAGS="-X ${BUILDINFO_PKG}.ProductVersion=${STAMPED_PRODUCT_VERSION} -X $
   go tool mygo build \
     -skip-dmg \
     -platform "${PLATFORM}" \
-    -sign "${SIGN_IDENTITY}" \
+    -sign "-" \
     -version "${SHORT_VERSION}" \
     -o "${ABS_OUT_DIR}"
 )

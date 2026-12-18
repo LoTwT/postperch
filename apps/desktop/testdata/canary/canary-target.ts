@@ -181,6 +181,9 @@ export async function deliver(
       phase === "redirect_blocked" ||
       phase === "tls_error"
     ) {
+      if (mayHaveSent) {
+        return { outcome: "unknown", error: errObj };
+      }
       return { outcome: "failed", error: errObj };
     }
     if (!mayHaveSent && (phase === "dns" || phase === "connect_refused")) {

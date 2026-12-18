@@ -165,17 +165,6 @@ func (s *CatalogStore) ValidateAndPinArtifactPath(artifactPath string) (string, 
 	return canonicalPath, s.pinVersionKey(canonicalKey), nil
 }
 
-// PinArtifactPath increments an in-memory reference pin for the catalog version directory
-// containing artifactPath (if it resides under this store's rootDir) and returns an idempotent
-// unpin function. While pinned, GC will never delete that <plugin_id>/<full_sha256> directory.
-func (s *CatalogStore) PinArtifactPath(artifactPath string) func() {
-	_, unpin, err := s.ValidateAndPinArtifactPath(artifactPath)
-	if err != nil {
-		return func() {}
-	}
-	return unpin
-}
-
 func (s *CatalogStore) pinVersionKey(key string) func() {
 	if s == nil || key == "" {
 		return func() {}
@@ -207,25 +196,6 @@ func (s *CatalogStore) RootDir() string {
 		return ""
 	}
 	return s.rootDir
-}
-
-// ArtifactPath computes the validated content-addressed path for a catalog item without touching disk.
-func (s *CatalogStore) ArtifactPath(pluginID, fullSHA256, entryFilename string) (string, error) {
-	if s == nil || strings.TrimSpace(s.rootDir) == "" {
-		return "", ErrCatalogStoreUnavailable
-	}
-	if err := validateCatalogPathComponents(pluginID, fullSHA256, entryFilename); err != nil {
-		return "", err
-	}
-	canonicalRoot, err := validateRootPathNoSymlink(s.rootDir, false)
-	if err != nil {
-		return "", err
-	}
-	target := filepath.Join(canonicalRoot, pluginID, fullSHA256, entryFilename)
-	if err := ensureStrictlyWithinRoot(canonicalRoot, target); err != nil {
-		return "", err
-	}
-	return target, nil
 }
 
 // Materialize atomically writes item.SourceBytes to:

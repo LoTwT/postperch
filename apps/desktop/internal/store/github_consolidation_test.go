@@ -113,7 +113,7 @@ func TestConsolidateLegacyGitHubEntitiesR1aTimelineOrderingDeterministic(t *test
 			t.Fatalf("CommitSourceBatch: %v", err)
 		}
 
-		if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+		if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 			t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
 		}
 
@@ -177,7 +177,7 @@ func TestConsolidateLegacyGitHubEntitiesR1aTimelineOrderingDeterministic(t *test
 				t.Fatalf("round %d CommitSourceBatch: %v", round, err)
 			}
 
-			if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+			if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 				_ = st.Close()
 				t.Fatalf("round %d ConsolidateLegacyGitHubEntities: %v", round, err)
 			}
@@ -253,7 +253,7 @@ func TestConsolidateLegacyGitHubEntitiesR1aTimelineOrderingDeterministic(t *test
 			t.Fatalf("CommitSourceBatch: %v", err)
 		}
 
-		if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+		if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 			t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
 		}
 		ents, _ := st.EntityList(ctx, domain.EntityListInput{SourceKey: ptrString(instID)})
@@ -331,7 +331,7 @@ func TestConsolidateLegacyGitHubEntitiesR1aTimelineOrderingDeterministic(t *test
 			t.Fatalf("CommitSourceBatch B1 mixed: %v", err)
 		}
 
-		if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+		if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 			t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
 		}
 		ents, err := st.EntityList(ctx, domain.EntityListInput{SourceKey: ptrString(instID)})
@@ -451,7 +451,7 @@ func TestConsolidateLegacyGitHubEntitiesR1bAntiRegressionGuardAndIdempotency(t *
 	}
 
 	// First consolidation (ZERO msg:% rows in DB!).
-	if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+	if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 		t.Fatalf("ConsolidateLegacyGitHubEntities #1: %v", err)
 	}
 
@@ -472,7 +472,7 @@ func TestConsolidateLegacyGitHubEntitiesR1bAntiRegressionGuardAndIdempotency(t *
 	}
 
 	// Second consolidation MUST be strictly idempotent (zero field changes, same updated_at).
-	if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+	if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 		t.Fatalf("ConsolidateLegacyGitHubEntities #2: %v", err)
 	}
 	got21Again, _ := st.EntityGet(ctx, domain.EntityGetInput{EntityID: ent21.Entity.ID})
@@ -648,7 +648,7 @@ func TestConsolidateLegacyGitHubEntitiesR1cBumpsTriageRevisionInvalidatingStaleC
 
 	// 3. Consolidate: B1 entity (triaged, rev=1, t2) beats canonical (archived, rev=2, t1) ->
 	//    triage_revision MUST bump to max(2,1) + 1 = 3 so stale ExpectedRevision=2 fails CAS!
-	if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+	if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 		t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
 	}
 	merged, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: canonOut.Entity.ID})
@@ -680,7 +680,7 @@ func TestConsolidateLegacyGitHubEntitiesR1cBumpsTriageRevisionInvalidatingStaleC
 	}
 
 	// 5. Repeating ConsolidateLegacyGitHubEntities MUST keep triage_revision == 3 (no spurious bump).
-	if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+	if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 		t.Fatalf("second ConsolidateLegacyGitHubEntities: %v", err)
 	}
 	afterRepeat, _ := st.EntityGet(ctx, domain.EntityGetInput{EntityID: canonOut.Entity.ID})
@@ -810,7 +810,7 @@ func TestConsolidateLegacyGitHubEntitiesR1b1SilentObservedGuardAndAutoCleanup(t 
 		assertGuardRow(t, st, true)
 
 		// Repeating consolidation MUST NOT overwrite {open, fresh-meta-t3}.
-		if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+		if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 			_ = st.Close()
 			t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
 		}
@@ -910,7 +910,7 @@ func TestConsolidateLegacyGitHubEntitiesR1b1SilentObservedGuardAndAutoCleanup(t 
 				}
 
 				// Step 1: Absorb legacy v1 checkpoint -> entity becomes closed and records guard at cpRev.
-				if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+				if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 					_ = st.Close()
 					t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
 				}
@@ -1023,7 +1023,7 @@ func TestConsolidateLegacyGitHubEntitiesR1b1SilentObservedGuardAndAutoCleanup(t 
 		assertGuardRow(t, st, false)
 
 		// Upgrade consolidation MUST still absorb B1 silent close while keeping human summary & triage!
-		if err := st.ConsolidateLegacyGitHubEntities(ctx, instID); err != nil {
+		if err := st.consolidateLegacyGitHubEntities(ctx, instID); err != nil {
 			t.Fatalf("ConsolidateLegacyGitHubEntities: %v", err)
 		}
 		got, err := st.EntityGet(ctx, domain.EntityGetInput{EntityID: created.Entity.ID})

@@ -318,7 +318,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 ### 6.2 融合标题栏、自定义三栏布局与信息架构
 
 - **融合标题栏与窗口护栏**：使用 `mygo.TitleBarHiddenInset`；默认窗口 `1280×800`，最小尺寸 `900×600`。
-- **自定义最小宽度三栏与 900px 窄窗保护**：采用自控最小宽度分栏布局（而非无护栏拖拽导致某栏坍缩），在 `900px` 窄窗下强制保障三栏可读（M1 实测基准：`nav = 224px`、`list = 315px`、`detail = 359px`），无横向溢出或控件遮挡。
+- **自定义最小宽度三栏与 900px 窄窗保护**：采用自控最小宽度分栏布局（而非无护栏拖拽导致某栏坍缩），在 `900px` 窄窗下强制保障三栏可读（实测布局：`nav = 216px`、`list = 312px`、`detail = 370px`，含两条 `1px` 分割线），无横向溢出或控件遮挡。
 - **信息架构**：
   ```text
   PostPerch Desktop（主窗口）
@@ -414,7 +414,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | `github.com/ebitengine/purego` | `v0.11.1` | Apache-2.0 | `mygo` |
 | `github.com/go-text/typesetting` | `v0.3.5` | Unlicense OR BSD-3-Clause | `mygo` |
 | `github.com/google/jsonschema-go` | `v0.4.3` | MIT | `modelcontextprotocol/go-sdk` |
-| `github.com/google/uuid` | `v1.6.0` | BSD-3-Clause | `modernc.org/libc` / `mygo` |
+| `github.com/google/uuid` | `v1.6.0` | BSD-3-Clause | `modernc.org/sqlite` / `modernc.org/libc` |
 | `github.com/mattn/go-isatty` | `v0.0.24` | MIT | `modernc.org/libc` |
 | `github.com/ncruces/go-strftime` | `v1.1.0` | MIT | `modernc.org/sqlite` |
 | `github.com/remyoudompheng/bigfft` | `v0.0.0-20230129092748-24d4a6f8daec` | BSD-3-Clause | `modernc.org/libc` / `mathutil` |
@@ -422,9 +422,9 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | `github.com/segmentio/encoding` | `v0.5.4` | MIT | `modelcontextprotocol/go-sdk` |
 | `github.com/yosida95/uritemplate/v3` | `v3.0.2` | BSD-3-Clause | `modelcontextprotocol/go-sdk` |
 | `golang.org/x/oauth2` | `v0.35.0` | BSD-3-Clause | `modelcontextprotocol/go-sdk` |
-| `golang.org/x/sync` | `v0.25.0` | BSD-3-Clause | `mygo` / `moejs` |
-| `golang.org/x/sys` | `v0.49.0` | BSD-3-Clause | `mygo` / `modernc.org/libc` |
-| `golang.org/x/time` | `v0.15.0` | BSD-3-Clause | `mygo` |
+| `golang.org/x/sync` | `v0.25.0` | BSD-3-Clause | `modelcontextprotocol/go-sdk` / `modernc.org/libc` / `golang.org/x/text` |
+| `golang.org/x/sys` | `v0.49.0` | BSD-3-Clause | `mygo` / `modernc.org/sqlite` / `modernc.org/libc` / `modelcontextprotocol/go-sdk` |
+| `golang.org/x/time` | `v0.15.0` | BSD-3-Clause | `modelcontextprotocol/go-sdk` |
 | `modernc.org/libc` | `v1.80.1` | BSD-3-Clause | `modernc.org/sqlite` |
 | `modernc.org/mathutil` | `v1.7.1` | BSD-3-Clause | `modernc.org/libc` |
 | `modernc.org/memory` | `v1.12.1` | BSD-3-Clause | `modernc.org/libc` |

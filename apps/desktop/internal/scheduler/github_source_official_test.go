@@ -3137,6 +3137,40 @@ func TestOfficialGitHubSourceConsecutiveNetworkSettingsUpdatesDuringInFlightSync
 	})
 }
 
+func (m *Manager) activeNetworkGuardsSnapshot() []*plugins.NetworkGuard {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := make(map[*plugins.NetworkGuard]struct{})
+	var out []*plugins.NetworkGuard
+	add := func(sb *plugins.Sandbox) {
+		if sb == nil {
+			return
+		}
+		if ng := sb.NetworkGuard(); ng != nil {
+			if _, ok := seen[ng]; !ok {
+				seen[ng] = struct{}{}
+				out = append(out, ng)
+			}
+		}
+	}
+	for _, sb := range m.sandboxes {
+		add(sb)
+	}
+	for _, run := range m.activeRuns {
+		if run != nil {
+			add(run.sandbox)
+		}
+	}
+	for _, instProbes := range m.activeProbes {
+		for _, p := range instProbes {
+			if p != nil {
+				add(p.sandbox)
+			}
+		}
+	}
+	return out
+}
+
 func TestOfficialGitHubSourceAuditTestConnectionAndReviewersFixes(t *testing.T) {
 	ctx := context.Background()
 

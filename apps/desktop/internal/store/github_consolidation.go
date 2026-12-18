@@ -101,15 +101,27 @@ func isLegacyGitHubCheckpointJSON(raw string) bool {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return false
 	}
+	var header struct {
+		SchemaVersion *float64 `json:"schema_version"`
+	}
+	if err := json.Unmarshal(trimmed, &header); err != nil {
+		return false
+	}
+	if header.SchemaVersion == nil || int(*header.SchemaVersion) != 2 {
+		return true
+	}
+	// Fast path for clean v2 checkpoints: skip deep repos/streams map unmarshaling unless
+	// legacy keys ("items" / "baseline_epoch") or unicode escapes appear in the payload.
+	if !bytes.Contains(trimmed, []byte(`"items"`)) &&
+		!bytes.Contains(trimmed, []byte(`"baseline_epoch"`)) &&
+		!bytes.Contains(trimmed, []byte(`\u`)) {
+		return false
+	}
 	var env struct {
-		SchemaVersion *float64                   `json:"schema_version"`
-		Repos         map[string]json.RawMessage `json:"repos"`
+		Repos map[string]json.RawMessage `json:"repos"`
 	}
 	if err := json.Unmarshal(trimmed, &env); err != nil {
 		return false
-	}
-	if env.SchemaVersion == nil || int(*env.SchemaVersion) != 2 {
-		return true
 	}
 	for _, repoRaw := range env.Repos {
 		rt := bytes.TrimSpace(repoRaw)
@@ -270,11 +282,11 @@ func survivorTriageFieldsChanged(
 	return false
 }
 
-// ConsolidateLegacyGitHubEntities idempotently merges any B1-era transition GitHub entities
+// consolidateLegacyGitHubEntities idempotently merges any B1-era transition GitHub entities
 // (entity_key LIKE 'msg:%' whose messages carry legacy github:<repo_id>:<kind>:<num>: external IDs)
 // and absorbs any newer silent-close state from legacy v1 checkpoints into canonical
 // github:<repo_id>:<kind>:<num> entities without emitting domain events or advancing watermarks.
-func (s *SQLiteStore) ConsolidateLegacyGitHubEntities(ctx context.Context, sourceKey string) error {
+func (s *SQLiteStore) consolidateLegacyGitHubEntities(ctx context.Context, sourceKey string) error {
 	trimmed := strings.TrimSpace(sourceKey)
 	if trimmed == "" {
 		return domain.InvalidArgument("source_key must be a non-empty string")

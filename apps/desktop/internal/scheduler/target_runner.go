@@ -27,8 +27,8 @@ const (
 type TargetRunnerOptions struct {
 	LeaseTTL                time.Duration
 	DefaultRetryDelay       time.Duration
-	BeforeMarkSendAttempted func(del domain.Delivery)
-	BeforeSubmitReport      func(del domain.Delivery)
+	beforeMarkSendAttempted func(del domain.Delivery)
+	beforeSubmitReport      func(del domain.Delivery)
 }
 
 type targetWorker struct {
@@ -81,8 +81,8 @@ func newTargetRunner(mgr *Manager, opts TargetRunnerOptions) *TargetRunner {
 		manager:                 mgr,
 		leaseTTL:                leaseTTL,
 		defaultRetryDelay:       opts.DefaultRetryDelay,
-		beforeMarkSendAttempted: opts.BeforeMarkSendAttempted,
-		beforeSubmitReport:      opts.BeforeSubmitReport,
+		beforeMarkSendAttempted: opts.beforeMarkSendAttempted,
+		beforeSubmitReport:      opts.beforeSubmitReport,
 		stopCh:                  make(chan struct{}),
 		inflightCtx:             inflightCtx,
 		inflightCancel:          inflightCancel,

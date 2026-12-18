@@ -119,28 +119,6 @@ func upsertEntitySearchIndexTx(
 	return nil
 }
 
-func deleteEntitySearchIndexTx(ctx context.Context, conn *sql.Conn, entityID string) error {
-	var docID int64
-	err := conn.QueryRowContext(
-		ctx,
-		"SELECT doc_id FROM entity_search_docs WHERE entity_id = ?",
-		entityID,
-	).Scan(&docID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("lookup entity_search_docs before delete for %q: %w", entityID, err)
-	}
-	if _, err := conn.ExecContext(ctx, "DELETE FROM entity_search_fts WHERE rowid = ?", docID); err != nil {
-		return fmt.Errorf("delete entity_search_fts for %q (doc_id=%d): %w", entityID, docID, err)
-	}
-	if _, err := conn.ExecContext(ctx, "DELETE FROM entity_search_docs WHERE doc_id = ?", docID); err != nil {
-		return fmt.Errorf("delete entity_search_docs for %q (doc_id=%d): %w", entityID, docID, err)
-	}
-	return nil
-}
-
 const maxSQLiteInChunkSize = 500
 
 func deleteEntitySearchIndexBatchTx(ctx context.Context, conn *sql.Conn, entityIDs []string) error {

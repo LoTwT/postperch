@@ -786,7 +786,7 @@ func TestAuditPR2_R1_PausedTargetAfterClaimDoesNotDeliver(t *testing.T) {
 
 		h := newTestHarness(t, func(m *ManagerOptions, _ *store.Options) {
 			if hookPoint == "before_mark" {
-				m.BeforeMarkSendAttempted = func(del domain.Delivery) {
+				m.beforeMarkSendAttempted = func(del domain.Delivery) {
 					pauseOnce.Do(func() {
 						instID, _ := tgtIDRef.Load().(string)
 						if mgr := mgrRef.Load(); mgr != nil && instID != "" {
@@ -1395,7 +1395,7 @@ func TestAuditPR2_R2a_ConcurrentReinstallDuringUninstallSecretsDeleteWakesNewTar
 		EventBus: bus,
 		Secrets:  blockSec,
 		LeaseTTL: 4 * time.Second,
-		BeforeSubmitReport: func(_ domain.Delivery) {
+		beforeSubmitReport: func(_ domain.Delivery) {
 			d1Once.Do(func() {
 				close(d1Entered)
 				<-d1Release
@@ -1782,11 +1782,11 @@ export async function deliver() { return { outcome: "delivered" }; }
 func TestAuditPR2_R2a1_ConcurrentReinstallPreservesSingleWorkerSerialOrder(t *testing.T) {
 	ctx := context.Background()
 
+	const d1RequestID = "req-r2a1-1"
 	var (
 		orderMu    sync.Mutex
 		order      []string
 		hits2      atomic.Int32
-		d1IDRef    atomic.Value
 		d1Blocked  = make(chan struct{})
 		d1Release  = make(chan struct{})
 		d1BlockOne sync.Once
@@ -1831,8 +1831,8 @@ func TestAuditPR2_R2a1_ConcurrentReinstallPreservesSingleWorkerSerialOrder(t *te
 		EventBus: bus,
 		Secrets:  blockSec,
 		LeaseTTL: 4 * time.Second,
-		BeforeMarkSendAttempted: func(del domain.Delivery) {
-			if targetID, _ := d1IDRef.Load().(string); targetID != "" && del.ID == targetID {
+		beforeMarkSendAttempted: func(del domain.Delivery) {
+			if del.RequestID == d1RequestID {
 				d1BlockOne.Do(func() {
 					close(d1Blocked)
 					<-d1Release
@@ -1949,13 +1949,12 @@ export async function deliver(delivery, message) {
 	d1Out, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
 		MessageID: m1.Message.ID,
 		TargetID:  "tgt-r2a1",
-		RequestID: "req-r2a1-1",
+		RequestID: d1RequestID,
 	})
 	if err != nil {
 		close(blockSec.releaseCh)
 		t.Fatalf("DeliveryCreate d1: %v", err)
 	}
-	d1IDRef.Store(d1Out.Delivery.ID)
 	mgr.TargetRunner().WakeTarget("tgt-r2a1")
 	select {
 	case <-d1Blocked:
@@ -2187,7 +2186,7 @@ export async function deliver() {
 			EventBus: bus,
 			Secrets:  newMemSecretsStore(),
 			LeaseTTL: 4 * time.Second,
-			BeforeSubmitReport: func(_ domain.Delivery) {
+			beforeSubmitReport: func(_ domain.Delivery) {
 				pauseOnce.Do(func() {
 					close(d1Paused)
 					<-d1Release

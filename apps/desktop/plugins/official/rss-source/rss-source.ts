@@ -125,7 +125,6 @@ interface EntityBatchEntry {
 
 interface PluginConfig {
   feed_url: string;
-  canonical_feed_url: string;
   feed_host: string;
   feed_hash: string;
   max_initial_items: number;
@@ -157,7 +156,6 @@ interface ParsedUrl {
 interface XmlNode {
   rawName: string;
   localName: string;
-  prefix: string;
   nsUri: string;
   attrs: Record<string, string>;
   xmlBase: string;
@@ -173,7 +171,6 @@ interface ParsedFeedItem {
   feedIndex: number;
   guid: string;
   link: string;
-  normalizedLink: string;
   title: string;
   content: string;
   contentType: "text/plain" | "text/markdown";
@@ -195,7 +192,6 @@ interface ParsedFeed {
   items: ParsedFeedItem[];
   totalItemCount: number;
   truncatedCount: number;
-  duplicateGuidCount: number;
 }
 
 const DEFAULT_MAX_INITIAL_ITEMS = 20;
@@ -353,26 +349,23 @@ function hasOwn(obj: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+function utf8UnitBytes(str: string, i: number): { bytes: number; step: number } {
+  const c = str.charCodeAt(i);
+  if (c <= 0x7f) return { bytes: 1, step: 1 };
+  if (c <= 0x7ff) return { bytes: 2, step: 1 };
+  if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+    const next = str.charCodeAt(i + 1);
+    if (next >= 0xdc00 && next <= 0xdfff) return { bytes: 4, step: 2 };
+  }
+  return { bytes: 3, step: 1 };
+}
+
 function utf8ByteLength(str: string): number {
   let total = 0;
-  const len = str.length;
-  for (let i = 0; i < len; i++) {
-    const c = str.charCodeAt(i);
-    if (c <= 0x7f) {
-      total += 1;
-    } else if (c <= 0x7ff) {
-      total += 2;
-    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
-      const next = str.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        total += 4;
-        i += 1;
-      } else {
-        total += 3;
-      }
-    } else {
-      total += 3;
-    }
+  for (let i = 0; i < str.length; ) {
+    const u = utf8UnitBytes(str, i);
+    total += u.bytes;
+    i += u.step;
   }
   return total;
 }
@@ -387,30 +380,12 @@ function truncateUTF8Bytes(str: string, maxBytes: number, ellipsis: string): str
   const budget = useEllipsis ? maxBytes - ellLen : maxBytes;
   let used = 0;
   let endIdx = 0;
-  const len = str.length;
-  for (let i = 0; i < len; i++) {
-    const c = str.charCodeAt(i);
-    let cLen = 1;
-    let step = 1;
-    if (c <= 0x7f) {
-      cLen = 1;
-    } else if (c <= 0x7ff) {
-      cLen = 2;
-    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
-      const next = str.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cLen = 4;
-        step = 2;
-      } else {
-        cLen = 3;
-      }
-    } else {
-      cLen = 3;
-    }
-    if (used + cLen > budget) break;
-    used += cLen;
-    endIdx = i + step;
-    if (step === 2) i += 1;
+  for (let i = 0; i < str.length; ) {
+    const u = utf8UnitBytes(str, i);
+    if (used + u.bytes > budget) break;
+    used += u.bytes;
+    endIdx = i + u.step;
+    i += u.step;
   }
   return str.slice(0, endIdx) + (useEllipsis ? ellipsis : "");
 }
@@ -418,29 +393,16 @@ function truncateUTF8Bytes(str: string, maxBytes: number, ellipsis: string): str
 function serializedEntryBytes(entry: EntityBatchEntry): number {
   const jsonStr = JSON.stringify(entry);
   let total = 0;
-  const len = jsonStr.length;
-  for (let i = 0; i < len; i++) {
+  for (let i = 0; i < jsonStr.length; ) {
     const c = jsonStr.charCodeAt(i);
-    if (c <= 0x7f) {
-      if (c === 0x3c || c === 0x3e || c === 0x26) {
-        total += 6; // \u003c, \u003e, \u0026 in Go encoding/json
-      } else {
-        total += 1;
-      }
-    } else if (c <= 0x7ff) {
-      total += 2;
-    } else if (c === 0x2028 || c === 0x2029) {
-      total += 6; // \u2028, \u2029 in Go encoding/json
-    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
-      const next = jsonStr.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        total += 4;
-        i += 1;
-      } else {
-        total += 3;
-      }
+    if (c === 0x3c || c === 0x3e || c === 0x26 || c === 0x2028 || c === 0x2029) {
+      // Go encoding/json escapes <, >, &, U+2028, U+2029 as \uXXXX (6 bytes).
+      total += 6;
+      i += 1;
     } else {
-      total += 3;
+      const u = utf8UnitBytes(jsonStr, i);
+      total += u.bytes;
+      i += u.step;
     }
   }
   return total;
@@ -844,7 +806,6 @@ function loadConfig(): PluginConfig {
 
   return {
     feed_url: feedUrl,
-    canonical_feed_url: canonicalFeedUrl,
     feed_host: parsed.host,
     feed_hash: feedHash,
     max_initial_items: maxInitialItems,
@@ -1523,7 +1484,6 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
         const placeholder: XmlNode = {
           rawName,
           localName: parts.localLower,
-          prefix: parts.prefix.toLowerCase(),
           nsUri: elNsUri,
           attrs: newNullProtoMap<string>(),
           xmlBase: "",
@@ -1544,7 +1504,6 @@ function parseXmlDocument(xml: string): ParsedXmlDoc {
     const node: XmlNode = {
       rawName,
       localName: parts.localLower,
-      prefix: parts.prefix.toLowerCase(),
       nsUri: elNsUri,
       attrs,
       xmlBase,
@@ -1861,6 +1820,73 @@ function computeCodeFence(codeBody: string): string {
   return "`".repeat(Math.max(3, maxTicks + 1));
 }
 
+const BLOCK_BREAK_HTML_TAGS: Record<string, boolean> = Object.assign(newNullProtoMap<boolean>(), {
+  p: true,
+  div: true,
+  section: true,
+  article: true,
+  ul: true,
+  ol: true,
+  table: true,
+  tr: true,
+  dl: true,
+  dt: true,
+  dd: true,
+});
+
+function headingLevelForTag(tag: string): number {
+  if (tag.length === 2 && tag.charCodeAt(0) === 0x68) {
+    const level = tag.charCodeAt(1) - 0x30;
+    if (level >= 1 && level <= 6) return level;
+  }
+  return 0;
+}
+
+function pushSafeMarkdownText(
+  outParts: string[],
+  rawText: string,
+  preservePre: boolean,
+  escapeMarkdown: boolean
+): void {
+  if (preservePre) {
+    outParts.push(stripControlCharsPreserveNewlines(rawText));
+    return;
+  }
+  const collapsed = collapseInlineSpaces(rawText);
+  outParts.push(escapeMarkdown ? escapeRawMarkdownText(collapsed) : collapsed);
+}
+
+function pushSafeImgAlt(outParts: string[], rawAlt: string, escapeMarkdown: boolean): void {
+  // Never emit external Markdown images ![](url) per Desktop no-auto-fetch policy; keep escaped alt text only.
+  const alt = cleanSingleLine(rawAlt);
+  if (!alt) return;
+  const safeAlt = escapeMarkdown ? escapeRawMarkdownText(alt) : alt;
+  outParts.push(escapeMarkdown ? " \\[" + safeAlt + "\\] " : " [" + safeAlt + "] ");
+}
+
+function pushSafeMarkdownLink(
+  outParts: string[],
+  safeHref: string,
+  linkText: string,
+  escapeMarkdown: boolean
+): void {
+  if (escapeMarkdown) {
+    guardTrailingBangBeforeLink(outParts);
+  }
+  if (safeHref && linkText && linkText !== safeHref) {
+    outParts.push(escapeMarkdown ? "[" + linkText + "](" + safeHref + ")" : linkText);
+  } else if (linkText) {
+    outParts.push(linkText);
+  } else if (safeHref) {
+    outParts.push(safeHref);
+  }
+}
+
+function formatFencedCodeBlock(preBody: string): string {
+  const fence = computeCodeFence(preBody);
+  return "\n\n" + fence + "\n" + preBody + "\n" + fence + "\n\n";
+}
+
 function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boolean): string {
   if (!html) return "";
   const len = html.length;
@@ -1875,28 +1901,18 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
   const closeActivePre = (): void => {
     const preBody = parts.slice(preStartIdx).join("");
     parts.length = preStartIdx;
-    const fence = computeCodeFence(preBody);
-    parts.push("\n\n" + fence + "\n" + preBody + "\n" + fence + "\n\n");
+    parts.push(formatFencedCodeBlock(preBody));
     inPre = 0;
-  };
-
-  const pushRawText = (decoded: string): void => {
-    if (inPre > 0 && linkDepth === 0) {
-      parts.push(stripControlCharsPreserveNewlines(decoded));
-    } else {
-      const collapsed = collapseInlineSpaces(decoded);
-      parts.push(escapeMarkdown ? escapeRawMarkdownText(collapsed) : collapsed);
-    }
   };
 
   while (pos < len) {
     const lt = html.indexOf("<", pos);
     if (lt === -1) {
-      pushRawText(decodeEntitiesLinear(html.slice(pos), true));
+      pushSafeMarkdownText(parts, decodeEntitiesLinear(html.slice(pos), true), inPre > 0 && linkDepth === 0, escapeMarkdown);
       break;
     }
     if (lt > pos) {
-      pushRawText(decodeEntitiesLinear(html.slice(pos, lt), true));
+      pushSafeMarkdownText(parts, decodeEntitiesLinear(html.slice(pos, lt), true), inPre > 0 && linkDepth === 0, escapeMarkdown);
     }
 
     if (!looksLikeHtmlTagStart(html, lt)) {
@@ -1953,13 +1969,8 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
       continue;
     }
     if (tag === "img") {
-      // Never emit external Markdown images ![](url) per Desktop no-auto-fetch policy; keep escaped alt text only.
       const attrs = parseHtmlTagAttributes(attrSlice);
-      const alt = cleanSingleLine(attrs["alt"] || "");
-      if (alt) {
-        const safeAlt = escapeMarkdown ? escapeRawMarkdownText(alt) : alt;
-        parts.push(escapeMarkdown ? " \\[" + safeAlt + "\\] " : " [" + safeAlt + "] ");
-      }
+      pushSafeImgAlt(parts, attrs["alt"] || "", escapeMarkdown);
       continue;
     }
     if (tag === "a") {
@@ -1983,16 +1994,7 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
           if (activeLinkHref) {
             const linkText = cleanSingleLine(parts.slice(activeLinkStartIdx).join(""));
             parts.length = activeLinkStartIdx;
-            if (escapeMarkdown) {
-              guardTrailingBangBeforeLink(parts);
-            }
-            if (linkText && linkText !== activeLinkHref) {
-              parts.push(escapeMarkdown ? "[" + linkText + "](" + activeLinkHref + ")" : linkText);
-            } else if (!linkText) {
-              parts.push(activeLinkHref);
-            } else {
-              parts.push(linkText);
-            }
+            pushSafeMarkdownLink(parts, activeLinkHref, linkText, escapeMarkdown);
             activeLinkHref = "";
           }
         }
@@ -2024,43 +2026,19 @@ function htmlToSafeMarkdown(html: string, baseUrl: string, escapeMarkdown: boole
       continue;
     }
     if (tag === "li") {
-      if (!isClosing) {
-        parts.push("\n- ");
-      } else {
-        parts.push("\n");
-      }
+      parts.push(isClosing ? "\n" : "\n- ");
       continue;
     }
     if (tag === "blockquote") {
-      if (!isClosing) {
-        parts.push("\n\n> ");
-      } else {
-        parts.push("\n\n");
-      }
+      parts.push(isClosing ? "\n\n" : "\n\n> ");
       continue;
     }
-    if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
-      if (!isClosing) {
-        const level = Number(tag.charAt(1));
-        parts.push("\n\n" + "#".repeat(Math.min(6, Math.max(1, level))) + " ");
-      } else {
-        parts.push("\n\n");
-      }
+    const hLevel = headingLevelForTag(tag);
+    if (hLevel > 0) {
+      parts.push(isClosing ? "\n\n" : "\n\n" + "#".repeat(hLevel) + " ");
       continue;
     }
-    if (
-      tag === "p" ||
-      tag === "div" ||
-      tag === "section" ||
-      tag === "article" ||
-      tag === "ul" ||
-      tag === "ol" ||
-      tag === "table" ||
-      tag === "tr" ||
-      tag === "dl" ||
-      tag === "dt" ||
-      tag === "dd"
-    ) {
+    if (hasOwn(BLOCK_BREAK_HTML_TAGS, tag)) {
       parts.push("\n\n");
       continue;
     }
@@ -2097,12 +2075,7 @@ function appendXhtmlNodeToSafeMarkdown(
   for (let i = 0; i < node.children.length; i++) {
     const child = node.children[i];
     if (typeof child === "string") {
-      if (inPre && !inLink) {
-        outParts.push(stripControlCharsPreserveNewlines(child));
-      } else {
-        const collapsed = collapseInlineSpaces(child);
-        outParts.push(escapeMarkdown ? escapeRawMarkdownText(collapsed) : collapsed);
-      }
+      pushSafeMarkdownText(outParts, child, inPre && !inLink, escapeMarkdown);
       continue;
     }
     const tag = child.localName;
@@ -2119,11 +2092,7 @@ function appendXhtmlNodeToSafeMarkdown(
       continue;
     }
     if (tag === "img") {
-      const alt = cleanSingleLine(child.attrs["alt"] || "");
-      if (alt) {
-        const safeAlt = escapeMarkdown ? escapeRawMarkdownText(alt) : alt;
-        outParts.push(escapeMarkdown ? " \\[" + safeAlt + "\\] " : " [" + safeAlt + "] ");
-      }
+      pushSafeImgAlt(outParts, child.attrs["alt"] || "", escapeMarkdown);
       continue;
     }
     if (tag === "a") {
@@ -2138,17 +2107,7 @@ function appendXhtmlNodeToSafeMarkdown(
       const safeHref = child.attrs["href"] ? resolveRelativeHttpUrl(child.attrs["href"], childBaseUrl) : "";
       const linkParts: string[] = [];
       appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, false, true, escapeMarkdown, linkParts);
-      const linkText = cleanSingleLine(linkParts.join(""));
-      if (escapeMarkdown) {
-        guardTrailingBangBeforeLink(outParts);
-      }
-      if (safeHref && linkText && linkText !== safeHref) {
-        outParts.push(escapeMarkdown ? "[" + linkText + "](" + safeHref + ")" : linkText);
-      } else if (linkText) {
-        outParts.push(linkText);
-      } else if (safeHref) {
-        outParts.push(safeHref);
-      }
+      pushSafeMarkdownLink(outParts, safeHref, cleanSingleLine(linkParts.join("")), escapeMarkdown);
       continue;
     }
     if (tag === "pre") {
@@ -2160,9 +2119,7 @@ function appendXhtmlNodeToSafeMarkdown(
       } else {
         const preParts: string[] = [];
         appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, true, false, escapeMarkdown, preParts);
-        const preBody = preParts.join("");
-        const fence = computeCodeFence(preBody);
-        outParts.push("\n\n" + fence + "\n" + preBody + "\n" + fence + "\n\n");
+        outParts.push(formatFencedCodeBlock(preParts.join("")));
       }
       continue;
     }
@@ -2202,26 +2159,14 @@ function appendXhtmlNodeToSafeMarkdown(
       }
       continue;
     }
-    if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
-      const level = Number(tag.charAt(1));
+    const hLevel = headingLevelForTag(tag);
+    if (hLevel > 0) {
       const hParts: string[] = [];
       appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, false, inLink, escapeMarkdown, hParts);
-      outParts.push("\n\n" + "#".repeat(Math.min(6, Math.max(1, level))) + " " + cleanSingleLine(hParts.join("")) + "\n\n");
+      outParts.push("\n\n" + "#".repeat(hLevel) + " " + cleanSingleLine(hParts.join("")) + "\n\n");
       continue;
     }
-    if (
-      tag === "p" ||
-      tag === "div" ||
-      tag === "section" ||
-      tag === "article" ||
-      tag === "ul" ||
-      tag === "ol" ||
-      tag === "table" ||
-      tag === "tr" ||
-      tag === "dl" ||
-      tag === "dt" ||
-      tag === "dd"
-    ) {
+    if (hasOwn(BLOCK_BREAK_HTML_TAGS, tag)) {
       outParts.push("\n\n");
       appendXhtmlNodeToSafeMarkdown(child, childBaseUrl, inPre, inLink, escapeMarkdown, outParts);
       outParts.push("\n\n");
@@ -2583,7 +2528,6 @@ function finalizeParsedItem(
     feedIndex,
     guid,
     link: resolvedLink,
-    normalizedLink,
     title: safeTitle,
     content: safeContent,
     contentType,
@@ -2618,7 +2562,6 @@ function parseRss2Feed(
   const itemNodes = findAllChildrenNS(channel, "", "item");
   const seenKeys = newNullProtoMap<boolean>();
   const items: ParsedFeedItem[] = [];
-  let duplicateGuidCount = 0;
 
   for (let i = 0; i < itemNodes.length; i++) {
     const itemNode = itemNodes[i];
@@ -2686,7 +2629,6 @@ function parseRss2Feed(
     );
 
     if (hasOwn(seenKeys, parsedItem.entityKey)) {
-      duplicateGuidCount += 1;
       continue;
     }
     seenKeys[parsedItem.entityKey] = true;
@@ -2699,7 +2641,6 @@ function parseRss2Feed(
     items,
     totalItemCount: itemNodes.length + truncatedItemsCount,
     truncatedCount: truncatedItemsCount,
-    duplicateGuidCount,
   };
 }
 
@@ -2752,7 +2693,6 @@ function parseAtom1Feed(
   const entryNodes = findAllChildrenNS(root, NS_ATOM, "entry");
   const seenKeys = newNullProtoMap<boolean>();
   const items: ParsedFeedItem[] = [];
-  let duplicateGuidCount = 0;
 
   for (let i = 0; i < entryNodes.length; i++) {
     const entry = entryNodes[i];
@@ -2811,7 +2751,6 @@ function parseAtom1Feed(
     );
 
     if (hasOwn(seenKeys, parsedItem.entityKey)) {
-      duplicateGuidCount += 1;
       continue;
     }
     seenKeys[parsedItem.entityKey] = true;
@@ -2824,7 +2763,6 @@ function parseAtom1Feed(
     items,
     totalItemCount: entryNodes.length + truncatedItemsCount,
     truncatedCount: truncatedItemsCount,
-    duplicateGuidCount,
   };
 }
 
@@ -3388,6 +3326,24 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   let lockedInitialCutoffMs: number | null = null;
   let priorInitialEmitted = 0;
 
+  const pushExistingHashUpdate = (item: ParsedFeedItem, existing: HostEntitySnapshot): void => {
+    if (existing.hash === item.observedHash) return;
+    const entry: EntityBatchEntry = {
+      entity_key: item.entityKey,
+      observed: { state: OBSERVED_STATE_PUBLISHED, hash: item.observedHash },
+      expect: {
+        exists: true,
+        state: existing.state,
+        hash: existing.hash,
+        seq: existing.seq,
+      },
+    };
+    if (cfg.notify_on_content_updates) {
+      entry.emit = buildEmitPayload(parsed, cfg, item, "update");
+    }
+    entries.push(entry);
+  };
+
   if (!prevCP.baseline_initialized) {
     // Initial scan: sort newest-first (items with valid timestamp ordered descending, tie-breaking by
     // feed order; undated items follow dated items in feed order) so max_initial_items and
@@ -3514,31 +3470,8 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           expect: { exists: false },
           emit: buildEmitPayload(parsed, cfg, item, "created"),
         });
-      } else if (existing.hash !== item.observedHash) {
-        if (cfg.notify_on_content_updates) {
-          entries.push({
-            entity_key: item.entityKey,
-            observed: { state: OBSERVED_STATE_PUBLISHED, hash: item.observedHash },
-            expect: {
-              exists: true,
-              state: existing.state,
-              hash: existing.hash,
-              seq: existing.seq,
-            },
-            emit: buildEmitPayload(parsed, cfg, item, "update"),
-          });
-        } else {
-          entries.push({
-            entity_key: item.entityKey,
-            observed: { state: OBSERVED_STATE_PUBLISHED, hash: item.observedHash },
-            expect: {
-              exists: true,
-              state: existing.state,
-              hash: existing.hash,
-              seq: existing.seq,
-            },
-          });
-        }
+      } else {
+        pushExistingHashUpdate(item, existing);
       }
     }
   } else {
@@ -3552,32 +3485,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       const item = parsed.items[i];
       const existing = hasOwn(existingMap, item.entityKey) ? existingMap[item.entityKey] : null;
       if (existing) {
-        if (existing.hash !== item.observedHash) {
-          if (cfg.notify_on_content_updates) {
-            entries.push({
-              entity_key: item.entityKey,
-              observed: { state: OBSERVED_STATE_PUBLISHED, hash: item.observedHash },
-              expect: {
-                exists: true,
-                state: existing.state,
-                hash: existing.hash,
-                seq: existing.seq,
-              },
-              emit: buildEmitPayload(parsed, cfg, item, "update"),
-            });
-          } else {
-            entries.push({
-              entity_key: item.entityKey,
-              observed: { state: OBSERVED_STATE_PUBLISHED, hash: item.observedHash },
-              expect: {
-                exists: true,
-                state: existing.state,
-                hash: existing.hash,
-                seq: existing.seq,
-              },
-            });
-          }
-        }
+        pushExistingHashUpdate(item, existing);
         continue;
       }
 
@@ -3659,7 +3567,25 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
             ? prevCP.suppressed_keys.slice()
             : nextSuppressedKeys.slice(),
         };
-        if (!prevCP.baseline_initialized) {
+        const pushExistingHashUpdate = (item: ParsedFeedItem, existing: HostEntitySnapshot): void => {
+    if (existing.hash === item.observedHash) return;
+    const entry: EntityBatchEntry = {
+      entity_key: item.entityKey,
+      observed: { state: OBSERVED_STATE_PUBLISHED, hash: item.observedHash },
+      expect: {
+        exists: true,
+        state: existing.state,
+        hash: existing.hash,
+        seq: existing.seq,
+      },
+    };
+    if (cfg.notify_on_content_updates) {
+      entry.emit = buildEmitPayload(parsed, cfg, item, "update");
+    }
+    entries.push(entry);
+  };
+
+  if (!prevCP.baseline_initialized) {
           const remainingPendingKeys: string[] = [];
           for (let remB = b + 1; remB < batches.length; remB++) {
             const remBatch = batches[remB];

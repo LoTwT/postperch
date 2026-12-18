@@ -284,19 +284,6 @@ func (s *SourceScheduler) ScheduleInstance(instanceID string) {
 	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
 }
 
-// ScheduleInstanceAfter arms instanceID to run after the specified delay (clamped to host bounds).
-// No-op before Start() or after Stop() (N1).
-func (s *SourceScheduler) ScheduleInstanceAfter(instanceID string, delay time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.started || s.stopped {
-		return
-	}
-	slot := s.getOrCreateSlotLocked(instanceID)
-	slot.scheduled = true
-	s.armSlotLocked(instanceID, slot, clampDelay(delay, s.minDelay, s.maxDelay), "scheduled")
-}
-
 // EnsureScheduled ensures an enabled Source instance has a timer armed without duplicating or
 // unnecessarily resetting an already-armed timer (N3). No-op before Start() or after Stop().
 func (s *SourceScheduler) EnsureScheduled(instanceID string) {

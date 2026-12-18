@@ -1,12 +1,43 @@
 package ui
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	mygoui "github.com/egoist/mygo/ui"
 )
+
+var (
+	activeInboxControllersMu sync.Mutex
+	activeInboxControllers   = make(map[*inboxController]struct{})
+)
+
+func init() {
+	onInboxControllerCreated = func(c *inboxController) {
+		activeInboxControllersMu.Lock()
+		activeInboxControllers[c] = struct{}{}
+		activeInboxControllersMu.Unlock()
+	}
+	onInboxControllerClosed = func(c *inboxController) {
+		activeInboxControllersMu.Lock()
+		delete(activeInboxControllers, c)
+		activeInboxControllersMu.Unlock()
+	}
+}
+
+func snapshotActiveInboxControllers() []*inboxController {
+	activeInboxControllersMu.Lock()
+	out := make([]*inboxController, 0, len(activeInboxControllers))
+	for c := range activeInboxControllers {
+		if !c.closed.Load() {
+			out = append(out, c)
+		}
+	}
+	activeInboxControllersMu.Unlock()
+	return out
+}
 
 // mountObservableMainView mounts NewMainViewWithOptions with an attached inboxViewHandle
 // and guarantees clean controller shutdown before AppService.Close() under -race.

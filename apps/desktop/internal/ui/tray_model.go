@@ -147,7 +147,7 @@ func BuildTraySnapshot(svc *application.AppService) TraySnapshot {
 					Enabled:        inst.Enabled,
 					Paused:         inst.Paused,
 					Status:         inst.Status,
-					LastRunAt:      cloneStringPtr(inst.LastRunAt),
+					LastRunAt:      clonePtr(inst.LastRunAt),
 					SummaryLabel:   formatTraySourceSummary(inst),
 					CanTogglePause: canPause,
 					CanSyncNow:     canSync,

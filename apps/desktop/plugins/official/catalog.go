@@ -80,6 +80,9 @@ func NewCatalogItem(summary, entryFilename string, sourceBytes []byte) (CatalogI
 	if err := ValidatePluginID(manifest.ID); err != nil {
 		return CatalogItem{}, fmt.Errorf("%w: %v", ErrCatalogItemInvalid, err)
 	}
+	if manifest.Entry != "" && manifest.Entry != entryFilename {
+		return CatalogItem{}, fmt.Errorf("%w: entry_filename %q does not match manifest entry %q", ErrCatalogItemInvalid, entryFilename, manifest.Entry)
+	}
 
 	artifactSHA := plugins.ComputeArtifactHash(rawCopy)
 	if err := ValidateSHA256Hex(artifactSHA); err != nil {
@@ -127,17 +130,27 @@ func NewCatalog(entries ...CatalogItem) (*Catalog, error) {
 	}, nil
 }
 
-// NewCatalogFromSources parses and builds an immutable Catalog from raw embedded plugin sources.
+// NewCatalogFromSources parses and builds an immutable Catalog from raw embedded plugin sources
+// in a single manifest-parse and SHA-256 pass.
 func NewCatalogFromSources(defs ...SourceDef) (*Catalog, error) {
-	items := make([]CatalogItem, 0, len(defs))
+	items := make(map[string]CatalogItem, len(defs))
+	order := make([]string, 0, len(defs))
 	for _, def := range defs {
 		item, err := NewCatalogItem(def.Summary, def.EntryFilename, def.SourceBytes)
 		if err != nil {
 			return nil, err
 		}
-		items = append(items, item)
+		if _, dup := items[item.ID]; dup {
+			return nil, fmt.Errorf("%w: duplicate plugin id %q", ErrCatalogItemInvalid, item.ID)
+		}
+		items[item.ID] = item
+		order = append(order, item.ID)
 	}
-	return NewCatalog(items...)
+	slices.Sort(order)
+	return &Catalog{
+		order: order,
+		items: items,
+	}, nil
 }
 
 //go:embed github-source/github-source.ts
@@ -325,8 +338,25 @@ func validateCatalogItem(entry CatalogItem) (CatalogItem, error) {
 	if parsedManifest.ID != entry.ID {
 		return CatalogItem{}, fmt.Errorf("%w: catalog id %q does not match manifest id %q", ErrCatalogItemInvalid, entry.ID, parsedManifest.ID)
 	}
+	if parsedManifest.Entry != "" && parsedManifest.Entry != entry.EntryFilename {
+		return CatalogItem{}, fmt.Errorf("%w: entry_filename %q does not match manifest entry %q", ErrCatalogItemInvalid, entry.EntryFilename, parsedManifest.Entry)
+	}
 	if entry.Role != "" && entry.Role != parsedManifest.Role {
 		return CatalogItem{}, fmt.Errorf("%w: catalog role %q does not match manifest role %q", ErrCatalogItemInvalid, entry.Role, parsedManifest.Role)
+	}
+	name := strings.TrimSpace(entry.Name)
+	if name != "" && name != parsedManifest.Name {
+		return CatalogItem{}, fmt.Errorf("%w: catalog name %q does not match manifest name %q", ErrCatalogItemInvalid, name, parsedManifest.Name)
+	}
+	if name == "" {
+		name = parsedManifest.Name
+	}
+	version := strings.TrimSpace(entry.Version)
+	if version != "" && version != parsedManifest.Version {
+		return CatalogItem{}, fmt.Errorf("%w: catalog version %q does not match manifest version %q", ErrCatalogItemInvalid, version, parsedManifest.Version)
+	}
+	if version == "" {
+		version = parsedManifest.Version
 	}
 
 	actualSHA := plugins.ComputeArtifactHash(entry.SourceBytes)
@@ -342,15 +372,6 @@ func validateCatalogItem(entry CatalogItem) (CatalogItem, error) {
 	}
 	if entry.ManifestHash != "" && !strings.EqualFold(entry.ManifestHash, actualManifestHash) {
 		return CatalogItem{}, fmt.Errorf("%w: manifest hash mismatch for %q", ErrCatalogItemInvalid, entry.ID)
-	}
-
-	name := strings.TrimSpace(entry.Name)
-	if name == "" {
-		name = parsedManifest.Name
-	}
-	version := strings.TrimSpace(entry.Version)
-	if version == "" {
-		version = parsedManifest.Version
 	}
 
 	return CatalogItem{

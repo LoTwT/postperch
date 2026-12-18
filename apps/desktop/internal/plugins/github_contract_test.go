@@ -1007,43 +1007,43 @@ export function verifyThenRevokeThenStream(metaURL1, metaURL2, streamURL) {
 
 func TestRuntimeManifestLimitsWithinCeilingAndClamping(t *testing.T) {
 	// 1. Direct helper matrix for duration, int64, and int limits.
-	if got := resolveDurationLimit(0, 30*time.Second, DefaultRunTimeout, MaxRunTimeout); got != 30*time.Second {
-		t.Fatalf("resolveDurationLimit(0, 30s) = %v, want 30s", got)
+	if got := resolveLimit(0, 30*time.Second, DefaultRunTimeout, MaxRunTimeout); got != 30*time.Second {
+		t.Fatalf("resolveLimit(0, 30s) = %v, want 30s", got)
 	}
-	if got := resolveDurationLimit(0, 120*time.Second, DefaultRunTimeout, MaxRunTimeout); got != MaxRunTimeout {
-		t.Fatalf("resolveDurationLimit(0, 120s) = %v, want %v", got, MaxRunTimeout)
+	if got := resolveLimit(0, 120*time.Second, DefaultRunTimeout, MaxRunTimeout); got != MaxRunTimeout {
+		t.Fatalf("resolveLimit(0, 120s) = %v, want %v", got, MaxRunTimeout)
 	}
-	if got := resolveDurationLimit(0, 0, DefaultRunTimeout, MaxRunTimeout); got != DefaultRunTimeout {
-		t.Fatalf("resolveDurationLimit(0, 0) = %v, want %v", got, DefaultRunTimeout)
+	if got := resolveLimit(0, 0, DefaultRunTimeout, MaxRunTimeout); got != DefaultRunTimeout {
+		t.Fatalf("resolveLimit(0, 0) = %v, want %v", got, DefaultRunTimeout)
 	}
-	if got := resolveDurationLimit(10*time.Second, 30*time.Second, DefaultRunTimeout, MaxRunTimeout); got != 10*time.Second {
-		t.Fatalf("resolveDurationLimit(10s, 30s) = %v, want 10s", got)
+	if got := resolveLimit(10*time.Second, 30*time.Second, DefaultRunTimeout, MaxRunTimeout); got != 10*time.Second {
+		t.Fatalf("resolveLimit(10s, 30s) = %v, want 10s", got)
 	}
-	if got := resolveDurationLimit(45*time.Second, 30*time.Second, DefaultRunTimeout, MaxRunTimeout); got != 30*time.Second {
-		t.Fatalf("resolveDurationLimit(45s, 30s) = %v, want 30s", got)
+	if got := resolveLimit(45*time.Second, 30*time.Second, DefaultRunTimeout, MaxRunTimeout); got != 30*time.Second {
+		t.Fatalf("resolveLimit(45s, 30s) = %v, want 30s", got)
 	}
-	if got := resolveDurationLimit(90*time.Second, 0, DefaultRunTimeout, MaxRunTimeout); got != MaxRunTimeout {
-		t.Fatalf("resolveDurationLimit(90s, 0) = %v, want %v", got, MaxRunTimeout)
-	}
-
-	if got := resolveInt64Limit(0, 5*1024*1024, DefaultMaxResponseBytes, MaxResponseBytesCeiling); got != 5*1024*1024 {
-		t.Fatalf("resolveInt64Limit(0, 5MiB) = %d, want 5MiB", got)
-	}
-	if got := resolveInt64Limit(0, 32<<20, DefaultMaxResponseBytes, MaxResponseBytesCeiling); got != MaxResponseBytesCeiling {
-		t.Fatalf("resolveInt64Limit(0, 32MiB) = %d, want ceiling %d", got, MaxResponseBytesCeiling)
-	}
-	if got := resolveInt64Limit(0, 0, DefaultMaxResponseBytes, MaxResponseBytesCeiling); got != DefaultMaxResponseBytes {
-		t.Fatalf("resolveInt64Limit(0, 0) = %d, want default %d", got, DefaultMaxResponseBytes)
-	}
-	if got := resolveInt64Limit(2<<20, 5<<20, DefaultMaxResponseBytes, MaxResponseBytesCeiling); got != 2<<20 {
-		t.Fatalf("resolveInt64Limit(2MiB, 5MiB) = %d, want 2MiB", got)
+	if got := resolveLimit(90*time.Second, 0, DefaultRunTimeout, MaxRunTimeout); got != MaxRunTimeout {
+		t.Fatalf("resolveLimit(90s, 0) = %v, want %v", got, MaxRunTimeout)
 	}
 
-	if got := resolveIntLimit(0, 3<<20, DefaultMaxReturnBytes, MaxReturnBytesCeiling); got != 3<<20 {
-		t.Fatalf("resolveIntLimit(0, 3MiB) = %d, want 3MiB", got)
+	if got := resolveLimit(int64(0), int64(5*1024*1024), DefaultMaxResponseBytes, MaxResponseBytesCeiling); got != 5*1024*1024 {
+		t.Fatalf("resolveLimit(0, 5MiB) = %d, want 5MiB", got)
 	}
-	if got := resolveIntLimit(0, 10<<20, DefaultMaxReturnBytes, MaxReturnBytesCeiling); got != MaxReturnBytesCeiling {
-		t.Fatalf("resolveIntLimit(0, 10MiB) = %d, want ceiling %d", got, MaxReturnBytesCeiling)
+	if got := resolveLimit(int64(0), int64(32<<20), DefaultMaxResponseBytes, MaxResponseBytesCeiling); got != MaxResponseBytesCeiling {
+		t.Fatalf("resolveLimit(0, 32MiB) = %d, want ceiling %d", got, MaxResponseBytesCeiling)
+	}
+	if got := resolveLimit(int64(0), int64(0), DefaultMaxResponseBytes, MaxResponseBytesCeiling); got != DefaultMaxResponseBytes {
+		t.Fatalf("resolveLimit(0, 0) = %d, want default %d", got, DefaultMaxResponseBytes)
+	}
+	if got := resolveLimit(int64(2<<20), int64(5<<20), DefaultMaxResponseBytes, MaxResponseBytesCeiling); got != 2<<20 {
+		t.Fatalf("resolveLimit(2MiB, 5MiB) = %d, want 2MiB", got)
+	}
+
+	if got := resolveLimit(0, 3<<20, DefaultMaxReturnBytes, MaxReturnBytesCeiling); got != 3<<20 {
+		t.Fatalf("resolveLimit(0, 3MiB) = %d, want 3MiB", got)
+	}
+	if got := resolveLimit(0, 10<<20, DefaultMaxReturnBytes, MaxReturnBytesCeiling); got != MaxReturnBytesCeiling {
+		t.Fatalf("resolveLimit(0, 10MiB) = %d, want ceiling %d", got, MaxReturnBytesCeiling)
 	}
 
 	// 2. End-to-end Sandbox verification: manifest limits (30s, 5MiB response, 48MiB mem, 3MiB return) take effect
