@@ -130,6 +130,9 @@ CREATE TABLE pending_dispatches (
   status TEXT NOT NULL
 );
 
+CREATE INDEX idx_pending_dispatches_message_id
+  ON pending_dispatches (message_id);
+
 CREATE INDEX idx_messages_received_order
   ON messages (received_at DESC, id DESC);
 
@@ -246,6 +249,9 @@ CREATE INDEX idx_entities_original_url
   ON entities (original_url)
   WHERE original_url IS NOT NULL;
 
+CREATE INDEX idx_entities_head_message_id
+  ON entities (head_message_id);
+
 ALTER TABLE messages ADD COLUMN entity_id TEXT REFERENCES entities(id);
 ALTER TABLE messages ADD COLUMN change TEXT NOT NULL DEFAULT 'created';
 ALTER TABLE messages ADD COLUMN observation_seq INTEGER NOT NULL DEFAULT 1;
@@ -276,6 +282,21 @@ CREATE VIRTUAL TABLE entity_search_fts USING fts5(
   tokenize = 'trigram'
 );
 `
+
+const desktopSchemaV5FKIndexesSQL = `
+CREATE INDEX IF NOT EXISTS idx_entities_head_message_id
+  ON entities (head_message_id);
+
+CREATE INDEX IF NOT EXISTS idx_pending_dispatches_message_id
+  ON pending_dispatches (message_id);
+`
+
+var desktopSchemaV5RequiredIndexes = []string{
+	"idx_entities_head_message_id",
+	"idx_pending_dispatches_message_id",
+}
+
+const v4ToV5SearchBackfillBatchSize = 500
 
 type schemaMigration struct {
 	fromVersion int
@@ -327,6 +348,59 @@ var desktopSchemaMigrations = []schemaMigration{
 }
 
 func (s *SQLiteStore) initSchema(ctx context.Context) error {
+	// Fast read-only startup path: when the database is already at SupportedSchemaVersion with all
+	// required structural tables/columns/indexes intact, skip BEGIN IMMEDIATE, PRAGMA foreign_key_check,
+	// and full FTS5 table scans. Full row-level integrity verification still runs after every schema
+	// migration and on explicit VerifyIntegrity calls.
+	var needsWriteInit bool
+	if err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		var version int
+		if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+			return fmt.Errorf("read PRAGMA user_version: %w", err)
+		}
+
+		var appID int32
+		if err := conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&appID); err != nil {
+			return fmt.Errorf("read PRAGMA application_id: %w", err)
+		}
+
+		if version > SupportedSchemaVersion || version < 0 {
+			return domain.UnsupportedSchemaVersion(version, SupportedSchemaVersion)
+		}
+
+		if version != SupportedSchemaVersion {
+			needsWriteInit = true
+			return nil
+		}
+
+		if appID != DesktopApplicationID {
+			return domain.UnsupportedSchema(
+				fmt.Sprintf(
+					"database user_version=%d has non-desktop application_id=0x%08x (expected 0x%08x)",
+					version,
+					uint32(appID),
+					uint32(DesktopApplicationID),
+				),
+			)
+		}
+		if err := verifyDesktopSchemaV5Structure(ctx, conn); err != nil {
+			return err
+		}
+		hasIndexes, err := hasRequiredIndexes(ctx, conn, desktopSchemaV5RequiredIndexes)
+		if err != nil {
+			return err
+		}
+		if !hasIndexes {
+			needsWriteInit = true
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !needsWriteInit {
+		return nil
+	}
+
 	return s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		var version int
 		if err := wtx.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
@@ -376,7 +450,13 @@ func (s *SQLiteStore) initSchema(ctx context.Context) error {
 					),
 				)
 			}
-			return verifyDesktopSchemaV5(ctx, wtx.conn)
+			if err := verifyDesktopSchemaV5Structure(ctx, wtx.conn); err != nil {
+				return err
+			}
+			if _, err := wtx.conn.ExecContext(ctx, desktopSchemaV5FKIndexesSQL); err != nil {
+				return fmt.Errorf("ensure desktop schema v5 FK indexes: %w", err)
+			}
+			return verifyRequiredIndexes(ctx, wtx.conn, desktopSchemaV5RequiredIndexes)
 		}
 
 		// version == 0: reject non-desktop application_id or any pre-existing user schema object
@@ -579,6 +659,9 @@ func applyDesktopSchemaV4ToV5(ctx context.Context, _ *SQLiteStore, conn *sql.Con
 	if _, err := conn.ExecContext(ctx, desktopSchemaV4ToV5DDL); err != nil {
 		return fmt.Errorf("upgrade desktop schema v4 -> v5 DDL: %w", err)
 	}
+	if _, err := conn.ExecContext(ctx, desktopSchemaV5FKIndexesSQL); err != nil {
+		return fmt.Errorf("upgrade desktop schema v4 -> v5 FK indexes: %w", err)
+	}
 
 	type searchBackfillRow struct {
 		entityID   string
@@ -588,37 +671,101 @@ func applyDesktopSchemaV4ToV5(ctx context.Context, _ *SQLiteStore, conn *sql.Con
 		labelsJSON string
 	}
 
-	rows, err := conn.QueryContext(
+	insertDocStmt, err := conn.PrepareContext(
 		ctx,
-		`SELECT e.id, m.title, m.content, COALESCE(e.summary, ''), e.labels_json
-		 FROM entities e
-		 JOIN messages m ON m.id = e.head_message_id
-		 ORDER BY e.id ASC`,
+		"INSERT INTO entity_search_docs (entity_id, labels_text) VALUES (?, ?)",
 	)
 	if err != nil {
-		return fmt.Errorf("v4->v5 load entities for FTS5 backfill: %w", err)
+		return fmt.Errorf("v4->v5 prepare entity_search_docs insert: %w", err)
 	}
-	var pending []searchBackfillRow
-	for rows.Next() {
-		var r searchBackfillRow
-		if err := rows.Scan(&r.entityID, &r.title, &r.content, &r.summary, &r.labelsJSON); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("v4->v5 scan entity search row: %w", err)
-		}
-		pending = append(pending, r)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("v4->v5 iterate entity search rows: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("v4->v5 close entity search rows: %w", err)
-	}
+	defer func() {
+		_ = insertDocStmt.Close()
+	}()
 
-	for _, r := range pending {
-		labels := decodeLabelsForSearch(r.labelsJSON)
-		if err := upsertEntitySearchIndexTx(ctx, conn, r.entityID, r.title, r.content, r.summary, labels); err != nil {
-			return fmt.Errorf("v4->v5 backfill entity %q: %w", r.entityID, err)
+	insertFTSStmt, err := conn.PrepareContext(
+		ctx,
+		"INSERT INTO entity_search_fts (rowid, title, content, summary, labels_text) VALUES (?, ?, ?, ?, ?)",
+	)
+	if err != nil {
+		return fmt.Errorf("v4->v5 prepare entity_search_fts insert: %w", err)
+	}
+	defer func() {
+		_ = insertFTSStmt.Close()
+	}()
+
+	batch := make([]searchBackfillRow, 0, v4ToV5SearchBackfillBatchSize)
+	lastEntityID := ""
+	firstBatch := true
+	for {
+		batch = batch[:0]
+		var (
+			rows *sql.Rows
+			qErr error
+		)
+		if firstBatch {
+			rows, qErr = conn.QueryContext(
+				ctx,
+				`SELECT e.id, m.title, m.content, COALESCE(e.summary, ''), e.labels_json
+				 FROM entities e
+				 JOIN messages m ON m.id = e.head_message_id
+				 ORDER BY e.id ASC
+				 LIMIT ?`,
+				v4ToV5SearchBackfillBatchSize,
+			)
+		} else {
+			rows, qErr = conn.QueryContext(
+				ctx,
+				`SELECT e.id, m.title, m.content, COALESCE(e.summary, ''), e.labels_json
+				 FROM entities e
+				 JOIN messages m ON m.id = e.head_message_id
+				 WHERE e.id > ?
+				 ORDER BY e.id ASC
+				 LIMIT ?`,
+				lastEntityID,
+				v4ToV5SearchBackfillBatchSize,
+			)
+		}
+		if qErr != nil {
+			return fmt.Errorf("v4->v5 load entities batch for FTS5 backfill: %w", qErr)
+		}
+		for rows.Next() {
+			var r searchBackfillRow
+			if err := rows.Scan(&r.entityID, &r.title, &r.content, &r.summary, &r.labelsJSON); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("v4->v5 scan entity search row: %w", err)
+			}
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("v4->v5 iterate entity search rows: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("v4->v5 close entity search rows: %w", err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		for _, r := range batch {
+			labelsText := formatLabelsTextForSearch(decodeLabelsForSearch(r.labelsJSON))
+			res, insErr := insertDocStmt.ExecContext(ctx, r.entityID, labelsText)
+			if insErr != nil {
+				return fmt.Errorf("v4->v5 insert entity_search_docs for %q: %w", r.entityID, insErr)
+			}
+			docID, idErr := res.LastInsertId()
+			if idErr != nil {
+				return fmt.Errorf("v4->v5 read doc_id for %q: %w", r.entityID, idErr)
+			}
+			if _, ftsErr := insertFTSStmt.ExecContext(ctx, docID, r.title, r.content, r.summary, labelsText); ftsErr != nil {
+				return fmt.Errorf("v4->v5 insert entity_search_fts for %q (doc_id=%d): %w", r.entityID, docID, ftsErr)
+			}
+		}
+
+		lastEntityID = batch[len(batch)-1].entityID
+		firstBatch = false
+		if len(batch) < v4ToV5SearchBackfillBatchSize {
+			break
 		}
 	}
 	return nil
@@ -780,15 +927,22 @@ func backfillEntitiesV3ToV4(ctx context.Context, s *SQLiteStore, conn *sql.Conn)
 			}
 		}
 
-		// Determine human_dismiss_protected & last_human_status from the latest human decision.
+		// Validate triage_status before deriving last_human_status / human_dismiss_protected so
+		// corrupt v3 rows with triaged_by='human' and an invalid status never fail the v4 CHECK.
+		triageStatus := chosen.triageStatus
+		if !domain.TriageStatus(triageStatus).IsValid() {
+			triageStatus = string(domain.TriageStatusUntriaged)
+		}
+
+		// Determine human_dismiss_protected & last_human_status from the latest valid human decision.
 		var (
 			lastHumanStatus       any
 			humanDismissProtected int
 		)
 		if chosen.triagedBy.Valid &&
 			chosen.triagedBy.String == string(domain.TriageActorHuman) &&
-			chosen.triageStatus != string(domain.TriageStatusUntriaged) {
-			lastHumanStatus = chosen.triageStatus
+			triageStatus != string(domain.TriageStatusUntriaged) {
+			lastHumanStatus = triageStatus
 			humanDismissProtected = 1
 		}
 
@@ -825,11 +979,6 @@ func backfillEntitiesV3ToV4(ctx context.Context, s *SQLiteStore, conn *sql.Conn)
 		// Validate and normalize legacy labels_json into a valid JSON string array
 		// without mutating immutable legacy messages.labels_json rows.
 		labelsJSON := normalizeLegacyLabelsJSON(chosen.labelsJSON)
-
-		triageStatus := chosen.triageStatus
-		if !domain.TriageStatus(triageStatus).IsValid() {
-			triageStatus = string(domain.TriageStatusUntriaged)
-		}
 
 		var triagedByArg any
 		if chosen.triagedBy.Valid && domain.TriageActor(chosen.triagedBy.String).IsValid() {
@@ -1392,7 +1541,18 @@ func verifyDesktopSchemaV3(ctx context.Context, conn *sql.Conn) error {
 	return verifyRequiredTables(ctx, conn, []string{"app_settings"})
 }
 
-func verifyDesktopSchemaV4(ctx context.Context, conn *sql.Conn) error {
+// VerifyIntegrity runs full structural, FK, and FTS5 row-level data integrity checks on demand
+// inside a read-only WAL snapshot (used by explicit diagnostics and post-migration tests).
+func (s *SQLiteStore) VerifyIntegrity(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		return verifyDesktopSchemaV5(ctx, conn)
+	})
+}
+
+func verifyDesktopSchemaV4Structure(ctx context.Context, conn *sql.Conn) error {
 	if err := verifyDesktopSchemaV3(ctx, conn); err != nil {
 		return err
 	}
@@ -1410,19 +1570,23 @@ func verifyDesktopSchemaV4(ctx context.Context, conn *sql.Conn) error {
 	}); err != nil {
 		return err
 	}
-	if err := verifyTableHasColumns(ctx, conn, "entities", []string{
+	return verifyTableHasColumns(ctx, conn, "entities", []string{
 		"id", "source_key", "entity_key", "observed_state", "observed_hash", "observation_seq",
 		"head_message_id", "original_url", "last_activity_at", "read_status", "read_at",
 		"triage_status", "triaged_by", "triaged_at", "last_human_status", "human_dismiss_protected",
 		"triage_revision", "labels_json", "summary",
-	}); err != nil {
+	})
+}
+
+func verifyDesktopSchemaV4(ctx context.Context, conn *sql.Conn) error {
+	if err := verifyDesktopSchemaV4Structure(ctx, conn); err != nil {
 		return err
 	}
 	return verifyDesktopSchemaV4Integrity(ctx, conn)
 }
 
-func verifyDesktopSchemaV5(ctx context.Context, conn *sql.Conn) error {
-	if err := verifyDesktopSchemaV4(ctx, conn); err != nil {
+func verifyDesktopSchemaV5Structure(ctx context.Context, conn *sql.Conn) error {
+	if err := verifyDesktopSchemaV4Structure(ctx, conn); err != nil {
 		return err
 	}
 	if err := verifyRequiredTables(ctx, conn, []string{"entity_search_docs", "entity_search_fts"}); err != nil {
@@ -1460,8 +1624,56 @@ func verifyDesktopSchemaV5(ctx context.Context, conn *sql.Conn) error {
 	if !hasUniqueEntityID {
 		return domain.UnsupportedSchema("desktop schema v5 entity_search_docs missing UNIQUE constraint on entity_id")
 	}
+	return nil
+}
 
+func verifyDesktopSchemaV5(ctx context.Context, conn *sql.Conn) error {
+	if err := verifyDesktopSchemaV5Structure(ctx, conn); err != nil {
+		return err
+	}
+	if err := verifyRequiredIndexes(ctx, conn, desktopSchemaV5RequiredIndexes); err != nil {
+		return err
+	}
+	if err := verifyDesktopSchemaV4Integrity(ctx, conn); err != nil {
+		return err
+	}
 	return verifyDesktopSchemaV5Integrity(ctx, conn)
+}
+
+func hasRequiredIndexes(ctx context.Context, conn *sql.Conn, requiredIndexes []string) (bool, error) {
+	for _, idx := range requiredIndexes {
+		var name string
+		err := conn.QueryRowContext(
+			ctx,
+			"SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+			idx,
+		).Scan(&name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("verify desktop index %q: %w", idx, err)
+		}
+	}
+	return true, nil
+}
+
+func verifyRequiredIndexes(ctx context.Context, conn *sql.Conn, requiredIndexes []string) error {
+	for _, idx := range requiredIndexes {
+		var name string
+		err := conn.QueryRowContext(
+			ctx,
+			"SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+			idx,
+		).Scan(&name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.UnsupportedSchema(fmt.Sprintf("desktop schema missing required index %q", idx))
+		}
+		if err != nil {
+			return fmt.Errorf("verify desktop index %q: %w", idx, err)
+		}
+	}
+	return nil
 }
 
 func verifyTableHasSingleIntegerPrimaryKey(ctx context.Context, conn *sql.Conn, table, column string) error {

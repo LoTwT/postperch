@@ -232,6 +232,19 @@ func (s *SourceScheduler) UnscheduleInstance(instanceID string) {
 	}
 }
 
+// RemoveInstance cancels any armed timer and removes per-instance slot & running token state
+// when a plugin instance is uninstalled (P2-11).
+func (s *SourceScheduler) RemoveInstance(instanceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slot, ok := s.slots[instanceID]; ok {
+		slot.scheduled = false
+		s.stopSlotTimerLocked(slot)
+		delete(s.slots, instanceID)
+	}
+	delete(s.runningTokens, instanceID)
+}
+
 // OnResume handles Power.OnResume by re-arming all enabled, unpaused Source instances
 // with bounded random jitter so the network stack can settle after wake-from-sleep.
 func (s *SourceScheduler) OnResume() {
@@ -240,10 +253,12 @@ func (s *SourceScheduler) OnResume() {
 		s.mu.Unlock()
 		return
 	}
+	s.wg.Add(1)
 	s.mu.Unlock()
+	defer s.wg.Done()
 
 	kind := domain.PluginKindSource
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(s.runCtx, 2*time.Second)
 	defer cancel()
 	instances, err := s.manager.store.PluginInstanceList(ctx, &kind)
 	if err != nil {
@@ -269,27 +284,50 @@ func (s *SourceScheduler) OnResume() {
 // SyncNow executes a Source plugin sync synchronously. If the instance is already running,
 // SyncNow returns ErrSyncInProgress without causing concurrent overlap.
 func (s *SourceScheduler) SyncNow(ctx context.Context, instanceID string) (SourceRunSummary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
 		return SourceRunSummary{}, plugins.ErrInstanceClosed
 	}
+	s.wg.Add(1)
 	slot := s.getOrCreateSlotLocked(instanceID)
 	s.mu.Unlock()
+	defer s.wg.Done()
 
 	if !slot.runMu.TryLock() {
 		return SourceRunSummary{}, ErrSyncInProgress
 	}
 	defer slot.runMu.Unlock()
 
-	return s.executeLocked(ctx, instanceID, slot, "manual")
+	runCtx, cancelRun := mergeCancelContexts(ctx, s.runCtx)
+	defer cancelRun()
+
+	return s.executeLockedWithCaller(runCtx, ctx, instanceID, slot, "manual")
 }
 
 // SyncAllNow triggers SyncNow across all enabled, non-paused Source instances and returns
 // per-instance errors (skipping none, never overlapping active runs).
 func (s *SourceScheduler) SyncAllNow(ctx context.Context) map[string]error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return map[string]error{"": plugins.ErrInstanceClosed}
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	defer s.wg.Done()
+
+	listCtx, cancelList := mergeCancelContexts(ctx, s.runCtx)
+	defer cancelList()
+
 	kind := domain.PluginKindSource
-	instances, err := s.manager.store.PluginInstanceList(ctx, &kind)
+	instances, err := s.manager.store.PluginInstanceList(listCtx, &kind)
 	if err != nil {
 		return map[string]error{"": err}
 	}
@@ -348,11 +386,21 @@ func (s *SourceScheduler) onTimerFired(instanceID string, gen uint64, trigger st
 	}
 	defer slot.runMu.Unlock()
 
-	_, _ = s.executeLocked(s.runCtx, instanceID, slot, trigger)
+	_, _ = s.executeLockedWithCaller(s.runCtx, nil, instanceID, slot, trigger)
 }
 
 func (s *SourceScheduler) executeLocked(
 	ctx context.Context,
+	instanceID string,
+	slot *sourceSlot,
+	trigger string,
+) (SourceRunSummary, error) {
+	return s.executeLockedWithCaller(ctx, nil, instanceID, slot, trigger)
+}
+
+func (s *SourceScheduler) executeLockedWithCaller(
+	ctx context.Context,
+	callerCtx context.Context,
 	instanceID string,
 	slot *sourceSlot,
 	trigger string,
@@ -399,7 +447,6 @@ func (s *SourceScheduler) executeLocked(
 	// R2-a (Scene A): Guard entering "running" under lifecycleMu + runGen + DB snapshot match so
 	// a stale pre-upgrade run can never overwrite a newly upgraded v2 instance into "running".
 	startTime := time.Now()
-	nowISO := domain.FormatUTC(s.clock.Now())
 	runToken, markedRunning := s.markSourceRunningIfCurrent(ctx, inst.InstanceID, runGen, expect)
 	if !markedRunning {
 		s.rearmAfterRunExpired(inst.InstanceID, slot)
@@ -445,6 +492,24 @@ func (s *SourceScheduler) executeLocked(
 			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
 			s.rearmAfterRunExpired(inst.InstanceID, slot)
 			return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
+		}
+		// P2-13: Distinguish explicit caller cancellation (e.g. UI navigated away during manual SyncNow)
+		// or scheduler shutdown cancellation from real timeouts/errors so caller-canceled manual syncs
+		// do not mark the plugin as error or escalate backoff.
+		if s.runCtx.Err() != nil {
+			if hook := s.beforeReleaseExpiredRunning; hook != nil {
+				hook(inst.Clone(), runToken)
+			}
+			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
+			return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrInstanceClosed
+		}
+		if trigger == "manual" && callerCtx != nil && errors.Is(callerCtx.Err(), context.Canceled) {
+			if hook := s.beforeReleaseExpiredRunning; hook != nil {
+				hook(inst.Clone(), runToken)
+			}
+			s.releaseRunningIfTokenOwner(inst.InstanceID, runToken, expect)
+			s.rearmAfterRunExpired(inst.InstanceID, slot)
+			return SourceRunSummary{InstanceID: inst.InstanceID}, context.Canceled
 		}
 
 		redactedErr := safeRedactSummary(sb.Redactor(), nil, callErr, maxErrorSummaryBytes)
@@ -492,7 +557,8 @@ func (s *SourceScheduler) executeLocked(
 	// R2-a (Scene B + secret update recovery): Guard committing completion status and re-arming
 	// the timer under lifecycleMu + runGen + DB snapshot match. If superseded (e.g. SetPluginSecrets /
 	// DeletePluginSecret), reclaim our own "running" status without touching timers or newer runs.
-	if !s.commitSourceSuccessIfCurrent(inst.InstanceID, slot, runGen, runToken, expect, nowISO, finishedAt, summary.NextDelay) {
+	// P2-13: Record finishedISO as last_run_at uniformly across success and error paths.
+	if !s.commitSourceSuccessIfCurrent(inst.InstanceID, slot, runGen, runToken, expect, finishedISO, finishedAt, summary.NextDelay) {
 		if hook := s.beforeReleaseExpiredRunning; hook != nil {
 			hook(inst.Clone(), runToken)
 		}
@@ -911,4 +977,19 @@ func cryptoRandInt63n(n int64) int64 {
 	}
 	v := int64(binary.LittleEndian.Uint64(buf[:]) & ((1 << 63) - 1))
 	return v % n
+}
+
+func mergeCancelContexts(a, b context.Context) (context.Context, context.CancelFunc) {
+	if a == nil {
+		a = context.Background()
+	}
+	if b == nil {
+		return context.WithCancel(a)
+	}
+	ctx, cancel := context.WithCancel(a)
+	stop := context.AfterFunc(b, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }

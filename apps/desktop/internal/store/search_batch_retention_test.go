@@ -145,7 +145,8 @@ func TestSchemaV4ToV5MigrationBackfillIntegrityAndVacuum(t *testing.T) {
 		t.Fatalf("Close reopened: %v", err)
 	}
 
-	// Corrupt bidirectional integrity (drop FTS row while keeping entity_search_docs) -> Open must refuse.
+	// Corrupt bidirectional integrity (drop FTS row while keeping entity_search_docs):
+	// Open takes the fast read-only structural path (P1-10), while explicit VerifyIntegrity must detect and refuse it.
 	dsn, _ := buildSQLiteDSN(dbPath, defaultBusyTimeout)
 	corruptDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -156,8 +157,13 @@ func TestSchemaV4ToV5MigrationBackfillIntegrityAndVacuum(t *testing.T) {
 	}
 	_ = corruptDB.Close()
 
-	if _, err := Open(ctx, Options{DBPath: dbPath}); !domain.IsErrorCode(err, domain.ErrCodeUnsupportedSchemaVersion) {
-		t.Fatalf("Open with corrupted FTS integrity err = %v, want unsupported_schema_version", err)
+	corruptStore, err := Open(ctx, Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open with row-level FTS corruption should succeed via fast structural check, got %v", err)
+	}
+	defer func() { _ = corruptStore.Close() }()
+	if err := corruptStore.VerifyIntegrity(ctx); !domain.IsErrorCode(err, domain.ErrCodeUnsupportedSchemaVersion) {
+		t.Fatalf("VerifyIntegrity with corrupted FTS integrity err = %v, want unsupported_schema_version", err)
 	}
 }
 
@@ -1242,7 +1248,7 @@ func TestSchemaV5RejectsCorruptedDocIDPrimaryKeyAndOrphanFTS(t *testing.T) {
 		assertRejected(t, dbPath, "missing_doc_id_primary_key")
 	})
 
-	// 3. Orphan FTS rowid not present in entity_search_docs.doc_id.
+	// 3. Orphan FTS rowid not present in entity_search_docs.doc_id (row-level corruption -> detected by VerifyIntegrity).
 	t.Run("orphan_fts_rowid", func(t *testing.T) {
 		dbPath := seedTwoEntitiesFile(t)
 		raw, err := sql.Open("sqlite", dbPath)
@@ -1258,6 +1264,13 @@ func TestSchemaV5RejectsCorruptedDocIDPrimaryKeyAndOrphanFTS(t *testing.T) {
 			t.Fatalf("insert orphan fts row: %v", err)
 		}
 		_ = raw.Close()
-		assertRejected(t, dbPath, "orphan_fts_rowid")
+		st, err := Open(ctx, Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("orphan_fts_rowid: Open fast structural check err = %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.VerifyIntegrity(ctx); !domain.IsErrorCode(err, domain.ErrCodeUnsupportedSchemaVersion) {
+			t.Fatalf("orphan_fts_rowid: expected VerifyIntegrity unsupported_schema_version error, got %v", err)
+		}
 	})
 }

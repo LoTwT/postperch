@@ -637,7 +637,7 @@ func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, pro
 				continue
 			}
 			// R6: Fail closed with fixed safe copy; never expose untrusted/backend details or run JS unredacted.
-			return fmt.Errorf("%w: plugin authorization check failed: secret backend unavailable (details redacted)", ErrRedactionUnavailable)
+			return fmt.Errorf("%w: plugin execution failed: secret backend unavailable (details redacted)", ErrRedactionUnavailable)
 		}
 		if val == "" {
 			continue

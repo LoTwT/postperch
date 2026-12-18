@@ -151,11 +151,11 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 
 由于 PostPerch 此前未投入真实生产使用，Desktop 从头建立干净的独立 SQLite Schema（当前 **`SupportedSchemaVersion = 5`**，文件头身份标识 `PRAGMA application_id = 0x50504431` 即 ASCII `"PPD1"`，仅服务 Desktop 独立库，不兼容旧 TS `v1` 库）：
 
-- **版本、身份校验与单事务有序迁移（`v1 → v2 → v3 → v4 → v5`）**：打开数据库时在单个 `BEGIN IMMEDIATE` 事务内检查 `PRAGMA user_version` 与 `PRAGMA application_id`，迁移期绝不发出业务事件、推进原水位或触发历史交付：
+- **版本、身份校验与单事务有序迁移（`v1 → v2 → v3 → v4 → v5`）**：打开数据库时先走只读快速路径检查 `PRAGMA user_version`、`PRAGMA application_id` 与 v5 结构/必需索引（`idx_entities_head_message_id`、`idx_pending_dispatches_message_id`），无需迁移且索引齐备时跳过冷启 `BEGIN IMMEDIATE` 与全表行级扫描；仅在建库、版本迁移或补建缺失 v5 FK 索引时进入单个 `BEGIN IMMEDIATE` 事务，迁移期绝不发出业务事件、推进原水位或触发历史交付：
   1. **版本越界拒绝**：若 `user_version > 5` 或 `user_version < 0`，立即拒绝启动并返回 `unsupported_schema_version`，绝不以低版本代码强行读写高版本库；
   2. **非 Desktop 库拒绝**：若 `user_version ∈ {1, 2, 3, 4, 5}` 但 `application_id != 0x50504431`（包括旧 TS `v1` 数据库），立即拒绝启动并返回 `unsupported_schema`；
   3. **非空 `v0` 库拒绝**：若 `user_version == 0`，要求 `application_id == 0` 且 `sqlite_master` 中不存在任何非 `sqlite_*` 对象（按字面转义下划线 `name NOT LIKE 'sqlite\_%' ESCAPE '\'`），否则立即返回 `unsupported_schema`，杜绝误写陌生数据库；
-  4. **v1 / v2 / v3 / v4 → v5 单事务有序无损升级**：按有序迁移表依次执行各版本前置校验、结构升级与后置校验；v3 → v4 阶段两步回填 `sources`、确定性归并存量 `postperch.github-source` 实体并对非 GitHub 消息按 1:1 回填 `entity_key = "msg:" || id`；v4 → v5 阶段建立 `entity_search_docs(doc_id, entity_id UNIQUE, labels_text)` 与 `entity_search_fts USING fts5(title, content, summary, labels_text, tokenize='trigram')`，从 `entities JOIN messages ON messages.id = entities.head_message_id` 一次性回填全部存量实体（`labels_text` 存解码后空格拼接纯文本）；迁移与重开统一经 `verifyDesktopSchemaV5` 强制核验 `messages.entity_id IS NULL == 0`、`head_message_id` 同实体归属、`messages.source_id == entities.source_key`、`entity_search_docs` 唯一性与双向 1:1 完整性及 `PRAGMA foreign_key_check` 零违例后写 `PRAGMA user_version = 5`；任一步失败整事务回滚。
+  4. **v1 / v2 / v3 / v4 → v5 单事务有序无损升级**：按有序迁移表依次执行各版本前置校验、结构升级与后置校验；v3 → v4 阶段两步回填 `sources`、确定性归并存量 `postperch.github-source` 实体并对非 GitHub 消息按 1:1 回填 `entity_key = "msg:" || id`；v4 → v5 阶段建立 `entity_search_docs(doc_id, entity_id UNIQUE, labels_text)`、`entity_search_fts USING fts5(title, content, summary, labels_text, tokenize='trigram')` 与两条 FK 索引（`idx_entities_head_message_id`、`idx_pending_dispatches_message_id`），按 `WHERE e.id > ? ORDER BY e.id ASC LIMIT 500` 键集分批流式回填存量实体并直插双表（`labels_text` 存解码后空格拼接纯文本）；迁移后与显式诊断接口 `SQLiteStore.VerifyIntegrity` 统一经 `verifyDesktopSchemaV5` 核验 `messages.entity_id IS NULL == 0`、`head_message_id` 同实体归属、`messages.source_id == entities.source_key`、`entity_search_docs` 唯一性与双向 1:1 完整性及 `PRAGMA foreign_key_check` 零违例后写 `PRAGMA user_version = 5`；任一步失败整事务回滚。
 - **核心与底座表蓝图**（完整 DDL 见 `apps/desktop/internal/store/schema.go`）：
 
 | 表名 | 职责与核心约束 |
@@ -182,7 +182,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
    - `_pragma=synchronous(FULL)`
    - `_pragma=foreign_keys(ON)`
    - `_pragma=busy_timeout(5000)`
-2. **单写者与 `BEGIN IMMEDIATE`（与 `MessageGet` 纯读分离）**：所有写操作以及会触发惰性过期结算的交付读取（`delivery_get`、`delivery_list`）统一经进程内单写者互斥锁（`writeMu`）获取连接并显式 `BEGIN IMMEDIATE`。单进程桌面端下，交付租约过期结算由 `service.NextDeadlineTimer` 与启动恢复专职负责，`message_get`（`SQLiteStore.MessageGet`）采用纯只读 WAL 快照事务（不持有 `writeMu`、不开启 `BEGIN IMMEDIATE`、零写副作用），避免用户点开消息详情时与后台 Source 批量入库事务争写锁。严禁在持锁或写事务内等待 JS 执行、网络 I/O 或 UI 交互。
+2. **单写者与 `BEGIN IMMEDIATE`（与只读 WAL 快照分离）**：所有写操作以及确需执行惰性过期结算的交付读取统一经进程内单写者互斥锁（`writeMu`）获取连接并显式 `BEGIN IMMEDIATE`。`delivery_get` / `delivery_list` 读前先走 WAL 只读快照检查是否存在到期租约（命中 `idx_deliveries_claimed_expiry`），仅存在到期租约时才升级写锁回收；`message_get`（`SQLiteStore.MessageGet`）采用纯只读 WAL 快照事务（不持有 `writeMu`、不开启 `BEGIN IMMEDIATE`、零写副作用），避免用户点开消息详情时与后台 Source 批量入库事务争写锁。严禁在持锁或写事务内等待 JS 执行、网络 I/O 或 UI 交互。
 3. **独立清理上下文回滚（`R1-a`）**：事务中任意错误或调用方 `ctx` 取消时，执行 `ROLLBACK` **严禁复用可能已取消的调用方 `ctx`**，必须使用独立有界清理上下文（如 `context.WithTimeout(context.Background(), 2*time.Second)`）；若 `ROLLBACK` 自身失败，必须通过 `conn.Raw(func(any) error { return driver.ErrBadConn })` 标记并强制丢弃坏连接，防止将处于脏事务状态的连接归还连接池。
 4. **固定毫秒 UTC 时间戳**：所有持久化时间字段统一使用 `t.UTC().Truncate(time.Millisecond).Format("2006-01-02T15:04:05.000Z")`，保证文本字典序与时间序严格等价，彻底消除 RFC 3339 变长小数位导致的分页乱序。
 5. **Outbox 同事务落盘与释放锁后异常隔离广播（`F9`）**：
@@ -272,11 +272,11 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 2. **仅回环监听**：显式开启时仅允许绑定 `127.0.0.1`、`::1` 或 `localhost`（默认 `127.0.0.1`，拒绝 `0.0.0.0`、`::` 或局域网地址）。
 3. **高熵 Bearer Token 与立即吊销（`F12`）**：
    - 开启时自动生成密码学高熵随机 Bearer Token（至少 256-bit 熵，存储于凭据服务），校验使用 `crypto/subtle.ConstantTimeCompare`；
-   - **轮换 Token 或关闭外部 MCP 时**：服务端立即终止所有已建立的 SSE 长连接，并撤销所有旧 `Mcp-Session-Id`，此后任何携带旧 Token 或旧会话 ID 的请求一律返回 HTTP `401 Unauthorized`。
+   - **轮换 Token 或关闭外部 MCP 时**：服务端立即终止所有已建立的 SSE 长连接，并撤销所有旧 `Mcp-Session-Id`，此后任何携带旧 Token 或旧会话 ID 的请求一律返回 HTTP `401 Unauthorized`；关闭状态下调用 `RotateToken` 返回 `invalid_argument` 并拒绝持久化新令牌。
 4. **精确 `Host` 与 `Origin` 校验**：
    - `Host` 必须精确匹配实际回环监听地址与端口（`127.0.0.1:<port>`、`localhost:<port>`、`[::1]:<port>`），否则返 `403`；
    - `Origin` 缺失允许（兼容本地 CLI / 桌面 Agent 客户端）；若存在 `Origin` 头，拒绝 `"null"` 与一切非回环源，仅允许 `http` / `https` 协议下的回环主机（`127.0.0.1` / `localhost` / `::1`），否则返 `403`。
-5. **严格入参解码**：全部工具入参经 `json.NewDecoder` + `DisallowUnknownFields()` 校验并拒绝尾随 token；未知或禁用字段（如外部传入 `override_human`）直接返回 `invalid_argument`，绝不静默忽略。
+5. **严格入参解码、请求体上限与内部错误脱敏**：全部工具入参经 `json.NewDecoder` + `DisallowUnknownFields()` 校验并拒绝尾随 token，未知或禁用字段（如外部传入 `override_human`）以及含 `\x00` 的 `query` 均直接返回 `invalid_argument`；HTTP 入口强制 `http.MaxBytesReader`（默认 4 MiB）限制请求体大小；非 `*domain.Error` 底层错误仅记内部日志，对外统一映射为脱敏 `internal_error`。
 
 ### 5.3 外部 MCP 工具白名单与资源 URI 白名单
 
@@ -292,7 +292,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 - **资源 URI 白名单（`resources/list`、`resources/read`、`resources/subscribe`、`resources/unsubscribe`）**：
   - 仅开放 `postperch://events` 与 `postperch://inbox`（不向外部 Agent 暴露 `postperch://targets/.../pending`）；
   - **真实持久化单调资源水位（`F13`）**：`resource_watermarks` 表在与事件写入同一事务内按资源归属原子持久化单调高水位——**`postperch://events` 随全部事件原子推进，`postperch://inbox` 随全部 `domain.IsInboxEvent`（`message.*` 与 `entity.*`）事件原子推进**；`resources/read` 返回 `{ "uri": ..., "latest_seq": <int64> }` 直接读取对应资源的持久化高水位（**严禁使用 `COUNT(*)`，也不依赖删除最大序号行即会回退的裸 `MAX(seq)`**），确保在跳号或受控事件前缀清理后资源水位亦严格单调不回退；
-  - **统一事件驱动与防泄漏清理**：`resources/updated` 通知统一订阅核心提交后 EventBus（覆盖原生 UI、内置插件与外部 MCP 全部写入）；按 `Mcp-Session-Id` 登记订阅并在客户端异常断连、会话关闭或 Token 轮换时自动退订清理，确保零订阅句柄泄漏。
+  - **统一事件驱动与防泄漏清理**：`resources/updated` 通知统一订阅核心提交后 EventBus（覆盖原生 UI、内置插件、外部 MCP 全部写入，以及受控实体清理后通过不落库纯通知 `NotifyResourceURIs(postperch://inbox)` 触发的刷新）；按 `Mcp-Session-Id` 登记订阅并在客户端异常断连、会话关闭或 Token 轮换时自动退订清理，确保零订阅句柄泄漏。
 
 ---
 

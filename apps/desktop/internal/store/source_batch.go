@@ -455,23 +455,31 @@ func (s *SQLiteStore) CommitSourceBatch(
 		}
 
 		// 7. Maintain legacy GitHub checkpoint observation guard ONLY while a legacy v1 checkpoint exists,
-		//    and automatically delete it as soon as a clean schema_version=2 (or empty) checkpoint is persisted.
+		//    and automatically delete it whenever the resulting checkpoint is not a legacy v1 payload.
 		if sourcePluginID == githubSourcePluginID {
-			wasLegacyCP := currentCPNull.Valid && isLegacyGitHubCheckpointJSON(currentCPNull.String)
 			nextIsLegacyCP := len(nextCP) > 0 && isLegacyGitHubCheckpointJSON(string(nextCP))
-			if wasLegacyCP && !nextIsLegacyCP {
+			if !nextIsLegacyCP {
 				if err := deleteLegacyGitHubObsGuardTx(ctx, wtx.conn, sourceKey); err != nil {
 					return err
 				}
-			} else if nextIsLegacyCP {
+			} else {
 				guard, err := loadLegacyGitHubObsGuardTx(ctx, wtx.conn, sourceKey, input.InstanceID)
 				if err != nil {
 					return err
 				}
 				changed := false
-				if !input.HasCheckpoint {
+				carryForward := !input.HasCheckpoint
+				if !carryForward {
+					sameCP, eqErr := checkpointsEqual(currentCP, nextCP)
+					if eqErr != nil {
+						return fmt.Errorf("compare legacy github checkpoints: %w", eqErr)
+					}
+					carryForward = sameCP
+				}
+				if carryForward {
 					// Checkpoint payload is unchanged while revision advanced currentRev -> nextRev;
-					// carry forward already-guarded entities so unrelated silent batches never unguard them.
+					// carry forward already-guarded entities so unrelated silent batches or identical
+					// v1 checkpoint re-saves never unguard them.
 					for k, v := range guard.Entities {
 						if v >= currentRev && v < nextRev {
 							guard.Entities[k] = nextRev

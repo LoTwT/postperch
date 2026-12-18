@@ -13,7 +13,10 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 )
 
-const defaultDeliveryPageLimit = 50
+const (
+	defaultDeliveryPageLimit    = 50
+	maxMessageTitleCacheEntries = 512
+)
 
 // DeliveryFilterStatus represents the single core status filter for the Deliveries view.
 // Defaults to DeliveryFilterUnknown per docs/specs/desktop.md §6.2.
@@ -162,8 +165,11 @@ type deliveriesController struct {
 	unknownConfirmChecked *mygoui.Signal[bool]
 	unknownConfirmTarget  *mygoui.Signal[*unknownResendTarget]
 
-	// Lightweight title cache to avoid redundant message reads during list rendering
-	messageTitleCache map[string]string
+	// Lightweight bounded title cache to avoid redundant message reads during list rendering (P2-15)
+	messageTitleCache   map[string]string
+	messageTitleOrder   []string
+	lastClearedPruneGen uint64
+	staleHidden         bool
 }
 
 func newDeliveriesController(svc *application.AppService, inbox *inboxController, opts MainViewOptions) *deliveriesController {
@@ -364,6 +370,24 @@ func (d *deliveriesController) findBoundTarget(instanceID string) *domain.Target
 	return nil
 }
 
+func (d *deliveriesController) clearMessageTitleCache() {
+	clear(d.messageTitleCache)
+	d.messageTitleOrder = d.messageTitleOrder[:0]
+}
+
+func (d *deliveriesController) syncRetentionPruneCache() bool {
+	if d.inbox == nil {
+		return false
+	}
+	curGen := d.inbox.retentionPruneGen.Load()
+	if curGen != d.lastClearedPruneGen {
+		d.lastClearedPruneGen = curGen
+		d.clearMessageTitleCache()
+		return true
+	}
+	return false
+}
+
 func (d *deliveriesController) resolveMessageTitle(messageID string) (string, bool) {
 	if messageID == "" {
 		return "（未知消息）", false
@@ -379,7 +403,18 @@ func (d *deliveriesController) resolveMessageTitle(messageID string) (string, bo
 	if strings.TrimSpace(title) == "" {
 		title = "（无标题消息）"
 	}
+	if len(d.messageTitleCache) >= maxMessageTitleCacheEntries {
+		for len(d.messageTitleCache) >= maxMessageTitleCacheEntries && len(d.messageTitleOrder) > 0 {
+			evictID := d.messageTitleOrder[0]
+			d.messageTitleOrder = d.messageTitleOrder[1:]
+			delete(d.messageTitleCache, evictID)
+		}
+		if len(d.messageTitleCache) >= maxMessageTitleCacheEntries {
+			d.clearMessageTitleCache()
+		}
+	}
 	d.messageTitleCache[messageID] = title
+	d.messageTitleOrder = append(d.messageTitleOrder, messageID)
 	return title, true
 }
 
@@ -632,16 +667,16 @@ func (d *deliveriesController) SelectDelivery(deliveryID string) {
 	d.reloadSelectedDelivery(deliveryID)
 }
 
-// JumpToDelivery switches to the Deliveries view showing deliveryID.
+// JumpToDelivery switches to the Deliveries view showing deliveryID via NavigateToSection (P2-15).
 func (d *deliveriesController) JumpToDelivery(deliveryID string) {
 	if deliveryID == "" {
 		return
 	}
+	if d.inbox != nil {
+		d.inbox.NavigateToSection(SectionDeliveries)
+	}
 	d.SetStatusFilter(DeliveryFilterAll)
 	d.SelectDelivery(deliveryID)
-	if d.inbox != nil {
-		d.inbox.activeSection.Set(SectionDeliveries)
-	}
 }
 
 func (d *deliveriesController) loadDeliveryDetailRaw(deliveryID string) deliveryDetailState {
@@ -687,12 +722,45 @@ func (d *deliveriesController) reloadSelectedDelivery(deliveryID string) {
 	d.detailState.Set(d.loadDeliveryDetailRaw(deliveryID))
 }
 
+// OnSectionEntered refreshes the Deliveries view on demand when navigating to SectionDeliveries (P2-15).
+func (d *deliveriesController) OnSectionEntered() {
+	d.syncRetentionPruneCache()
+	d.ReconcilePendingDispatches()
+	if d.staleHidden {
+		d.staleHidden = false
+		d.refreshDeliveriesListAndDetail()
+	}
+}
+
+func (d *deliveriesController) refreshDeliveriesListAndDetail() {
+	next := d.queryDeliveryPages(d.statusFilter.Peek(), d.loadedPages)
+	d.listState.Set(next)
+
+	selID := d.selectedDeliveryID.Peek()
+	if selID != "" {
+		if _, err := d.svc.GetDelivery(context.Background(), selID); err != nil && domain.IsErrorCode(err, domain.ErrCodeNotFound) {
+			if len(next.items) > 0 {
+				d.SelectDelivery(next.items[0].Delivery.ID)
+			} else {
+				d.selectedDeliveryID.Set("")
+				d.detailState.Set(deliveryDetailState{})
+			}
+			return
+		}
+		d.reloadSelectedDelivery(selID)
+	} else if len(next.items) > 0 {
+		d.SelectDelivery(next.items[0].Delivery.ID)
+	}
+}
+
 // refreshDeliveriesFromEventBus refreshes the Deliveries view and selected detail smoothly
-// whenever a delivery.% domain event commits, with zero flicker and zero draft/selection loss.
+// whenever a delivery.% domain event commits or retention prunes entities, deferring full list
+// queries until SectionDeliveries is visible (P1-17, P2-15).
 func (d *deliveriesController) refreshDeliveriesFromEventBus() {
 	if d.inbox == nil || d.inbox.closed.Load() || !d.inbox.ready.Load() {
 		return
 	}
+	d.syncRetentionPruneCache()
 	d.refreshTargetCatalog()
 
 	// Refresh unresolved pending intents display without auto-replaying anything.
@@ -700,15 +768,12 @@ func (d *deliveriesController) refreshDeliveriesFromEventBus() {
 	d.unresolvedPending.Set(unresolved)
 	d.refreshDeliveriesVisibility()
 
-	next := d.queryDeliveryPages(d.statusFilter.Peek(), d.loadedPages)
-	d.listState.Set(next)
-
-	selID := d.selectedDeliveryID.Peek()
-	if selID != "" {
-		d.reloadSelectedDelivery(selID)
-	} else if len(next.items) > 0 {
-		d.SelectDelivery(next.items[0].Delivery.ID)
+	if d.inbox.activeSection.Peek() != SectionDeliveries {
+		d.staleHidden = true
+		return
 	}
+	d.staleHidden = false
+	d.refreshDeliveriesListAndDetail()
 }
 
 // SelectDispatchTarget picks the active target (binding both target_id and immutable
@@ -1207,9 +1272,10 @@ func (d *deliveriesController) ConfirmUnknownResend() {
 		d.dispatchError.Set("")
 		d.dispatchFeedback.Set(fb)
 	} else {
+		// P1-18: SelectDelivery clears feedback/error, so select first then set success feedback.
+		d.SelectDelivery(del.ID)
 		d.deliveryError.Set("")
 		d.deliveryFeedback.Set(fb)
-		d.SelectDelivery(del.ID)
 	}
 }
 
@@ -1232,9 +1298,10 @@ func (d *deliveriesController) ResendFailedDelivery(del domain.Delivery) {
 		d.deliveryError.Set(fmt.Sprintf("已重新发送并创建交付 %s，但清理临时未决记录失败：%s（请稍后重试清理）", formatShortID(newDel.ID), sanitizeUntrustedText(cleanupErr.Error())))
 		return
 	}
+	// P1-18: SelectDelivery clears feedback/error, so select first then set success feedback.
+	d.SelectDelivery(newDel.ID)
 	d.deliveryError.Set("")
 	d.deliveryFeedback.Set(fmt.Sprintf("已重新发送，新建交付 %s（请求编号 %s）", formatShortID(newDel.ID), formatShortID(newDel.RequestID)))
-	d.SelectDelivery(newDel.ID)
 }
 
 // PendingForMessage filters unresolved pending dispatches belonging to messageID.

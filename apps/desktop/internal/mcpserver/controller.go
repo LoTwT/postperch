@@ -22,20 +22,22 @@ import (
 )
 
 const (
-	defaultNotifyTimeout   = 5 * time.Second
-	defaultSSEDrainTimeout = 2 * time.Second
+	defaultNotifyTimeout       = 5 * time.Second
+	defaultSSEDrainTimeout     = 2 * time.Second
+	DefaultMaxRequestBodyBytes = int64(4 << 20) // 4 MiB
 )
 
 // ControllerOptions configures a local loopback Streamable HTTP MCP Controller.
 type ControllerOptions struct {
-	Store          *store.SQLiteStore
-	EventBus       *service.ResourceEventBus
-	Secrets        secrets.SecretsStore
-	SecretKey      string
-	ServerName     string
-	ServerVersion  string
-	SessionTimeout time.Duration
-	Logger         *slog.Logger
+	Store               *store.SQLiteStore
+	EventBus            *service.ResourceEventBus
+	Secrets             secrets.SecretsStore
+	SecretKey           string
+	ServerName          string
+	ServerVersion       string
+	SessionTimeout      time.Duration
+	MaxRequestBodyBytes int64
+	Logger              *slog.Logger
 }
 
 // Status describes the observable runtime state of the external MCP server.
@@ -63,14 +65,15 @@ type statusSubEntry struct {
 // HTTP request handlers only acquire mu and epoch.mu; status callbacks are always invoked
 // after releasing lifecycleMu and mu so re-entrant lifecycle calls cannot interleave or deadlock.
 type Controller struct {
-	store          *store.SQLiteStore
-	eventBus       *service.ResourceEventBus
-	secrets        secrets.SecretsStore
-	secretKey      string
-	serverName     string
-	serverVersion  string
-	sessionTimeout time.Duration
-	logger         *slog.Logger
+	store               *store.SQLiteStore
+	eventBus            *service.ResourceEventBus
+	secrets             secrets.SecretsStore
+	secretKey           string
+	serverName          string
+	serverVersion       string
+	sessionTimeout      time.Duration
+	maxRequestBodyBytes int64
+	logger              *slog.Logger
 
 	lifecycleMu sync.Mutex
 
@@ -117,16 +120,22 @@ func NewController(opts ControllerOptions) *Controller {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
+	maxReqBytes := opts.MaxRequestBodyBytes
+	if maxReqBytes <= 0 {
+		maxReqBytes = DefaultMaxRequestBodyBytes
+	}
+
 	return &Controller{
-		store:          opts.Store,
-		eventBus:       opts.EventBus,
-		secrets:        opts.Secrets,
-		secretKey:      secretKey,
-		serverName:     serverName,
-		serverVersion:  serverVersion,
-		sessionTimeout: sessionTimeout,
-		logger:         logger,
-		path:           DefaultPath,
+		store:               opts.Store,
+		eventBus:            opts.EventBus,
+		secrets:             opts.Secrets,
+		secretKey:           secretKey,
+		serverName:          serverName,
+		serverVersion:       serverVersion,
+		sessionTimeout:      sessionTimeout,
+		maxRequestBodyBytes: maxReqBytes,
+		logger:              logger,
+		path:                DefaultPath,
 	}
 }
 
@@ -229,10 +238,58 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 	status := c.statusLocked()
 	c.mu.Unlock()
 
-	go func() {
+	go func(srv *http.Server, epEndpoint string) {
 		defer close(serveDone)
-		_ = httpSrv.Serve(ln)
-	}()
+		serveErr := srv.Serve(ln)
+		if serveErr == nil || errors.Is(serveErr, http.ErrServerClosed) {
+			return
+		}
+		c.logger.Error("mcpserver: HTTP listener exited unexpectedly", "endpoint", epEndpoint, "error", serveErr)
+
+		// Sync controller state only if this server instance is still active (without acquiring
+		// lifecycleMu here so Disable() waiting on serveDone can never deadlock).
+		var (
+			changed    bool
+			nextStatus Status
+			staleEpoch *epochState
+		)
+		c.mu.Lock()
+		if c.httpServer == srv && c.enabled {
+			c.enabled = false
+			c.host = ""
+			c.port = 0
+			c.endpoint = ""
+			c.allowedHosts = nil
+			c.token = ""
+			c.hasToken = false
+			staleEpoch = c.activeEpoch
+			c.activeEpoch = nil
+			c.httpServer = nil
+			c.listener = nil
+			c.serveDone = nil
+			c.epochCounter++
+			nextStatus = c.statusLocked()
+			changed = true
+		}
+		c.mu.Unlock()
+
+		if changed {
+			go func() {
+				if staleEpoch != nil {
+					staleEpoch.shutdown()
+				}
+				c.lifecycleMu.Lock()
+				c.mu.Lock()
+				stillDisabled := !c.enabled && !c.hasToken
+				c.mu.Unlock()
+				if stillDisabled {
+					_ = c.deletePersistedTokenLocked()
+				}
+				c.lifecycleMu.Unlock()
+				c.notifyStatus(nextStatus)
+			}()
+		}
+	}(httpSrv, status.Endpoint)
 
 	c.lifecycleMu.Unlock()
 
@@ -328,6 +385,14 @@ func (c *Controller) RotateToken(ctx context.Context) (string, error) {
 	}
 
 	c.lifecycleMu.Lock()
+
+	c.mu.Lock()
+	enabled := c.enabled
+	c.mu.Unlock()
+	if !enabled {
+		c.lifecycleMu.Unlock()
+		return "", domain.InvalidArgument("mcpserver: cannot rotate token while MCP server is disabled")
+	}
 
 	newToken, err := c.mintAndPersistTokenLocked()
 	if err != nil {
@@ -575,6 +640,15 @@ func (c *Controller) serveHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// 6. Enforce bounded request body size (default 4 MiB, P2-16).
+	if req.ContentLength > c.maxRequestBodyBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body exceeds maximum allowed size")
+		return
+	}
+	if req.Body != nil {
+		req.Body = http.MaxBytesReader(w, req.Body, c.maxRequestBodyBytes)
+	}
+
 	epoch.serveHTTP(w, req)
 }
 
@@ -705,8 +779,8 @@ func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochSt
 		},
 	})
 
-	registerWhitelistedTools(mcpServer, c.store)
-	registerWhitelistedResources(mcpServer, c.store)
+	registerWhitelistedTools(mcpServer, c.store, c.logger)
+	registerWhitelistedResources(mcpServer, c.store, c.logger)
 
 	es.mcpServer = mcpServer
 	es.streamableHandler = mcp.NewStreamableHTTPHandler(

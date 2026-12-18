@@ -499,7 +499,9 @@ type inboxController struct {
 	activeUserDetailGen      uint64
 	userDetailInFlight       bool
 	detailRefreshPending     atomic.Bool
-	resetObsHistoryOnRefresh atomic.Bool
+	retentionPruneGen        atomic.Uint64
+	appliedRetentionPruneGen uint64
+	appliedListPruneGen      uint64
 	bgDetailReqGen           uint64
 	listCancel               context.CancelFunc
 	detailCancel             context.CancelFunc
@@ -830,17 +832,27 @@ func (c *inboxController) init() {
 		if c.closed.Load() || (summary.EntitiesDeleted <= 0 && summary.MessagesDeleted <= 0) {
 			return
 		}
-		c.resetObsHistoryOnRefresh.Store(true)
+		c.retentionPruneGen.Add(1)
 		if !c.ready.Load() {
 			c.pendingReload.Store(true)
+			c.pendingDeliveryReload.Store(true)
 			if !c.ready.Load() {
 				return
 			}
-			if !c.pendingReload.Swap(false) {
-				return
+			if c.pendingReload.Swap(false) {
+				c.scheduleInboxEventBusRefresh()
 			}
+			if c.pendingDeliveryReload.Swap(false) {
+				if c.deliveryReloadQueued.CompareAndSwap(false, true) {
+					c.uiCtx.Post(c.handleDeliveryEventBusUpdate)
+				}
+			}
+			return
 		}
 		c.scheduleInboxEventBusRefresh()
+		if c.deliveryReloadQueued.CompareAndSwap(false, true) {
+			c.uiCtx.Post(c.handleDeliveryEventBusUpdate)
+		}
 	})
 	unsubShutdown := c.svc.RegisterShutdownHook(func(ctx context.Context) {
 		c.Close()
@@ -1025,7 +1037,7 @@ func (c *inboxController) NavigateToSection(sec ShellSection) {
 	switch sec {
 	case SectionDeliveries:
 		if c.deliveries != nil {
-			c.deliveries.ReconcilePendingDispatches()
+			c.deliveries.OnSectionEntered()
 		}
 	case SectionPlugins:
 		if c.plugins != nil {
@@ -1401,6 +1413,9 @@ func (c *inboxController) Close() {
 		return
 	}
 	unregisterActiveInboxController(c)
+	if c.plugins != nil {
+		c.plugins.Close()
+	}
 	c.bgCancel()
 	c.stopInboxRetryTimer()
 	c.stopSearchDebounceTimer()
@@ -1650,18 +1665,19 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 	if selEntityID != "" && c.userDetailInFlight {
 		c.detailRefreshPending.Store(true)
 	}
+	snapPruneGen := c.retentionPruneGen.Load()
 	var snapDetailGen uint64
 	var bgDetailGen uint64
 	resetObsHistory := false
 	if shouldFetchDetail {
 		snapDetailGen = c.detailReqGen
 		bgDetailGen = c.bumpBgDetailReqGen()
-		resetObsHistory = c.resetObsHistoryOnRefresh.Swap(false)
+		resetObsHistory = snapPruneGen > c.appliedRetentionPruneGen
 		if resetObsHistory {
 			c.bumpEarlierObsReqGen()
 		}
-	} else if selEntityID == "" {
-		c.resetObsHistoryOnRefresh.Store(false)
+	} else if selEntityID == "" && snapPruneGen > c.appliedRetentionPruneGen {
+		c.appliedRetentionPruneGen = snapPruneGen
 	}
 
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
@@ -1745,11 +1761,20 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 					c.listItemsFilterKey.Set(fk)
 					if prevItemsFK != fk {
 						c.clearBatchSelection()
+					} else {
+						c.pruneBatchSelectionAgainstLoaded(nextList.entities)
 					}
 					c.listState.Set(nextList)
+					if snapPruneGen > c.appliedListPruneGen {
+						c.appliedListPruneGen = snapPruneGen
+					}
 					c.syncEntityDerivedCatalogs(nextList.entities, refreshedCatalog)
 					c.notifyInitialInboxReady(nextList)
 				}
+			} else if fk == c.currentFilterKey() && !c.listResetInFlight {
+				// A concurrent LoadMore() bumped listReqGen while this refresh was in flight;
+				// queue one catch-up refresh so retention deletions or fresh events are never dropped (P1-17).
+				c.inboxReloadQueued.Store(true)
 			}
 
 			detailOK := true
@@ -1759,21 +1784,16 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 					!c.userDetailInFlight &&
 					c.selectedEntityID.Peek() == detRes.entityID {
 					detailOK = c.applyBackgroundDetailResult(*detRes, selEntityID, selMsgID, followLatest, resetObsHistory)
-					if !detailOK && resetObsHistory {
-						c.resetObsHistoryOnRefresh.Store(true)
+					if detailOK && snapPruneGen > c.appliedRetentionPruneGen {
+						c.appliedRetentionPruneGen = snapPruneGen
 					}
 				} else if c.selectedEntityID.Peek() != "" && (c.userDetailInFlight || snapDetailGen != c.detailReqGen) {
-					if resetObsHistory && c.selectedEntityID.Peek() == detRes.entityID {
-						c.resetObsHistoryOnRefresh.Store(true)
-					}
 					if c.userDetailInFlight {
 						c.detailRefreshPending.Store(true)
 					} else if c.selectedEntityID.Peek() == detRes.entityID {
 						c.detailRefreshPending.Store(true)
 						c.flushPendingDetailRefresh()
 					}
-				} else if resetObsHistory && c.selectedEntityID.Peek() == detRes.entityID {
-					c.resetObsHistoryOnRefresh.Store(true)
 				}
 			}
 
@@ -1820,6 +1840,7 @@ func (c *inboxController) applyBackgroundDetailResult(
 				c.serverUpdateNotice.Set("")
 				c.staleObservationNotice.Set("")
 				delete(c.drafts, targetEntityID)
+				c.resetEditorSignals()
 				if c.conflictOpen.Peek() {
 					if cs := c.conflictState.Peek(); cs != nil && cs.EntityID == targetEntityID {
 						c.conflictOpen.Set(false)
@@ -2160,6 +2181,7 @@ func (c *inboxController) LoadMore() {
 		return
 	}
 	cursorVal := *cur.nextCursor
+	snapPruneGen := c.retentionPruneGen.Load()
 	gen := c.bumpListReqGen()
 
 	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
@@ -2181,6 +2203,10 @@ func (c *inboxController) LoadMore() {
 		c.uiCtx.Post(func() {
 			defer c.finishAsyncOp()
 			if c.closed.Load() || c.listResetInFlight || gen != c.listReqGen || fk != c.currentFilterKey() || fk != c.activeFilterKey || fk != c.listItemsFilterKey.Peek() || strings.TrimSpace(c.searchInput.Peek()) != fk.query {
+				return
+			}
+			if c.retentionPruneGen.Load() != snapPruneGen {
+				c.scheduleInboxEventBusRefresh()
 				return
 			}
 			if err != nil {
@@ -2466,7 +2492,13 @@ func (c *inboxController) BatchSelectAllLoaded() {
 
 	next := make(map[string]int64, targetCount)
 	for i := 0; i < targetCount; i++ {
-		next[entities[i].ID] = entities[i].TriageRevision
+		id := entities[i].ID
+		if lockedRev, alreadyLocked := cur[id]; alreadyLocked {
+			// P1-17: Preserve already-locked CAS revision so "Select All" never overwrites it.
+			next[id] = lockedRev
+		} else {
+			next[id] = entities[i].TriageRevision
+		}
 	}
 	c.batchSelected.Set(next)
 	c.batchFeedback.Set("")
@@ -2752,6 +2784,7 @@ func (c *inboxController) SelectEntityObservation(entityID, targetMessageID stri
 	}
 
 	knownCatalog := cloneSourceCatalog(c.sourceCatalog.Peek())
+	snapPruneGen := c.retentionPruneGen.Load()
 	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
 	c.detailCancel = cancel
 
@@ -2774,13 +2807,13 @@ func (c *inboxController) SelectEntityObservation(entityID, targetMessageID stri
 			if c.closed.Load() || gen != c.detailReqGen || c.selectedEntityID.Peek() != entityID {
 				return
 			}
-			c.applySelectedEntityDetailResult(res, entityID, targetMessageID)
+			c.applySelectedEntityDetailResult(res, entityID, targetMessageID, snapPruneGen)
 		})
 		c.notifyAsyncWake()
 	}()
 }
 
-func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult, targetEntityID, targetMessageID string) {
+func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult, targetEntityID, targetMessageID string, snapPruneGen uint64) {
 	if c.selectedEntityID.Peek() != targetEntityID {
 		return
 	}
@@ -2841,6 +2874,9 @@ func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult,
 		sourceDisplayName:   dispName,
 		sourceTombstoned:    tomb,
 	})
+	if snapPruneGen > c.appliedRetentionPruneGen {
+		c.appliedRetentionPruneGen = snapPruneGen
+	}
 
 	if draft, exists := c.drafts[ent.ID]; exists && draft.HasPendingEdits() {
 		if !draft.IsDirty() && (ent.TriageRevision != draft.BaseRevision || ent.ObservationSeq != draft.BaseObservationSeq) {
@@ -3268,6 +3304,53 @@ func (c *inboxController) ensureDraftForSelected() *TriageDraft {
 	}
 	c.drafts[id] = d
 	return d
+}
+
+func (c *inboxController) resetEditorSignals() {
+	c.editorStatus.Set(domain.TriageStatusUntriaged)
+	c.editorSummary.Set("")
+	c.editorLabels.Set([]string{})
+	c.editorDirty.Set(false)
+	c.editorSummaryDirty.Set(false)
+	c.editorLabelsDirty.Set(false)
+	c.newLabelInput.Set("")
+	c.editingLabelIndex.Set(-1)
+	c.editingLabelText.Set("")
+	c.editingLabelOrphaned.Set(false)
+	c.orphanedLabelOrig.Set("")
+	c.orphanedLabelText.Set("")
+	c.labelError.Set("")
+}
+
+func (c *inboxController) pruneBatchSelectionAgainstLoaded(entities []domain.EntityListItem) {
+	if c.batchSelected == nil {
+		return
+	}
+	cur := c.batchSelected.Peek()
+	if len(cur) == 0 {
+		return
+	}
+	loadedSet := make(map[string]struct{}, len(entities))
+	for _, ent := range entities {
+		loadedSet[ent.ID] = struct{}{}
+	}
+	changed := false
+	for id := range cur {
+		if _, exists := loadedSet[id]; !exists {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return
+	}
+	next := make(map[string]int64, len(cur))
+	for id, rev := range cur {
+		if _, exists := loadedSet[id]; exists {
+			next[id] = rev
+		}
+	}
+	c.batchSelected.Set(next)
 }
 
 func (c *inboxController) syncEditorFromEntity(ent domain.Entity) {
@@ -3986,13 +4069,16 @@ func (c *inboxController) NavigateToMessage(messageID string) {
 	}
 
 	c.clearBatchSelection()
+	c.cancelSearchDebounceUI()
+	c.searchInput.Set("")
+	c.activeSearchQuery.Set("")
 	c.unreadOnly.Set(false)
 	c.sourceFilter.Set("")
 	c.labelFilter.Set("")
 	c.labelFilterInput.Set("")
 	c.showLabelFilterUI.Set(false)
 	c.activeGroup.Set(targetGroup)
-	c.activeSection.Set(SectionInbox)
+	c.NavigateToSection(SectionInbox)
 	c.reloadListResetPagination()
 	c.SelectEntityObservation(entityID, messageID)
 }

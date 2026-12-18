@@ -148,7 +148,30 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 		return nil, ErrAlreadyRunning
 	}
 
+	var (
+		detachBus   func()
+		detachTimer func()
+		leaseTimer  *service.NextDeadlineTimer
+		bus         *service.ResourceEventBus
+	)
 	cleanupOnErr := func(releaseGuard bool, st *store.SQLiteStore, releaseKeep func()) {
+		if detachTimer != nil {
+			detachTimer()
+			detachTimer = nil
+		}
+		if leaseTimer != nil {
+			leaseTimer.Stop()
+			leaseTimer.Wait()
+			leaseTimer = nil
+		}
+		if detachBus != nil {
+			detachBus()
+			detachBus = nil
+		}
+		if bus != nil {
+			bus.Close()
+			bus = nil
+		}
 		if releaseKeep != nil {
 			releaseKeep()
 		}
@@ -189,16 +212,16 @@ func NewAppService(ctx context.Context, opts Options, optFns ...Option) (*AppSer
 	if opts.OnEventPanic != nil {
 		busOpts = append(busOpts, service.WithPanicHandler(opts.OnEventPanic))
 	}
-	bus := service.NewResourceEventBus(busOpts...)
-	detachBus := bus.AttachStore(st)
+	bus = service.NewResourceEventBus(busOpts...)
+	detachBus = bus.AttachStore(st)
 
-	leaseTimer := service.NewNextDeadlineTimer(service.NextDeadlineTimerOptions{
+	leaseTimer = service.NewNextDeadlineTimer(service.NextDeadlineTimerOptions{
 		Store:     st,
 		Clock:     opts.Clock,
 		Scheduler: opts.TimerScheduler,
 		OnError:   opts.OnTimerError,
 	})
-	detachTimer := leaseTimer.AttachStore(st)
+	detachTimer = leaseTimer.AttachStore(st)
 
 	powerCtrl := opts.Power
 	if powerCtrl == nil {
@@ -772,6 +795,10 @@ func (a *AppService) OnRetentionPruned(fn func(domain.RetentionRunSummary)) func
 }
 
 func (a *AppService) handleRetentionPruned(summary domain.RetentionRunSummary) {
+	if a.eventBus != nil && (summary.EntitiesDeleted > 0 || summary.MessagesDeleted > 0) {
+		a.eventBus.NotifyResourceURIs(domain.ResourceURIInbox)
+	}
+
 	a.hookMu.RLock()
 	hooks := make([]func(domain.RetentionRunSummary), len(a.retentionHooks))
 	for i, entry := range a.retentionHooks {
@@ -966,8 +993,7 @@ func (a *AppService) Close() error {
 			a.detachEventBus()
 		}
 		if a.eventBus != nil {
-			a.eventBus.Wait()
-			a.eventBus.Clear()
+			a.eventBus.Close()
 		}
 		if a.releaseKeepRunning != nil {
 			a.releaseKeepRunning()

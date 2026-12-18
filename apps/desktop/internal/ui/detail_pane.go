@@ -85,7 +85,7 @@ func renderDetailEmptyState(ctrl *inboxController) {
 							s.Hover(s.Background(paperSky.AccentHover)),
 						).
 						OnClick(func() {
-							ctrl.activeSection.Set(SectionPlugins)
+							ctrl.NavigateToSection(SectionPlugins)
 						})
 				},
 				func() {

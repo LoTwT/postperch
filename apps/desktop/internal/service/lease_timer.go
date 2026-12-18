@@ -183,9 +183,11 @@ func (t *NextDeadlineTimer) trigger(settleNow bool) {
 		return
 	}
 	t.settling = true
+	t.callbackWG.Add(1)
 	ctx := t.ctx
 	t.mu.Unlock()
 
+	defer t.callbackWG.Done()
 	t.runLoop(ctx, settleNow)
 }
 

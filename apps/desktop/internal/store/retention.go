@@ -136,6 +136,11 @@ func (s *SQLiteStore) PruneExpiredEntitiesBatch(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	cutoffTime, err := domain.ParseUTC(cutoffISO)
+	if err != nil {
+		return RetentionEntityBatchResult{}, domain.InvalidArgument(fmt.Sprintf("invalid cutoff timestamp %q: %v", cutoffISO, err))
+	}
+	cutoffISO = domain.FormatUTC(cutoffTime)
 	if maxEntities <= 0 {
 		maxEntities = DefaultRetentionEntityBatchLimit
 	}
@@ -144,7 +149,7 @@ func (s *SQLiteStore) PruneExpiredEntitiesBatch(
 	}
 
 	var result RetentionEntityBatchResult
-	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+	err = s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		// Step 1: Re-verify eligibility inside the BEGIN IMMEDIATE write transaction:
 		//   - triage_status IN ('archived', 'dismissed')
 		//   - all three timestamps older than cutoff (last_activity_at, updated_at, triaged_at if non-null)
@@ -451,6 +456,11 @@ func (s *SQLiteStore) PruneExpiredEventsBatch(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	cutoffTime, err := domain.ParseUTC(cutoffISO)
+	if err != nil {
+		return RetentionEventBatchResult{}, domain.InvalidArgument(fmt.Sprintf("invalid cutoff timestamp %q: %v", cutoffISO, err))
+	}
+	cutoffISO = domain.FormatUTC(cutoffTime)
 	if minKeepCount < 1 {
 		minKeepCount = domain.DefaultEventMinKeepCount
 	}
@@ -459,7 +469,7 @@ func (s *SQLiteStore) PruneExpiredEventsBatch(
 	}
 
 	var result RetentionEventBatchResult
-	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+	err = s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
 		curPruned, err := readSnapshotEventsPrunedThroughSeq(ctx, wtx.conn)
 		if err != nil {
 			return err
@@ -563,23 +573,42 @@ func (s *SQLiteStore) PruneExpiredEventsBatch(
 	return result, nil
 }
 
-// RunPostRetentionMaintenance runs lightweight non-transactional SQLite maintenance
-// (PRAGMA wal_checkpoint(PASSIVE) and PRAGMA optimize) after a retention cycle finishes.
+// RunPostRetentionMaintenance runs lightweight SQLite maintenance
+// (PRAGMA wal_checkpoint(PASSIVE) followed by writeMu-serialized PRAGMA analysis_limit + PRAGMA optimize)
+// after a retention cycle finishes.
 func (s *SQLiteStore) RunPostRetentionMaintenance(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := func() error {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return fmt.Errorf("retention maintenance acquire conn: %w", err)
+		}
+		defer func() {
+			_ = conn.Close()
+		}()
+		var busy, logFrames, checkpointed int
+		if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+			return fmt.Errorf("retention PRAGMA wal_checkpoint(PASSIVE): %w", err)
+		}
+		return nil
+	}(); err != nil {
+		return err
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("retention maintenance acquire conn: %w", err)
+		return fmt.Errorf("retention optimize acquire conn: %w", err)
 	}
 	defer func() {
 		_ = conn.Close()
 	}()
-
-	var busy, logFrames, checkpointed int
-	if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
-		return fmt.Errorf("retention PRAGMA wal_checkpoint(PASSIVE): %w", err)
+	if _, err := conn.ExecContext(ctx, "PRAGMA analysis_limit = 400"); err != nil {
+		return fmt.Errorf("retention PRAGMA analysis_limit: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA optimize"); err != nil {
 		return fmt.Errorf("retention PRAGMA optimize: %w", err)

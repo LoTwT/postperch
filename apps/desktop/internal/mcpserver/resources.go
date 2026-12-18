@@ -3,7 +3,8 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"log/slog"
 	"sync"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -21,7 +22,7 @@ func isWhitelistedResourceURI(uri string) bool {
 	return uri == domain.ResourceURIEvents || uri == domain.ResourceURIInbox
 }
 
-func registerWhitelistedResources(server *mcp.Server, st *store.SQLiteStore) {
+func registerWhitelistedResources(server *mcp.Server, st *store.SQLiteStore, logger *slog.Logger) {
 	readWatermark := func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		uri := req.Params.URI
 		if !isWhitelistedResourceURI(uri) {
@@ -29,14 +30,27 @@ func registerWhitelistedResources(server *mcp.Server, st *store.SQLiteStore) {
 		}
 		latestSeq, err := st.GetResourceWatermark(ctx, uri)
 		if err != nil {
-			return nil, fmt.Errorf("mcpserver: read watermark %q: %w", uri, err)
+			var domErr *domain.Error
+			if errors.As(err, &domErr) {
+				if domErr.Code == domain.ErrCodeNotFound {
+					return nil, mcp.ResourceNotFoundError(uri)
+				}
+				return nil, domErr
+			}
+			if logger != nil {
+				logger.Error("mcpserver resource read internal error", "uri", uri, "error", err)
+			}
+			return nil, errors.New("internal_error")
 		}
 		encoded, err := json.Marshal(resourceWatermarkPayload{
 			URI:       uri,
 			LatestSeq: latestSeq,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("mcpserver: marshal watermark %q: %w", uri, err)
+			if logger != nil {
+				logger.Error("mcpserver resource marshal internal error", "uri", uri, "error", err)
+			}
+			return nil, errors.New("internal_error")
 		}
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{

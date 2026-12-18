@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
@@ -28,6 +30,8 @@ type mcpSettingsController struct {
 	errorMsg    *mygoui.Signal[string]
 
 	rotateConfirmOpen *mygoui.Signal[bool]
+	opInFlight        *mygoui.Signal[bool]
+	opRunning         atomic.Bool
 }
 
 func newMCPSettingsController(svc *application.AppService, parent *inboxController, opts MainViewOptions) *mcpSettingsController {
@@ -56,6 +60,7 @@ func (m *mcpSettingsController) init() {
 	m.feedbackMsg = mygoui.NewSignal("")
 	m.errorMsg = mygoui.NewSignal("")
 	m.rotateConfirmOpen = mygoui.NewSignal(false)
+	m.opInFlight = mygoui.NewSignal(false)
 }
 
 func (m *mcpSettingsController) HideToken() {
@@ -104,6 +109,9 @@ func (m *mcpSettingsController) validateHostAndPort() (string, int, error) {
 }
 
 func (m *mcpSettingsController) Enable() {
+	if m.opRunning.Load() {
+		return
+	}
 	m.errorMsg.Set("")
 	m.feedbackMsg.Set("")
 	host, port, err := m.validateHostAndPort()
@@ -111,6 +119,7 @@ func (m *mcpSettingsController) Enable() {
 		m.errorMsg.Set(err.Error())
 		return
 	}
+	prev := m.svc.MCPStatus()
 	st, err := m.svc.EnableMCP(context.Background(), mcpserver.EnableOptions{
 		Host: host,
 		Port: port,
@@ -122,21 +131,54 @@ func (m *mcpSettingsController) Enable() {
 	m.HideToken()
 	m.hostInput.Set(st.Host)
 	m.portInput.Set(strconv.Itoa(st.Port))
+	if prev.Enabled && prev.Endpoint == st.Endpoint && prev.Host == st.Host && prev.Port == st.Port {
+		m.feedbackMsg.Set("外部 MCP 服务已在当前地址运行，现有访问令牌保持不变。")
+		return
+	}
 	m.feedbackMsg.Set("外部 MCP 服务已开启，并生成了全新高熵访问令牌。")
 }
 
 func (m *mcpSettingsController) Disable() {
-	m.errorMsg.Set("")
-	m.feedbackMsg.Set("")
-	if err := m.svc.DisableMCP(context.Background()); err != nil {
-		m.errorMsg.Set("关闭外部 MCP 失败：" + sanitizeUserVisibleSummary(err.Error()))
+	if m.parent == nil || m.parent.closed.Load() || !m.opRunning.CompareAndSwap(false, true) {
 		return
 	}
-	m.HideToken()
-	m.feedbackMsg.Set("外部 MCP 服务已关闭，所有实时连接与旧会话均已立即终止。")
+	m.opInFlight.Set(true)
+	m.errorMsg.Set("")
+	m.feedbackMsg.Set("")
+	m.parent.asyncInFlight.Add(1)
+	m.parent.bgWG.Add(1)
+	go func() {
+		defer m.parent.bgWG.Done()
+		ctx, cancel := context.WithTimeout(m.parent.bgCtx, 5*time.Second)
+		defer cancel()
+		err := m.svc.DisableMCP(ctx)
+		if m.parent.closed.Load() {
+			m.opRunning.Store(false)
+			m.parent.finishAsyncOp()
+			return
+		}
+		m.parent.uiCtx.Post(func() {
+			defer m.parent.finishAsyncOp()
+			m.opRunning.Store(false)
+			m.opInFlight.Set(false)
+			if m.parent.closed.Load() {
+				return
+			}
+			if err != nil {
+				m.errorMsg.Set("关闭外部 MCP 失败：" + sanitizeUserVisibleSummary(err.Error()))
+				return
+			}
+			m.HideToken()
+			m.feedbackMsg.Set("外部 MCP 服务已关闭，所有实时连接与旧会话均已立即终止。")
+		})
+		m.parent.notifyAsyncWake()
+	}()
 }
 
 func (m *mcpSettingsController) ToggleEnabled() {
+	if m.opRunning.Load() {
+		return
+	}
 	if m.svc.MCPStatus().Enabled {
 		m.Disable()
 	} else {
@@ -145,6 +187,9 @@ func (m *mcpSettingsController) ToggleEnabled() {
 }
 
 func (m *mcpSettingsController) RequestRotateToken() {
+	if m.opRunning.Load() {
+		return
+	}
 	if !m.svc.MCPStatus().Enabled {
 		m.errorMsg.Set("请先开启外部 MCP 服务后再轮换令牌")
 		return
@@ -158,19 +203,44 @@ func (m *mcpSettingsController) CancelRotateToken() {
 
 func (m *mcpSettingsController) ConfirmRotateToken() {
 	m.rotateConfirmOpen.Set(false)
-	m.errorMsg.Set("")
-	m.feedbackMsg.Set("")
-	newTok, err := m.svc.RotateMCPToken(context.Background())
-	if err != nil {
-		m.errorMsg.Set("轮换令牌失败：" + sanitizeUserVisibleSummary(err.Error()))
+	if m.parent == nil || m.parent.closed.Load() || !m.opRunning.CompareAndSwap(false, true) {
 		return
 	}
-	if m.tokenShown.Peek() {
-		m.tokenValue.Set(newTok)
-	} else {
-		m.tokenValue.Set("")
-	}
-	m.feedbackMsg.Set("令牌已轮换：所有在途连接与旧会话已立即吊销，请更新外部客户端配置。")
+	m.opInFlight.Set(true)
+	m.errorMsg.Set("")
+	m.feedbackMsg.Set("")
+	m.parent.asyncInFlight.Add(1)
+	m.parent.bgWG.Add(1)
+	go func() {
+		defer m.parent.bgWG.Done()
+		ctx, cancel := context.WithTimeout(m.parent.bgCtx, 5*time.Second)
+		defer cancel()
+		newTok, err := m.svc.RotateMCPToken(ctx)
+		if m.parent.closed.Load() {
+			m.opRunning.Store(false)
+			m.parent.finishAsyncOp()
+			return
+		}
+		m.parent.uiCtx.Post(func() {
+			defer m.parent.finishAsyncOp()
+			m.opRunning.Store(false)
+			m.opInFlight.Set(false)
+			if m.parent.closed.Load() {
+				return
+			}
+			if err != nil {
+				m.errorMsg.Set("轮换令牌失败：" + sanitizeUserVisibleSummary(err.Error()))
+				return
+			}
+			if m.tokenShown.Peek() {
+				m.tokenValue.Set(newTok)
+			} else {
+				m.tokenValue.Set("")
+			}
+			m.feedbackMsg.Set("令牌已轮换：所有在途连接与旧会话已立即吊销，请更新外部客户端配置。")
+		})
+		m.parent.notifyAsyncWake()
+	}()
 }
 
 // BuildClientConfigJSON formats a ready-to-paste external MCP client JSON configuration
