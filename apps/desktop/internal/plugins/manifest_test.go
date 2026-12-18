@@ -1,7 +1,9 @@
 package plugins
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -483,5 +485,144 @@ func TestPreviewDerivedTargetsCanonicalFingerprintN1(t *testing.T) {
 	}
 	if fpRepoBase == fpRepoRequired || fpRepoBase == fpRepoStreams || fpRepoRequired == fpRepoStreams {
 		t.Fatalf("expected distinct repo fingerprints: base=%s required=%s streams=%s", fpRepoBase, fpRepoRequired, fpRepoStreams)
+	}
+}
+
+func TestManifestKindLabelsValidationAndPermissionsIsolation(t *testing.T) {
+	t.Parallel()
+
+	// 1. Valid source manifest with kind_labels parses cleanly via JSON and embedded header.
+	validSrc := []byte(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.custom-source",
+  "name": "Custom Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry": "custom.ts",
+  "entry_lang": "ts",
+  "exports": ["sync"],
+  "kind_labels": {
+    "custom.alert": "告警",
+    "custom.digest": "日报"
+  },
+  "permissions": {
+    "network": { "hosts": ["example.com"] }
+  }
+}
+*/
+export function sync() {}
+`)
+	m, err := ParseEmbeddedManifest(validSrc)
+	if err != nil {
+		t.Fatalf("ParseEmbeddedManifest(valid kind_labels): %v", err)
+	}
+	if m.KindLabels["custom.alert"] != "告警" || m.KindLabels["custom.digest"] != "日报" {
+		t.Fatalf("unexpected parsed KindLabels: %#v", m.KindLabels)
+	}
+
+	// KindLabels is purely presentational and must not expand permissions.
+	mNoLabels := *m
+	mNoLabels.KindLabels = nil
+	if reason, expanded := checkPermissionsExpanded(mNoLabels.Permissions, m.Permissions); expanded {
+		t.Fatalf("kind_labels must not expand permissions: %s", reason)
+	}
+
+	// Empty kind_labels on target plugin is allowed, non-empty is rejected.
+	targetEmptyJSON := []byte(`{
+		"schema_version": 1,
+		"id": "postperch.tgt-empty",
+		"name": "Target Empty",
+		"version": "1.0.0",
+		"role": "target",
+		"kind_labels": {},
+		"permissions": {"network": {"hosts": ["hooks.example.com"]}}
+	}`)
+	if _, err := ParseManifestJSON(targetEmptyJSON); err != nil {
+		t.Fatalf("target with empty kind_labels should succeed, got %v", err)
+	}
+
+	targetNonEmptyJSON := []byte(`{
+		"schema_version": 1,
+		"id": "postperch.tgt-bad",
+		"name": "Target Bad",
+		"version": "1.0.0",
+		"role": "target",
+		"kind_labels": {"a": "A"},
+		"permissions": {"network": {"hosts": ["hooks.example.com"]}}
+	}`)
+	if _, err := ParseManifestJSON(targetNonEmptyJSON); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("target with non-empty kind_labels err = %v, want ErrManifestInvalid", err)
+	}
+
+	// Exactly 32 entries with max 128-byte key and max 64-rune label succeeds.
+	maxLabels := make(map[string]string, MaxManifestKindLabels)
+	for i := 0; i < MaxManifestKindLabels; i++ {
+		key := fmt.Sprintf("k%02d.%s", i, strings.Repeat("a", MaxManifestKindKeyBytes-4))
+		maxLabels[key] = strings.Repeat("标", MaxManifestKindLabelRunes)
+	}
+	okMax := Manifest{
+		SchemaVersion: SupportedManifestVersion,
+		ID:            "postperch.max-kinds",
+		Name:          "Max Kinds",
+		Version:       "1.0.0",
+		Role:          RoleSource,
+		EntryLang:     EntryLangTS,
+		KindLabels:    maxLabels,
+	}
+	if err := okMax.Validate(); err != nil {
+		t.Fatalf("exact boundary kind_labels failed: %v", err)
+	}
+
+	// 33 entries rejected.
+	tooMany := make(map[string]string, MaxManifestKindLabels+1)
+	for i := 0; i <= MaxManifestKindLabels; i++ {
+		tooMany[fmt.Sprintf("k.%02d", i)] = "Label"
+	}
+	badTooMany := okMax
+	badTooMany.KindLabels = tooMany
+	if err := badTooMany.Validate(); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("33 kind_labels err = %v, want ErrManifestInvalid", err)
+	}
+
+	// Invalid key & label table.
+	badCases := []struct {
+		name   string
+		labels map[string]string
+	}{
+		{name: "empty_key", labels: map[string]string{"": "Label"}},
+		{name: "leading_space_key", labels: map[string]string{" github.issue": "Issue"}},
+		{name: "trailing_space_key", labels: map[string]string{"github.issue ": "Issue"}},
+		{name: "nul_in_key", labels: map[string]string{"github\x00issue": "Issue"}},
+		{name: "ctrl_in_key", labels: map[string]string{"github\nissue": "Issue"}},
+		{name: "del_in_key", labels: map[string]string{"github\x7fissue": "Issue"}},
+		{name: "key_too_long_bytes", labels: map[string]string{strings.Repeat("a", MaxManifestKindKeyBytes+1): "Issue"}},
+		{name: "key_utf8_over_128_bytes", labels: map[string]string{strings.Repeat("中", 43): "Issue"}}, // 129 bytes
+		{name: "empty_label", labels: map[string]string{"github.issue": ""}},
+		{name: "whitespace_only_label", labels: map[string]string{"github.issue": "   "}},
+		{name: "nul_in_label", labels: map[string]string{"github.issue": "Iss\x00ue"}},
+		{name: "ctrl_in_label", labels: map[string]string{"github.issue": "Iss\nue"}},
+		{name: "esc_in_label", labels: map[string]string{"github.issue": "Iss\x1bue"}},
+		{name: "label_too_long_runes", labels: map[string]string{"github.issue": strings.Repeat("标", MaxManifestKindLabelRunes+1)}},
+	}
+	for _, tc := range badCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cand := okMax
+			cand.KindLabels = tc.labels
+			if err := cand.Validate(); !errors.Is(err, ErrManifestInvalid) {
+				t.Fatalf("Validate(%s) err = %v, want ErrManifestInvalid", tc.name, err)
+			}
+			// Also verify ParseManifestJSON rejects it end-to-end.
+			rawLabels, err := json.Marshal(tc.labels)
+			if err != nil {
+				t.Fatalf("marshal labels: %v", err)
+			}
+			raw := fmt.Sprintf(`{"schema_version":1,"id":"postperch.bad","name":"Bad","version":"1.0.0","role":"source","kind_labels":%s,"permissions":{"network":{"hosts":["example.com"]}}}`, string(rawLabels))
+			if _, err := ParseManifestJSON([]byte(raw)); !errors.Is(err, ErrManifestInvalid) {
+				t.Fatalf("ParseManifestJSON(%s) err = %v, want ErrManifestInvalid", tc.name, err)
+			}
+		})
 	}
 }

@@ -10,10 +10,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
+	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 	mygoui "github.com/egoist/mygo/ui"
 )
 
@@ -248,6 +250,7 @@ type MainViewOptions struct {
 	getMessage            func(ctx context.Context, messageID string) (domain.MessageGetOutput, error)
 	listPlugins           func(ctx context.Context, kind *domain.PluginKind) ([]domain.PluginInstance, error)
 	listSources           func(ctx context.Context, in domain.SourceListInput) ([]domain.Source, error)
+	listKindsBySource     func(ctx context.Context, sourceKey string) ([]string, error)
 	searchDebounceDelay   time.Duration
 	inboxRefreshTimeout   time.Duration
 	inboxRetryBackoff     time.Duration
@@ -265,9 +268,15 @@ type sourceOption struct {
 }
 
 type sourceDisplayInfo struct {
-	DisplayName string
-	Status      domain.SourceStatus
-	PluginID    string
+	DisplayName     string
+	Status          domain.SourceStatus
+	PluginID        string
+	BoundInstanceID string
+}
+
+type kindFilterOption struct {
+	Kind  string
+	Label string
 }
 
 func (s sourceDisplayInfo) IsUninstalledPlugin() bool {
@@ -305,6 +314,7 @@ type inboxFilterKey struct {
 	group      InboxGroup
 	unreadOnly bool
 	sourceKey  string
+	kind       string
 	label      string
 	query      string
 }
@@ -351,6 +361,12 @@ type inboxController struct {
 	bgDetailReqGen           uint64
 	listCancel               context.CancelFunc
 	detailCancel             context.CancelFunc
+	kindsReqGen              uint64
+	kindsCancel              context.CancelFunc
+	kindsDirtyMu             sync.Mutex
+	kindsDirtyAll            bool
+	kindsDirtySources        map[string]struct{}
+	kindsRefreshQueued       atomic.Bool
 
 	inboxRetryMu       sync.Mutex
 	inboxRetryCancel   func()
@@ -382,15 +398,18 @@ type inboxController struct {
 	knownLabels         *mygoui.Signal[[]string]
 
 	// Inbox filters & search
-	activeGroup           *mygoui.Signal[InboxGroup]
-	unreadOnly            *mygoui.Signal[bool]
-	sourceFilter          *mygoui.Signal[string]
-	labelFilter           *mygoui.Signal[string]
-	labelFilterInput      *mygoui.Signal[string]
-	showLabelFilterUI     *mygoui.Signal[bool]
-	searchInput           *mygoui.Signal[string]
-	activeSearchQuery     *mygoui.Signal[string]
-	searchDebouncePending *mygoui.Signal[bool]
+	activeGroup             *mygoui.Signal[InboxGroup]
+	unreadOnly              *mygoui.Signal[bool]
+	sourceFilter            *mygoui.Signal[string]
+	kindFilter              *mygoui.Signal[string]
+	activeKindFallbackLabel *mygoui.Signal[string]
+	availableKinds          *mygoui.Signal[[]kindFilterOption]
+	labelFilter             *mygoui.Signal[string]
+	labelFilterInput        *mygoui.Signal[string]
+	showLabelFilterUI       *mygoui.Signal[bool]
+	searchInput             *mygoui.Signal[string]
+	activeSearchQuery       *mygoui.Signal[string]
+	searchDebouncePending   *mygoui.Signal[bool]
 
 	// Human-only multi-select batch triage mode (never exposed to MCP)
 	batchMode       *mygoui.Signal[bool]
@@ -496,6 +515,7 @@ func (c *inboxController) isIdle() bool {
 	return !c.inboxReloadInFlight.Load() &&
 		!c.inboxReloadQueued.Load() &&
 		!c.detailRefreshPending.Load() &&
+		!c.kindsRefreshQueued.Load() &&
 		c.asyncInFlight.Load() == 0
 }
 
@@ -524,6 +544,11 @@ func (c *inboxController) refreshTimeout() time.Duration {
 func (c *inboxController) bumpListReqGen() uint64 {
 	c.listReqGen++
 	return c.listReqGen
+}
+
+func (c *inboxController) bumpKindsReqGen() uint64 {
+	c.kindsReqGen++
+	return c.kindsReqGen
 }
 
 func (c *inboxController) bumpDetailReqGen() uint64 {
@@ -557,6 +582,7 @@ func (c *inboxController) currentFilterKey() inboxFilterKey {
 		group:      c.activeGroup.Peek(),
 		unreadOnly: c.unreadOnly.Peek(),
 		sourceKey:  c.sourceFilter.Peek(),
+		kind:       c.kindFilter.Peek(),
 		label:      c.labelFilter.Peek(),
 		query:      c.activeSearchQuery.Peek(),
 	}
@@ -567,6 +593,7 @@ func (c *inboxController) currentFilterKeyReactive() inboxFilterKey {
 		group:      c.activeGroup.Get(),
 		unreadOnly: c.unreadOnly.Get(),
 		sourceKey:  c.sourceFilter.Get(),
+		kind:       c.kindFilter.Get(),
 		label:      c.labelFilter.Get(),
 		query:      c.activeSearchQuery.Get(),
 	}
@@ -623,11 +650,24 @@ func (c *inboxController) init() {
 			return
 		}
 		hasDelivery := false
+		var changedKindSources map[string]struct{}
 		for _, ev := range events {
 			if domain.IsDeliveryEvent(ev.Type) {
 				hasDelivery = true
-				break
 			}
+			if ev.Type == domain.EventMessageReceived ||
+				ev.Type == domain.EventEntityObserved ||
+				ev.Type == domain.EventEntityResurfaced {
+				if ev.SourceID != "" {
+					if changedKindSources == nil {
+						changedKindSources = make(map[string]struct{})
+					}
+					changedKindSources[ev.SourceID] = struct{}{}
+				}
+			}
+		}
+		if len(changedKindSources) > 0 {
+			c.markSourceKindsDirty(changedKindSources, false)
 		}
 		if !hasDelivery {
 			return
@@ -681,6 +721,7 @@ func (c *inboxController) init() {
 			return
 		}
 		c.retentionPruneGen.Add(1)
+		c.markSourceKindsDirty(nil, true)
 		if !c.ready.Load() {
 			c.pendingReload.Store(true)
 			c.pendingDeliveryReload.Store(true)
@@ -720,7 +761,7 @@ func (c *inboxController) init() {
 		c.opts.afterSubscribe()
 	}
 
-	initialList := c.queryListPagesCtx(context.Background(), GroupUntriaged, false, "", "", "", 1)
+	initialList := c.queryListPagesCtx(context.Background(), GroupUntriaged, false, "", "", "", "", 1)
 	initialCat := c.loadSourcesAndPluginCountCtx(context.Background(), initialList.entities, "")
 	c.cachedPluginSources = initialCat.pluginSources
 	c.activeFilterKey = inboxFilterKey{group: GroupUntriaged}
@@ -742,6 +783,9 @@ func (c *inboxController) init() {
 	c.activeGroup = mygoui.NewSignal(GroupUntriaged)
 	c.unreadOnly = mygoui.NewSignal(false)
 	c.sourceFilter = mygoui.NewSignal("")
+	c.kindFilter = mygoui.NewSignal("")
+	c.activeKindFallbackLabel = mygoui.NewSignal("")
+	c.availableKinds = mygoui.NewSignalFunc([]kindFilterOption{}, slices.Equal)
 	c.labelFilter = mygoui.NewSignal("")
 	c.labelFilterInput = mygoui.NewSignal("")
 	c.showLabelFilterUI = mygoui.NewSignal(false)
@@ -912,7 +956,7 @@ func (c *inboxController) writeClipboardText(text string) error {
 	return nil
 }
 
-func (c *inboxController) buildEntityListInput(group InboxGroup, unreadOnly bool, sourceKey, label, query string, cursor *string) domain.EntityListInput {
+func (c *inboxController) buildEntityListInput(group InboxGroup, unreadOnly bool, sourceKey, kind, label, query string, cursor *string) domain.EntityListInput {
 	spec := groupSpecByID(group)
 	in := domain.EntityListInput{
 		TriageStatus: domain.Ptr(spec.TriageStatus),
@@ -926,6 +970,9 @@ func (c *inboxController) buildEntityListInput(group InboxGroup, unreadOnly bool
 	}
 	if sourceKey != "" {
 		in.SourceKey = domain.Ptr(sourceKey)
+	}
+	if kind != "" {
+		in.Kind = domain.Ptr(kind)
 	}
 	if label != "" {
 		// Exact lossless label filter — never trim.
@@ -969,7 +1016,14 @@ func (c *inboxController) listSourcesFn(ctx context.Context, in domain.SourceLis
 	return c.svc.ListSources(ctx, in)
 }
 
-func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGroup, unreadOnly bool, sourceKey, label, query string, pages int) inboxListState {
+func (c *inboxController) listKindsBySourceFn(ctx context.Context, sourceKey string) ([]string, error) {
+	if c.opts.listKindsBySource != nil {
+		return c.opts.listKindsBySource(ctx, sourceKey)
+	}
+	return c.svc.EntityListKindsBySource(ctx, sourceKey)
+}
+
+func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGroup, unreadOnly bool, sourceKey, kind, label, query string, pages int) inboxListState {
 	if pages < 1 {
 		pages = 1
 	}
@@ -980,7 +1034,7 @@ func (c *inboxController) queryListPagesCtx(ctx context.Context, group InboxGrou
 		nextCursor *string
 	)
 	for page := 0; page < pages; page++ {
-		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(group, unreadOnly, sourceKey, label, query, cursor))
+		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(group, unreadOnly, sourceKey, kind, label, query, cursor))
 		if err != nil {
 			return inboxListState{
 				errMsg: "读取收件箱失败：" + sanitizeUserVisibleSummary(err.Error()),
@@ -1055,10 +1109,15 @@ func (c *inboxController) loadSourcesAndPluginCountCtx(ctx context.Context, enti
 			if name == "" {
 				name = src.SourceKey
 			}
+			boundInstanceID := ""
+			if src.BoundInstanceID != nil {
+				boundInstanceID = strings.TrimSpace(*src.BoundInstanceID)
+			}
 			info := sourceDisplayInfo{
-				DisplayName: name,
-				Status:      src.Status,
-				PluginID:    src.PluginID,
+				DisplayName:     name,
+				Status:          src.Status,
+				PluginID:        src.PluginID,
+				BoundInstanceID: boundInstanceID,
 			}
 			catalog[src.SourceKey] = info
 
@@ -1272,7 +1331,177 @@ func (c *inboxController) Close() {
 	c.inboxReloadQueued.Store(false)
 	c.inboxReloadInFlight.Store(false)
 	c.detailRefreshPending.Store(false)
+	c.kindsDirtyMu.Lock()
+	c.kindsDirtyAll = false
+	c.kindsDirtySources = nil
+	c.kindsRefreshQueued.Store(false)
+	c.kindsDirtyMu.Unlock()
 	c.notifyAsyncWake()
+}
+
+const maxKindFilterLabelRunes = 48
+
+func sanitizeKindLabelText(raw string, maxRunes int) string {
+	// Strip every control character (including \x00-\x1f, \t, \r, \n, \x7f, and Unicode C1 controls)
+	// after redaction; never fall back to unsanitized raw text.
+	redacted := sanitizeUntrustedText(raw)
+	var b strings.Builder
+	b.Grow(len(redacted))
+	for _, r := range redacted {
+		if r == 0 || (r >= 0 && r < 0x20) || r == 0x7f || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := strings.TrimSpace(b.String())
+	if clean == "" {
+		return ""
+	}
+	return truncateForPill(clean, maxRunes)
+}
+
+func buildKindFilterOptions(kinds []string, kindLabels map[string]string) []kindFilterOption {
+	if len(kinds) == 0 {
+		return []kindFilterOption{}
+	}
+	seen := make(map[string]struct{}, len(kinds))
+	sortedKinds := make([]string, 0, len(kinds))
+	for _, k := range kinds {
+		normalized, err := domain.ValidateEntityKind(k)
+		if err != nil || normalized != k {
+			// Skip malformed or unqueryable historical/third-party kinds so the UI never
+			// renders a filter pill that would fail EntityList validation on click.
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		sortedKinds = append(sortedKinds, k)
+	}
+	sort.Strings(sortedKinds)
+
+	out := make([]kindFilterOption, 0, len(sortedKinds))
+	for _, k := range sortedKinds {
+		label := ""
+		if len(kindLabels) > 0 {
+			if declared := strings.TrimSpace(kindLabels[k]); declared != "" {
+				label = sanitizeKindLabelText(declared, maxKindFilterLabelRunes)
+			}
+		}
+		if label == "" {
+			label = sanitizeKindLabelText(k, maxKindFilterLabelRunes)
+		}
+		if label == "" {
+			continue
+		}
+		out = append(out, kindFilterOption{
+			Kind:  k,
+			Label: label,
+		})
+	}
+	return out
+}
+
+// resolveKindLabelsForSourceCtx builds the merged kind -> display label map for sourceKey
+// without any hardcoded plugin literals:
+//  1. Bound installed instance approved_manifest.kind_labels (highest priority)
+//  2. Official catalog Manifest.KindLabels keyed by Source.PluginID (fallback for legacy/tombstoned sources)
+//  3. Missing keys fall back to sanitized raw kind in buildKindFilterOptions.
+func (c *inboxController) resolveKindLabelsForSourceCtx(
+	ctx context.Context,
+	sourceKey string,
+	knownCatalog map[string]sourceDisplayInfo,
+) map[string]string {
+	var pluginID, boundInstanceID string
+	if src, err := c.svc.GetSource(ctx, sourceKey); err == nil {
+		pluginID = strings.TrimSpace(src.PluginID)
+		if src.BoundInstanceID != nil {
+			boundInstanceID = strings.TrimSpace(*src.BoundInstanceID)
+		}
+	} else if info, ok := knownCatalog[sourceKey]; ok {
+		pluginID = strings.TrimSpace(info.PluginID)
+		boundInstanceID = strings.TrimSpace(info.BoundInstanceID)
+	}
+
+	var instanceLabels map[string]string
+	if boundInstanceID != "" {
+		if inst, err := c.svc.GetPlugin(ctx, boundInstanceID); err == nil {
+			if pluginID == "" {
+				pluginID = strings.TrimSpace(inst.PluginID)
+			}
+			if manifest := decodePluginManifest(inst.ApprovedManifestJSON); manifest != nil && len(manifest.KindLabels) > 0 {
+				instanceLabels = manifest.KindLabels
+			}
+		}
+	}
+
+	var catalogLabels map[string]string
+	if pluginID != "" {
+		foundInAppCatalog := false
+		if c.svc != nil {
+			for _, item := range c.svc.ListOfficialCatalog() {
+				if item.ID == pluginID {
+					if len(item.Manifest.KindLabels) > 0 {
+						catalogLabels = item.Manifest.KindLabels
+					}
+					foundInAppCatalog = true
+					break
+				}
+			}
+		}
+		if !foundInAppCatalog {
+			if item, ok := official.OfficialCatalog().Get(pluginID); ok && len(item.Manifest.KindLabels) > 0 {
+				catalogLabels = item.Manifest.KindLabels
+			}
+		}
+	}
+
+	if len(instanceLabels) == 0 && len(catalogLabels) == 0 {
+		return nil
+	}
+	merged := make(map[string]string, len(catalogLabels)+len(instanceLabels))
+	for k, v := range catalogLabels {
+		if strings.TrimSpace(v) != "" {
+			merged[k] = v
+		}
+	}
+	for k, v := range instanceLabels {
+		if strings.TrimSpace(v) != "" {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
+func (c *inboxController) effectiveKindFilterOptionsReactive() []kindFilterOption {
+	avail := c.availableKinds.Get()
+	activeKind := c.kindFilter.Get()
+	if activeKind == "" {
+		return avail
+	}
+	for _, opt := range avail {
+		if opt.Kind == activeKind {
+			return avail
+		}
+	}
+	label := c.activeKindFallbackLabel.Get()
+	if label == "" {
+		label = sanitizeKindLabelText(activeKind, maxKindFilterLabelRunes)
+	}
+	if label == "" {
+		label = "已选类型"
+	}
+	merged := make([]kindFilterOption, 0, len(avail)+1)
+	merged = append(merged, avail...)
+	merged = append(merged, kindFilterOption{
+		Kind:  activeKind,
+		Label: label,
+	})
+	sort.Slice(merged, func(i, j int) bool {
+		return merged[i].Kind < merged[j].Kind
+	})
+	return merged
 }
 
 func (c *inboxController) waitBackground(ctx context.Context) {
@@ -1299,6 +1528,20 @@ func (c *inboxController) SelectEntity(entityID string) {
 func (c *inboxController) SelectEntityObservation(entityID, targetMessageID string) {
 	if entityID == "" || c.closed.Load() {
 		return
+	}
+	if activeKind := c.kindFilter.Peek(); activeKind != "" {
+		// Reject clicks on stale rows from a previous kindFilter while reload is in flight.
+		for _, item := range c.listState.Peek().entities {
+			if item.ID == entityID {
+				if item.HeadKind != activeKind {
+					return
+				}
+				break
+			}
+		}
+		if det := c.detail.Peek(); det.loaded && det.entity.ID == entityID && det.headMessage.Kind != activeKind {
+			return
+		}
 	}
 	prevEntityID := c.selectedEntityID.Peek()
 	if !c.userDetailInFlight && prevEntityID == entityID {
@@ -1383,6 +1626,10 @@ func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult,
 		return
 	}
 	if targetMessageID != "" && !res.fellBackToHead && viewMsg.ID != targetMessageID {
+		return
+	}
+	if activeKind := c.kindFilter.Peek(); activeKind != "" && headMsg.Kind != activeKind {
+		c.clearDetailSelectionForFilterChange()
 		return
 	}
 
@@ -1756,6 +2003,9 @@ func (c *inboxController) SelectAdjacentEntity(delta int) {
 func (c *inboxController) ToggleSelectedRead() {
 	det := c.detail.Peek()
 	if !det.loaded {
+		return
+	}
+	if activeKind := c.kindFilter.Peek(); activeKind != "" && det.headMessage.Kind != activeKind {
 		return
 	}
 	wantRead := det.entity.ReadStatus != domain.ReadStatusRead

@@ -180,6 +180,7 @@ const (
 	MaxEntitySearchQueryRunes           = 200
 	MaxEntitySearchQueryTerms           = 10
 	MaxEntityBatchSize                  = 100
+	MaxEntityKindRunes                  = 128
 )
 
 // Source represents a durable logical source identity that outlives plugin uninstall/reinstall.
@@ -269,6 +270,7 @@ func (i EntityListItem) Clone() EntityListItem {
 
 type EntityListInput struct {
 	SourceKey    *string       `json:"source_key,omitempty"`
+	Kind         *string       `json:"kind,omitempty"`
 	ReadStatus   *ReadStatus   `json:"read_status,omitempty"`
 	TriageStatus *TriageStatus `json:"triage_status,omitempty"`
 	TriagedBy    *TriageActor  `json:"triaged_by,omitempty"`

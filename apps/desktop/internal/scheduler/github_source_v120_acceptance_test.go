@@ -281,8 +281,32 @@ func TestOfficialGitHubSourceV120N3ScalePast300And3000NeverDropsCloseSignal(t *t
 	t.Run("multi_repo_3120_entities_close_earliest_1", func(t *testing.T) {
 		repos := []string{"org/n3m1", "org/n3m2", "org/n3m3", "org/n3m4"}
 		phase := "seed"
+		const totalPerStream = 260
+		const pageSize = 100
+		pageBounds := func(req *http.Request) (int, int, int) {
+			page := 1
+			if rawPage := req.URL.Query().Get("page"); rawPage != "" {
+				if parsed, err := strconv.Atoi(rawPage); err == nil && parsed > 0 {
+					page = parsed
+				}
+			}
+			start := (page - 1) * pageSize
+			if start > totalPerStream {
+				start = totalPerStream
+			}
+			end := start + pageSize
+			if end > totalPerStream {
+				end = totalPerStream
+			}
+			return page, start, end
+		}
 		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			hdrs := map[string]string{"X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4800"}
+			if phase == "bulk" {
+				// Use realistic anonymous-mode rate-limit header (requestBudget=16) with per_page=100 pagination
+				// so each SyncNow yields cleanly between pages well within the 30s manifest timeout even under -race on slow CI runners.
+				hdrs = map[string]string{"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "50"}
+			}
 			for rIdx, r := range repos {
 				repoID := 83100 + rIdx
 				if req.URL.Path == "/repos/"+r {
@@ -302,13 +326,19 @@ func TestOfficialGitHubSourceV120N3ScalePast300And3000NeverDropsCloseSignal(t *t
 						}
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
-					items := make([]map[string]any, 260)
-					for i := 0; i < 260; i++ {
-						items[i] = map[string]any{
+					page, start, end := pageBounds(req)
+					items := make([]map[string]any, 0, end-start)
+					for i := start; i < end; i++ {
+						items = append(items, map[string]any{
 							"number": i + 1, "state": "open", "title": fmt.Sprintf("Issue %d", i+1),
 							"updated_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
 							"html_url":   fmt.Sprintf("https://github.com/%s/issues/%d", r, i+1),
-						}
+						})
+					}
+					if end < totalPerStream {
+						nextQ := req.URL.Query()
+						nextQ.Set("page", strconv.Itoa(page+1))
+						hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/%d/issues?%s>; rel="next"`, repoID, nextQ.Encode())
 					}
 					b, _ := json.Marshal(items)
 					return makeMockGHResp(req, 200, string(b), hdrs), nil
@@ -317,13 +347,19 @@ func TestOfficialGitHubSourceV120N3ScalePast300And3000NeverDropsCloseSignal(t *t
 					if phase != "bulk" {
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
-					items := make([]map[string]any, 260)
-					for i := 0; i < 260; i++ {
-						items[i] = map[string]any{
+					page, start, end := pageBounds(req)
+					items := make([]map[string]any, 0, end-start)
+					for i := start; i < end; i++ {
+						items = append(items, map[string]any{
 							"number": i + 1, "state": "open", "draft": false, "title": fmt.Sprintf("PR %d", i+1),
 							"updated_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
 							"html_url":   fmt.Sprintf("https://github.com/%s/pull/%d", r, i+1),
-						}
+						})
+					}
+					if end < totalPerStream {
+						nextQ := req.URL.Query()
+						nextQ.Set("page", strconv.Itoa(page+1))
+						hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/%d/pulls?%s>; rel="next"`, repoID, nextQ.Encode())
 					}
 					b, _ := json.Marshal(items)
 					return makeMockGHResp(req, 200, string(b), hdrs), nil
@@ -332,16 +368,22 @@ func TestOfficialGitHubSourceV120N3ScalePast300And3000NeverDropsCloseSignal(t *t
 					if phase != "bulk" {
 						return makeMockGHResp(req, 200, `[]`, hdrs), nil
 					}
-					items := make([]map[string]any, 260)
-					for i := 0; i < 260; i++ {
+					page, start, end := pageBounds(req)
+					items := make([]map[string]any, 0, end-start)
+					for i := start; i < end; i++ {
 						relID := repoID*1000 + i + 1
-						items[i] = map[string]any{
+						items = append(items, map[string]any{
 							"id": relID, "tag_name": fmt.Sprintf("v1.0.%d", i+1), "name": fmt.Sprintf("v1.0.%d", i+1),
 							"draft": false, "prerelease": false,
 							"published_at": now.Add(-10 * time.Minute).Format(time.RFC3339),
 							"created_at":   now.Add(-10 * time.Minute).Format(time.RFC3339),
 							"html_url":     fmt.Sprintf("https://github.com/%s/releases/tag/v1.0.%d", r, i+1),
-						}
+						})
+					}
+					if end < totalPerStream {
+						nextQ := req.URL.Query()
+						nextQ.Set("page", strconv.Itoa(page+1))
+						hdrs["Link"] = fmt.Sprintf(`<https://api.github.com/repositories/%d/releases?%s>; rel="next"`, repoID, nextQ.Encode())
 					}
 					b, _ := json.Marshal(items)
 					return makeMockGHResp(req, 200, string(b), hdrs), nil
@@ -361,7 +403,7 @@ func TestOfficialGitHubSourceV120N3ScalePast300And3000NeverDropsCloseSignal(t *t
 		}
 		phase = "bulk"
 		totalCommitted := 0
-		for round := 0; round < 5; round++ {
+		for round := 0; round < 10; round++ {
 			s, err := h.mgr.SyncNow(ctx, inst.InstanceID)
 			if err != nil {
 				t.Fatalf("bulk round %d failed: %v", round+1, err)

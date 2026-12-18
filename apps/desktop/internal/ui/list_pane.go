@@ -174,6 +174,7 @@ func renderEntityListPane(ctrl *inboxController) {
 							func() bool {
 								return ctrl.unreadOnly.Get() ||
 									ctrl.sourceFilter.Get() != "" ||
+									ctrl.kindFilter.Get() != "" ||
 									ctrl.labelFilter.Get() != "" ||
 									ctrl.activeSearchQuery.Get() != ""
 							},
@@ -210,6 +211,20 @@ func renderEntityListPane(ctrl *inboxController) {
 							)
 						})
 					})
+
+					// Source-scoped kind quick filter bar (visible only when a source is active and
+					// either >=2 distinct kinds exist or a kind filter is currently selected).
+					mygoui.Show(
+						func() bool {
+							if ctrl.sourceFilter.Get() == "" {
+								return false
+							}
+							return len(ctrl.availableKinds.Get()) >= 2 || ctrl.kindFilter.Get() != ""
+						},
+						func() {
+							renderKindFilterBar(ctrl)
+						},
+					)
 
 					// Expandable exact label filter input + bounded scrollable quick known-label chips (R3)
 					mygoui.Show(func() bool { return ctrl.showLabelFilterUI.Get() }, func() {
@@ -481,6 +496,7 @@ func renderListEmptyState(ctrl *inboxController) {
 	hasOverlayFilter := func() bool {
 		return ctrl.unreadOnly.Get() ||
 			ctrl.sourceFilter.Get() != "" ||
+			ctrl.kindFilter.Get() != "" ||
 			ctrl.labelFilter.Get() != "" ||
 			ctrl.activeSearchQuery.Get() != ""
 	}
@@ -751,6 +767,68 @@ func renderEntityRow(ctrl *inboxController, item domain.EntityListItem) {
 					})
 				})
 		})
+}
+
+func renderKindFilterBar(ctrl *inboxController) {
+	allActive := func() bool { return ctrl.kindFilter.Get() == "" }
+	mygoui.Row().
+		Label("kind-filter-bar").
+		Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Gap(6),
+			s.Overflow(s.ScrollX),
+			s.NoShrink(true),
+		).
+		ScrollbarAxes(true, false).
+		Children(func() {
+			mygoui.Button("全部").
+				Label("kind-filter-all").
+				Style(kindFilterPillStyle(allActive)).
+				OnClick(func() {
+					ctrl.SetKindFilter("")
+				})
+
+			mygoui.For(
+				func() []kindFilterOption {
+					return ctrl.effectiveKindFilterOptionsReactive()
+				},
+				func(opt kindFilterOption) string {
+					return opt.Kind + "\x00" + opt.Label
+				},
+				func(opt kindFilterOption) {
+					kindKey := opt.Kind
+					isActive := func() bool { return ctrl.kindFilter.Get() == kindKey }
+					mygoui.Button(opt.Label).
+						Label("kind-filter-" + kindKey).
+						Style(kindFilterPillStyle(isActive)).
+						OnClick(func() {
+							ctrl.SetKindFilter(kindKey)
+						})
+				},
+			)
+		})
+}
+
+func kindFilterPillStyle(active func() bool) s.Attr {
+	return s.Of(
+		s.FontSize(12),
+		s.FontWeight(s.Medium),
+		s.Padding(3, 9),
+		s.Radius(paperSky.RadiusControl),
+		s.Background(paperSky.SurfaceElevated),
+		s.TextColor(paperSky.TextSecondary),
+		s.BorderWidth(1),
+		s.BorderColor(paperSky.BorderDefault),
+		s.NoShrink(true),
+		s.MaxLines(1),
+		s.Hover(s.Background(paperSky.SurfaceSubtle)),
+		s.When(active,
+			s.Background(paperSky.AccentSoft),
+			s.TextColor(paperSky.TextAccent),
+			s.BorderColor(paperSky.AccentPrimary),
+		),
+	)
 }
 
 func renderEntityTriageBadge(st domain.TriageStatus) {

@@ -74,6 +74,25 @@ func TestDefaultProductionOfficialCatalogContainsOfficialPlugins(t *testing.T) {
 	if ghItem.Manifest.Limits.RunTimeoutMS != 30000 || ghItem.Manifest.Limits.MaxResponseBytes != 5242880 {
 		t.Fatalf("unexpected github-source limits: %+v", ghItem.Manifest.Limits)
 	}
+	wantKindLabels := map[string]string{
+		"github.issue":        "Issue",
+		"github.pull_request": "PR",
+		"github.release":      "Release",
+	}
+	if len(ghItem.Manifest.KindLabels) != len(wantKindLabels) {
+		t.Fatalf("github-source KindLabels = %#v, want %#v", ghItem.Manifest.KindLabels, wantKindLabels)
+	}
+	for k, want := range wantKindLabels {
+		if got := ghItem.Manifest.KindLabels[k]; got != want {
+			t.Fatalf("github-source KindLabels[%q] = %q, want %q", k, got, want)
+		}
+	}
+	// Mutating returned KindLabels must not affect the immutable catalog.
+	ghItem.Manifest.KindLabels["github.issue"] = "mutated"
+	ghAgain, _ := cat.Get("postperch.github-source")
+	if ghAgain.Manifest.KindLabels["github.issue"] != "Issue" {
+		t.Fatalf("OfficialCatalog KindLabels mutated via returned clone: %#v", ghAgain.Manifest.KindLabels)
+	}
 	if !slices.Equal(ghItem.Manifest.Permissions.Network.Hosts, []string{"api.github.com"}) {
 		t.Fatalf("unexpected github-source allowed hosts: %v", ghItem.Manifest.Permissions.Network.Hosts)
 	}

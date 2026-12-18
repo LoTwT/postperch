@@ -714,6 +714,11 @@ func (a *AppService) ListEntities(ctx context.Context, in domain.EntityListInput
 	return a.store.EntityList(ctx, in)
 }
 
+// EntityListKindsBySource returns distinct non-empty head message kinds for sourceKey on a read-only path.
+func (a *AppService) EntityListKindsBySource(ctx context.Context, sourceKey string) ([]string, error) {
+	return a.store.EntityListKindsBySource(ctx, sourceKey)
+}
+
 // GetEntity retrieves an entity, its head snapshot, and bounded recent observation summaries.
 func (a *AppService) GetEntity(ctx context.Context, in domain.EntityGetInput) (domain.EntityGetOutput, error) {
 	return a.store.EntityGet(ctx, in)

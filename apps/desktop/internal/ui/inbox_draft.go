@@ -553,6 +553,9 @@ func (c *inboxController) QuickTriage(targetStatus domain.TriageStatus) {
 	if !det.loaded {
 		return
 	}
+	if activeKind := c.kindFilter.Peek(); activeKind != "" && det.headMessage.Kind != activeKind {
+		return
+	}
 	id := det.entity.ID
 	expectedRev := det.entity.TriageRevision
 	basedOnSeq := det.entity.ObservationSeq
@@ -579,6 +582,9 @@ func (c *inboxController) QuickTriage(targetStatus domain.TriageStatus) {
 func (c *inboxController) SubmitDraft() {
 	det := c.detail.Peek()
 	if !det.loaded {
+		return
+	}
+	if activeKind := c.kindFilter.Peek(); activeKind != "" && det.headMessage.Kind != activeKind {
 		return
 	}
 	id := det.entity.ID

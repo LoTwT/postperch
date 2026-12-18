@@ -22,6 +22,7 @@ const (
 var (
 	entityListAllowedKeys = map[string]struct{}{
 		"source_key":    {},
+		"kind":          {},
 		"read_status":   {},
 		"triage_status": {},
 		"triaged_by":    {},
@@ -134,6 +135,7 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore, logger 
 			"additionalProperties": false,
 			"properties": {
 				"source_key": { "type": "string" },
+				"kind": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional head message kind exact-match filter (1..128 characters, no control characters)." },
 				"read_status": { "type": "string", "enum": ["unread", "read"] },
 				"triage_status": { "type": "string", "enum": ["untriaged", "triaged", "archived", "dismissed"] },
 				"triaged_by": { "type": "string", "enum": ["human", "agent", "system"] },

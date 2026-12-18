@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -270,6 +271,7 @@ func ValidateMessageTriageInput(in MessageTriageInput) (ValidatedMessageTriageIn
 
 type ValidatedEntityListInput struct {
 	SourceKey    *string
+	Kind         *string
 	ReadStatus   *ReadStatus
 	TriageStatus *TriageStatus
 	TriagedBy    *TriageActor
@@ -280,6 +282,33 @@ type ValidatedEntityListInput struct {
 	Limit        int
 	Cursor       *KeysetCursor
 	CursorTSUTC  string
+}
+
+func hasASCIIControlOrNUL(s string) bool {
+	for _, r := range s {
+		if r == 0 || (r >= 0 && r < 0x20) || r == 0x7f || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateEntityKind validates and trims an entity head-message kind filter value.
+// It rejects NUL/control characters, blank strings, and values exceeding MaxEntityKindRunes.
+func ValidateEntityKind(raw string) (string, error) {
+	if hasASCIIControlOrNUL(raw) {
+		return "", InvalidArgument("kind must not contain NUL or control characters")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", InvalidArgument("kind must be a non-empty string")
+	}
+	if utf8.RuneCountInString(raw) > MaxEntityKindRunes {
+		return "", InvalidArgument(
+			fmt.Sprintf("kind exceeds maximum length of %d characters", MaxEntityKindRunes),
+		)
+	}
+	return trimmed, nil
 }
 
 func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, error) {
@@ -295,6 +324,13 @@ func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, erro
 			return ValidatedEntityListInput{}, err
 		}
 		out.SourceKey = clonePtr(in.SourceKey)
+	}
+	if in.Kind != nil {
+		trimmed, err := ValidateEntityKind(*in.Kind)
+		if err != nil {
+			return ValidatedEntityListInput{}, err
+		}
+		out.Kind = &trimmed
 	}
 	if in.ReadStatus != nil {
 		if !in.ReadStatus.IsValid() {

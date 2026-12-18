@@ -17,6 +17,7 @@
 ## 2. Manifest 权限、预算与 `config_schema`（`v1.2.0`）
 
 - **运行预算（`limits`）**：`run_timeout_ms: 30000`（30 秒，低于宿主 60 秒天花板）、`max_response_bytes: 5242880`（5 MiB，低于宿主 16 MiB 天花板）。
+- **子类型展示名声明（`kind_labels`）**：顶层声明 `{"github.issue": "Issue", "github.pull_request": "PR", "github.release": "Release"}`（纯展示元数据，不涉及权限扩张且保持 `version = "1.2.0"` 不变）；桌面端在来源快捷筛选栏按「已安装实例 `approved_manifest.kind_labels` → 官方目录 `OfficialCatalog().Get("postperch.github-source")` 兜底」解析，确保存量已安装 `v1.2.0` 实例与已卸载墓碑来源均立即获得友好胶囊文案。
 - **网络与凭据权限**：
   - `permissions.network.hosts: ["api.github.com"]`，`allow_public_redirects: false`（禁止任何 `3xx` 重定向）；
   - `permissions.secrets: ["github_pat"]`（Fine-grained PAT，显式可选凭据，仅用于将公开仓限流由 60/h 提至 5,000/h）；

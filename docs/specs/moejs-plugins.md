@@ -88,6 +88,7 @@
 ```
 
 - `role` 限定 `"source"` 或 `"target"`：Source 实例在非只读运行（`sync`）下暴露 `host.entities.lookup` 与 `host.commitBatch`，而在 `testConnection` 只读运行中两者均不可见且宿主回调双重校验拒绝；Target 实例绝不暴露 `host.entities` 或 `host.commitBatch`。
+- `kind_labels`（可选 `map[string]string`，纯展示元数据，不影响网络、凭据或沙箱权限）：仅允许 `role: "source"` 插件声明非空映射（Target 插件声明非空返回 `ErrManifestInvalid`），供桌面端来源子类型快捷筛选条将通用 `messages.kind` 映射为友好展示名；`Manifest.Validate()` 严格校验条目数 `<= 32`、每个 key 非空且无首尾空白/无控制符或 NUL/`<= 128` 字节、每个 label trim 后非空且无控制符或 NUL/`<= 64` 字符。
 - `config_schema` 驱动桌面端动态表单（首次安装弹窗与实例详情配置编辑复用同一渲染与校验管线，UI 零硬编码业务插件字段）：
   - 支持 `string`、`integer`、`number`、`boolean`、`array`（`items.type == "string"` 多行输入）与 JSON 回落字段，遵守 `required`、`default`、`minimum`/`maximum` 与 `minItems`/`maxItems` 约束；
   - 支持非 `boolean` 类型字段（主要为 `type: "string"` 或省略 `type`，亦覆盖含非空非 `null` 选项的 `integer` / `number` 等类型）的 `enum: [...]` 渲染为 Paper · Sky 分段选择按钮组（`plugins_schema.go`）：对 `type: "string"` 严格仅接受 JSON 字符串字面量（保留显式 `""`、丢弃 `null`/数字/布尔/对象/数组），若有效字符串选项为空（如 `[]` 或 `[null, 123]`）则标记为无效枚举并拒绝提交，绝不退化为自由文本输入；对含非空 `enum` 的 `integer` / `number` 等非 `boolean` 字段，各选项按字符串形式展示与白名单校验落盘；支持可选扩展 `x-enum-labels`（`map[string]string`）展示中文选项标签，缺失或非法条目安全回落至原始枚举值；支持通用插件无关扩展 **`x-enum-aliases`**（`map[string]string`，格式 `{"<old>": "<canonical>"}`）用于枚举值演进兼容——仅当映射目标 `<canonical>` 存在于该字段 `enum` 中且别名不与已有规范枚举值冲突时生效，在表单草稿回填、默认值解析与保存校验时自动将旧别名归一化为规范枚举值（例如存量 `tracked_close_action="notify"` 实例打开设置表单即可平滑显示并保存为 `"update_entity"`）；提交与草稿校验严格限定于 `enum` 白名单（别名归一化后校验），缺失时按 `default` 回填（插件升级引入新字段时，旧配置中尚未存在的字段在 UI 草稿自动填充 Schema `default`）；
