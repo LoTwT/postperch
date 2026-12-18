@@ -1319,3 +1319,444 @@ export async function sync() {
 		t.Fatal("R4: expected no stale lifecycleLock for uninstalled Source after OnResume")
 	}
 }
+
+type blockingDeleteSecretsStore struct {
+	secrets.SecretsStore
+	enterOnce sync.Once
+	enteredCh chan struct{}
+	releaseCh chan struct{}
+}
+
+func (b *blockingDeleteSecretsStore) Delete(key string) error {
+	b.enterOnce.Do(func() { close(b.enteredCh) })
+	<-b.releaseCh
+	return b.SecretsStore.Delete(key)
+}
+
+// TestAuditPR2_R2a_ConcurrentReinstallDuringUninstallSecretsDeleteWakesNewTarget deterministically
+// reproduces R2-a:
+//  1. Old Target inst1 has an active worker in r.workers[target_id] blocked on delivery #1.
+//  2. UninstallPlugin(inst1) commits DB deletion and pauses inside SecretsStore.Delete() before
+//     calling RetireTargetInstance().
+//  3. A new Target inst2 reusing the SAME target_id is installed and delivery #2 is created,
+//     routing its WakeTarget() into the still-registered old worker.
+//  4. SecretsStore.Delete() resumes -> RetireTargetInstance() detaches/retires the old worker ->
+//     delivery #1 finishes -> old worker exits.
+//  5. Delivery #2 for inst2 MUST be picked up by a newly spawned worker and reach delivered.
+func TestAuditPR2_R2a_ConcurrentReinstallDuringUninstallSecretsDeleteWakesNewTarget(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		hits1     atomic.Int32
+		hits2     atomic.Int32
+		d1Entered = make(chan struct{})
+		d1Release = make(chan struct{})
+		d1Once    sync.Once
+	)
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits1.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits2.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv2.Close()
+
+	st, err := store.Open(ctx, store.Options{
+		DBPath:   filepath.Join(t.TempDir(), "r2a.sqlite"),
+		LeaseTTL: 4 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	bus := service.NewResourceEventBus()
+	detachBus := bus.AttachStore(st)
+
+	blockSec := &blockingDeleteSecretsStore{
+		SecretsStore: newMemSecretsStore(),
+		enteredCh:    make(chan struct{}),
+		releaseCh:    make(chan struct{}),
+	}
+	mgr := NewManager(ManagerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  blockSec,
+		LeaseTTL: 4 * time.Second,
+		BeforeSubmitReport: func(_ domain.Delivery) {
+			d1Once.Do(func() {
+				close(d1Entered)
+				<-d1Release
+			})
+		},
+	})
+	if err := mgr.Start(ctx); err != nil {
+		detachBus()
+		bus.Close()
+		_ = st.Close()
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		mgr.Close(closeCtx)
+		detachBus()
+		bus.Close()
+		_ = st.Close()
+	})
+
+	tgtPath := writeAuditPluginFile(t, "r2a-tgt.ts", `/* @postperch-manifest
+{
+  "id": "postperch.audit-r2a-tgt",
+  "name": "R2-a Target",
+  "version": "1.0.0",
+  "role": "target",
+  "entry": "r2a-tgt.ts",
+  "permissions": {
+    "secrets": ["api_key"],
+    "network": { "allow_loopback_config": true, "derive_hosts_from_config": ["url"] }
+  },
+  "config_schema": { "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] }
+}
+*/
+export async function deliver(delivery, message) {
+  await host.http.request({ method: "POST", url: host.config.get("url"), body: JSON.stringify({ id: delivery.delivery_id }) });
+  return { outcome: "delivered", receipt: { ok: true } };
+}
+`)
+
+	preview, err := mgr.PreviewArtifact(tgtPath, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	inst1, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		ArtifactPath:           tgtPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"url": srv1.URL + "/send"},
+		Secrets:                map[string]string{"api_key": "secret-old"},
+		TargetID:               "tgt-r2a",
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin inst1: %v", err)
+	}
+
+	m1, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID: "src-r2a", ExternalID: "ext-r2a-1", Kind: "note", Title: "M1", Content: "C1", ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate m1: %v", err)
+	}
+	d1Out, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: m1.Message.ID,
+		TargetID:  "tgt-r2a",
+		RequestID: "req-r2a-1",
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreate d1: %v", err)
+	}
+	select {
+	case <-d1Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for d1 to enter BeforeSubmitReport")
+	}
+
+	// Start UninstallPlugin(inst1): it deletes DB rows, then blocks inside SecretsStore.Delete()
+	// BEFORE RetireTargetInstance() can remove the old worker from r.workers["tgt-r2a"].
+	uninstallErrCh := make(chan error, 1)
+	go func() {
+		uninstallErrCh <- mgr.UninstallPlugin(context.Background(), inst1.InstanceID)
+	}()
+	select {
+	case <-blockSec.enteredCh:
+	case <-time.After(3 * time.Second):
+		close(blockSec.releaseCh)
+		close(d1Release)
+		t.Fatal("timed out waiting for UninstallPlugin to enter SecretsStore.Delete")
+	}
+
+	// Concurrently reinstall inst2 with the EXACT SAME target_id="tgt-r2a" and create delivery d2.
+	// Its WakeTarget("tgt-r2a") is delivered into the still-registered old worker!
+	if _, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		ArtifactPath:           tgtPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Config:                 map[string]any{"url": srv2.URL + "/send"},
+		Secrets:                map[string]string{"api_key": "secret-new"},
+		TargetID:               "tgt-r2a",
+	}); err != nil {
+		close(blockSec.releaseCh)
+		close(d1Release)
+		t.Fatalf("InstallPlugin inst2: %v", err)
+	}
+
+	m2, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID: "src-r2a", ExternalID: "ext-r2a-2", Kind: "note", Title: "M2", Content: "C2", ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		close(blockSec.releaseCh)
+		close(d1Release)
+		t.Fatalf("MessageCreate m2: %v", err)
+	}
+	d2Out, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: m2.Message.ID,
+		TargetID:  "tgt-r2a",
+		RequestID: "req-r2a-2",
+	})
+	if err != nil {
+		close(blockSec.releaseCh)
+		close(d1Release)
+		t.Fatalf("DeliveryCreate d2: %v", err)
+	}
+
+	// Resume SecretsStore.Delete() so RetireTargetInstance() detaches/retires the old worker,
+	// then release d1 so the old worker finishes and exits.
+	close(blockSec.releaseCh)
+	if uErr := <-uninstallErrCh; uErr != nil {
+		close(d1Release)
+		t.Fatalf("UninstallPlugin inst1: %v", uErr)
+	}
+	close(d1Release)
+
+	deadline := time.Now().Add(4 * time.Second)
+	var d1, d2 domain.Delivery
+	for time.Now().Before(deadline) {
+		d1, _ = st.DeliveryGet(ctx, d1Out.Delivery.ID)
+		d2, _ = st.DeliveryGet(ctx, d2Out.Delivery.ID)
+		if d1.Status == domain.DeliveryStatusDelivered && d2.Status == domain.DeliveryStatusDelivered {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if d2.Status != domain.DeliveryStatusDelivered || hits2.Load() != 1 {
+		t.Fatalf("R2-a: new target delivery d2 lost wakeup after old worker retired: status=%s hits2=%d (d1=%s hits1=%d)",
+			d2.Status, hits2.Load(), d1.Status, hits1.Load())
+	}
+}
+
+// TestAuditPR2_R3a_ReapprovalRecheckAfterShutdownTimeoutDoesNotHitClosedSQLite deterministically
+// reproduces R3-a: verifyInstanceArtifactForGen's persisted reapproval_required re-check branch
+// must be guarded by enterStoreAccess so post-timeout store.Close() returns ErrInstanceClosed
+// instead of hitting closed SQLite with "sql: database is closed".
+func TestAuditPR2_R3a_ReapprovalRecheckAfterShutdownTimeoutDoesNotHitClosedSQLite(t *testing.T) {
+	ctx := context.Background()
+
+	st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "r3a.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	bus := service.NewResourceEventBus()
+	defer bus.Close()
+	mgr := NewManager(ManagerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  newMemSecretsStore(),
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+
+	origCode := `/* @postperch-manifest
+{
+  "id": "postperch.audit-r3a-src",
+  "name": "R3-a Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry": "r3a-src.ts"
+}
+*/
+export async function sync() { return { committed: 0 }; }
+`
+	srcPath := writeAuditPluginFile(t, "r3a-src.ts", origCode)
+	inst := installAuditPlugin(t, mgr, srcPath, nil, "")
+
+	// Tamper artifact so SyncNow persists status=reapproval_required, then restore original bytes
+	// so Gate 1 & Gate 2 pass and verifyInstanceArtifactForGen enters the reapproval_required re-check.
+	if err := os.WriteFile(srcPath, []byte(origCode+"\n// tampered\n"), 0o600); err != nil {
+		t.Fatalf("tamper artifact: %v", err)
+	}
+	if _, err := mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) {
+		t.Fatalf("expected ErrApprovalRequired on tampered SyncNow, got %v", err)
+	}
+	if err := os.WriteFile(srcPath, []byte(origCode), 0o600); err != nil {
+		t.Fatalf("restore artifact: %v", err)
+	}
+
+	recheckEntered := make(chan struct{})
+	allowRecheck := make(chan struct{})
+	var enterOnce sync.Once
+	mgr.beforeReapprovalRecheck = func(_ domain.PluginInstance) {
+		enterOnce.Do(func() { close(recheckEntered) })
+		<-allowRecheck
+	}
+
+	syncErrCh := make(chan error, 1)
+	go func() {
+		_, runErr := mgr.SyncNow(context.Background(), inst.InstanceID)
+		syncErrCh <- runErr
+	}()
+
+	select {
+	case <-recheckEntered:
+	case <-time.After(3 * time.Second):
+		close(allowRecheck)
+		t.Fatal("timed out waiting for beforeReapprovalRecheck hook")
+	}
+
+	// Shut down Manager with a 100ms budget while SyncNow is paused inside reapproval re-check,
+	// then immediately close SQLiteStore (matching AppService.Close).
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	closeDone := make(chan struct{})
+	go func() {
+		mgr.Close(closeCtx)
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		close(allowRecheck)
+		closeCancel()
+		t.Fatal("R3-a: Manager.Close deadlocked while SyncNow paused in reapproval re-check")
+	}
+	closeCancel()
+
+	if err := st.Close(); err != nil {
+		close(allowRecheck)
+		t.Fatalf("store.Close: %v", err)
+	}
+
+	// Release hook after SQLiteStore is closed: verifyInstanceArtifactForGen must abort cleanly.
+	close(allowRecheck)
+	var syncErr error
+	select {
+	case syncErr = <-syncErrCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("R3-a: SyncNow deadlocked after releasing beforeReapprovalRecheck")
+	}
+	if !errors.Is(syncErr, plugins.ErrInstanceClosed) {
+		t.Fatalf("R3-a: expected plugins.ErrInstanceClosed after store sealed, got %v", syncErr)
+	}
+	if strings.Contains(strings.ToLower(syncErr.Error()), "database is closed") {
+		t.Fatalf("R3-a: hit closed SQLite database: %v", syncErr)
+	}
+}
+
+// TestAuditPR2_R3b_SyncCommitListenerCallingManagerCloseDoesNotDeadlock deterministically
+// reproduces R3-b: a synchronous EventBus delivery.failed listener fired during
+// RetireTargetInstance -> SettleOrphanedPendingDeliveriesForTargetInstance calling Manager.Close()
+// must NOT self-deadlock on storeAccessMu and must finish cleanly with zero DB errors.
+func TestAuditPR2_R3b_SyncCommitListenerCallingManagerCloseDoesNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+
+	st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "r3b.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	bus := service.NewResourceEventBus()
+	detachBus := bus.AttachStore(st)
+	defer func() {
+		detachBus()
+		bus.Close()
+	}()
+
+	mgr := NewManager(ManagerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  newMemSecretsStore(),
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+
+	tgtPath := writeAuditPluginFile(t, "r3b-tgt.ts", `/* @postperch-manifest
+{
+  "id": "postperch.audit-r3b-tgt",
+  "name": "R3-b Target",
+  "version": "1.0.0",
+  "role": "target",
+  "entry": "r3b-tgt.ts"
+}
+*/
+export async function deliver() { return { outcome: "delivered" }; }
+`)
+	preview, err := mgr.PreviewArtifact(tgtPath, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	tgtInst, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		ArtifactPath:           tgtPath,
+		ExpectedArtifactSHA256: preview.ArtifactSHA256,
+		ExpectedManifestHash:   preview.ManifestHash,
+		Paused:                 true, // keep delivery pending until UninstallPlugin settles it
+		TargetID:               "tgt-r3b",
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin: %v", err)
+	}
+
+	msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID: "src-r3b", ExternalID: "ext-r3b-1", Kind: "note", Title: "R3b", Content: "C", ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate: %v", err)
+	}
+	delOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: msgOut.Message.ID,
+		TargetID:  "tgt-r3b",
+		RequestID: "req-r3b-1",
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreate: %v", err)
+	}
+
+	closeReturned := make(chan struct{})
+	var closeOnce sync.Once
+	unsub := bus.SubscribeEvents(func(events []domain.DomainEvent) {
+		for _, ev := range events {
+			if ev.Type == domain.EventDeliveryFailed && ev.EntityID == delOut.Delivery.ID {
+				closeOnce.Do(func() {
+					closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					// Synchronously invoke Manager.Close inside the post-commit EventBus listener!
+					mgr.Close(closeCtx)
+					close(closeReturned)
+				})
+			}
+		}
+	})
+	defer unsub()
+
+	uninstallDone := make(chan error, 1)
+	go func() {
+		uninstallDone <- mgr.UninstallPlugin(ctx, tgtInst.InstanceID)
+	}()
+
+	select {
+	case <-closeReturned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("R3-b: synchronous delivery.failed listener calling Manager.Close deadlocked on storeAccessMu")
+	}
+	select {
+	case uErr := <-uninstallDone:
+		if uErr != nil {
+			t.Fatalf("UninstallPlugin: %v", uErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("R3-b: UninstallPlugin deadlocked after Manager.Close returned")
+	}
+
+	gotDel, err := st.DeliveryGet(ctx, delOut.Delivery.ID)
+	if err != nil {
+		t.Fatalf("DeliveryGet: %v", err)
+	}
+	if gotDel.Status != domain.DeliveryStatusFailed {
+		t.Fatalf("R3-b: delivery status = %s, want failed", gotDel.Status)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+}

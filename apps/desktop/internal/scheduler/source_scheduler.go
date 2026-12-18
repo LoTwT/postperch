@@ -206,6 +206,8 @@ func (s *SourceScheduler) enterStoreAccess(parent context.Context, timeout time.
 			s.dbMu.RUnlock()
 		})
 	}
+	// R3-b: Release dbMu.RLock() before synchronous post-commit hooks run.
+	ctx = store.WithBeforeCommitHooks(ctx, release)
 	return ctx, release, true
 }
 

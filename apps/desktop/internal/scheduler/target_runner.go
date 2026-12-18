@@ -222,9 +222,17 @@ func (r *TargetRunner) RetireTargetInstance(targetID, targetInstanceID string) {
 		// (even while an active worker finishes an in-flight delivery, and also re-checked idempotently
 		// on worker exit) without ever touching any newly reinstalled instance for targetID.
 		r.settleOrphanedTargetInstance(targetInstanceID)
+		// R2-a: If a new Target plugin reusing targetID was concurrently installed and queued
+		// deliveries while the old worker was still registered in r.workers, spawn a fresh worker
+		// so the new instance's wakeup is never swallowed by old worker retirement.
+		r.wakeTargetIfActiveWorkRemains(targetID)
 		return
 	}
-	if ok || !started {
+	if ok {
+		r.wakeTargetIfActiveWorkRemains(targetID)
+		return
+	}
+	if !started {
 		return
 	}
 	// Legacy fallback when caller did not provide targetInstanceID: only settle if targetID has no
@@ -297,6 +305,54 @@ func (r *TargetRunner) settleRetiredTargetInstances(w *targetWorker) {
 	releaseClaim()
 }
 
+// wakeTargetIfActiveWorkRemains re-arms a fresh worker for targetID after an old worker retires
+// whenever a newly reinstalled active Target reusing targetID has pending/expired deliveries
+// whose wakeup may have been routed to the retiring worker (R2-a).
+func (r *TargetRunner) wakeTargetIfActiveWorkRemains(targetID string) {
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" || r.stopping.Load() {
+		return
+	}
+	r.mu.Lock()
+	started := r.started
+	_, hasWorker := r.workers[targetID]
+	r.mu.Unlock()
+	if !started || hasWorker || r.stopping.Load() {
+		return
+	}
+
+	tcCtx, releaseTC, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	tc, tcErr := r.manager.store.TargetConfigGet(tcCtx, targetID)
+	releaseTC()
+	if tcErr != nil {
+		return
+	}
+
+	workCtx, releaseWork, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	hasWork, hasWorkErr := r.manager.store.HasPendingOrExpiredDeliveryForTarget(workCtx, targetID)
+	releaseWork()
+	if hasWorkErr != nil || !hasWork {
+		return
+	}
+
+	instCtx, releaseInst, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+	if !ok {
+		return
+	}
+	inst, instErr := r.manager.store.PluginInstanceGet(instCtx, tc.PluginInstanceID)
+	releaseInst()
+	if instErr != nil || !inst.Enabled || inst.Paused || inst.Status == domain.PluginStatusReapprovalRequired {
+		return
+	}
+	r.WakeTarget(targetID)
+}
+
 // WakeAll wakes workers for every active target and any target with pending deliveries.
 // No-op before Start() or after Stop() (N1).
 func (r *TargetRunner) WakeAll() {
@@ -306,28 +362,35 @@ func (r *TargetRunner) WakeAll() {
 	if !started || r.stopping.Load() {
 		return
 	}
-	ctx, releaseDB, ok := r.manager.enterStoreAccess(nil, 2*time.Second)
-	if !ok {
-		return
-	}
 
 	targets := make(map[string]struct{})
-	if cfgs, err := r.manager.store.TargetConfigList(ctx, false); err == nil {
-		for _, tc := range cfgs {
-			targets[tc.TargetID] = struct{}{}
+	if cfgCtx, releaseCfg, ok := r.manager.enterStoreAccess(nil, 2*time.Second); ok {
+		cfgs, err := r.manager.store.TargetConfigList(cfgCtx, false)
+		releaseCfg()
+		if err == nil {
+			for _, tc := range cfgs {
+				targets[tc.TargetID] = struct{}{}
+			}
 		}
+	} else {
+		return
 	}
 	pendingStatus := domain.DeliveryStatusPending
 	limit := domain.MaxListLimit
-	if out, err := r.manager.store.DeliveryList(ctx, domain.DeliveryListInput{
-		Status: &pendingStatus,
-		Limit:  &limit,
-	}); err == nil {
-		for _, del := range out.Deliveries {
-			targets[del.TargetID] = struct{}{}
+	if listCtx, releaseList, ok := r.manager.enterStoreAccess(nil, 2*time.Second); ok {
+		out, err := r.manager.store.DeliveryList(listCtx, domain.DeliveryListInput{
+			Status: &pendingStatus,
+			Limit:  &limit,
+		})
+		releaseList()
+		if err == nil {
+			for _, del := range out.Deliveries {
+				targets[del.TargetID] = struct{}{}
+			}
 		}
+	} else {
+		return
 	}
-	releaseDB()
 	for targetID := range targets {
 		r.WakeTarget(targetID)
 	}
@@ -384,6 +447,7 @@ func (r *TargetRunner) runWorker(w *targetWorker) {
 		case <-w.retireCh:
 			if !r.stopping.Load() {
 				r.settleRetiredTargetInstances(w)
+				r.wakeTargetIfActiveWorkRemains(w.targetID)
 			}
 			return
 		case <-w.wakeCh:
@@ -394,6 +458,7 @@ func (r *TargetRunner) runWorker(w *targetWorker) {
 			if w.retired.Load() {
 				if !r.stopping.Load() {
 					r.settleRetiredTargetInstances(w)
+					r.wakeTargetIfActiveWorkRemains(w.targetID)
 				}
 				return
 			}
@@ -448,25 +513,34 @@ func (r *TargetRunner) drainTarget(w *targetWorker) {
 		}
 
 		// Check active TargetConfig & its plugin instance governance BEFORE claiming.
-		checkCtx, cancelCheck := context.WithTimeout(r.inflightCtx, 2*time.Second)
+		checkCtx, releaseCheck, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+		if !ok {
+			return
+		}
 		targetCfg, tcErr := r.manager.store.TargetConfigGet(checkCtx, w.targetID)
-		cancelCheck()
+		releaseCheck()
 		if tcErr != nil {
 			if domain.IsErrorCode(tcErr, domain.ErrCodeNotFound) {
 				// Target was soft-deleted (R5-a): call DeliveryClaim to settle any orphaned pending
 				// rows via EvaluateRetryEligibility (!send_attempted -> failed, send_attempted -> unknown)
 				// with zero outbound requests (destBHits == 0).
-				claimCtx, cancelClaim := context.WithTimeout(r.inflightCtx, 2*time.Second)
-				_, _ = r.manager.store.DeliveryClaim(claimCtx, domain.DeliveryClaimInput{
-					TargetID: w.targetID,
-					LeaseTTL: r.leaseTTL,
-				})
-				cancelClaim()
+				if claimCtx, releaseClaim, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second); ok {
+					_, _ = r.manager.store.DeliveryClaim(claimCtx, domain.DeliveryClaimInput{
+						TargetID: w.targetID,
+						LeaseTTL: r.leaseTTL,
+					})
+					releaseClaim()
+				}
 			}
 			return
 		}
 
-		inst, instErr := r.manager.store.PluginInstanceGet(r.inflightCtx, targetCfg.PluginInstanceID)
+		instCtx, releaseInst, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+		if !ok {
+			return
+		}
+		inst, instErr := r.manager.store.PluginInstanceGet(instCtx, targetCfg.PluginInstanceID)
+		releaseInst()
 		if instErr != nil {
 			return
 		}
@@ -476,9 +550,12 @@ func (r *TargetRunner) drainTarget(w *targetWorker) {
 
 		// P2-12: Fast read-only check before artifact disk read / Keychain IPC so idle wakes
 		// and post-delivery loop termination skip redundant verification work.
-		hasWorkCtx, cancelHasWork := context.WithTimeout(r.inflightCtx, 2*time.Second)
+		hasWorkCtx, releaseHasWork, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+		if !ok {
+			return
+		}
 		hasWork, hasWorkErr := r.manager.store.HasPendingOrExpiredDeliveryForTarget(hasWorkCtx, w.targetID)
-		cancelHasWork()
+		releaseHasWork()
 		if hasWorkErr != nil || !hasWork {
 			return
 		}
@@ -509,12 +586,16 @@ func (r *TargetRunner) drainTarget(w *targetWorker) {
 			return
 		}
 
-		claimCtx, cancelClaim := context.WithTimeout(r.inflightCtx, 2*time.Second)
+		claimCtx, releaseClaim, ok := r.manager.enterStoreAccess(r.inflightCtx, 2*time.Second)
+		if !ok {
+			preRelease()
+			return
+		}
 		claimOut, claimErr := r.manager.store.DeliveryClaim(claimCtx, domain.DeliveryClaimInput{
 			TargetID: w.targetID,
 			LeaseTTL: r.leaseTTL,
 		})
-		cancelClaim()
+		releaseClaim()
 		if claimErr != nil || claimOut.Delivery == nil || claimOut.Message == nil {
 			preRelease()
 			return
@@ -601,9 +682,12 @@ func (r *TargetRunner) processClaimedDeliveryWithPreCtx(
 		}
 		pluginInstanceID := ""
 		if del.TargetInstanceID != "" {
-			lookupCtx, cancelLookup := context.WithTimeout(context.Background(), 2*time.Second)
+			lookupCtx, releaseLookup, ok := r.manager.enterStoreAccess(nil, 2*time.Second)
+			if !ok {
+				return 0
+			}
 			tc, tcErr := r.manager.store.TargetConfigGetByInstanceID(lookupCtx, del.TargetInstanceID)
-			cancelLookup()
+			releaseLookup()
 			if tcErr == nil {
 				pluginInstanceID = tc.PluginInstanceID
 			} else if preCtx != nil && preCtx.inst.InstanceID != "" && preCtx.sb == nil {
@@ -673,9 +757,12 @@ func (r *TargetRunner) processClaimedDeliveryWithPreCtx(
 		markErr   error
 	)
 	if !supersededBeforeSend {
-		markCtx, cancelMark := context.WithTimeout(context.Background(), reportCommitTimeout)
-		markedDel, markErr = r.manager.store.MarkDeliverySendAttempted(markCtx, del.ID, claimID)
-		cancelMark()
+		if markCtx, releaseMark, ok := r.manager.enterStoreAccess(nil, reportCommitTimeout); ok {
+			markedDel, markErr = r.manager.store.MarkDeliverySendAttempted(markCtx, del.ID, claimID)
+			releaseMark()
+		} else {
+			supersededBeforeSend = true
+		}
 	}
 	unlockLifecycle()
 
@@ -727,9 +814,12 @@ func (r *TargetRunner) releaseUnsentClaimForSupersededRun(del domain.Delivery, c
 }
 
 func (r *TargetRunner) releaseUnsentClaim(del domain.Delivery, claimID string, wake bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), reportCommitTimeout)
+	ctx, releaseDB, ok := r.manager.enterStoreAccess(nil, reportCommitTimeout)
+	if !ok {
+		return
+	}
 	released, err := r.manager.store.DeliveryReleaseUnsentClaim(ctx, del.ID, claimID)
-	cancel()
+	releaseDB()
 	if wake && err == nil && released.Status == domain.DeliveryStatusPending {
 		r.WakeTarget(del.TargetID)
 	}
@@ -903,8 +993,11 @@ func (r *TargetRunner) submitReport(
 	if r.beforeSubmitReport != nil {
 		r.beforeSubmitReport(del)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), reportCommitTimeout)
-	defer cancel()
+	ctx, releaseDB, ok := r.manager.enterStoreAccess(nil, reportCommitTimeout)
+	if !ok {
+		return domain.Delivery{}, plugins.ErrInstanceClosed
+	}
+	defer releaseDB()
 	return r.manager.store.DeliveryReport(ctx, domain.DeliveryReportInput{
 		DeliveryID:  del.ID,
 		ClaimID:     claimID,
@@ -922,8 +1015,11 @@ func (r *TargetRunner) submitAbandon(
 	if r.beforeSubmitReport != nil {
 		r.beforeSubmitReport(del)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), reportCommitTimeout)
-	defer cancel()
+	ctx, releaseDB, ok := r.manager.enterStoreAccess(nil, reportCommitTimeout)
+	if !ok {
+		return domain.Delivery{}, plugins.ErrInstanceClosed
+	}
+	defer releaseDB()
 	return r.manager.store.DeliveryAbandon(ctx, domain.DeliveryAbandonInput{
 		DeliveryID: del.ID,
 		ClaimID:    claimID,
@@ -1065,7 +1161,11 @@ func (r *TargetRunner) recordTargetRun(
 		unlockLifecycle()
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, releaseDB, ok := r.manager.enterStoreAccess(nil, 2*time.Second)
+	if !ok {
+		unlockLifecycle()
+		return
+	}
 	_, matched, err := r.manager.store.PluginInstanceRecordRunStateIfMatching(
 		ctx,
 		instanceID,
@@ -1075,7 +1175,7 @@ func (r *TargetRunner) recordTargetRun(
 		errPtr,
 		nil,
 	)
-	cancel()
+	releaseDB()
 	unlockLifecycle()
 	if err == nil && !matched {
 		return

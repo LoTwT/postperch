@@ -224,6 +224,7 @@ type Manager struct {
 	// Unexported deterministic test hooks (always nil in production).
 	beforeInstallReserve     func(artifactPath string)
 	beforeVerifyReadArtifact func(inst domain.PluginInstance)
+	beforeReapprovalRecheck  func(inst domain.PluginInstance)
 	beforePublishSandbox     func(instanceID string)
 	beforeRegisterProbe      func(instanceID string)
 }
@@ -640,6 +641,10 @@ func (m *Manager) enterStoreAccess(parent context.Context, timeout time.Duration
 			m.storeAccessMu.RUnlock()
 		})
 	}
+	// R3-b: Release storeAccessMu.RLock() immediately after SQLite COMMIT and strictly before
+	// synchronous post-commit EventBus callbacks run so a listener calling Manager.Close()
+	// cannot self-deadlock on storeAccessMu.
+	ctx = store.WithBeforeCommitHooks(ctx, release)
 	return ctx, release, true
 }
 
@@ -1743,14 +1748,30 @@ func (m *Manager) verifyInstanceArtifactForGen(
 		}
 		unlockLifecycle := m.lockInstanceLifecycle(inst.InstanceID)
 		stale := !m.isInstanceGenCurrent(inst.InstanceID, startGen)
+		closed := false
 		if !stale {
-			if cur, getErr := m.store.PluginInstanceGet(ctx, inst.InstanceID); getErr != nil || cur.Status != domain.PluginStatusReapprovalRequired {
-				stale = true
+			if hook := m.beforeReapprovalRecheck; hook != nil {
+				hook(inst.Clone())
+			}
+			// R3-a: Guard persisted reapproval_required re-read behind enterStoreAccess so
+			// post-shutdown verification terminates cleanly instead of hitting closed SQLite.
+			recheckCtx, releaseDB, ok := m.enterStoreAccess(ctx, 0)
+			if !ok {
+				closed = true
 			} else {
-				m.sourceScheduler.UnscheduleInstance(inst.InstanceID)
+				cur, getErr := m.store.PluginInstanceGet(recheckCtx, inst.InstanceID)
+				releaseDB()
+				if getErr != nil || cur.Status != domain.PluginStatusReapprovalRequired {
+					stale = true
+				} else {
+					m.sourceScheduler.UnscheduleInstance(inst.InstanceID)
+				}
 			}
 		}
 		unlockLifecycle()
+		if closed {
+			return inst, nil, nil, nil, nil, nil, plugins.ErrInstanceClosed
+		}
 		if stale {
 			return inst, nil, nil, nil, nil, nil, plugins.ErrRunExpired
 		}

@@ -97,6 +97,9 @@ type Controller struct {
 	statusMu     sync.RWMutex
 	nextStatusID uint64
 	statusSubs   []statusSubEntry
+
+	// Unexported deterministic test hook (nil in production).
+	beforeUnexpectedExitCleanup func()
 }
 
 // NewController constructs a disabled MCP server controller.
@@ -273,14 +276,23 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 			c.epochCounter++
 			exitEpoch = c.epochCounter
 			nextStatus = c.statusLocked()
+			// R5-a: Register cleanup task inside the same c.mu critical section that publishes
+			// the disabled state so a concurrent Close() can never observe enabled=false with
+			// cleanupWG == 0 and return before staleEpoch.shutdown() completes.
+			c.cleanupWG.Add(1)
 			changed = true
 		}
 		c.mu.Unlock()
 
 		if changed {
-			c.cleanupWG.Add(1)
+			if hook := c.beforeUnexpectedExitCleanup; hook != nil {
+				hook()
+			}
 			go func() {
-				defer c.cleanupWG.Done()
+				var doneOnce sync.Once
+				finishCleanup := func() { doneOnce.Do(c.cleanupWG.Done) }
+				defer finishCleanup()
+
 				if staleEpoch != nil {
 					staleEpoch.shutdown()
 				}
@@ -292,6 +304,12 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 					_ = c.deletePersistedTokenLocked()
 				}
 				c.lifecycleMu.Unlock()
+
+				// R5-b: Complete cleanupWG accounting strictly BEFORE invoking external status
+				// callbacks so a SubscribeStatus listener calling Close() synchronously never
+				// deadlocks waiting on itself.
+				finishCleanup()
+
 				if stillDisabledAtExitEpoch {
 					c.notifyStatus(nextStatus)
 				}

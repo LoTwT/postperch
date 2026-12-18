@@ -472,3 +472,160 @@ func TestAuditPR2_R5_RotateTokenConcurrentListenerExitCleansPersistedToken(t *te
 		t.Fatalf("R5 phase 2: re-enabled token was erroneously deleted by cleanup (err=%v)", err)
 	}
 }
+
+// TestAuditPR2_R5a_CloseWaitsForUnexpectedExitCleanupRegisteredUnderMu deterministically reproduces
+// R5-a: once the Serve goroutine publishes disabled state under c.mu, cleanupWG.Add(1) has already
+// executed inside the same c.mu critical section so a concurrent Close() never returns before
+// staleEpoch.shutdown() and conditional token deletion complete.
+func TestAuditPR2_R5a_CloseWaitsForUnexpectedExitCleanupRegisteredUnderMu(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Options{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	defer bus.Close()
+	sec := newAuditTestSecrets(t)
+
+	ctrl := NewController(ControllerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  sec,
+	})
+	defer func() { _ = ctrl.Close(ctx) }()
+
+	if _, err := ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1"}); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+
+	ctrl.mu.Lock()
+	ln := ctrl.listener
+	staleEpoch := ctrl.activeEpoch
+	ctrl.mu.Unlock()
+	if ln == nil || staleEpoch == nil {
+		t.Fatal("expected active listener and epoch")
+	}
+
+	hookEntered := make(chan struct{})
+	allowCleanup := make(chan struct{})
+	var hookOnce sync.Once
+	ctrl.beforeUnexpectedExitCleanup = func() {
+		hookOnce.Do(func() { close(hookEntered) })
+		<-allowCleanup
+	}
+
+	// Trigger unexpected listener exit and pause right after c.mu published disabled state.
+	_ = ln.Close()
+	select {
+	case <-hookEntered:
+	case <-time.After(3 * time.Second):
+		close(allowCleanup)
+		t.Fatal("timed out waiting for beforeUnexpectedExitCleanup hook")
+	}
+
+	// Call Close() concurrently: it MUST NOT return before cleanup completes!
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- ctrl.Close(ctx)
+	}()
+
+	select {
+	case err := <-closeDone:
+		close(allowCleanup)
+		t.Fatalf("R5-a: Close() returned prematurely before unexpected-exit cleanup completed (err=%v)", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Verify staleEpoch has not yet shut down while cleanup is paused.
+	staleEpoch.mu.Lock()
+	closedBefore := staleEpoch.closed
+	staleEpoch.mu.Unlock()
+	if closedBefore {
+		close(allowCleanup)
+		t.Fatal("expected staleEpoch to remain open while cleanup hook is paused")
+	}
+
+	// Unblock cleanup and verify Close() returns ONLY after staleEpoch is closed and token revoked.
+	close(allowCleanup)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("R5-a: Close() deadlocked after releasing cleanup hook")
+	}
+
+	staleEpoch.mu.Lock()
+	closedAfter := staleEpoch.closed
+	staleEpoch.mu.Unlock()
+	if !closedAfter {
+		t.Fatal("R5-a: expected staleEpoch.closed == true when Close() returned")
+	}
+	if _, err := sec.Get(DefaultSecretKey); err != secrets.ErrSecretNotFound {
+		t.Fatalf("R5-a: expected persisted token deleted when Close() returned, got err=%v", err)
+	}
+}
+
+// TestAuditPR2_R5b_StatusCallbackReentrantCloseDoesNotDeadlock deterministically reproduces R5-b:
+// a SubscribeStatus() callback synchronously invoking ctrl.Close(ctx) upon unexpected listener exit
+// must NOT deadlock waiting on its own cleanupWG.Done().
+func TestAuditPR2_R5b_StatusCallbackReentrantCloseDoesNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Options{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	defer bus.Close()
+	sec := newAuditTestSecrets(t)
+
+	ctrl := NewController(ControllerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  sec,
+	})
+	defer func() { _ = ctrl.Close(ctx) }()
+
+	if _, err := ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1"}); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+
+	closeErrCh := make(chan error, 1)
+	var closeOnce sync.Once
+	unsub := ctrl.SubscribeStatus(func(s Status) {
+		if !s.Enabled {
+			closeOnce.Do(func() {
+				closeErrCh <- ctrl.Close(ctx)
+			})
+		}
+	})
+	defer unsub()
+
+	ctrl.mu.Lock()
+	ln := ctrl.listener
+	ctrl.mu.Unlock()
+	if ln == nil {
+		t.Fatal("expected active listener")
+	}
+	_ = ln.Close()
+
+	select {
+	case err := <-closeErrCh:
+		if err != nil {
+			t.Fatalf("R5-b: re-entrant Close() returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("R5-b: SubscribeStatus callback calling Close() deadlocked on cleanupWG.Wait()")
+	}
+
+	status := ctrl.Status()
+	if status.Enabled || status.HasToken {
+		t.Fatalf("R5-b: expected disabled status after re-entrant Close(), got %+v", status)
+	}
+	if _, err := sec.Get(DefaultSecretKey); err != secrets.ErrSecretNotFound {
+		t.Fatalf("R5-b: expected persisted token deleted, got err=%v", err)
+	}
+}
