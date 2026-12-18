@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -270,6 +271,7 @@ func ValidateMessageTriageInput(in MessageTriageInput) (ValidatedMessageTriageIn
 
 type ValidatedEntityListInput struct {
 	SourceKey    *string
+	Kind         *string
 	ReadStatus   *ReadStatus
 	TriageStatus *TriageStatus
 	TriagedBy    *TriageActor
@@ -280,6 +282,15 @@ type ValidatedEntityListInput struct {
 	Limit        int
 	Cursor       *KeysetCursor
 	CursorTSUTC  string
+}
+
+func hasASCIIControlOrNUL(s string) bool {
+	for _, r := range s {
+		if r == 0 || (r >= 0 && r < 0x20) || r == 0x7f || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, error) {
@@ -295,6 +306,20 @@ func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, erro
 			return ValidatedEntityListInput{}, err
 		}
 		out.SourceKey = clonePtr(in.SourceKey)
+	}
+	if in.Kind != nil {
+		if strings.TrimSpace(*in.Kind) == "" {
+			return ValidatedEntityListInput{}, InvalidArgument("kind must be a non-empty string")
+		}
+		if hasASCIIControlOrNUL(*in.Kind) {
+			return ValidatedEntityListInput{}, InvalidArgument("kind must not contain NUL or control characters")
+		}
+		if utf8.RuneCountInString(*in.Kind) > MaxEntityKindRunes {
+			return ValidatedEntityListInput{}, InvalidArgument(
+				fmt.Sprintf("kind exceeds maximum length of %d characters", MaxEntityKindRunes),
+			)
+		}
+		out.Kind = clonePtr(in.Kind)
 	}
 	if in.ReadStatus != nil {
 		if !in.ReadStatus.IsValid() {

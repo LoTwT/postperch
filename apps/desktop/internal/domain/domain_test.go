@@ -2,6 +2,7 @@ package domain_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -405,4 +406,53 @@ func TestEvaluateRetryEligibilityMatrix(t *testing.T) {
 			t.Fatalf("unexpected non-idempotent settlement: %+v", s.Delivery)
 		}
 	})
+}
+
+func TestValidateEntityListInputKind(t *testing.T) {
+	t.Parallel()
+
+	// Valid kinds: omitted, typical plugin kind, exact 128 runes (including multi-byte UTF-8).
+	if v, err := domain.ValidateEntityListInput(domain.EntityListInput{}); err != nil || v.Kind != nil {
+		t.Fatalf("omitted kind = (%+v, %v), want nil kind and nil err", v.Kind, err)
+	}
+	validKind := "github.pull_request"
+	v, err := domain.ValidateEntityListInput(domain.EntityListInput{Kind: &validKind})
+	if err != nil || v.Kind == nil || *v.Kind != validKind {
+		t.Fatalf("valid kind = (%+v, %v), want %q", v.Kind, err, validKind)
+	}
+	maxLenKind := strings.Repeat("a", domain.MaxEntityKindRunes)
+	if _, err := domain.ValidateEntityListInput(domain.EntityListInput{Kind: &maxLenKind}); err != nil {
+		t.Fatalf("exact max length kind failed: %v", err)
+	}
+	maxRuneKind := strings.Repeat("类", domain.MaxEntityKindRunes)
+	if _, err := domain.ValidateEntityListInput(domain.EntityListInput{Kind: &maxRuneKind}); err != nil {
+		t.Fatalf("exact max rune kind failed: %v", err)
+	}
+
+	// Invalid kinds: empty, whitespace-only, NUL, ASCII control chars, >128 runes.
+	invalidCases := []struct {
+		name string
+		kind string
+	}{
+		{name: "empty", kind: ""},
+		{name: "spaces_only", kind: "   "},
+		{name: "tabs_newlines_only", kind: "\t\n\r"},
+		{name: "contains_nul", kind: "github\x00issue"},
+		{name: "contains_newline", kind: "github.issue\n"},
+		{name: "contains_tab", kind: "github\tissue"},
+		{name: "contains_esc", kind: "github\x1bissue"},
+		{name: "contains_del", kind: "github\x7fissue"},
+		{name: "exceeds_max_ascii", kind: strings.Repeat("k", domain.MaxEntityKindRunes+1)},
+		{name: "exceeds_max_runes", kind: strings.Repeat("类", domain.MaxEntityKindRunes+1)},
+	}
+	for _, tc := range invalidCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			k := tc.kind
+			if _, err := domain.ValidateEntityListInput(domain.EntityListInput{Kind: &k}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
+				t.Fatalf("ValidateEntityListInput(kind=%q) err = %v, want invalid_argument", tc.kind, err)
+			}
+		})
+	}
 }

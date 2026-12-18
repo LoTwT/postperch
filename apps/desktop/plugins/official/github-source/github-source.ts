@@ -8,6 +8,11 @@
   "entry": "github-source.ts",
   "entry_lang": "ts",
   "exports": ["sync", "testConnection"],
+  "kind_labels": {
+    "github.issue": "Issue",
+    "github.pull_request": "PR",
+    "github.release": "Release"
+  },
   "permissions": {
     "network": {
       "hosts": ["api.github.com"],

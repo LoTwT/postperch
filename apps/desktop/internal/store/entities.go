@@ -194,6 +194,10 @@ func (s *SQLiteStore) EntityList(
 			conditions = append(conditions, "e.source_key = ?")
 			args = append(args, *validated.SourceKey)
 		}
+		if validated.Kind != nil {
+			conditions = append(conditions, "m.kind = ?")
+			args = append(args, *validated.Kind)
+		}
 		if validated.ReadStatus != nil {
 			conditions = append(conditions, "e.read_status = ?")
 			args = append(args, string(*validated.ReadStatus))
@@ -293,6 +297,49 @@ func (s *SQLiteStore) EntityList(
 		return domain.EntityListOutput{}, err
 	}
 	return output, nil
+}
+
+// EntityListKindsBySource returns the distinct non-empty head message kinds for a source_key,
+// ordered ascending on a pure read-only WAL snapshot path (never acquiring writeMu).
+func (s *SQLiteStore) EntityListKindsBySource(ctx context.Context, sourceKey string) ([]string, error) {
+	if strings.TrimSpace(sourceKey) == "" {
+		return nil, domain.InvalidArgument("source_key must be a non-empty string")
+	}
+
+	kinds := []string{}
+	err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		rows, err := conn.QueryContext(
+			ctx,
+			`SELECT DISTINCT m.kind
+			 FROM entities e
+			 JOIN messages m ON m.id = e.head_message_id
+			 WHERE e.source_key = ? AND m.kind <> ''
+			 ORDER BY m.kind ASC`,
+			sourceKey,
+		)
+		if err != nil {
+			return fmt.Errorf("list entity kinds for source %q: %w", sourceKey, err)
+		}
+		defer func() {
+			_ = rows.Close()
+		}()
+
+		for rows.Next() {
+			var kind string
+			if err := rows.Scan(&kind); err != nil {
+				return fmt.Errorf("scan entity kind for source %q: %w", sourceKey, err)
+			}
+			kinds = append(kinds, kind)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate entity kinds for source %q: %w", sourceKey, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return kinds, nil
 }
 
 // EntityGet fetches an entity, its head message snapshot, and bounded recent observation summaries

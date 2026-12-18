@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
@@ -14,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // PluginRole identifies the sandbox capability profile ("source" or "target").
@@ -42,20 +45,23 @@ func (l EntryLang) IsValid() bool {
 
 // Host ceiling defaults (plugins may only tighten limits, never exceed host ceilings).
 const (
-	DefaultRunTimeout        = 15 * time.Second
-	MaxRunTimeout            = 60 * time.Second
-	DefaultMemoryLimitBytes  = int64(32 << 20) // 32 MiB
-	MaxMemoryLimitBytes      = int64(64 << 20) // 64 MiB
-	DefaultMaxResponseBytes  = int64(4 << 20)  // 4 MiB
-	MaxResponseBytesCeiling  = int64(16 << 20) // 16 MiB
-	DefaultMaxReturnBytes    = 2 << 20         // 2 MiB
-	MaxReturnBytesCeiling    = 4 << 20         // 4 MiB
-	DefaultMaxDecodeBytes    = 4 << 20         // 4 MiB
-	DefaultMaxRedirects      = 3
-	MaxPublicRedirectsCeil   = 5
-	DefaultMaxLogBytes       = 4096
-	DefaultDiagnosticCap     = 64
-	SupportedManifestVersion = 1
+	DefaultRunTimeout         = 15 * time.Second
+	MaxRunTimeout             = 60 * time.Second
+	DefaultMemoryLimitBytes   = int64(32 << 20) // 32 MiB
+	MaxMemoryLimitBytes       = int64(64 << 20) // 64 MiB
+	DefaultMaxResponseBytes   = int64(4 << 20)  // 4 MiB
+	MaxResponseBytesCeiling   = int64(16 << 20) // 16 MiB
+	DefaultMaxReturnBytes     = 2 << 20         // 2 MiB
+	MaxReturnBytesCeiling     = 4 << 20         // 4 MiB
+	DefaultMaxDecodeBytes     = 4 << 20         // 4 MiB
+	DefaultMaxRedirects       = 3
+	MaxPublicRedirectsCeil    = 5
+	DefaultMaxLogBytes        = 4096
+	DefaultDiagnosticCap      = 64
+	SupportedManifestVersion  = 1
+	MaxManifestKindLabels     = 32
+	MaxManifestKindKeyBytes   = 128
+	MaxManifestKindLabelRunes = 64
 )
 
 // Manifest is the static, zero-execution declaration of a single-file plugin.
@@ -69,6 +75,7 @@ type Manifest struct {
 	EntryLang     EntryLang           `json:"entry_lang,omitempty"`
 	Exports       []string            `json:"exports,omitempty"`
 	Permissions   ManifestPermissions `json:"permissions"`
+	KindLabels    map[string]string   `json:"kind_labels,omitempty"`
 	ConfigSchema  json.RawMessage     `json:"config_schema,omitempty"`
 	Limits        ManifestLimits      `json:"limits,omitempty"`
 }
@@ -155,6 +162,7 @@ type manifestWire struct {
 	Permissions   *ManifestPermissions `json:"permissions"`
 	AllowedHosts  []string             `json:"allowed_hosts"`
 	SecretSlots   []string             `json:"secret_slots"`
+	KindLabels    map[string]string    `json:"kind_labels"`
 	ConfigSchema  json.RawMessage      `json:"config_schema"`
 	Limits        ManifestLimits       `json:"limits"`
 }
@@ -181,6 +189,7 @@ func ParseManifestJSON(data []byte) (*Manifest, error) {
 		Entry:         strings.TrimSpace(wire.Entry),
 		EntryLang:     wire.EntryLang,
 		Exports:       wire.Exports,
+		KindLabels:    maps.Clone(wire.KindLabels),
 		ConfigSchema:  wire.ConfigSchema,
 		Limits:        wire.Limits,
 	}
@@ -440,8 +449,56 @@ func (m *Manifest) Validate() error {
 	if m.Limits.RunTimeoutMS < 0 || m.Limits.MemoryLimitBytes < 0 || m.Limits.MaxResponseBytes < 0 || m.Limits.MaxReturnBytes < 0 {
 		return fmt.Errorf("%w: limits must be non-negative", ErrManifestInvalid)
 	}
+	if err := validateManifestKindLabels(m.Role, m.KindLabels); err != nil {
+		return err
+	}
 	if len(m.ConfigSchema) > 0 && !json.Valid(m.ConfigSchema) {
 		return fmt.Errorf("%w: config_schema must be valid JSON", ErrManifestInvalid)
+	}
+	return nil
+}
+
+func hasManifestControlOrNUL(s string) bool {
+	for _, r := range s {
+		if r == 0 || (r >= 0 && r < 0x20) || r == 0x7f || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateManifestKindLabels(role PluginRole, kindLabels map[string]string) error {
+	if len(kindLabels) == 0 {
+		return nil
+	}
+	if role != RoleSource {
+		return fmt.Errorf("%w: kind_labels is only allowed for %q plugins", ErrManifestInvalid, RoleSource)
+	}
+	if len(kindLabels) > MaxManifestKindLabels {
+		return fmt.Errorf("%w: kind_labels exceeds maximum of %d entries", ErrManifestInvalid, MaxManifestKindLabels)
+	}
+	for k, v := range kindLabels {
+		if k == "" {
+			return fmt.Errorf("%w: kind_labels key cannot be empty", ErrManifestInvalid)
+		}
+		if k != strings.TrimSpace(k) {
+			return fmt.Errorf("%w: kind_labels key %q must not have leading or trailing whitespace", ErrManifestInvalid, k)
+		}
+		if hasManifestControlOrNUL(k) {
+			return fmt.Errorf("%w: kind_labels key %q must not contain control characters", ErrManifestInvalid, k)
+		}
+		if len(k) > MaxManifestKindKeyBytes {
+			return fmt.Errorf("%w: kind_labels key %q exceeds %d bytes", ErrManifestInvalid, k, MaxManifestKindKeyBytes)
+		}
+		if strings.TrimSpace(v) == "" {
+			return fmt.Errorf("%w: kind_labels value for %q must be non-empty", ErrManifestInvalid, k)
+		}
+		if hasManifestControlOrNUL(v) {
+			return fmt.Errorf("%w: kind_labels value for %q must not contain control characters", ErrManifestInvalid, k)
+		}
+		if utf8.RuneCountInString(v) > MaxManifestKindLabelRunes {
+			return fmt.Errorf("%w: kind_labels value for %q exceeds %d characters", ErrManifestInvalid, k, MaxManifestKindLabelRunes)
+		}
 	}
 	return nil
 }
@@ -602,6 +659,7 @@ func ComputeManifestHash(m *Manifest) (string, error) {
 		return "", err
 	}
 	cp := *m
+	cp.KindLabels = maps.Clone(m.KindLabels)
 	cp.normalize()
 	raw, err := json.Marshal(cp)
 	if err != nil {
@@ -884,6 +942,7 @@ func PreviewDerivedTargets(m *Manifest, config map[string]any) (DerivedTargetsPr
 	cp := *m
 	cp.Exports = slices.Clone(m.Exports)
 	cp.Permissions = cloneManifestPermissions(m.Permissions)
+	cp.KindLabels = maps.Clone(m.KindLabels)
 	cp.normalize()
 	if err := cp.Validate(); err != nil {
 		return DerivedTargetsPreview{}, err
@@ -978,6 +1037,7 @@ func NewApprovalRecord(m *Manifest, artifactBytes []byte, config map[string]any,
 	cp := *m
 	cp.Exports = slices.Clone(m.Exports)
 	cp.Permissions = cloneManifestPermissions(m.Permissions)
+	cp.KindLabels = maps.Clone(m.KindLabels)
 	cp.normalize()
 
 	manifestHash, err := ComputeManifestHash(&cp)

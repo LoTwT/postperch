@@ -175,10 +175,15 @@ func (c *inboxController) fetchDetailAsyncPayload(
 		if name == "" {
 			name = src.SourceKey
 		}
+		boundID := ""
+		if src.BoundInstanceID != nil {
+			boundID = strings.TrimSpace(*src.BoundInstanceID)
+		}
 		srcInfo = &sourceDisplayInfo{
-			DisplayName: name,
-			Status:      src.Status,
-			PluginID:    src.PluginID,
+			DisplayName:     name,
+			Status:          src.Status,
+			PluginID:        src.PluginID,
+			BoundInstanceID: boundID,
 		}
 	}
 
@@ -206,6 +211,7 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 	group := fk.group
 	unreadOnly := fk.unreadOnly
 	sourceFilter := fk.sourceKey
+	kindFilter := fk.kind
 	labelFilter := fk.label
 	searchQuery := fk.query
 	pages := c.loadedPages
@@ -263,7 +269,7 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 		ctx, cancel := context.WithTimeout(c.bgCtx, timeout)
 		defer cancel()
 
-		nextList := c.queryListPagesCtx(ctx, group, unreadOnly, sourceFilter, labelFilter, searchQuery, pages)
+		nextList := c.queryListPagesCtx(ctx, group, unreadOnly, sourceFilter, kindFilter, labelFilter, searchQuery, pages)
 
 		// Refresh source catalog only if any returned entity references an unknown source_key.
 		var refreshedCatalog map[string]sourceDisplayInfo
@@ -283,10 +289,15 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 						if name == "" {
 							name = src.SourceKey
 						}
+						boundID := ""
+						if src.BoundInstanceID != nil {
+							boundID = strings.TrimSpace(*src.BoundInstanceID)
+						}
 						refreshedCatalog[src.SourceKey] = sourceDisplayInfo{
-							DisplayName: name,
-							Status:      src.Status,
-							PluginID:    src.PluginID,
+							DisplayName:     name,
+							Status:          src.Status,
+							PluginID:        src.PluginID,
+							BoundInstanceID: boundID,
 						}
 					}
 					knownCatalog = refreshedCatalog
@@ -704,7 +715,7 @@ func (c *inboxController) reloadListResetPagination() {
 	go func() {
 		defer c.bgWG.Done()
 		defer cancel()
-		next := c.queryListPagesCtx(ctx, fk.group, fk.unreadOnly, fk.sourceKey, fk.label, fk.query, 1)
+		next := c.queryListPagesCtx(ctx, fk.group, fk.unreadOnly, fk.sourceKey, fk.kind, fk.label, fk.query, 1)
 		var catSnap *sourceCatalogSnapshot
 		if next.errMsg == "" && ctx.Err() == nil {
 			s := c.loadSourcesAndPluginCountCtx(ctx, next.entities, fk.sourceKey)
@@ -769,7 +780,7 @@ func (c *inboxController) LoadMore() {
 	go func() {
 		defer c.bgWG.Done()
 		defer cancel()
-		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(fk.group, fk.unreadOnly, fk.sourceKey, fk.label, fk.query, &cursorVal))
+		out, err := c.listEntitiesFn(ctx, c.buildEntityListInput(fk.group, fk.unreadOnly, fk.sourceKey, fk.kind, fk.label, fk.query, &cursorVal))
 		if c.closed.Load() {
 			c.finishAsyncOp()
 			return
@@ -829,14 +840,168 @@ func (c *inboxController) ToggleUnreadOnly() {
 	c.reloadListResetPagination()
 }
 
-// SetSourceFilter sets or clears the source_key overlay filter.
+func (c *inboxController) clearKindFilterState() {
+	if c.kindsCancel != nil {
+		c.kindsCancel()
+		c.kindsCancel = nil
+	}
+	c.bumpKindsReqGen()
+	if c.kindFilter != nil {
+		c.kindFilter.Set("")
+	}
+	if c.activeKindFallbackLabel != nil {
+		c.activeKindFallbackLabel.Set("")
+	}
+	if c.availableKinds != nil {
+		c.availableKinds.Set([]kindFilterOption{})
+	}
+}
+
+func (c *inboxController) markSourceKindsDirty(sources map[string]struct{}, all bool) {
+	if c.closed.Load() || (!all && len(sources) == 0) {
+		return
+	}
+	c.kindsDirtyMu.Lock()
+	if all {
+		c.kindsDirtyAll = true
+	} else {
+		if c.kindsDirtySources == nil {
+			c.kindsDirtySources = make(map[string]struct{}, len(sources))
+		}
+		for src := range sources {
+			c.kindsDirtySources[src] = struct{}{}
+		}
+	}
+	shouldPost := c.ready.Load() && c.kindsRefreshQueued.CompareAndSwap(false, true)
+	c.kindsDirtyMu.Unlock()
+	if shouldPost {
+		c.uiCtx.Post(c.drainPendingKindsRefresh)
+		c.notifyAsyncWake()
+	}
+}
+
+func (c *inboxController) drainPendingKindsRefresh() {
+	c.kindsDirtyMu.Lock()
+	dirtyAll := c.kindsDirtyAll
+	dirtySources := c.kindsDirtySources
+	c.kindsDirtyAll = false
+	c.kindsDirtySources = nil
+	c.kindsRefreshQueued.Store(false)
+	c.kindsDirtyMu.Unlock()
+	defer c.notifyAsyncWake()
+
+	if c.closed.Load() || !c.ready.Load() {
+		return
+	}
+	curSource := c.sourceFilter.Peek()
+	if curSource == "" {
+		return
+	}
+	if dirtyAll {
+		c.refreshAvailableKindsAsync(curSource)
+		return
+	}
+	if _, ok := dirtySources[curSource]; ok {
+		c.refreshAvailableKindsAsync(curSource)
+	}
+}
+
+func (c *inboxController) refreshAvailableKindsAsync(sourceKey string) {
+	if c.closed.Load() || sourceKey == "" {
+		return
+	}
+	if c.kindsCancel != nil {
+		c.kindsCancel()
+		c.kindsCancel = nil
+	}
+	gen := c.bumpKindsReqGen()
+	ctx, cancel := context.WithTimeout(c.bgCtx, c.refreshTimeout())
+	c.kindsCancel = cancel
+	knownCatalog := maps.Clone(c.sourceCatalog.Peek())
+
+	c.asyncInFlight.Add(1)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer cancel()
+
+		kinds, err := c.listKindsBySourceFn(ctx, sourceKey)
+		var options []kindFilterOption
+		if err == nil && ctx.Err() == nil {
+			kindLabels := c.resolveKindLabelsForSourceCtx(ctx, sourceKey, knownCatalog)
+			options = buildKindFilterOptions(kinds, kindLabels)
+		}
+
+		if c.closed.Load() {
+			c.finishAsyncOp()
+			return
+		}
+		c.uiCtx.Post(func() {
+			defer c.finishAsyncOp()
+			if c.closed.Load() || !c.ready.Load() || gen != c.kindsReqGen || c.sourceFilter.Peek() != sourceKey {
+				return
+			}
+			if err != nil {
+				return
+			}
+			c.availableKinds.Set(options)
+			if activeKind := c.kindFilter.Peek(); activeKind != "" {
+				for _, opt := range options {
+					if opt.Kind == activeKind {
+						c.activeKindFallbackLabel.Set(opt.Label)
+						break
+					}
+				}
+			}
+		})
+		c.notifyAsyncWake()
+	}()
+}
+
+// SetSourceFilter sets or clears the source_key overlay filter, immediately clearing any
+// previous source's kind filter and asynchronously loading available kinds for the new source.
 func (c *inboxController) SetSourceFilter(sourceKey string) {
 	c.NavigateToSection(SectionInbox)
 	if c.sourceFilter.Peek() == sourceKey {
 		return
 	}
 	c.clearBatchSelection()
+	c.clearKindFilterState()
 	c.sourceFilter.Set(sourceKey)
+	c.reloadListResetPagination()
+	if sourceKey != "" {
+		c.refreshAvailableKindsAsync(sourceKey)
+	}
+}
+
+// SetKindFilter sets or clears the head message kind filter for the currently selected source.
+func (c *inboxController) SetKindFilter(kind string) {
+	if c.closed.Load() {
+		return
+	}
+	if kind != "" && c.sourceFilter.Peek() == "" {
+		return
+	}
+	if c.kindFilter.Peek() == kind {
+		return
+	}
+	c.clearBatchSelection()
+	c.kindFilter.Set(kind)
+	if kind == "" {
+		c.activeKindFallbackLabel.Set("")
+	} else {
+		label := ""
+		for _, opt := range c.availableKinds.Peek() {
+			if opt.Kind == kind {
+				label = opt.Label
+				break
+			}
+		}
+		if label == "" {
+			label = sanitizeKindLabelText(kind, maxKindFilterLabelRunes)
+		}
+		c.activeKindFallbackLabel.Set(label)
+	}
 	c.reloadListResetPagination()
 }
 
@@ -876,10 +1041,11 @@ func (c *inboxController) ClearLabelFilter() {
 	c.reloadListResetPagination()
 }
 
-// ClearAllOverlayFilters resets unread, source, label, and search query filters.
+// ClearAllOverlayFilters resets unread, source, kind, label, and search query filters.
 func (c *inboxController) ClearAllOverlayFilters() {
 	c.cancelSearchDebounceUI()
 	c.clearBatchSelection()
+	c.clearKindFilterState()
 	c.unreadOnly.Set(false)
 	c.sourceFilter.Set("")
 	c.labelFilter.Set("")
@@ -1046,6 +1212,7 @@ func (c *inboxController) NavigateToMessage(messageID string) {
 	}
 
 	c.clearBatchSelection()
+	c.clearKindFilterState()
 	c.cancelSearchDebounceUI()
 	c.searchInput.Set("")
 	c.activeSearchQuery.Set("")

@@ -390,3 +390,172 @@ func TestMCPEntityListQueryStrictValidationAndEventListGapDetected(t *testing.T)
 		t.Fatalf("event_list caught-up output = (pruned=%d, gap=%v), want (%d, false)", okOut.PrunedThroughSeq, okOut.GapDetected, pruned.PrunedThroughSeq)
 	}
 }
+
+func TestMCPEntityListKindFilterAndValidation(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	for _, src := range []struct {
+		id, pluginID, name string
+	}{
+		{id: "src-gh", pluginID: "postperch.github-source", name: "MCP GitHub"},
+		{id: "src-rss", pluginID: "postperch.rss-source", name: "MCP RSS"},
+	} {
+		if _, err := h.store.PluginInstanceCreate(ctx, domain.PluginInstance{
+			InstanceID:           src.id,
+			PluginID:             src.pluginID,
+			Kind:                 domain.PluginKindSource,
+			DisplayName:          src.name,
+			ArtifactPath:         "/p/" + src.id + ".ts",
+			ApprovedSHA256:       "aaa",
+			ApprovedManifestJSON: json.RawMessage(`{"id":"` + src.pluginID + `","role":"source"}`),
+			ApprovalRecordJSON:   json.RawMessage(`{}`),
+			Enabled:              true,
+		}); err != nil {
+			t.Fatalf("PluginInstanceCreate(%s): %v", src.id, err)
+		}
+	}
+
+	seed := []struct {
+		source string
+		key    string
+		kind   string
+		title  string
+	}{
+		{source: "src-gh", key: "gh:issue:1", kind: "github.issue", title: "Alpha issue"},
+		{source: "src-gh", key: "gh:pr:2", kind: "github.pull_request", title: "Alpha PR one"},
+		{source: "src-gh", key: "gh:pr:3", kind: "github.pull_request", title: "Alpha PR two"},
+		{source: "src-gh", key: "gh:rel:4", kind: "github.release", title: "Alpha release"},
+		{source: "src-rss", key: "rss:1", kind: "rss.item", title: "Alpha RSS"},
+	}
+	for i, item := range seed {
+		if _, err := h.store.EntityObserve(ctx, domain.EntityObserveInput{
+			SourceKey:     item.source,
+			EntityKey:     item.key,
+			ObservedState: "open",
+			ObservedHash:  fmt.Sprintf("hash-%d", i),
+			Emit: &domain.EntityObserveEmit{
+				ExternalID:  fmt.Sprintf("ext-%d", i),
+				Change:      domain.ObservationChangeCreated,
+				Kind:        item.kind,
+				Title:       item.title,
+				Content:     "body " + item.title,
+				ContentType: domain.ContentTypePlain,
+			},
+		}); err != nil {
+			t.Fatalf("EntityObserve(%s): %v", item.key, err)
+		}
+	}
+
+	st, err := h.ctrl.Enable(ctx, EnableOptions{})
+	if err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	token, _ := h.ctrl.Token()
+	session, cleanup := connectGoMCPClient(t, st.Endpoint, token, nil)
+	defer cleanup()
+
+	// 1. Verify entity_list schema advertises optional kind parameter.
+	toolsRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	foundKindProp := false
+	for _, tool := range toolsRes.Tools {
+		if tool.Name != ToolEntityList {
+			continue
+		}
+		rawSchema, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatalf("marshal entity_list InputSchema: %v", err)
+		}
+		var doc struct {
+			Properties map[string]struct {
+				Type      string `json:"type"`
+				MaxLength int    `json:"maxLength"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(rawSchema, &doc); err != nil {
+			t.Fatalf("unmarshal entity_list InputSchema: %v", err)
+		}
+		if prop, ok := doc.Properties["kind"]; ok && prop.Type == "string" && prop.MaxLength == domain.MaxEntityKindRunes {
+			foundKindProp = true
+		}
+	}
+	if !foundKindProp {
+		t.Fatalf("entity_list InputSchema missing kind string property with maxLength=%d", domain.MaxEntityKindRunes)
+	}
+
+	// 2. Filter by source_key + kind + pagination (limit=1) + query.
+	p1Res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: ToolEntityList,
+		Arguments: map[string]any{
+			"source_key": "src-gh",
+			"kind":       "github.pull_request",
+			"query":      "Alpha",
+			"limit":      1,
+		},
+	})
+	if err != nil || p1Res.IsError {
+		t.Fatalf("entity_list(kind=github.pull_request) p1 failed: %+v, %v", p1Res, err)
+	}
+	p1 := parseToolJSON[domain.EntityListOutput](t, p1Res)
+	if len(p1.Entities) != 1 || p1.Entities[0].HeadKind != "github.pull_request" || p1.NextCursor == nil {
+		t.Fatalf("unexpected page1 for kind=github.pull_request: %+v", p1)
+	}
+
+	p2Res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: ToolEntityList,
+		Arguments: map[string]any{
+			"source_key": "src-gh",
+			"kind":       "github.pull_request",
+			"query":      "Alpha",
+			"limit":      1,
+			"cursor":     *p1.NextCursor,
+		},
+	})
+	if err != nil || p2Res.IsError {
+		t.Fatalf("entity_list(kind=github.pull_request) p2 failed: %+v, %v", p2Res, err)
+	}
+	p2 := parseToolJSON[domain.EntityListOutput](t, p2Res)
+	if len(p2.Entities) != 1 || p2.Entities[0].HeadKind != "github.pull_request" || p2.Entities[0].ID == p1.Entities[0].ID || p2.NextCursor != nil {
+		t.Fatalf("unexpected page2 for kind=github.pull_request: %+v", p2)
+	}
+
+	// 3. Filter by kind alone across sources works cleanly.
+	rssRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      ToolEntityList,
+		Arguments: map[string]any{"kind": "rss.item"},
+	})
+	if err != nil || rssRes.IsError {
+		t.Fatalf("entity_list(kind=rss.item) failed: %+v, %v", rssRes, err)
+	}
+	rssOut := parseToolJSON[domain.EntityListOutput](t, rssRes)
+	if len(rssOut.Entities) != 1 || rssOut.Entities[0].SourceKey != "src-rss" {
+		t.Fatalf("unexpected rss.item entities: %+v", rssOut.Entities)
+	}
+
+	// 4. Reject invalid kind inputs with standard invalid_argument.
+	badKinds := []any{
+		"",
+		"   ",
+		"github\x00issue",
+		"github.issue\n",
+		"github\x1bissue",
+		strings.Repeat("x", domain.MaxEntityKindRunes+1),
+		nil,
+	}
+	for _, bad := range badKinds {
+		callRes, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      ToolEntityList,
+			Arguments: map[string]any{"kind": bad},
+		})
+		if callErr != nil {
+			t.Fatalf("CallTool(kind=%#v) transport error: %v", bad, callErr)
+		}
+		domErr := parseToolError(t, callRes)
+		if domErr.Code != domain.ErrCodeInvalidArgument {
+			t.Fatalf("CallTool(kind=%#v) code = %q, want invalid_argument", bad, domErr.Code)
+		}
+	}
+}

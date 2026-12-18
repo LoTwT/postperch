@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -391,6 +392,7 @@ func validateCatalogItem(entry CatalogItem) (CatalogItem, error) {
 func cloneManifest(m plugins.Manifest) plugins.Manifest {
 	cp := m
 	cp.Exports = slices.Clone(m.Exports)
+	cp.KindLabels = maps.Clone(m.KindLabels)
 	if len(m.ConfigSchema) > 0 {
 		cp.ConfigSchema = append([]byte(nil), m.ConfigSchema...)
 	}
