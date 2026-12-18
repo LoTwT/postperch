@@ -350,6 +350,11 @@ func (c *inboxController) startSingleFlightInboxRefresh() {
 						c.pruneBatchSelectionAgainstLoaded(nextList.entities)
 					}
 					c.listState.Set(nextList)
+					if fk.kind != "" {
+						if det := c.detail.Peek(); det.loaded && det.headMessage.Kind != fk.kind {
+							c.clearDetailSelectionForFilterChange()
+						}
+					}
 					if snapPruneGen > c.appliedListPruneGen {
 						c.appliedListPruneGen = snapPruneGen
 					}
@@ -444,6 +449,10 @@ func (c *inboxController) applyBackgroundDetailResult(
 
 	// Hard invariant checks: never apply a mismatched entity or cross-entity message snapshot.
 	if freshEnt.ID == "" || freshEnt.ID != targetEntityID || c.selectedEntityID.Peek() != freshEnt.ID {
+		return true
+	}
+	if activeKind := c.kindFilter.Peek(); activeKind != "" && freshHead.Kind != activeKind {
+		c.clearDetailSelectionForFilterChange()
 		return true
 	}
 	if freshViewing.EntityID != freshEnt.ID {
@@ -743,6 +752,11 @@ func (c *inboxController) reloadListResetPagination() {
 				}
 			}
 			c.listState.Set(next)
+			if fk.kind != "" {
+				if det := c.detail.Peek(); det.loaded && det.headMessage.Kind != fk.kind {
+					c.clearDetailSelectionForFilterChange()
+				}
+			}
 			if catSnap != nil {
 				c.applySourceCatalogSnapshot(*catSnap, next.entities)
 			}

@@ -1529,6 +1529,20 @@ func (c *inboxController) SelectEntityObservation(entityID, targetMessageID stri
 	if entityID == "" || c.closed.Load() {
 		return
 	}
+	if activeKind := c.kindFilter.Peek(); activeKind != "" {
+		// Reject clicks on stale rows from a previous kindFilter while reload is in flight.
+		for _, item := range c.listState.Peek().entities {
+			if item.ID == entityID {
+				if item.HeadKind != activeKind {
+					return
+				}
+				break
+			}
+		}
+		if det := c.detail.Peek(); det.loaded && det.entity.ID == entityID && det.headMessage.Kind != activeKind {
+			return
+		}
+	}
 	prevEntityID := c.selectedEntityID.Peek()
 	if !c.userDetailInFlight && prevEntityID == entityID {
 		det := c.detail.Peek()
@@ -1612,6 +1626,10 @@ func (c *inboxController) applySelectedEntityDetailResult(res asyncDetailResult,
 		return
 	}
 	if targetMessageID != "" && !res.fellBackToHead && viewMsg.ID != targetMessageID {
+		return
+	}
+	if activeKind := c.kindFilter.Peek(); activeKind != "" && headMsg.Kind != activeKind {
+		c.clearDetailSelectionForFilterChange()
 		return
 	}
 

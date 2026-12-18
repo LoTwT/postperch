@@ -815,3 +815,135 @@ func TestSourceKindFilterR2MalformedThirdPartyKindsSkippedAndSanitizeNoControlFa
 		t.Fatalf("custom.beta filter result = %+v, want [%s] without error", st, betaEnt.Entity.ID)
 	}
 }
+
+func TestSourceKindFilterR1ClickStaleRowDuringKindReloadBlocksSelectAndQuickTriage(t *testing.T) {
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	ctx := context.Background()
+
+	if _, err := svc.Store().PluginInstanceCreate(ctx, domain.PluginInstance{
+		InstanceID:           "src-r1-stale",
+		PluginID:             "vendor.two-kinds",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "两类型源",
+		ArtifactPath:         "/thirdparty/two-kinds.ts",
+		ApprovedSHA256:       strings.Repeat("d", 64),
+		ApprovedManifestJSON: json.RawMessage(`{"schema_version":1,"id":"vendor.two-kinds","name":"Two Kinds","version":"1.0.0","role":"source","kind_labels":{"article":"文章","other":"其他"},"permissions":{"network":{"hosts":["example.com"]}}}`),
+		ApprovalRecordJSON:   json.RawMessage(`{}`),
+		ConfigJSON:           json.RawMessage(`{}`),
+		Enabled:              true,
+	}); err != nil {
+		t.Fatalf("PluginInstanceCreate(src-r1-stale): %v", err)
+	}
+
+	articleEnt := observeKindTestEntity(t, svc, "src-r1-stale", "k:article:1", "article", "open", "Article One", "article body")
+	articleOffListEnt := observeKindTestEntity(t, svc, "src-r1-stale", "k:article:2", "article", "open", "Article Two", "article body 2")
+	otherEnt := observeKindTestEntity(t, svc, "src-r1-stale", "k:other:1", "other", "open", "Other One", "other body")
+
+	blockOtherList := make(chan struct{})
+	otherListStarted := make(chan struct{})
+	var startOnce sync.Once
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		PageLimit: 1,
+		listEntities: func(c context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
+			if in.Kind != nil && *in.Kind == "other" {
+				startOnce.Do(func() { close(otherListStarted) })
+				<-blockOtherList
+			}
+			return svc.ListEntities(c, in)
+		},
+	}, 900, 600)
+	ctrl := view.controller()
+
+	ctrl.SetSourceFilter("src-r1-stale")
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	// 1. Filter to "article" and open the visible article entity.
+	if err := tt.Click("kind-filter-article"); err != nil {
+		t.Fatalf("click article pill: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	visibleArticleID := ctrl.listState.Peek().entities[0].ID
+	offListArticleID := articleEnt.Entity.ID
+	if visibleArticleID == offListArticleID {
+		offListArticleID = articleOffListEnt.Entity.ID
+	}
+	if err := tt.Click("entity-row-" + visibleArticleID); err != nil {
+		t.Fatalf("select visible article row: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+	if ctrl.selectedEntityID.Peek() != visibleArticleID || !ctrl.detail.Peek().loaded {
+		t.Fatalf("expected visible article selected before switching kind")
+	}
+
+	// 2. Switch to "other" while the "other" list request is blocked in flight.
+	if err := tt.Click("kind-filter-other"); err != nil {
+		t.Fatalf("click other pill: %v", err)
+	}
+	select {
+	case <-otherListStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for other list reload to start")
+	}
+	tt.Frame()
+
+	// 3. Click the stale "article" row still rendered in the list during reload.
+	if err := tt.Click("entity-row-" + visibleArticleID); err != nil {
+		t.Fatalf("click stale article row during reload: %v", err)
+	}
+	tt.Frame()
+	if ctrl.selectedEntityID.Peek() != "" || ctrl.detail.Peek().loaded {
+		close(blockOtherList)
+		t.Fatalf("clicking stale article row during other reload must be ignored (sel=%q loaded=%v)",
+			ctrl.selectedEntityID.Peek(), ctrl.detail.Peek().loaded)
+	}
+
+	// 4. Release the "other" list reload and wait for idle.
+	close(blockOtherList)
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	if ctrl.selectedEntityID.Peek() != "" || ctrl.detail.Peek().loaded {
+		t.Fatalf("detail must not retain stale article after reload completes (sel=%q loaded=%v)",
+			ctrl.selectedEntityID.Peek(), ctrl.detail.Peek().loaded)
+	}
+
+	// 5. Even if SelectEntity is invoked with an off-list article ID, async EntityGet response
+	//    must be rejected by applySelectedEntityDetailResult on kind mismatch.
+	ctrl.SelectEntity(offListArticleID)
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+	if ctrl.selectedEntityID.Peek() != "" || ctrl.detail.Peek().loaded {
+		t.Fatalf("off-list article EntityGet must be discarded under kindFilter=other (sel=%q loaded=%v)",
+			ctrl.selectedEntityID.Peek(), ctrl.detail.Peek().loaded)
+	}
+
+	// 6. QuickTriage & SubmitDraft must not archive either article entity.
+	ctrl.QuickTriage(domain.TriageStatusArchived)
+	ctrl.SubmitDraft()
+	for _, id := range []string{articleEnt.Entity.ID, articleOffListEnt.Entity.ID} {
+		got, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: id})
+		if err != nil {
+			t.Fatalf("GetEntity(%s): %v", id, err)
+		}
+		if got.Entity.TriageStatus != domain.TriageStatusUntriaged {
+			t.Fatalf("article entity %s was mutated to %q across kind switch", id, got.Entity.TriageStatus)
+		}
+	}
+
+	// 7. Selecting the matching "other" entity and archiving it via QuickTriage works cleanly.
+	if err := tt.Click("entity-row-" + otherEnt.Entity.ID); err != nil {
+		t.Fatalf("select other entity: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	ctrl.QuickTriage(domain.TriageStatusArchived)
+	waitForInboxIdle(t, tt, view)
+	gotOther, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: otherEnt.Entity.ID})
+	if err != nil || gotOther.Entity.TriageStatus != domain.TriageStatusArchived {
+		t.Fatalf("expected matching other entity archived, got (%q, %v)", gotOther.Entity.TriageStatus, err)
+	}
+}
