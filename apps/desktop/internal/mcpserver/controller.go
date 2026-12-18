@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,6 +92,7 @@ type Controller struct {
 	httpServer   *http.Server
 	listener     net.Listener
 	serveDone    chan struct{}
+	cleanupWG    sync.WaitGroup
 
 	statusMu     sync.RWMutex
 	nextStatusID uint64
@@ -250,6 +252,7 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 		// lifecycleMu here so Disable() waiting on serveDone can never deadlock).
 		var (
 			changed    bool
+			exitEpoch  uint64
 			nextStatus Status
 			staleEpoch *epochState
 		)
@@ -268,25 +271,30 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 			c.listener = nil
 			c.serveDone = nil
 			c.epochCounter++
+			exitEpoch = c.epochCounter
 			nextStatus = c.statusLocked()
 			changed = true
 		}
 		c.mu.Unlock()
 
 		if changed {
+			c.cleanupWG.Add(1)
 			go func() {
+				defer c.cleanupWG.Done()
 				if staleEpoch != nil {
 					staleEpoch.shutdown()
 				}
 				c.lifecycleMu.Lock()
 				c.mu.Lock()
-				stillDisabled := !c.enabled && !c.hasToken
+				stillDisabledAtExitEpoch := !c.enabled && !c.hasToken && c.epochCounter == exitEpoch
 				c.mu.Unlock()
-				if stillDisabled {
+				if stillDisabledAtExitEpoch {
 					_ = c.deletePersistedTokenLocked()
 				}
 				c.lifecycleMu.Unlock()
-				c.notifyStatus(nextStatus)
+				if stillDisabledAtExitEpoch {
+					c.notifyStatus(nextStatus)
+				}
 			}()
 		}
 	}(httpSrv, status.Endpoint)
@@ -373,7 +381,9 @@ func (c *Controller) disableAndReportLocked(_ context.Context) (Status, bool, er
 
 // Close gracefully disables the MCP server and cleans up all connections and subscriptions.
 func (c *Controller) Close(ctx context.Context) error {
-	return c.Disable(ctx)
+	err := c.Disable(ctx)
+	c.cleanupWG.Wait()
+	return err
 }
 
 // RotateToken generates a new >= 256-bit random Bearer token, persists it via internal/secrets,
@@ -388,6 +398,7 @@ func (c *Controller) RotateToken(ctx context.Context) (string, error) {
 
 	c.mu.Lock()
 	enabled := c.enabled
+	startEpoch := c.epochCounter
 	c.mu.Unlock()
 	if !enabled {
 		c.lifecycleMu.Unlock()
@@ -401,15 +412,22 @@ func (c *Controller) RotateToken(ctx context.Context) (string, error) {
 	}
 
 	c.mu.Lock()
+	if !c.enabled || c.epochCounter != startEpoch || c.activeEpoch == nil {
+		c.mu.Unlock()
+		// R5: Listener exited or epoch changed while persisting the rotated token. Roll back
+		// strictly if the currently persisted secret matches newToken so a subsequent Enable()
+		// token can never be deleted, and never leave hasToken=true while disabled.
+		_ = c.deletePersistedTokenIfMatchesLocked(newToken)
+		c.lifecycleMu.Unlock()
+		return "", domain.InvalidArgument("mcpserver: server disabled during token rotation")
+	}
+
 	c.token = newToken
 	c.hasToken = true
 	c.epochCounter++
 
-	var oldEpoch *epochState
-	if c.enabled && c.activeEpoch != nil {
-		oldEpoch = c.activeEpoch
-		c.activeEpoch = c.newEpochStateLocked(c.epochCounter, newToken)
-	}
+	oldEpoch := c.activeEpoch
+	c.activeEpoch = c.newEpochStateLocked(c.epochCounter, newToken)
 	status := c.statusLocked()
 	c.mu.Unlock()
 
@@ -531,6 +549,25 @@ func (c *Controller) deletePersistedTokenLocked() error {
 		return fmt.Errorf("mcpserver: revoke bearer token in secrets: %w", err)
 	}
 	return nil
+}
+
+// deletePersistedTokenIfMatchesLocked revokes the persisted secret only when the stored value
+// matches expectedToken, guaranteeing a rollback never deletes a newer token from a later Enable().
+func (c *Controller) deletePersistedTokenIfMatchesLocked(expectedToken string) error {
+	if c.secrets == nil || expectedToken == "" {
+		return nil
+	}
+	raw, err := c.secrets.Get(c.secretKey)
+	if err != nil {
+		if errors.Is(err, secrets.ErrSecretNotFound) {
+			return nil
+		}
+		return fmt.Errorf("mcpserver: read bearer token for conditional revoke: %w", err)
+	}
+	if subtle.ConstantTimeCompare(raw, []byte(expectedToken)) != 1 {
+		return nil
+	}
+	return c.deletePersistedTokenLocked()
 }
 
 func (c *Controller) statusLocked() Status {

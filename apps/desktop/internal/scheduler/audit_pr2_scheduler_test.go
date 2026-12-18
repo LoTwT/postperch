@@ -753,3 +753,569 @@ func (c *advancingClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 	c.mu.Unlock()
 }
+
+// TestAuditPR2_R1_PausedTargetAfterClaimDoesNotDeliver deterministically verifies R1:
+// pausing a Target right after delivery.claimed (before re-verification or MarkDeliverySendAttempted)
+// releases the unsent claim back to pending with attempt_count=0, send_attempted=false, and zero HTTP sends.
+func TestAuditPR2_R1_PausedTargetAfterClaimDoesNotDeliver(t *testing.T) {
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, hookPoint string) {
+		var sendHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sendHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		var (
+			pauseOnce sync.Once
+			pausedCh  = make(chan struct{})
+			tgtIDRef  atomic.Value
+		)
+		var mgrRef atomic.Pointer[Manager]
+
+		h := newTestHarness(t, func(m *ManagerOptions, _ *store.Options) {
+			if hookPoint == "before_mark" {
+				m.BeforeMarkSendAttempted = func(del domain.Delivery) {
+					pauseOnce.Do(func() {
+						instID, _ := tgtIDRef.Load().(string)
+						if mgr := mgrRef.Load(); mgr != nil && instID != "" {
+							_, _ = mgr.SetPluginPaused(context.Background(), instID, true)
+						}
+						close(pausedCh)
+					})
+				}
+			}
+		})
+		mgrRef.Store(h.mgr)
+
+		tgtPath := writeAuditPluginFile(t, "r1-tgt-"+hookPoint+".ts", `/* @postperch-manifest
+{
+  "id": "postperch.audit-r1-tgt",
+  "name": "R1 Target",
+  "version": "1.0.0",
+  "role": "target",
+  "entry": "r1-tgt.ts",
+  "permissions": { "network": { "allow_loopback_config": true, "derive_hosts_from_config": ["url"] } },
+  "config_schema": { "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] }
+}
+*/
+export async function deliver(delivery, message) {
+  await host.http.request({ method: "POST", url: host.config.get("url"), body: JSON.stringify({ id: delivery.delivery_id }) });
+  return { outcome: "delivered", receipt: { ok: true } };
+}
+`)
+		tgtInst := installAuditPlugin(t, h.mgr, tgtPath, map[string]any{"url": srv.URL + "/send"}, "tgt-r1")
+		tgtIDRef.Store(tgtInst.InstanceID)
+
+		if hookPoint == "after_claim" {
+			h.mgr.TargetRunner().afterDeliveryClaim = func(del domain.Delivery) {
+				pauseOnce.Do(func() {
+					_, _ = h.mgr.SetPluginPaused(context.Background(), tgtInst.InstanceID, true)
+					close(pausedCh)
+				})
+			}
+		}
+
+		msgOut, err := h.store.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID:    "src-r1",
+			ExternalID:  "ext-r1-" + hookPoint,
+			Kind:        "note",
+			Title:       "R1",
+			Content:     "pause after claim",
+			ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("MessageCreate: %v", err)
+		}
+
+		delOut, err := h.store.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+			MessageID: msgOut.Message.ID,
+			TargetID:  "tgt-r1",
+			RequestID: "req-r1-" + hookPoint,
+		})
+		if err != nil {
+			t.Fatalf("DeliveryCreate: %v", err)
+		}
+
+		select {
+		case <-pausedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s pause hook", hookPoint)
+		}
+
+		// Wait for unsent claim to return to pending with attempt_count=0 and send_attempted=false.
+		deadline := time.Now().Add(3 * time.Second)
+		var cur domain.Delivery
+		for time.Now().Before(deadline) {
+			cur, err = h.store.DeliveryGet(ctx, delOut.Delivery.ID)
+			if err == nil && cur.Status == domain.DeliveryStatusPending && cur.ClaimID == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if cur.Status != domain.DeliveryStatusPending || cur.ClaimID != nil {
+			t.Fatalf("R1(%s): expected delivery released back to pending, got status=%s claim=%v attempts=%d sendAttempted=%v",
+				hookPoint, cur.Status, cur.ClaimID, cur.AttemptCount, cur.SendAttempted)
+		}
+		if cur.AttemptCount != 0 {
+			t.Fatalf("R1(%s): attempt_count = %d, want 0", hookPoint, cur.AttemptCount)
+		}
+		if cur.SendAttempted {
+			t.Fatalf("R1(%s): expected send_attempted=false", hookPoint)
+		}
+		if hits := sendHits.Load(); hits != 0 {
+			t.Fatalf("R1(%s): paused target sent %d HTTP requests, want 0", hookPoint, hits)
+		}
+		instAfter, err := h.store.PluginInstanceGet(ctx, tgtInst.InstanceID)
+		if err != nil || !instAfter.Paused {
+			t.Fatalf("R1(%s): expected target instance paused=true, got %+v (err=%v)", hookPoint, instAfter, err)
+		}
+
+		// Verify unpausing delivers normally with attempt_count=1 and 1 HTTP hit.
+		if _, err := h.mgr.SetPluginPaused(ctx, tgtInst.InstanceID, false); err != nil {
+			t.Fatalf("SetPluginPaused(false): %v", err)
+		}
+		deadline = time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			cur, err = h.store.DeliveryGet(ctx, delOut.Delivery.ID)
+			if err == nil && cur.Status == domain.DeliveryStatusDelivered {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if cur.Status != domain.DeliveryStatusDelivered || cur.AttemptCount != 1 || sendHits.Load() != 1 {
+			t.Fatalf("R1(%s): after unpause got status=%s attempts=%d hits=%d",
+				hookPoint, cur.Status, cur.AttemptCount, sendHits.Load())
+		}
+	}
+
+	t.Run("after_claim_before_reverify", func(t *testing.T) { runCase(t, "after_claim") })
+	t.Run("before_mark_send_attempted", func(t *testing.T) { runCase(t, "before_mark") })
+}
+
+// TestAuditPR2_R2_UninstallActiveTargetSettlesOrphansAndCleansLocks deterministically verifies R2:
+//  1. Pausing delivery #1 in-flight -> creating pending delivery #2 -> uninstalling the Target ->
+//     reinstalling a new Target with the SAME target_id + creating delivery #3 -> releasing delivery #1
+//     settles both old deliveries (#1 and #2) cleanly while delivery #3 for the new instance succeeds.
+//  2. No stale lifecycleLocks / instanceGen / diags entry remains for the uninstalled instance after worker exit.
+func TestAuditPR2_R2_UninstallActiveTargetSettlesOrphansAndCleansLocks(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		hits1     atomic.Int32
+		hits2     atomic.Int32
+		d1Entered = make(chan struct{})
+		d1Release = make(chan struct{})
+		enterOnce sync.Once
+	)
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits1.Add(1)
+		enterOnce.Do(func() { close(d1Entered) })
+		<-d1Release
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits2.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv2.Close()
+
+	h := newTestHarness(t, nil)
+
+	tgtPath := writeAuditPluginFile(t, "r2-tgt.ts", `/* @postperch-manifest
+{
+  "id": "postperch.audit-r2-tgt",
+  "name": "R2 Target",
+  "version": "1.0.0",
+  "role": "target",
+  "entry": "r2-tgt.ts",
+  "permissions": { "network": { "allow_loopback_config": true, "derive_hosts_from_config": ["url"] } },
+  "config_schema": { "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] }
+}
+*/
+export async function deliver(delivery, message) {
+  await host.http.request({ method: "POST", url: host.config.get("url"), body: JSON.stringify({ id: delivery.delivery_id }) });
+  return { outcome: "delivered", receipt: { ok: true } };
+}
+`)
+	inst1 := installAuditPlugin(t, h.mgr, tgtPath, map[string]any{"url": srv1.URL + "/send"}, "tgt-r2")
+
+	createMsg := func(ext string) string {
+		t.Helper()
+		m, err := h.store.MessageCreate(ctx, domain.MessageCreateInput{
+			SourceID:    "src-r2",
+			ExternalID:  ext,
+			Kind:        "note",
+			Title:       "R2 " + ext,
+			Content:     "body " + ext,
+			ContentType: domain.ContentTypePlain,
+		})
+		if err != nil {
+			t.Fatalf("MessageCreate(%s): %v", ext, err)
+		}
+		return m.Message.ID
+	}
+
+	// 1. Create delivery #1 and wait until worker #1 is blocked in-flight inside deliver().
+	m1 := createMsg("ext-r2-1")
+	d1Out, err := h.store.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: m1,
+		TargetID:  "tgt-r2",
+		RequestID: "req-r2-1",
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreate d1: %v", err)
+	}
+	select {
+	case <-d1Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for d1 to enter deliver()")
+	}
+
+	// 2. Create pending delivery #2 bound to old inst1 while d1 is still claimed.
+	m2 := createMsg("ext-r2-2")
+	d2Out, err := h.store.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: m2,
+		TargetID:  "tgt-r2",
+		RequestID: "req-r2-2",
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreate d2: %v", err)
+	}
+
+	// 3. Uninstall active target inst1 while d1 is in-flight and d2 is pending.
+	if err := h.mgr.UninstallPlugin(ctx, inst1.InstanceID); err != nil {
+		t.Fatalf("UninstallPlugin inst1: %v", err)
+	}
+
+	// 4. Reinstall a brand-new Target plugin reusing the EXACT SAME target_id="tgt-r2",
+	//    and create delivery #3 before releasing d1 so retiring worker #1 runs concurrently.
+	inst2 := installAuditPlugin(t, h.mgr, tgtPath, map[string]any{"url": srv2.URL + "/send"}, "tgt-r2")
+	m3 := createMsg("ext-r2-3")
+	d3Out, err := h.store.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: m3,
+		TargetID:  "tgt-r2",
+		RequestID: "req-r2-3",
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreate d3: %v", err)
+	}
+
+	// 5. Release d1 so old worker #1 finishes reporting & exits.
+	close(d1Release)
+
+	deadline := time.Now().Add(4 * time.Second)
+	var d1, d2, d3 domain.Delivery
+	for time.Now().Before(deadline) {
+		d1, _ = h.store.DeliveryGet(ctx, d1Out.Delivery.ID)
+		d2, _ = h.store.DeliveryGet(ctx, d2Out.Delivery.ID)
+		d3, _ = h.store.DeliveryGet(ctx, d3Out.Delivery.ID)
+		if d1.Status != domain.DeliveryStatusClaimed &&
+			d1.Status != domain.DeliveryStatusPending &&
+			d2.Status == domain.DeliveryStatusFailed &&
+			d3.Status == domain.DeliveryStatusDelivered {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if d1.Status == domain.DeliveryStatusClaimed || d1.Status == domain.DeliveryStatusPending {
+		t.Fatalf("R2: expected d1 to reach terminal state, got %+v", d1)
+	}
+	if d2.Status != domain.DeliveryStatusFailed {
+		t.Fatalf("R2: expected orphaned pending d2 to settle to failed, got %+v", d2)
+	}
+	if hits1.Load() != 1 {
+		t.Fatalf("R2: old target endpoint hits = %d, want 1 (d2 must never be sent)", hits1.Load())
+	}
+	if d3.Status != domain.DeliveryStatusDelivered || hits2.Load() != 1 {
+		t.Fatalf("R2: reinstalled target delivery d3 harmed: status=%s hits2=%d", d3.Status, hits2.Load())
+	}
+
+	// Uninstall inst2 as well so we can wait for workerWG to drain cleanly without stopping harness early,
+	// or poll until inst1's lifecycleLock is reclaimed after w1 completes recordTargetRun.
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mgr.mu.Lock()
+		_, hasLock := h.mgr.lifecycleLocks[inst1.InstanceID]
+		_, hasGen := h.mgr.instanceGen[inst1.InstanceID]
+		_, hasDiag := h.mgr.diags[inst1.InstanceID]
+		h.mgr.mu.Unlock()
+		if !hasLock && !hasGen && !hasDiag {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	h.mgr.mu.Lock()
+	_, hasLock := h.mgr.lifecycleLocks[inst1.InstanceID]
+	_, hasGen := h.mgr.instanceGen[inst1.InstanceID]
+	_, hasDiag := h.mgr.diags[inst1.InstanceID]
+	h.mgr.mu.Unlock()
+	if hasLock || hasGen || hasDiag {
+		t.Fatalf("R2: stale maps leaked for uninstalled inst1 (lifecycleLock=%v instanceGen=%v diags=%v)",
+			hasLock, hasGen, hasDiag)
+	}
+
+	// Cleanup inst2 and confirm workerWG drains cleanly.
+	if err := h.mgr.UninstallPlugin(ctx, inst2.InstanceID); err != nil {
+		t.Fatalf("UninstallPlugin inst2: %v", err)
+	}
+	tr := h.mgr.TargetRunner()
+	waitDone := make(chan struct{})
+	go func() {
+		tr.workerWG.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("R2: timed out waiting for retired target workers to exit")
+	}
+}
+
+// TestAuditPR2_R3_ShutdownBudgetExpiredCleanupDoesNotHitClosedSQLite deterministically verifies R3:
+// when Manager.Close hits a 100ms shutdown budget while SyncNow cleanup is blocked waiting on a lock,
+// closing SQLiteStore immediately afterward and then releasing the lock produces zero
+// "sql: database is closed" errors and never deadlocks.
+func TestAuditPR2_R3_ShutdownBudgetExpiredCleanupDoesNotHitClosedSQLite(t *testing.T) {
+	ctx := context.Background()
+
+	syncEntered := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case syncEntered <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "r3.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	bus := service.NewResourceEventBus()
+	defer bus.Close()
+	sec := newMemSecretsStore()
+	mgr := NewManager(ManagerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  sec,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+
+	srcPath := writeAuditPluginFile(t, "r3-src.ts", `/* @postperch-manifest
+{
+  "id": "postperch.audit-r3-src",
+  "name": "R3 Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry": "r3-src.ts",
+  "permissions": { "network": { "allow_loopback_config": true, "derive_hosts_from_config": ["url"] } },
+  "config_schema": { "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] }
+}
+*/
+export async function sync() {
+  await host.http.request({ method: "GET", url: host.config.get("url") });
+  return { committed: 0 };
+}
+`)
+	inst := installAuditPlugin(t, mgr, srcPath, map[string]any{"url": srv.URL + "/hang"}, "")
+
+	var (
+		cleanupErrMu sync.Mutex
+		cleanupErrs  []error
+		hookEntered  = make(chan struct{})
+		hookOnce     sync.Once
+	)
+	ss := mgr.SourceScheduler()
+	ss.onStoreCleanupErr = func(err error) {
+		cleanupErrMu.Lock()
+		cleanupErrs = append(cleanupErrs, err)
+		cleanupErrMu.Unlock()
+	}
+	// Hold instance lifecycle lock across shutdown budget + store.Close() so releaseRunningIfTokenOwner
+	// genuinely blocks waiting on the lock until AFTER SQLiteStore is closed.
+	var unlockHeldLock func()
+	lockHeld := make(chan struct{})
+	ss.beforeReleaseExpiredRunning = func(_ domain.PluginInstance, _ uint64) {
+		hookOnce.Do(func() { close(hookEntered) })
+		<-lockHeld
+	}
+
+	syncDone := make(chan error, 1)
+	go func() {
+		_, runErr := mgr.SyncNow(context.Background(), inst.InstanceID)
+		syncDone <- runErr
+	}()
+
+	select {
+	case <-syncEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SyncNow HTTP request")
+	}
+
+	// Acquire lifecycle lock right before Close(100ms) so releaseRunningIfTokenOwner waits on it.
+	unlockHeldLock = mgr.lockInstanceLifecycle(inst.InstanceID)
+	close(lockHeld)
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	closeDone := make(chan struct{})
+	go func() {
+		mgr.Close(closeCtx)
+		close(closeDone)
+	}()
+
+	select {
+	case <-hookEntered:
+	case <-time.After(3 * time.Second):
+		unlockHeldLock()
+		closeCancel()
+		t.Fatal("timed out waiting for SyncNow cleanup hook")
+	}
+
+	// Manager.Close must finish promptly when the 100ms shutdown budget expires (must not deadlock on held lifecycle lock).
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		unlockHeldLock()
+		closeCancel()
+		t.Fatal("R3: Manager.Close deadlocked while cleanup held/waited on lifecycle lock")
+	}
+	closeCancel()
+
+	// Immediately close SQLiteStore (same order as AppService.Close).
+	if err := st.Close(); err != nil {
+		unlockHeldLock()
+		t.Fatalf("store.Close: %v", err)
+	}
+
+	// Now release the held lifecycle lock so SyncNow's cleanup enters releaseRunningIfTokenOwner AFTER store.Close().
+	unlockHeldLock()
+
+	select {
+	case <-syncDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("R3: SyncNow cleanup goroutine deadlocked after releasing lock")
+	}
+
+	cleanupErrMu.Lock()
+	errsCopy := append([]error(nil), cleanupErrs...)
+	cleanupErrMu.Unlock()
+	if len(errsCopy) > 0 {
+		t.Fatalf("R3: expected zero SQLite cleanup errors after store.Close(), got %v", errsCopy)
+	}
+}
+
+// TestAuditPR2_R4_OnResumeStaleSnapshotDoesNotResurrectSource deterministically verifies R4:
+// when a Source is uninstalled, disabled, or paused between OnResume's PluginInstanceList snapshot
+// and per-instance re-arming, OnResume must never recreate slots or arm ghost timers.
+func TestAuditPR2_R4_OnResumeStaleSnapshotDoesNotResurrectSource(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, func(m *ManagerOptions, _ *store.Options) {
+		m.ResumeJitterMax = 10 * time.Second
+		m.RandInt63n = func(n int64) int64 { return n - 1 }
+	})
+
+	srcPath := writeAuditPluginFile(t, "r4-src.ts", `/* @postperch-manifest
+{
+  "id": "postperch.audit-r4-src",
+  "name": "R4 Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry": "r4-src.ts",
+  "config_schema": { "type": "object", "properties": { "tag": { "type": "string" } } }
+}
+*/
+export async function sync() {
+  return { committed: 0 };
+}
+`)
+	srcUninstall := installAuditPlugin(t, h.mgr, srcPath, map[string]any{"tag": "uninstall"}, "")
+	srcDisable := installAuditPlugin(t, h.mgr, srcPath, map[string]any{"tag": "disable"}, "")
+	srcPause := installAuditPlugin(t, h.mgr, srcPath, map[string]any{"tag": "pause"}, "")
+	srcActive := installAuditPlugin(t, h.mgr, srcPath, map[string]any{"tag": "active"}, "")
+
+	snapshotTaken := make(chan struct{})
+	allowRearm := make(chan struct{})
+	var snapOnce sync.Once
+
+	ss := h.mgr.SourceScheduler()
+	ss.beforeOnResumeRearm = func() {
+		snapOnce.Do(func() { close(snapshotTaken) })
+		<-allowRearm
+	}
+
+	resumeDone := make(chan struct{})
+	go func() {
+		h.mgr.OnResume()
+		close(resumeDone)
+	}()
+
+	select {
+	case <-snapshotTaken:
+	case <-time.After(3 * time.Second):
+		close(allowRearm)
+		t.Fatal("timed out waiting for OnResume snapshot")
+	}
+
+	// Mutate three instances AFTER OnResume took its PluginInstanceList snapshot.
+	if err := h.mgr.UninstallPlugin(ctx, srcUninstall.InstanceID); err != nil {
+		close(allowRearm)
+		t.Fatalf("UninstallPlugin: %v", err)
+	}
+	if _, err := h.mgr.SetPluginEnabled(ctx, srcDisable.InstanceID, false); err != nil {
+		close(allowRearm)
+		t.Fatalf("SetPluginEnabled(false): %v", err)
+	}
+	if _, err := h.mgr.SetPluginPaused(ctx, srcPause.InstanceID, true); err != nil {
+		close(allowRearm)
+		t.Fatalf("SetPluginPaused(true): %v", err)
+	}
+
+	close(allowRearm)
+	select {
+	case <-resumeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnResume to complete")
+	}
+
+	ss.mu.Lock()
+	_, hasUninstalledSlot := ss.slots[srcUninstall.InstanceID]
+	disableSlot := ss.slots[srcDisable.InstanceID]
+	pauseSlot := ss.slots[srcPause.InstanceID]
+	activeSlot := ss.slots[srcActive.InstanceID]
+	disableArmed := disableSlot != nil && (disableSlot.scheduled || disableSlot.timer != nil)
+	pauseArmed := pauseSlot != nil && (pauseSlot.scheduled || pauseSlot.timer != nil)
+	activeArmed := activeSlot != nil && activeSlot.scheduled && activeSlot.timer != nil
+	ss.mu.Unlock()
+
+	if hasUninstalledSlot {
+		t.Fatal("R4: OnResume resurrected slot for uninstalled Source")
+	}
+	if disableArmed {
+		t.Fatal("R4: OnResume armed ghost timer for disabled Source")
+	}
+	if pauseArmed {
+		t.Fatal("R4: OnResume armed ghost timer for paused Source")
+	}
+	if !activeArmed {
+		t.Fatal("R4: expected active Source to be re-armed by OnResume")
+	}
+
+	h.mgr.mu.Lock()
+	_, hasUninstalledLock := h.mgr.lifecycleLocks[srcUninstall.InstanceID]
+	h.mgr.mu.Unlock()
+	if hasUninstalledLock {
+		t.Fatal("R4: expected no stale lifecycleLock for uninstalled Source after OnResume")
+	}
+}

@@ -305,3 +305,170 @@ func TestAuditPR2_P2_16_MaxBytesReaderListenerSyncAndRetentionNotify(t *testing.
 		t.Fatalf("expected listener exit to be logged, got:\n%s", logBuf.String())
 	}
 }
+
+type blockingNthSetSecrets struct {
+	secrets.SecretsStore
+	mu        sync.Mutex
+	setCalls  int
+	targetNth int
+	enteredCh chan struct{}
+	releaseCh chan struct{}
+}
+
+func (b *blockingNthSetSecrets) Set(key string, value []byte) error {
+	b.mu.Lock()
+	b.setCalls++
+	nth := b.setCalls
+	b.mu.Unlock()
+	if nth == b.targetNth {
+		close(b.enteredCh)
+		<-b.releaseCh
+	}
+	return b.SecretsStore.Set(key, value)
+}
+
+// TestAuditPR2_R5_RotateTokenConcurrentListenerExitCleansPersistedToken deterministically verifies R5:
+//  1. When RotateToken() blocks in the 2nd SecretsStore.Set while the HTTP listener exits unexpectedly
+//     (and serveDone closes), resuming Set must roll back the rotated token, return an error, and leave
+//     enabled=false, hasToken=false, and zero persisted token in SecretsStore.
+//  2. A subsequent Enable() immediately afterward must succeed without its new persisted token being
+//     deleted by any lingering listener-exit cleanup goroutine.
+func TestAuditPR2_R5_RotateTokenConcurrentListenerExitCleansPersistedToken(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Options{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	defer bus.Close()
+
+	baseSec := newAuditTestSecrets(t)
+	blockingSec := &blockingNthSetSecrets{
+		SecretsStore: baseSec,
+		targetNth:    2, // 1st Set is Enable(), 2nd Set is RotateToken()
+		enteredCh:    make(chan struct{}),
+		releaseCh:    make(chan struct{}),
+	}
+
+	ctrl := NewController(ControllerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  blockingSec,
+	})
+	defer func() { _ = ctrl.Close(ctx) }()
+
+	// 1. Enable MCP server (1st SecretsStore.Set succeeds).
+	if _, err := ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1"}); err != nil {
+		t.Fatalf("Enable #1: %v", err)
+	}
+
+	// Capture active listener & serveDone before starting concurrent RotateToken.
+	ctrl.mu.Lock()
+	ln := ctrl.listener
+	serveDone := ctrl.serveDone
+	ctrl.mu.Unlock()
+	if ln == nil || serveDone == nil {
+		t.Fatal("expected active listener and serveDone after Enable #1")
+	}
+
+	// 2. Start RotateToken and wait until it blocks inside the 2nd SecretsStore.Set.
+	type rotateResult struct {
+		token string
+		err   error
+	}
+	rotCh := make(chan rotateResult, 1)
+	go func() {
+		tok, rErr := ctrl.RotateToken(ctx)
+		rotCh <- rotateResult{token: tok, err: rErr}
+	}()
+
+	select {
+	case <-blockingSec.enteredCh:
+	case <-time.After(3 * time.Second):
+		close(blockingSec.releaseCh)
+		t.Fatal("timed out waiting for RotateToken to enter 2nd SecretsStore.Set")
+	}
+
+	// 3. Close the listener unexpectedly and wait for serveDone so Serve() flips enabled=false & bumps epoch.
+	_ = ln.Close()
+	select {
+	case <-serveDone:
+	case <-time.After(3 * time.Second):
+		close(blockingSec.releaseCh)
+		t.Fatal("timed out waiting for serveDone after unexpected listener close")
+	}
+
+	// 4. Unblock 2nd SecretsStore.Set and verify RotateToken fails cleanly with zero leftover token.
+	close(blockingSec.releaseCh)
+	res := <-rotCh
+	if res.err == nil {
+		t.Fatalf("R5: expected RotateToken to return error after concurrent listener exit, got token=%q err=nil", res.token)
+	}
+
+	// Wait for any listener-exit cleanup goroutine to finish before checking disabled invariant.
+	ctrl.cleanupWG.Wait()
+
+	statusAfter := ctrl.Status()
+	if statusAfter.Enabled || statusAfter.HasToken {
+		t.Fatalf("R5: expected enabled=false hasToken=false after race, got %+v", statusAfter)
+	}
+	if _, err := baseSec.Get(DefaultSecretKey); err != secrets.ErrSecretNotFound {
+		t.Fatalf("R5: expected persisted token deleted in disabled state, got err=%v", err)
+	}
+
+	// 5. Phase 2: Repeat race where Enable() is invoked IMMEDIATELY after RotateToken returns,
+	//    verifying a lingering listener-exit cleanup goroutine can NEVER delete the new Enable token.
+	blockingSec2 := &blockingNthSetSecrets{
+		SecretsStore: baseSec,
+		targetNth:    2,
+		enteredCh:    make(chan struct{}),
+		releaseCh:    make(chan struct{}),
+	}
+	ctrl2 := NewController(ControllerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  blockingSec2,
+	})
+	defer func() { _ = ctrl2.Close(ctx) }()
+
+	if _, err := ctrl2.Enable(ctx, EnableOptions{Host: "127.0.0.1"}); err != nil {
+		t.Fatalf("ctrl2 Enable #1: %v", err)
+	}
+	ctrl2.mu.Lock()
+	ln2 := ctrl2.listener
+	serveDone2 := ctrl2.serveDone
+	ctrl2.mu.Unlock()
+
+	rotCh2 := make(chan error, 1)
+	go func() {
+		_, rErr := ctrl2.RotateToken(ctx)
+		rotCh2 <- rErr
+	}()
+	<-blockingSec2.enteredCh
+	_ = ln2.Close()
+	<-serveDone2
+	close(blockingSec2.releaseCh)
+	if rErr := <-rotCh2; rErr == nil {
+		t.Fatal("R5 phase 2: expected RotateToken error")
+	}
+
+	// Immediately re-Enable without waiting for cleanupWG first.
+	reenabled, err := ctrl2.Enable(ctx, EnableOptions{Host: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("R5 phase 2: re-Enable failed: %v", err)
+	}
+	ctrl2.cleanupWG.Wait()
+
+	if !reenabled.Enabled || !reenabled.HasToken {
+		t.Fatalf("R5 phase 2: expected re-enabled status, got %+v", reenabled)
+	}
+	finalStatus := ctrl2.Status()
+	if !finalStatus.Enabled || !finalStatus.HasToken {
+		t.Fatalf("R5 phase 2: expected final status enabled=true hasToken=true, got %+v", finalStatus)
+	}
+	tokAfterReenable, err := ctrl2.Token()
+	if err != nil || tokAfterReenable == "" {
+		t.Fatalf("R5 phase 2: re-enabled token was erroneously deleted by cleanup (err=%v)", err)
+	}
+}

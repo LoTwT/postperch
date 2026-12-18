@@ -2068,6 +2068,9 @@ export async function deliver() { throw new Error("js target leaked %s"); }
 			if err != nil || claimOut.Delivery == nil {
 				t.Fatalf("DeliveryClaim: %v", err)
 			}
+			if _, err := mgr.SetPluginPaused(ctx, tgtInst.InstanceID, false); err != nil {
+				t.Fatalf("unpause tgt: %v", err)
+			}
 
 			readCounter.Store(0)
 			failEnabled.Store(true)

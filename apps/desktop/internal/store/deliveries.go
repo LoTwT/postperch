@@ -981,6 +981,89 @@ func (s *SQLiteStore) DeliveryReleaseUnsentClaim(
 	return result, nil
 }
 
+// SettleOrphanedPendingDeliveriesForTargetInstance settles all pending deliveries bound strictly
+// to targetInstanceID whose target config has been soft-deleted or updated (R5-a/b).
+// Because the query filters by target_instance_id (not target_id), it can never interfere with
+// a newly reinstalled target plugin that reuses the same target_id.
+func (s *SQLiteStore) SettleOrphanedPendingDeliveriesForTargetInstance(
+	ctx context.Context,
+	targetInstanceID string,
+) (int, error) {
+	targetInstanceID = strings.TrimSpace(targetInstanceID)
+	if targetInstanceID == "" {
+		return 0, domain.InvalidArgument("target_instance_id must be a non-empty string")
+	}
+
+	settledCount := 0
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		liveTarget, err := queryTargetConfigByInstanceTx(ctx, wtx.conn, targetInstanceID)
+		if err != nil {
+			return err
+		}
+		rows, err := wtx.conn.QueryContext(
+			ctx,
+			"SELECT "+deliverySelectColumns+
+				" FROM deliveries WHERE target_instance_id = ? AND status = 'pending'"+
+				" ORDER BY updated_at ASC, created_at ASC, id ASC",
+			targetInstanceID,
+		)
+		if err != nil {
+			return fmt.Errorf("query orphaned pending deliveries for target_instance_id %q: %w", targetInstanceID, err)
+		}
+		var candidates []domain.Delivery
+		for rows.Next() {
+			del, scanErr := scanDelivery(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan orphaned pending delivery: %w", scanErr)
+			}
+			candidates = append(candidates, del)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close orphaned pending deliveries rows: %w", err)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate orphaned pending deliveries: %w", err)
+		}
+		if len(candidates) == 0 {
+			return nil
+		}
+
+		nowISO := domain.FormatUTC(s.clock.Now())
+		for _, candidate := range candidates {
+			if domain.TargetConfigMatchesDelivery(candidate, liveTarget) {
+				continue
+			}
+			settlement, err := evaluateRetryEligibility(
+				candidate,
+				liveTarget,
+				domain.RetryTriggerPreSendConfigMismatch,
+				nil,
+				nowISO,
+			)
+			if err != nil {
+				return err
+			}
+			if err := persistDeliveryStateTx(ctx, wtx, settlement.Delivery); err != nil {
+				return err
+			}
+			sourceID, err := lookupMessageSourceIDTx(ctx, wtx.conn, candidate.MessageID)
+			if err != nil {
+				return err
+			}
+			if err := emitDeliverySettledEventTx(ctx, wtx, settlement, sourceID, nowISO); err != nil {
+				return err
+			}
+			settledCount++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return settledCount, nil
+}
+
 // DeliveryClaim settles expired leases for input.TargetID, evicts any pending deliveries whose
 // bound (instance_id, config_revision) is no longer valid via evaluateRetryEligibility so stale
 // rows never jam the queue or reroute to a new destination, and claims the next valid pending
