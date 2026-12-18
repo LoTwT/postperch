@@ -5,6 +5,5 @@ coverage/
 *.sqlite-shm
 *.sqlite-wal
 .DS_Store
-.postperch-demo/
 apps/desktop/build/
 *.app/

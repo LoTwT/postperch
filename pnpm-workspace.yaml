@@ -1,8 +1,0 @@
-packages:
-  - "plugins/*"
-  - "apps/*"
-  - "!apps/desktop"
-
-shellEmulator: true
-
-trustPolicy: no-downgrade
