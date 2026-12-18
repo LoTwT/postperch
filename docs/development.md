@@ -29,7 +29,9 @@
 cd apps/desktop
 gofmt -l .                                         # 必须输出为空
 GOTOOLCHAIN=auto CGO_ENABLED=0 go vet ./...
+GOTOOLCHAIN=auto CGO_ENABLED=0 go vet -tags postperch_dev ./...
 GOTOOLCHAIN=auto CGO_ENABLED=0 go tool mygo vet
+GOTOOLCHAIN=auto go mod verify
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -count=1 ./...
 GOTOOLCHAIN=auto CGO_ENABLED=1 go test -race -p 2 -timeout 15m -count=1 ./...
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -tags postperch_dev -count=1 ./internal/buildinfo ./internal/secrets ./internal/application
@@ -110,7 +112,7 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./plugins/official
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/scheduler -run 'TestOfficial(GitHubSource|WebhookTarget|RSSSource)'
 
 # 运行真实 Desktop UI 官方目录导入 / 授权同步 / 外发 E2E
-GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficial(GitHubSource|WebhookTarget|CatalogUI)'
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficial(GitHubSource|WebhookTarget|RSSSource|CatalogUI)'
 
 # 运行 M5 完整端到端验收（需 Node.js >= 26 与 @modelcontextprotocol/sdk，经
 # apps/desktop/testdata/ts-interop/node_modules 或 POSTPERCH_MCP_SDK_DIR 提供；强制不静默跳过）：

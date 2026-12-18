@@ -555,6 +555,97 @@ export function req(urlStr, method) {
 	}
 }
 
+func TestAuthBindingExactPathRejectionPrecedenceOverPrefix(t *testing.T) {
+	secret := randomSecret(t)
+	binding := normalizeAuthBinding(AuthBinding{
+		SecretRef:          "github_pat",
+		Scheme:             "https",
+		Host:               "api.github.com",
+		Port:               "443",
+		Methods:            []string{"GET"},
+		ExactPaths:         []string{"/repos/octo/postperch"},
+		PathPrefixes:       []string{"/repos/octo/postperch"},
+		DisallowQueryExact: true,
+		AllowedQueryParams: []string{"state", "page"},
+		HeaderName:         "Authorization",
+		HeaderTemplate:     "Bearer {{secret}}",
+	})
+
+	guard, err := NewNetworkGuard(NetworkPolicy{
+		InstanceID:      "exact-precedence-test",
+		AllowedHosts:    []string{"api.github.com"},
+		DeclaredSecrets: []string{"github_pat"},
+		AuthBindings:    []AuthBinding{binding},
+		SecretProvider:  MapSecretProvider{"github_pat": secret},
+	})
+	if err != nil {
+		t.Fatalf("NewNetworkGuard: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		url       string
+		wantMatch bool
+	}{
+		{
+			name:      "exact_path_with_allowed_query_rejected_by_disallow_query_exact_no_prefix_fallback",
+			url:       "https://api.github.com/repos/octo/postperch?state=all",
+			wantMatch: false,
+		},
+		{
+			name:      "exact_path_with_disallowed_query_rejected_no_prefix_fallback",
+			url:       "https://api.github.com/repos/octo/postperch?evil=1",
+			wantMatch: false,
+		},
+		{
+			name:      "exact_path_without_query_allowed",
+			url:       "https://api.github.com/repos/octo/postperch",
+			wantMatch: true,
+		},
+		{
+			name:      "prefix_child_with_allowed_query_allowed",
+			url:       "https://api.github.com/repos/octo/postperch/issues?state=all&page=1",
+			wantMatch: true,
+		},
+		{
+			name:      "prefix_child_with_disallowed_query_rejected",
+			url:       "https://api.github.com/repos/octo/postperch/issues?evil=1",
+			wantMatch: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest("GET", tc.url, nil)
+			if err != nil {
+				t.Fatalf("http.NewRequest: %v", err)
+			}
+
+			if got := authBindingMatchesRequest(binding, req); got != tc.wantMatch {
+				t.Fatalf("authBindingMatchesRequest(%s) = %v, want %v", tc.url, got, tc.wantMatch)
+			}
+			if got := guard.requestHasCredentials(req); got != tc.wantMatch {
+				t.Fatalf("requestHasCredentials(%s) = %v, want %v", tc.url, got, tc.wantMatch)
+			}
+
+			injected, err := guard.injectCredentials(req)
+			if err != nil {
+				t.Fatalf("injectCredentials(%s) unexpected error: %v", tc.url, err)
+			}
+			if injected != tc.wantMatch {
+				t.Fatalf("injectCredentials(%s) injected = %v, want %v", tc.url, injected, tc.wantMatch)
+			}
+			wantHeader := ""
+			if tc.wantMatch {
+				wantHeader = "Bearer " + secret
+			}
+			if gotHeader := req.Header.Get("Authorization"); gotHeader != wantHeader {
+				t.Fatalf("Authorization header = %q, want %q", gotHeader, wantHeader)
+			}
+		})
+	}
+}
+
 func TestHostCryptoHMACAndNonUTF8TextDecode(t *testing.T) {
 	hmacKey := randomSecret(t)
 	gbkText := "中文GBK测试标题"

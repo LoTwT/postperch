@@ -2089,7 +2089,7 @@ function numberArraysEqual(a: number[] | null, b: number[] | null): boolean {
   return true;
 }
 
-function makeExpectClause(prev: HostEntitySnapshot | null): EntityExpectPayload {
+function makeExpectClause(prev: EntityLookupSnapshot | null): EntityExpectPayload {
   return prev ? { exists: true, state: prev.state, hash: prev.hash, seq: prev.seq } : { exists: false };
 }
 
@@ -2098,7 +2098,7 @@ function pushSilentObservedUpdate(
   entityKey: string,
   state: string,
   hash: string,
-  prev: HostEntitySnapshot
+  prev: EntityLookupSnapshot
 ): void {
   updates.push({
     entry: {
@@ -2109,6 +2109,11 @@ function pushSilentObservedUpdate(
   });
 }
 
+type ValidatedNextLink = Exclude<NextLinkResult, { kind: "invalid" }>;
+type StreamPageTransition<R extends StreamResume> =
+  | { done: true; nextResume?: undefined }
+  | { done: false; nextResume: R };
+
 interface StreamPageResult<R extends StreamResume> {
   updates: PendingEntityUpdate[];
   linkOpts: {
@@ -2117,7 +2122,7 @@ interface StreamPageResult<R extends StreamResume> {
     expectedDirection?: "asc" | "desc";
   };
   applyPreSplit: (cp: CheckpointState) => void;
-  onValidatedLink: (linkRes: NextLinkResult) => { done: true } | { done: false; nextResume: R };
+  onValidatedLink: (linkRes: ValidatedNextLink) => StreamPageTransition<R>;
 }
 
 function runStreamPaginationLoop<R extends StreamResume>(

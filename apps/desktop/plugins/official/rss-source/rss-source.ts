@@ -3326,7 +3326,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   let lockedInitialCutoffMs: number | null = null;
   let priorInitialEmitted = 0;
 
-  const pushExistingHashUpdate = (item: ParsedFeedItem, existing: HostEntitySnapshot): void => {
+  const pushExistingHashUpdate = (item: ParsedFeedItem, existing: EntityLookupSnapshot): void => {
     if (existing.hash === item.observedHash) return;
     const entry: EntityBatchEntry = {
       entity_key: item.entityKey,
@@ -3567,25 +3567,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
             ? prevCP.suppressed_keys.slice()
             : nextSuppressedKeys.slice(),
         };
-        const pushExistingHashUpdate = (item: ParsedFeedItem, existing: HostEntitySnapshot): void => {
-    if (existing.hash === item.observedHash) return;
-    const entry: EntityBatchEntry = {
-      entity_key: item.entityKey,
-      observed: { state: OBSERVED_STATE_PUBLISHED, hash: item.observedHash },
-      expect: {
-        exists: true,
-        state: existing.state,
-        hash: existing.hash,
-        seq: existing.seq,
-      },
-    };
-    if (cfg.notify_on_content_updates) {
-      entry.emit = buildEmitPayload(parsed, cfg, item, "update");
-    }
-    entries.push(entry);
-  };
-
-  if (!prevCP.baseline_initialized) {
+        if (!prevCP.baseline_initialized) {
           const remainingPendingKeys: string[] = [];
           for (let remB = b + 1; remB < batches.length; remB++) {
             const remBatch = batches[remB];

@@ -1631,7 +1631,7 @@ func normalizedAuthBindingPath(b AuthBinding, req *http.Request) string {
 	return reqPath
 }
 
-func authBindingMatchesExactPath(b AuthBinding, req *http.Request) bool {
+func authBindingMatchesExactPath(b AuthBinding, req *http.Request) (matchedExact bool, allowed bool) {
 	matchPath := normalizedAuthBindingPath(b, req)
 	for _, exact := range b.ExactPaths {
 		target := exact
@@ -1640,19 +1640,23 @@ func authBindingMatchesExactPath(b AuthBinding, req *http.Request) bool {
 		}
 		if matchPath == target {
 			if b.DisallowQueryExact && req.URL.RawQuery != "" {
-				return false
+				return true, false
 			}
 			if !queryParamsAllowed(req.URL.RawQuery, b.AllowedQueryParams) {
-				return false
+				return true, false
 			}
-			return true
+			return true, true
 		}
 	}
-	return false
+	return false, false
 }
 
 func authBindingMatchesExact(b AuthBinding, req *http.Request) bool {
-	return authBindingMatchesTargetAndMethod(b, req) && authBindingMatchesExactPath(b, req)
+	if !authBindingMatchesTargetAndMethod(b, req) {
+		return false
+	}
+	_, allowed := authBindingMatchesExactPath(b, req)
+	return allowed
 }
 
 // authBindingMatchesRequest enforces exact 5-tuple matching:
@@ -1661,8 +1665,8 @@ func authBindingMatchesRequest(b AuthBinding, req *http.Request) bool {
 	if !authBindingMatchesTargetAndMethod(b, req) {
 		return false
 	}
-	if authBindingMatchesExactPath(b, req) {
-		return true
+	if matchedExact, allowed := authBindingMatchesExactPath(b, req); matchedExact {
+		return allowed
 	}
 
 	reqPath := normalizedAuthBindingPath(b, req)

@@ -80,7 +80,7 @@
 | 生命周期未变、仅元数据变化且 `notify_on_metadata_changes = false`（或关闭原因等价对齐） | **静默 `observed` Entry**（无 `emit`，带 `expect`） | — | 静默刷新宿主实体 `observed_hash` / `observed_state`（覆盖 Issues / PRs / Releases 三流），防止后续开启选项重放历史编辑 |
 
    - **API 查询保持 `state=all`**：即便 `issue_state="open"` 或 `pr_state="open"`，请求 `/issues` 与 `/pulls` 仍保持 `state=all`，确保已跟踪的开放实体关闭或合并时可被及时捕获；未通过过滤的未跟踪条目绝不创建宿主实体。
-   - **三流状态机与严格三态分页校验**：每仓每流维护 `{ watermark, candidate_watermark, resume, history_floor, scan_anchor }`（**彻底删除 `items` 与 `baseline_epoch`**），每流每轮最多 `5` 页；`parseNextLink` 同步按本次请求实际 `direction` 校验 `Link: rel="next"` 查询语义一致性，任一漂移立即判定 `invalid` 并中止当前流而不推进 `watermark`。
+   - **三流状态机与严格三态分页校验**：每仓每流维护 `{ watermark, candidate_watermark, resume, history_floor }`（**彻底删除 `items` 与 `baseline_epoch`**），每流每轮最多 `5` 页；`parseNextLink` 同步按本次请求实际 `direction` 校验 `Link: rel="next"` 查询语义一致性，任一漂移立即判定 `invalid` 并中止当前流而不推进 `watermark`。
 
 ---
 
@@ -89,7 +89,7 @@
 - **彻底删除本地 300/3,000 指纹缓存（根治 N3）**：
   - `v1.2.0` 彻底移除旧版 `300`/流 与 `3,000`/实例 `items` 淘汰缓存、`enforceItemCaps` 与 `e<epoch>:u<ts>:k<seq>` 合成外部 ID；
   - 所有已跟踪实体的权威状态 `{ state, hash, seq }` 统一持久化于宿主 SQLite `entities` 表，每页扫描前按 `<= 100` 个键分批调用同步只读 `host.entities.lookup(keys)` 批量读取，突破单流 300 / 整实例 3,000 上限，追踪数千乃至更多实体后关闭最早条目仍零漏信号；
-  - `checkpoint` 升级为 `schema_version: 2`，仅保留极轻量的扫描游标（`watermark`、`candidate_watermark`、`resume`、`history_floor`、`scan_anchor`、`pass_ids`）、多仓调度进度（`next_repo_index`、`sweep_pending`、`sweep_done_streams`、`sweep_remaining`、`sweep_failed_all`）与仓级退避状态；读取旧 `v1.0.0` / `v1.1.0` checkpoint 时平滑忽略遗留的 `items` 与 `baseline_epoch` 字段，不报错、不丢失游标。
+  - `checkpoint` 升级为 `schema_version: 2`，仅保留极轻量的扫描游标（`watermark`、`candidate_watermark`、`resume`、`history_floor`、`pass_ids`）、多仓调度进度（`next_repo_index`、`sweep_pending`、`sweep_done_streams`、`sweep_remaining`、`sweep_failed_all`）与仓级退避状态；读取旧 `v1.0.0` / `v1.1.0` checkpoint 时平滑忽略遗留的 `items` 与 `baseline_epoch` 字段，读取旧版 v2 checkpoint 中已淘汰的遗留/未知字段（如历史 `scan_anchor`）时同样向后兼容忽略，不报错、不丢失游标。
 - **保留 `__obs__:` 命名空间与确定性去重**：
   - 所有实体 `emit` Entry 省略 `external_id`，由宿主在 `commitBatch` 事务内原子生成 `__obs__:<entity_key>#<nextSeq>`，借助 `UNIQUE(entity_id, observation_seq)`、`UNIQUE(source_id, external_id)`、`expect` 断言与强制 `expected_revision` CAS 保证评论零噪音、同秒多变迁不冲突、响应丢失重试不产生重复 `seq+1`。
 - **消息正文、外部字段有界化与零标签污染**：
