@@ -3300,4 +3300,121 @@ func TestOfficialGitHubSourceAuditTestConnectionAndReviewersFixes(t *testing.T) 
 			}
 		}
 	})
+
+	t.Run("r1_short_circuit_on_second_repo_reports_actual_checked_count", func(t *testing.T) {
+		resetUnix := fmt.Sprintf("%d", time.Now().UTC().Add(2*time.Minute).Unix())
+		cases := []struct {
+			name     string
+			status   int
+			body     string
+			headers  map[string]string
+			wantHint string
+		}{
+			{
+				name:     "401_unauthorized",
+				status:   401,
+				body:     `{"message":"Bad credentials"}`,
+				wantHint: "HTTP 401",
+			},
+			{
+				name:   "403_primary_rate_limit",
+				status: 403,
+				body:   `{"message":"API rate limit exceeded"}`,
+				headers: map[string]string{
+					"X-RateLimit-Limit":     "60",
+					"X-RateLimit-Remaining": "0",
+					"X-RateLimit-Reset":     resetUnix,
+				},
+				wantHint: "HTTP 403",
+			},
+			{
+				name:   "429_too_many_requests",
+				status: 429,
+				body:   `{"message":"Too Many Requests"}`,
+				headers: map[string]string{
+					"Retry-After": "30",
+				},
+				wantHint: "HTTP 429",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var (
+					mu    sync.Mutex
+					paths []string
+				)
+				transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					mu.Lock()
+					paths = append(paths, req.URL.Path)
+					mu.Unlock()
+					switch req.URL.Path {
+					case "/repos/org/s1":
+						return makeMockGHResp(req, 200, `{"id":301,"full_name":"org/s1","private":false}`, map[string]string{
+							"X-RateLimit-Limit":     "60",
+							"X-RateLimit-Remaining": "59",
+						}), nil
+					case "/repos/org/s2":
+						return makeMockGHResp(req, tc.status, tc.body, tc.headers), nil
+					default:
+						return makeMockGHResp(req, 200, `{"id":303,"full_name":"org/s3","private":false}`, nil), nil
+					}
+				})
+				h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+					"repos": []string{"org/s1", "org/s2", "org/s3"},
+				}, nil)
+
+				rawRes, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+				if err != nil {
+					t.Fatalf("expected structured ok=false after 1 verified + 1 short-circuit, got err=%v", err)
+				}
+				mu.Lock()
+				gotPaths := append([]string(nil), paths...)
+				mu.Unlock()
+				if len(gotPaths) != 2 || gotPaths[0] != "/repos/org/s1" || gotPaths[1] != "/repos/org/s2" {
+					t.Fatalf("expected short-circuit after 2 requests (skipping org/s3), got %v", gotPaths)
+				}
+
+				resMap := rawRes.(map[string]any)
+				if resMap["ok"] != false ||
+					int(extractNumber(resMap["verified_count"])) != 1 ||
+					int(extractNumber(resMap["checked_count"])) != 2 ||
+					int(extractNumber(resMap["total_configured"])) != 3 {
+					t.Fatalf("unexpected short-circuit counts: %#v", resMap)
+				}
+				msg, _ := resMap["message"].(string)
+				if !strings.Contains(msg, "已核验 1/2 个公开仓（共配置 3 个）") || strings.Contains(msg, "1/3") || !strings.Contains(msg, tc.wantHint) {
+					t.Fatalf("unexpected short-circuit summary: %q", msg)
+				}
+			})
+		}
+	})
+
+	t.Run("r2_pat_429_without_ratelimit_limit_header_omits_anonymous_hint", func(t *testing.T) {
+		var hits atomic.Int32
+		transport := schedulerRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return makeMockGHResp(req, 429, `{"message":"Too Many Requests"}`, map[string]string{
+				"Retry-After": "45",
+			}), nil
+		})
+		h, inst := installRealOfficialGitHubSource(t, transport, map[string]any{
+			"repos": []string{"org/pat-429-a", "org/pat-429-b"},
+		}, map[string]string{"github_pat": "ghp_pat_missing_limit_header_429"})
+
+		_, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID)
+		if err == nil {
+			t.Fatalf("expected HTTP 429 error")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("HTTP 429 must short-circuit after 1 request, got %d", hits.Load())
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "HTTP 429") || !strings.Contains(msg, "45 秒") {
+			t.Fatalf("expected HTTP 429 and 45s wait hint, got %q", msg)
+		}
+		if strings.Contains(msg, "匿名公开模式") || strings.Contains(msg, "github_pat") {
+			t.Fatalf("unknown auth_mode (PAT configured, missing X-RateLimit-Limit) must not claim anonymous mode: %q", msg)
+		}
+	})
 }

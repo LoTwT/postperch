@@ -3460,7 +3460,7 @@ function buildTestConnRateLimitMessage(rl: RateLimitSignal, authMode: string): s
       ? "二级限流"
       : "限流";
   let msg = "GitHub API 触发" + kindLabel + "（HTTP " + rl.status + "），建议" + formatRateLimitWaitLabel(rl.retryAfterMs);
-  if (authMode !== "pat") {
+  if (authMode === "anonymous") {
     msg += "；当前为匿名公开模式（60 次/小时），建议配置可选 github_pat 提额至 5,000 次/小时";
   }
   return msg;
@@ -3483,7 +3483,8 @@ function formatTestConnRepoError(repo: string, err: unknown): string {
 
 export async function testConnection(_ctx?: Record<string, unknown>): Promise<Record<string, unknown>> {
   const cfg = loadConfig();
-  const checkCount = cfg.repos.length < TEST_CONN_MAX_REPOS ? cfg.repos.length : TEST_CONN_MAX_REPOS;
+  const plannedCheckCount = cfg.repos.length < TEST_CONN_MAX_REPOS ? cfg.repos.length : TEST_CONN_MAX_REPOS;
+  let checkedCount = 0;
   const verified: string[] = [];
   const failed: string[] = [];
   let authMode = "unknown";
@@ -3492,9 +3493,10 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
   let lastError: unknown = null;
   let shortCircuitError: Error | null = null;
 
-  for (let i = 0; i < checkCount; i++) {
+  for (let i = 0; i < plannedCheckCount; i++) {
     const repo = cfg.repos[i];
     const url = API_BASE + "/repos/" + repo;
+    checkedCount += 1;
     try {
       const resp = host.http.request({
         url,
@@ -3550,7 +3552,7 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
     "github-source testConnection verified=" +
       verified.length +
       "/" +
-      checkCount +
+      checkedCount +
       " auth_mode=" +
       authMode +
       " remaining=" +
@@ -3561,7 +3563,7 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
     if (shortCircuitError) {
       throw shortCircuitError;
     }
-    if (checkCount === 1 && lastError) {
+    if (checkedCount === 1 && lastError) {
       throw lastError;
     }
     throw new Error("全部测试仓库核验失败：" + failed.join("; "));
@@ -3571,7 +3573,7 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
     "已核验 " +
     verified.length +
     "/" +
-    checkCount +
+    checkedCount +
     " 个公开仓（共配置 " +
     cfg.repos.length +
     " 个）· 鉴权模式: " +
@@ -3584,7 +3586,7 @@ export async function testConnection(_ctx?: Record<string, unknown>): Promise<Re
     ok: failed.length === 0,
     status: 200,
     verified_count: verified.length,
-    checked_count: checkCount,
+    checked_count: checkedCount,
     total_configured: cfg.repos.length,
     auth_mode: authMode,
     rate_limit_remaining: rateLimitRemaining || null,
