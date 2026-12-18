@@ -624,3 +624,194 @@ func TestSourceKindFilterCapture900x600Screenshot(t *testing.T) {
 	assertNoForbiddenInternalCopy(t, tt)
 	assertReactiveHygiene(t, tt)
 }
+
+func TestSourceKindFilterR1SwitchKindClearsIncompatibleDetailAndBlocksStaleReadToggle(t *testing.T) {
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	ctx := context.Background()
+
+	installOfficialTestSourcePlugin(t, svc, "postperch.github-source", "src-r1", "GitHub R1", map[string]any{
+		"repos": []string{"LoTwT/postperch"},
+	})
+	chosenEnt := observeKindTestEntity(t, svc, "src-r1", "r1:issue:1", "github.issue", "open", "Chosen Issue", "issue body")
+	otherEnt := observeKindTestEntity(t, svc, "src-r1", "r1:pr:2", "github.pull_request", "open", "Other PR", "pr body")
+
+	// Gate the list reload for github.pull_request so we can test ToggleSelectedRead BOTH
+	// during the in-flight reload window AND after reload settles.
+	blockOtherList := make(chan struct{})
+	otherListStarted := make(chan struct{})
+	var startOnce sync.Once
+
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		listEntities: func(c context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
+			if in.Kind != nil && *in.Kind == "github.pull_request" {
+				startOnce.Do(func() { close(otherListStarted) })
+				<-blockOtherList
+			}
+			return svc.ListEntities(c, in)
+		},
+	}, 900, 600)
+	ctrl := view.controller()
+
+	ctrl.SetSourceFilter("src-r1")
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	// Filter to Issue ("chosen"), open it, and mark it read.
+	if err := tt.Click("kind-filter-github.issue"); err != nil {
+		t.Fatalf("click Issue pill: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	if err := tt.Click("entity-row-" + chosenEnt.Entity.ID); err != nil {
+		t.Fatalf("select chosen Issue: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	ctrl.ToggleSelectedRead()
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	gotBefore, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: chosenEnt.Entity.ID})
+	if err != nil || gotBefore.Entity.ReadStatus != domain.ReadStatusRead {
+		t.Fatalf("expected chosen entity read before switch, got (%+v, %v)", gotBefore.Entity.ReadStatus, err)
+	}
+
+	// Switch from Issue ("chosen") to PR ("other") while reload is still in flight.
+	ctrl.SetKindFilter("github.pull_request")
+	select {
+	case <-otherListStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for PR reload start")
+	}
+
+	// Synchronously cleared even during reload: ToggleSelectedRead must NOT mutate chosen entity!
+	if ctrl.selectedEntityID.Peek() != "" || ctrl.detail.Peek().loaded {
+		t.Fatalf("SetKindFilter to incompatible kind must clear detail synchronously (sel=%q loaded=%v)",
+			ctrl.selectedEntityID.Peek(), ctrl.detail.Peek().loaded)
+	}
+	ctrl.ToggleSelectedRead()
+	gotMid, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: chosenEnt.Entity.ID})
+	if err != nil || gotMid.Entity.ReadStatus != domain.ReadStatusRead {
+		close(blockOtherList)
+		t.Fatalf("ToggleSelectedRead during kind switch mutated out-of-scope chosen entity: status=%q err=%v",
+			gotMid.Entity.ReadStatus, err)
+	}
+
+	// Release reload and verify after reload settles as well.
+	close(blockOtherList)
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	ctrl.ToggleSelectedRead()
+	gotAfter, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: chosenEnt.Entity.ID})
+	if err != nil || gotAfter.Entity.ReadStatus != domain.ReadStatusRead {
+		t.Fatalf("ToggleSelectedRead after kind switch mutated out-of-scope chosen entity: status=%q err=%v",
+			gotAfter.Entity.ReadStatus, err)
+	}
+
+	// Selecting a matching PR entity under PR filter and toggling read works normally.
+	if err := tt.Click("entity-row-" + otherEnt.Entity.ID); err != nil {
+		t.Fatalf("select PR entity: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	ctrl.ToggleSelectedRead()
+	waitForInboxIdle(t, tt, view)
+	gotPR, err := svc.GetEntity(ctx, domain.EntityGetInput{EntityID: otherEnt.Entity.ID})
+	if err != nil || gotPR.Entity.ReadStatus != domain.ReadStatusRead {
+		t.Fatalf("expected PR entity marked read, got (%q, %v)", gotPR.Entity.ReadStatus, err)
+	}
+
+	// Switching from 全部 to PR while the PR entity is already open preserves compatible detail selection.
+	ctrl.SetKindFilter("")
+	waitForInboxIdle(t, tt, view)
+	ctrl.SetKindFilter("github.pull_request")
+	waitForInboxIdle(t, tt, view)
+	if ctrl.selectedEntityID.Peek() != otherEnt.Entity.ID || !ctrl.detail.Peek().loaded {
+		t.Fatalf("switching to compatible kind should preserve open PR detail, got sel=%q loaded=%v",
+			ctrl.selectedEntityID.Peek(), ctrl.detail.Peek().loaded)
+	}
+}
+
+func TestSourceKindFilterR2MalformedThirdPartyKindsSkippedAndSanitizeNoControlFallback(t *testing.T) {
+	// 1. Unit check sanitizeKindLabelText strips all control chars and never falls back to raw control text.
+	if got := sanitizeKindLabelText("\x01", 48); got != "" {
+		t.Fatalf("sanitizeKindLabelText(\"\\x01\") = %q, want \"\"", got)
+	}
+	if got := sanitizeKindLabelText("\t\r\n\x00\x1b\x7f", 48); got != "" {
+		t.Fatalf("sanitizeKindLabelText(controls) = %q, want \"\"", got)
+	}
+	if got := sanitizeKindLabelText("  foo\x01\tbar\nbaz\x7f  ", 48); got != "foobarbaz" {
+		t.Fatalf("sanitizeKindLabelText(mixed) = %q, want %q", got, "foobarbaz")
+	}
+
+	// 2. End-to-end UI test: write malformed kinds via real ObserveEntity alongside valid kinds.
+	svc := newTestAppServiceWithClock(t, "0.0.1-dev.0", newStepClock())
+	ctx := context.Background()
+
+	if _, err := svc.Store().PluginInstanceCreate(ctx, domain.PluginInstance{
+		InstanceID:           "src-malformed",
+		PluginID:             "vendor.malformed-kinds",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "异常类型来源",
+		ArtifactPath:         "/thirdparty/malformed.ts",
+		ApprovedSHA256:       strings.Repeat("c", 64),
+		ApprovedManifestJSON: json.RawMessage(`{"schema_version":1,"id":"vendor.malformed-kinds","name":"Malformed","version":"1.0.0","role":"source","kind_labels":{"custom.alpha":"\u0001\u0002","custom.beta":"Beta"},"permissions":{"network":{"hosts":["example.com"]}}}`),
+		ApprovalRecordJSON:   json.RawMessage(`{}`),
+		ConfigJSON:           json.RawMessage(`{}`),
+		Enabled:              true,
+	}); err != nil {
+		t.Fatalf("PluginInstanceCreate(src-malformed): %v", err)
+	}
+
+	overlongKind := strings.Repeat("k", domain.MaxEntityKindRunes+1)
+	observeKindTestEntity(t, svc, "src-malformed", "m:ctrl", "\x01", "open", "Ctrl Kind", "body")
+	observeKindTestEntity(t, svc, "src-malformed", "m:tab", "a\tb", "open", "Tab Kind", "body")
+	observeKindTestEntity(t, svc, "src-malformed", "m:long", overlongKind, "open", "Long Kind", "body")
+	observeKindTestEntity(t, svc, "src-malformed", "m:padded", " padded ", "open", "Padded Kind", "body")
+	alphaEnt := observeKindTestEntity(t, svc, "src-malformed", "m:alpha", "custom.alpha", "open", "Alpha Item", "body")
+	betaEnt := observeKindTestEntity(t, svc, "src-malformed", "m:beta", "custom.beta", "open", "Beta Item", "body")
+
+	// Confirm the malformed kinds truly exist in SQLite storage (historical write compatibility preserved).
+	rawKinds, err := svc.EntityListKindsBySource(ctx, "src-malformed")
+	if err != nil {
+		t.Fatalf("EntityListKindsBySource(src-malformed): %v", err)
+	}
+	if len(rawKinds) != 6 {
+		t.Fatalf("expected all 6 raw kinds persisted in store, got %d (%#v)", len(rawKinds), rawKinds)
+	}
+
+	// Mount UI and select src-malformed: only valid queryable kinds are rendered, and control-only label falls back safely.
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{}, 900, 600)
+	ctrl := view.controller()
+	ctrl.SetSourceFilter("src-malformed")
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	wantOpts := []kindFilterOption{
+		{Kind: "custom.alpha", Label: "custom.alpha"},
+		{Kind: "custom.beta", Label: "Beta"},
+	}
+	if got := ctrl.availableKinds.Peek(); !slices.Equal(got, wantOpts) {
+		t.Fatalf("availableKinds = %#v, want %#v (malformed kinds must be skipped)", got, wantOpts)
+	}
+	for _, bad := range []string{"\x01", "a\tb", overlongKind, " padded "} {
+		if _, found := tt.Find("kind-filter-" + bad); found {
+			t.Fatalf("malformed kind %q must not render a filter button", bad)
+		}
+	}
+
+	// Clicking every rendered kind pill succeeds with zero list error and exact filtered results.
+	if err := tt.Click("kind-filter-custom.alpha"); err != nil {
+		t.Fatalf("click custom.alpha pill: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	if st := ctrl.listState.Peek(); st.errMsg != "" || len(st.entities) != 1 || st.entities[0].ID != alphaEnt.Entity.ID {
+		t.Fatalf("custom.alpha filter result = %+v, want [%s] without error", st, alphaEnt.Entity.ID)
+	}
+
+	if err := tt.Click("kind-filter-custom.beta"); err != nil {
+		t.Fatalf("click custom.beta pill: %v", err)
+	}
+	waitForInboxIdle(t, tt, view)
+	if st := ctrl.listState.Peek(); st.errMsg != "" || len(st.entities) != 1 || st.entities[0].ID != betaEnt.Entity.ID {
+		t.Fatalf("custom.beta filter result = %+v, want [%s] without error", st, betaEnt.Entity.ID)
+	}
+}

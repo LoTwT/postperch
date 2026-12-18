@@ -293,6 +293,24 @@ func hasASCIIControlOrNUL(s string) bool {
 	return false
 }
 
+// ValidateEntityKind validates and trims an entity head-message kind filter value.
+// It rejects NUL/control characters, blank strings, and values exceeding MaxEntityKindRunes.
+func ValidateEntityKind(raw string) (string, error) {
+	if hasASCIIControlOrNUL(raw) {
+		return "", InvalidArgument("kind must not contain NUL or control characters")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", InvalidArgument("kind must be a non-empty string")
+	}
+	if utf8.RuneCountInString(raw) > MaxEntityKindRunes {
+		return "", InvalidArgument(
+			fmt.Sprintf("kind exceeds maximum length of %d characters", MaxEntityKindRunes),
+		)
+	}
+	return trimmed, nil
+}
+
 func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, error) {
 	limit, err := validateLimit(in.Limit, DefaultEntityListLimit)
 	if err != nil {
@@ -308,18 +326,11 @@ func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, erro
 		out.SourceKey = clonePtr(in.SourceKey)
 	}
 	if in.Kind != nil {
-		if strings.TrimSpace(*in.Kind) == "" {
-			return ValidatedEntityListInput{}, InvalidArgument("kind must be a non-empty string")
+		trimmed, err := ValidateEntityKind(*in.Kind)
+		if err != nil {
+			return ValidatedEntityListInput{}, err
 		}
-		if hasASCIIControlOrNUL(*in.Kind) {
-			return ValidatedEntityListInput{}, InvalidArgument("kind must not contain NUL or control characters")
-		}
-		if utf8.RuneCountInString(*in.Kind) > MaxEntityKindRunes {
-			return ValidatedEntityListInput{}, InvalidArgument(
-				fmt.Sprintf("kind exceeds maximum length of %d characters", MaxEntityKindRunes),
-			)
-		}
-		out.Kind = clonePtr(in.Kind)
+		out.Kind = &trimmed
 	}
 	if in.ReadStatus != nil {
 		if !in.ReadStatus.IsValid() {

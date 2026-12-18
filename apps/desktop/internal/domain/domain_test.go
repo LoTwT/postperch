@@ -420,6 +420,15 @@ func TestValidateEntityListInputKind(t *testing.T) {
 	if err != nil || v.Kind == nil || *v.Kind != validKind {
 		t.Fatalf("valid kind = (%+v, %v), want %q", v.Kind, err, validKind)
 	}
+	// F1: surrounding ASCII spaces are trimmed to match normalized kind values.
+	paddedKind := " article "
+	vp, err := domain.ValidateEntityListInput(domain.EntityListInput{Kind: &paddedKind})
+	if err != nil || vp.Kind == nil || *vp.Kind != "article" {
+		t.Fatalf("padded kind = (%+v, %v), want %q", vp.Kind, err, "article")
+	}
+	if trimmed, err := domain.ValidateEntityKind("  github.issue  "); err != nil || trimmed != "github.issue" {
+		t.Fatalf("ValidateEntityKind padded = (%q, %v), want %q", trimmed, err, "github.issue")
+	}
 	maxLenKind := strings.Repeat("a", domain.MaxEntityKindRunes)
 	if _, err := domain.ValidateEntityListInput(domain.EntityListInput{Kind: &maxLenKind}); err != nil {
 		t.Fatalf("exact max length kind failed: %v", err)

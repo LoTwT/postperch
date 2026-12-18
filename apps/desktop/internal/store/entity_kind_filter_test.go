@@ -132,10 +132,10 @@ func TestEntityListKindFilterOrthogonalAndPagination(t *testing.T) {
 		t.Fatalf("paginated entity keys = %v, want [gh:p1 gh:p4]", gotKeys)
 	}
 
-	// 2. Orthogonal combination with TriagedBy.
+	// 2. Orthogonal combination with TriagedBy, plus F1 trimmed kind matching (" github.pull_request ").
 	agentPRs, err := st.EntityList(ctx, domain.EntityListInput{
 		SourceKey:    domain.Ptr("src-gh"),
-		Kind:         domain.Ptr("github.pull_request"),
+		Kind:         domain.Ptr(" github.pull_request "),
 		TriageStatus: domain.Ptr(domain.TriageStatusTriaged),
 		TriagedBy:    domain.Ptr(domain.TriageActorAgent),
 	})

@@ -283,7 +283,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 明确区分**工具（Tools）**与**资源协议（Resources）**两个独立白名单：
 
 - **工具白名单（精确 5 个，已一次性破坏性移除 `message_list` 与 `message_triage`，且绝不暴露任何批量写工具）**：
-  1. `entity_list`：只读实体列表查询（支持 `source_key` / `kind` / `read_status` / `triage_status` / `triaged_by` / `label` 过滤——其中可选 `kind` 按实体 head 消息的 `messages.kind` 精确匹配，trim 后非空、禁止 NUL/ASCII 控制符、长度 `<= 128` 字符——可选 `query` 全文搜索——空白等价无搜索，上限 200 runes / 10 去重词项，严格拒绝 `null`/非字符串/重复键/大小写别名/未知键——以及 `(last_activity_at DESC, id DESC)` 稳定键集游标分页，默认 `20`、上限 `100`）。
+  1. `entity_list`：只读实体列表查询（支持 `source_key` / `kind` / `read_status` / `triage_status` / `triaged_by` / `label` 过滤——其中可选 `kind` 禁止 NUL/控制符、首尾空白裁剪后非空且长度 `<= 128` 字符，按实体 head 消息的 `messages.kind` 匹配——可选 `query` 全文搜索——空白等价无搜索，上限 200 runes / 10 去重词项，严格拒绝 `null`/非字符串/重复键/大小写别名/未知键——以及 `(last_activity_at DESC, id DESC)` 稳定键集游标分页，默认 `20`、上限 `100`）。
   2. `entity_get`：按 `entity_id` 返回实体状态、head 快照及有界最近观测摘要（默认 `10`、上限 `50`，支持 `before_observation_seq` 倒序翻页；纯读零副作用）。
   3. `entity_triage`（唯一写工具）：宿主硬编码强制 `actor = "agent"`、Schema 排除 `override_human`、拒绝非 `"agent"` 的 `actor`（含 `"human"`/`"system"`/`null`）；必填 `expected_revision`、可选 `based_on_seq` 与 `summary`/`labels` 三态补丁；按 §4.4 固定顺序返回 `human_triage_protected` / `triage_conflict` / `stale_observation`（附 `CurrentEntity`）。
   4. `message_get`：按 `message_id` 直接主键查询单条不可变观测快照及有界脱敏交付摘要（`LIMIT 50` + `has_more`；纯读零副作用）。

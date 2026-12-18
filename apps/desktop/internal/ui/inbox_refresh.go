@@ -974,18 +974,61 @@ func (c *inboxController) SetSourceFilter(sourceKey string) {
 	}
 }
 
+// clearDetailSelectionForFilterChange synchronously clears an incompatible entity selection
+// (preserving per-entity unsaved drafts in c.drafts) and cancels any in-flight detail load so
+// read/triage actions during or after a filter switch can never mutate an out-of-scope entity.
+func (c *inboxController) clearDetailSelectionForFilterChange() {
+	if c.detailCancel != nil {
+		c.detailCancel()
+		c.detailCancel = nil
+	}
+	c.bumpDetailReqGen()
+	c.bumpBgDetailReqGen()
+	c.userDetailInFlight = false
+	c.detailRefreshPending.Store(false)
+	c.selectedEntityID.Set("")
+	c.selectedMessageID.Set("")
+	c.detail.Set(detailState{loaded: false})
+	c.bodyContent.Set("")
+	c.serverLatest.Set(nil)
+	c.serverUpdateNotice.Set("")
+	c.staleObservationNotice.Set("")
+	c.actionFeedback.Set("")
+	c.actionError.Set("")
+	c.resetEditorSignals()
+	if c.conflictOpen.Peek() {
+		c.conflictOpen.Set(false)
+		c.conflictState.Set(nil)
+	}
+}
+
 // SetKindFilter sets or clears the head message kind filter for the currently selected source.
 func (c *inboxController) SetKindFilter(kind string) {
 	if c.closed.Load() {
 		return
 	}
-	if kind != "" && c.sourceFilter.Peek() == "" {
-		return
+	if kind != "" {
+		if c.sourceFilter.Peek() == "" {
+			return
+		}
+		normalized, err := domain.ValidateEntityKind(kind)
+		if err != nil {
+			return
+		}
+		kind = normalized
 	}
 	if c.kindFilter.Peek() == kind {
 		return
 	}
 	c.clearBatchSelection()
+	if kind != "" {
+		det := c.detail.Peek()
+		if c.userDetailInFlight ||
+			(c.selectedEntityID.Peek() != "" && !det.loaded) ||
+			(det.loaded && det.headMessage.Kind != kind) {
+			c.clearDetailSelectionForFilterChange()
+		}
+	}
 	c.kindFilter.Set(kind)
 	if kind == "" {
 		c.activeKindFallbackLabel.Set("")
@@ -999,6 +1042,9 @@ func (c *inboxController) SetKindFilter(kind string) {
 		}
 		if label == "" {
 			label = sanitizeKindLabelText(kind, maxKindFilterLabelRunes)
+		}
+		if label == "" {
+			label = "已选类型"
 		}
 		c.activeKindFallbackLabel.Set(label)
 	}

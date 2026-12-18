@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/application"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -1341,9 +1342,20 @@ func (c *inboxController) Close() {
 const maxKindFilterLabelRunes = 48
 
 func sanitizeKindLabelText(raw string, maxRunes int) string {
-	clean := strings.TrimSpace(sanitizeUntrustedText(raw))
+	// Strip every control character (including \x00-\x1f, \t, \r, \n, \x7f, and Unicode C1 controls)
+	// after redaction; never fall back to unsanitized raw text.
+	redacted := sanitizeUntrustedText(raw)
+	var b strings.Builder
+	b.Grow(len(redacted))
+	for _, r := range redacted {
+		if r == 0 || (r >= 0 && r < 0x20) || r == 0x7f || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := strings.TrimSpace(b.String())
 	if clean == "" {
-		clean = strings.TrimSpace(raw)
+		return ""
 	}
 	return truncateForPill(clean, maxRunes)
 }
@@ -1355,7 +1367,10 @@ func buildKindFilterOptions(kinds []string, kindLabels map[string]string) []kind
 	seen := make(map[string]struct{}, len(kinds))
 	sortedKinds := make([]string, 0, len(kinds))
 	for _, k := range kinds {
-		if k == "" {
+		normalized, err := domain.ValidateEntityKind(k)
+		if err != nil || normalized != k {
+			// Skip malformed or unqueryable historical/third-party kinds so the UI never
+			// renders a filter pill that would fail EntityList validation on click.
 			continue
 		}
 		if _, dup := seen[k]; dup {
@@ -1376,6 +1391,9 @@ func buildKindFilterOptions(kinds []string, kindLabels map[string]string) []kind
 		}
 		if label == "" {
 			label = sanitizeKindLabelText(k, maxKindFilterLabelRunes)
+		}
+		if label == "" {
+			continue
 		}
 		out = append(out, kindFilterOption{
 			Kind:  k,
@@ -1470,6 +1488,9 @@ func (c *inboxController) effectiveKindFilterOptionsReactive() []kindFilterOptio
 	label := c.activeKindFallbackLabel.Get()
 	if label == "" {
 		label = sanitizeKindLabelText(activeKind, maxKindFilterLabelRunes)
+	}
+	if label == "" {
+		label = "已选类型"
 	}
 	merged := make([]kindFilterOption, 0, len(avail)+1)
 	merged = append(merged, avail...)
@@ -1964,6 +1985,9 @@ func (c *inboxController) SelectAdjacentEntity(delta int) {
 func (c *inboxController) ToggleSelectedRead() {
 	det := c.detail.Peek()
 	if !det.loaded {
+		return
+	}
+	if activeKind := c.kindFilter.Peek(); activeKind != "" && det.headMessage.Kind != activeKind {
 		return
 	}
 	wantRead := det.entity.ReadStatus != domain.ReadStatusRead
