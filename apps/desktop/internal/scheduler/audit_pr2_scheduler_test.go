@@ -582,9 +582,12 @@ export async function deliver(delivery) {
 
 		deadline := time.Now().Add(3 * time.Second)
 		var settled domain.Delivery
+		var updatedInst domain.PluginInstance
+		var instErr error
 		for time.Now().Before(deadline) {
 			settled, _ = h.store.DeliveryGet(ctx, delOut.Delivery.ID)
-			if settled.Status == domain.DeliveryStatusFailed {
+			updatedInst, instErr = h.store.PluginInstanceGet(ctx, tgtInst.InstanceID)
+			if settled.Status == domain.DeliveryStatusFailed && instErr == nil && updatedInst.LastErrorSummary != nil {
 				break
 			}
 			time.Sleep(15 * time.Millisecond)
@@ -599,9 +602,8 @@ export async function deliver(delivery) {
 		}
 
 		// P2-10: last_error_summary must be clean plain text (no raw JSON braces, no duplicate code prefix).
-		updatedInst, err := h.store.PluginInstanceGet(ctx, tgtInst.InstanceID)
-		if err != nil {
-			t.Fatalf("PluginInstanceGet: %v", err)
+		if instErr != nil {
+			t.Fatalf("PluginInstanceGet: %v", instErr)
 		}
 		if updatedInst.LastErrorSummary == nil {
 			t.Fatal("expected non-nil LastErrorSummary")
