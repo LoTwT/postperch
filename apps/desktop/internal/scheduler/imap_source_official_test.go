@@ -46,7 +46,17 @@ type uidValidityOverrideSession struct {
 	slowFetchTarget *atomic.Int64
 	slowFetchCount  *atomic.Int64
 	slowFetchDelay  time.Duration
+	loginErr        *atomic.Pointer[error]
 	doneCh          <-chan struct{}
+}
+
+func (s *uidValidityOverrideSession) Login(username, password string) error {
+	if s.loginErr != nil {
+		if errPtr := s.loginErr.Load(); errPtr != nil && *errPtr != nil {
+			return *errPtr
+		}
+	}
+	return s.Session.Login(username, password)
 }
 
 func (s *uidValidityOverrideSession) Select(mailbox string, options *imap.SelectOptions) (*imap.SelectData, error) {
@@ -98,14 +108,16 @@ type officialIMAPTestEnv struct {
 	slowFetchDelay    time.Duration
 	doneCh            chan struct{}
 
-	st        *store.SQLiteStore
-	bus       *service.ResourceEventBus
-	secStore  *memSecretsStore
-	mgr       *Manager
-	timers    *recordingTimerScheduler
-	publicIP  string
-	dialCount atomic.Int64
-	dialErr   atomic.Pointer[error]
+	st         *store.SQLiteStore
+	bus        *service.ResourceEventBus
+	secStore   *memSecretsStore
+	mgr        *Manager
+	timers     *recordingTimerScheduler
+	catalogDir string
+	publicIP   string
+	dialCount  atomic.Int64
+	dialErr    atomic.Pointer[error]
+	loginErr   atomic.Pointer[error]
 }
 
 func newOfficialIMAPTestEnv(t *testing.T, host, username, password string) *officialIMAPTestEnv {
@@ -153,6 +165,7 @@ func newOfficialIMAPTestEnv(t *testing.T, host, username, password string) *offi
 				slowFetchTarget: &env.slowFetchTarget,
 				slowFetchCount:  &env.slowFetchCount,
 				slowFetchDelay:  delay,
+				loginErr:        &env.loginErr,
 				doneCh:          env.doneCh,
 			}, nil, nil
 		},
@@ -178,12 +191,14 @@ func newOfficialIMAPTestEnv(t *testing.T, host, username, password string) *offi
 	detach := bus.AttachStore(st)
 	secStore := newMemSecretsStore()
 
+	catalogDir := filepath.Join(t.TempDir(), "official-catalog")
+	env.catalogDir = catalogDir
 	mgr := NewManager(ManagerOptions{
 		Store:           st,
 		EventBus:        bus,
 		Secrets:         secStore,
 		TimerScheduler:  timers,
-		CatalogRootDir:  filepath.Join(t.TempDir(), "official-catalog"),
+		CatalogRootDir:  catalogDir,
 		OfficialCatalog: official.OfficialCatalog(),
 		TLSRootCAs:      pool,
 		Resolver: staticIMAPResolver{
@@ -1698,6 +1713,36 @@ func TestOfficialIMAPSourceConservativeDefaultsAndMinClamp(t *testing.T) {
 		}
 	})
 
+	t.Run("runtime_default_3day_lookback_isolated", func(t *testing.T) {
+		env := newOfficialIMAPTestEnv(t, "imap.lookback3d.example", "u@example.com", "pw-lookback3d")
+		// Only 2 total messages (< 30 cap): proves default initial_lookback_days=3 alone filters the 5-day-old email.
+		env.appendMail("INBOX", makeRawRFC822(map[string]string{
+			"Message-ID": "<lb3-old-5d@example.com>",
+			"From":       "old@example.com",
+			"Subject":    "Isolated 5 Days Ago",
+			"Date":       now.Add(-5 * 24 * time.Hour).Format(time.RFC1123Z),
+		}, "outside 3-day default"), now.Add(-5*24*time.Hour))
+		env.appendMail("INBOX", makeRawRFC822(map[string]string{
+			"Message-ID": "<lb3-recent-1h@example.com>",
+			"From":       "recent@example.com",
+			"Subject":    "Isolated 1 Hour Ago",
+			"Date":       now.Add(-1 * time.Hour).Format(time.RFC1123Z),
+		}, "inside 3-day default"), now.Add(-1*time.Hour))
+
+		inst := env.installOfficialIMAP(nil, "")
+		sum, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("isolated 3-day lookback SyncNow: %v", err)
+		}
+		if sum.Committed != 1 || sum.NextDelay != 900*time.Second {
+			t.Fatalf("expected committed=1 nextDelay=900s, got committed=%d nextDelay=%v", sum.Committed, sum.NextDelay)
+		}
+		msgs, err := env.st.MessageList(ctx, domain.MessageListInput{Limit: domain.Ptr(10)})
+		if err != nil || len(msgs.Messages) != 1 || msgs.Messages[0].Title != "Isolated 1 Hour Ago" {
+			t.Fatalf("expected only 'Isolated 1 Hour Ago' persisted, got %+v (err=%v)", msgs.Messages, err)
+		}
+	})
+
 	t.Run("legacy_poll_interval_below_300_clamped_to_300", func(t *testing.T) {
 		for _, legacyVal := range []int{60, 120, 299} {
 			env := newOfficialIMAPTestEnv(t, fmt.Sprintf("imap.clamp%d.example", legacyVal), "u@example.com", "pw-clamp")
@@ -1873,6 +1918,370 @@ func TestOfficialIMAPSourceAuthFailureAntiRiskControlBackoff(t *testing.T) {
 				t.Fatalf("attempt %d: got consec=%d nextDelay=%v, want consec=%d nextDelay=%v",
 					i+1, sum.ConsecutiveErrors, sum.NextDelay, i+1, wantDelay)
 			}
+		}
+	})
+
+	t.Run("on_resume_and_restart_preserve_unexpired_error_backoff", func(t *testing.T) {
+		env := newOfficialIMAPTestEnv(t, "imap.persistbackoff.example", "alice@example.com", "real-pw")
+		env.appendMail("INBOX", makeRawRFC822(map[string]string{
+			"Message-ID": "<r1-recover@example.com>",
+			"From":       "a@example.com",
+			"Subject":    "R1 Recovery Mail",
+			"Date":       now.Add(-5 * time.Minute).Format(time.RFC1123Z),
+		}, "body"), now.Add(-5*time.Minute))
+
+		artPath, err := env.mgr.MaterializeOfficialPlugin("postperch.imap-source")
+		if err != nil {
+			t.Fatalf("MaterializeOfficialPlugin: %v", err)
+		}
+		prev, err := env.mgr.PreviewArtifact(artPath, "")
+		if err != nil {
+			t.Fatalf("PreviewArtifact: %v", err)
+		}
+		inst, err := env.mgr.InstallPlugin(ctx, InstallPluginInput{
+			DisplayName:            "R1 持久化退避邮箱",
+			ArtifactPath:           prev.ArtifactPath,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+			Config: map[string]any{
+				"imap_host": env.host,
+				"imap_port": env.port,
+				"username":  env.username,
+			},
+			Secrets: map[string]string{"imap_password": "wrong-pw"},
+			Enabled: domain.Ptr(true),
+			Paused:  false,
+		})
+		if err != nil {
+			t.Fatalf("InstallPlugin: %v", err)
+		}
+
+		// Trigger 2 consecutive auth failures -> persisted status=error, next_run_at ≈ +6h.
+		for attempt := 1; attempt <= 2; attempt++ {
+			if _, syncErr := env.mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(syncErr, plugins.ErrIMAPAuthFailed) {
+				t.Fatalf("attempt %d expected ErrIMAPAuthFailed, got %v", attempt, syncErr)
+			}
+		}
+
+		// 1. OnResume() MUST preserve remaining ~6h backoff (never shorten to <5s resume jitter).
+		beforeResume := len(env.timers.snapshot())
+		env.mgr.SourceScheduler().OnResume()
+		resumeArmed := env.timers.snapshot()[beforeResume:]
+		if len(resumeArmed) == 0 {
+			t.Fatal("expected OnResume to arm timer for enabled instance")
+		}
+		if d := resumeArmed[len(resumeArmed)-1]; d < 5*time.Hour+55*time.Minute || d > 6*time.Hour {
+			t.Fatalf("OnResume shortened unexpired 6h error backoff to %v", d)
+		}
+
+		// 2. Fresh Manager/SourceScheduler Start() (simulating app restart) MUST preserve remaining ~6h (never shorten to 5m).
+		restartTimers := &recordingTimerScheduler{}
+		mgr2 := NewManager(ManagerOptions{
+			Store:           env.st,
+			EventBus:        env.bus,
+			Secrets:         env.secStore,
+			TimerScheduler:  restartTimers,
+			CatalogRootDir:  env.catalogDir,
+			OfficialCatalog: official.OfficialCatalog(),
+			TLSRootCAs:      env.rootPool.RootCAs,
+			Resolver: staticIMAPResolver{
+				strings.ToLower(env.host): {{IP: net.ParseIP(env.publicIP)}},
+			},
+			RawDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, env.addr)
+			},
+			NetworkSettings: &domain.NetworkSettings{
+				ProxyMode:      domain.NetworkProxyModeDirect,
+				AllowTUNFakeIP: false,
+			},
+		})
+		if err := mgr2.Start(ctx); err != nil {
+			t.Fatalf("mgr2.Start: %v", err)
+		}
+		defer mgr2.Close(ctx)
+
+		startArmed := restartTimers.snapshot()
+		if len(startArmed) == 0 {
+			t.Fatal("expected mgr2.Start to arm timer for enabled instance")
+		}
+		if d := startArmed[len(startArmed)-1]; d < 5*time.Hour+55*time.Minute || d > 6*time.Hour {
+			t.Fatalf("restart Start() shortened unexpired 6h error backoff to %v", d)
+		}
+
+		// 3. Updating secret on restarted manager + manual SyncNow still breaks backoff immediately.
+		if err := mgr2.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"imap_password": "real-pw"}); err != nil {
+			t.Fatalf("mgr2.SetPluginSecrets: %v", err)
+		}
+		sum, err := mgr2.SyncNow(ctx, inst.InstanceID)
+		if err != nil || sum.Committed != 1 || sum.NextDelay != 900*time.Second {
+			t.Fatalf("post-restart recovery SyncNow failed: sum=%+v err=%v", sum, err)
+		}
+	})
+
+	t.Run("reset_error_backoff_syncs_db_fail_closed_paused_disabled_and_empty_secrets", func(t *testing.T) {
+		env := newOfficialIMAPTestEnv(t, "imap.resetdb.example", "alice@example.com", "good-pw")
+		artPath, err := env.mgr.MaterializeOfficialPlugin("postperch.imap-source")
+		if err != nil {
+			t.Fatalf("MaterializeOfficialPlugin: %v", err)
+		}
+		prev, err := env.mgr.PreviewArtifact(artPath, "")
+		if err != nil {
+			t.Fatalf("PreviewArtifact: %v", err)
+		}
+		inst, err := env.mgr.InstallPlugin(ctx, InstallPluginInput{
+			DisplayName:            "R2 状态同步测试邮箱",
+			ArtifactPath:           prev.ArtifactPath,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+			Config: map[string]any{
+				"imap_host": env.host,
+				"imap_port": env.port,
+				"username":  env.username,
+			},
+			Secrets: map[string]string{"imap_password": "bad-pw"},
+			Enabled: domain.Ptr(true),
+			Paused:  false,
+		})
+		if err != nil {
+			t.Fatalf("InstallPlugin: %v", err)
+		}
+
+		// Reach 2nd consecutive auth failure -> status=error, last_error_summary != nil, next_run_at ≈ +6h.
+		for attempt := 1; attempt <= 2; attempt++ {
+			if _, syncErr := env.mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(syncErr, plugins.ErrIMAPAuthFailed) {
+				t.Fatalf("attempt %d expected ErrIMAPAuthFailed, got %v", attempt, syncErr)
+			}
+		}
+		errSnap, err := env.mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil || errSnap.Status != domain.PluginStatusError || errSnap.LastErrorSummary == nil || errSnap.NextRunAt == nil {
+			t.Fatalf("expected persisted error snapshot with next_run_at, got %+v (err=%v)", errSnap, err)
+		}
+		origNextRunAt := *errSnap.NextRunAt
+
+		// F1: Empty / nil secretValues MUST NOT clear error backoff or arm timers.
+		beforeEmptyTimers := len(env.timers.snapshot())
+		if err := env.mgr.SetPluginSecrets(ctx, inst.InstanceID, nil); err != nil {
+			t.Fatalf("SetPluginSecrets(nil): %v", err)
+		}
+		if err := env.mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{}); err != nil {
+			t.Fatalf("SetPluginSecrets(empty): %v", err)
+		}
+		if len(env.timers.snapshot()) != beforeEmptyTimers {
+			t.Fatalf("empty SetPluginSecrets armed unexpected timers: %v", env.timers.snapshot()[beforeEmptyTimers:])
+		}
+		afterEmpty, err := env.mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil || afterEmpty.Status != domain.PluginStatusError || afterEmpty.LastErrorSummary == nil || afterEmpty.NextRunAt == nil || *afterEmpty.NextRunAt != origNextRunAt {
+			t.Fatalf("F1 violation: empty SetPluginSecrets mutated error state: %+v (err=%v)", afterEmpty, err)
+		}
+
+		// R2 ②: Fail-closed when SQLite persistence fails -> DB state, memory counters, and timer all preserved.
+		ss := env.mgr.SourceScheduler()
+		failCtx, cancelFail := context.WithCancel(ctx)
+		ss.beforeResetBackoffPersist = func(domain.PluginInstance) {
+			cancelFail()
+		}
+		beforeFailTimers := len(env.timers.snapshot())
+		if err := env.mgr.SetPluginSecrets(failCtx, inst.InstanceID, map[string]string{"imap_password": "good-pw"}); err == nil {
+			t.Fatal("expected SetPluginSecrets to fail when DB backoff reset persistence fails")
+		}
+		ss.beforeResetBackoffPersist = nil
+		if len(env.timers.snapshot()) != beforeFailTimers {
+			t.Fatalf("fail-closed violation: DB persist failure still armed timer %v", env.timers.snapshot()[beforeFailTimers:])
+		}
+		afterFail, err := env.mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil || afterFail.Status != domain.PluginStatusError || afterFail.LastErrorSummary == nil || afterFail.NextRunAt == nil || *afterFail.NextRunAt != origNextRunAt {
+			t.Fatalf("fail-closed violation: DB state altered on persist failure: %+v (err=%v)", afterFail, err)
+		}
+		ss.mu.Lock()
+		preservedConsec := ss.slots[inst.InstanceID].consecutiveErrors
+		preservedClassErrs := ss.slots[inst.InstanceID].backoffClassErrors
+		ss.mu.Unlock()
+		if preservedConsec != 2 || preservedClassErrs != 2 {
+			t.Fatalf("fail-closed violation: in-memory backoff cleared on persist failure (consec=%d classErrs=%d)", preservedConsec, preservedClassErrs)
+		}
+
+		// R2 ①: Valid secret update succeeds -> SQLite status=idle, last_error_summary=nil, next_run_at≈+defaultPoll, timer=defaultPoll.
+		beforeGoodTimers := len(env.timers.snapshot())
+		nowBefore := time.Now().UTC()
+		if err := env.mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"imap_password": "good-pw"}); err != nil {
+			t.Fatalf("SetPluginSecrets(good-pw): %v", err)
+		}
+		afterGood, err := env.mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("GetPlugin after good secret: %v", err)
+		}
+		if afterGood.Status != domain.PluginStatusIdle || afterGood.LastErrorSummary != nil || afterGood.NextRunAt == nil {
+			t.Fatalf("expected status=idle, last_error_summary=nil, next_run_at set; got %+v", afterGood)
+		}
+		parsedNext, parseErr := time.Parse(time.RFC3339Nano, *afterGood.NextRunAt)
+		if parseErr != nil {
+			t.Fatalf("parse updated next_run_at %q: %v", *afterGood.NextRunAt, parseErr)
+		}
+		delta := parsedNext.Sub(nowBefore)
+		if delta < DefaultSourcePollInterval-5*time.Second || delta > DefaultSourcePollInterval+10*time.Second {
+			t.Fatalf("updated next_run_at delta = %v, want ≈ %v", delta, DefaultSourcePollInterval)
+		}
+		goodArmed := env.timers.snapshot()[beforeGoodTimers:]
+		if len(goodArmed) == 0 || goodArmed[len(goodArmed)-1] != DefaultSourcePollInterval {
+			t.Fatalf("expected memory timer re-armed to %v, got %v", DefaultSourcePollInterval, goodArmed)
+		}
+
+		// R2 ③: Paused & Disabled instances with accumulated error counters -> SetPluginSecrets clears
+		// in-memory backoff counters only, arms 0 timers, and leaves persisted status untouched.
+		if err := env.mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"imap_password": "bad-pw"}); err != nil {
+			t.Fatalf("SetPluginSecrets(bad-pw before pause): %v", err)
+		}
+		if _, syncErr := env.mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(syncErr, plugins.ErrIMAPAuthFailed) {
+			t.Fatalf("expected auth failure before pause, got %v", syncErr)
+		}
+		if _, err := env.mgr.SetPluginPaused(ctx, inst.InstanceID, true); err != nil {
+			t.Fatalf("SetPluginPaused(true): %v", err)
+		}
+		beforePausedTimers := len(env.timers.snapshot())
+		if err := env.mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"imap_password": "good-pw-2"}); err != nil {
+			t.Fatalf("SetPluginSecrets(paused): %v", err)
+		}
+		if len(env.timers.snapshot()) != beforePausedTimers {
+			t.Fatalf("paused SetPluginSecrets armed unexpected timers: %v", env.timers.snapshot()[beforePausedTimers:])
+		}
+		afterPaused, err := env.mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil || afterPaused.Status != domain.PluginStatusPaused {
+			t.Fatalf("expected paused status preserved, got %+v (err=%v)", afterPaused, err)
+		}
+		ss.mu.Lock()
+		pausedConsec := ss.slots[inst.InstanceID].consecutiveErrors
+		pausedClassErrs := ss.slots[inst.InstanceID].backoffClassErrors
+		ss.mu.Unlock()
+		if pausedConsec != 0 || pausedClassErrs != 0 {
+			t.Fatalf("expected paused SetPluginSecrets to clear in-memory counters, got consec=%d classErrs=%d", pausedConsec, pausedClassErrs)
+		}
+
+		if _, err := env.mgr.SetPluginPaused(ctx, inst.InstanceID, false); err != nil {
+			t.Fatalf("SetPluginPaused(false): %v", err)
+		}
+		if err := env.mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"imap_password": "bad-pw"}); err != nil {
+			t.Fatalf("SetPluginSecrets(bad-pw before disable): %v", err)
+		}
+		if _, syncErr := env.mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(syncErr, plugins.ErrIMAPAuthFailed) {
+			t.Fatalf("expected auth failure before disable, got %v", syncErr)
+		}
+		if _, err := env.mgr.SetPluginEnabled(ctx, inst.InstanceID, false); err != nil {
+			t.Fatalf("SetPluginEnabled(false): %v", err)
+		}
+		beforeDisabledTimers := len(env.timers.snapshot())
+		if err := env.mgr.SetPluginSecrets(ctx, inst.InstanceID, map[string]string{"imap_password": "good-pw-3"}); err != nil {
+			t.Fatalf("SetPluginSecrets(disabled): %v", err)
+		}
+		if len(env.timers.snapshot()) != beforeDisabledTimers {
+			t.Fatalf("disabled SetPluginSecrets armed unexpected timers: %v", env.timers.snapshot()[beforeDisabledTimers:])
+		}
+		afterDisabled, err := env.mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil || afterDisabled.Status != domain.PluginStatusDisabled {
+			t.Fatalf("expected disabled status preserved, got %+v (err=%v)", afterDisabled, err)
+		}
+		ss.mu.Lock()
+		disabledConsec := ss.slots[inst.InstanceID].consecutiveErrors
+		disabledClassErrs := ss.slots[inst.InstanceID].backoffClassErrors
+		ss.mu.Unlock()
+		if disabledConsec != 0 || disabledClassErrs != 0 {
+			t.Fatalf("expected disabled SetPluginSecrets to clear in-memory counters, got consec=%d classErrs=%d", disabledConsec, disabledClassErrs)
+		}
+	})
+
+	t.Run("mixed_failure_classes_do_not_cross_contaminate_backoff", func(t *testing.T) {
+		env := newOfficialIMAPTestEnv(t, "imap.mixed.example", "alice@example.com", "real-pw")
+		inst := env.installOfficialIMAP(nil, "real-pw")
+
+		eofErr := errors.New("simulated EOF")
+		authErr := error(&imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAuthenticationFailed, Text: "Bad credentials"})
+
+		runStep := func(step string, dialFail, loginFail error, wantAuth bool, wantDelay time.Duration, wantConsec int) {
+			t.Helper()
+			if dialFail != nil {
+				env.dialErr.Store(&dialFail)
+			} else {
+				env.dialErr.Store(nil)
+			}
+			if loginFail != nil {
+				env.loginErr.Store(&loginFail)
+			} else {
+				env.loginErr.Store(nil)
+			}
+			sum, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+			if err == nil {
+				t.Fatalf("%s: expected error, got nil", step)
+			}
+			if errors.Is(err, plugins.ErrIMAPAuthFailed) != wantAuth {
+				t.Fatalf("%s: errors.Is(ErrIMAPAuthFailed)=%v, want %v (err=%v)", step, errors.Is(err, plugins.ErrIMAPAuthFailed), wantAuth, err)
+			}
+			if sum.NextDelay != wantDelay || sum.ConsecutiveErrors != wantConsec {
+				t.Fatalf("%s: got nextDelay=%v consec=%d, want nextDelay=%v consec=%d",
+					step, sum.NextDelay, sum.ConsecutiveErrors, wantDelay, wantConsec)
+			}
+		}
+		resetBySuccess := func() {
+			t.Helper()
+			env.dialErr.Store(nil)
+			env.loginErr.Store(nil)
+			if _, err := env.mgr.SyncNow(ctx, inst.InstanceID); err != nil {
+				t.Fatalf("resetBySuccess SyncNow: %v", err)
+			}
+		}
+
+		// Sequence A: EOF -> EOF -> AuthFail = 5s -> 10s -> 30m
+		runStep("A1_EOF", eofErr, nil, false, 5*time.Second, 1)
+		runStep("A2_EOF", eofErr, nil, false, 10*time.Second, 2)
+		runStep("A3_Auth", nil, authErr, true, 30*time.Minute, 3)
+
+		resetBySuccess()
+
+		// Sequence B: AuthFail -> AuthFail -> EOF = 30m -> 6h -> 5s
+		runStep("B1_Auth", nil, authErr, true, 30*time.Minute, 1)
+		runStep("B2_Auth", nil, authErr, true, 6*time.Hour, 2)
+		runStep("B3_EOF", eofErr, nil, false, 5*time.Second, 3)
+
+		resetBySuccess()
+
+		// Sequence C: AuthFail -> EOF -> AuthFail = 30m -> 5s -> 30m
+		runStep("C1_Auth", nil, authErr, true, 30*time.Minute, 1)
+		runStep("C2_EOF", eofErr, nil, false, 5*time.Second, 2)
+		runStep("C3_Auth", nil, authErr, true, 30*time.Minute, 3)
+	})
+
+	t.Run("wire_lowercase_unavailable_and_mixedcase_serverbug_use_standard_backoff", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code imap.ResponseCode
+		}{
+			{name: "lowercase_unavailable", code: imap.ResponseCode("unavailable")},
+			{name: "mixedcase_ServerBug", code: imap.ResponseCode("ServerBug")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newOfficialIMAPTestEnv(t, fmt.Sprintf("imap.r4-%s.example", strings.ReplaceAll(strings.ToLower(tc.name), "_", "-")), "u@example.com", "pw-r4")
+				inst := env.installOfficialIMAP(nil, "pw-r4")
+
+				transientErr := error(&imap.Error{
+					Type: imap.StatusResponseTypeNo,
+					Code: tc.code,
+					Text: "Temporary backend error",
+				})
+				env.loginErr.Store(&transientErr)
+
+				wantStd := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second}
+				for i, wantDelay := range wantStd {
+					sum, syncErr := env.mgr.SyncNow(ctx, inst.InstanceID)
+					if syncErr == nil {
+						t.Fatalf("attempt %d: expected transient IMAP error, got nil", i+1)
+					}
+					if errors.Is(syncErr, plugins.ErrIMAPAuthFailed) {
+						t.Fatalf("attempt %d: wire [%s] must NOT match ErrIMAPAuthFailed: %v", i+1, tc.code, syncErr)
+					}
+					if sum.ConsecutiveErrors != i+1 || sum.NextDelay != wantDelay {
+						t.Fatalf("attempt %d: got consec=%d nextDelay=%v, want consec=%d nextDelay=%v",
+							i+1, sum.ConsecutiveErrors, sum.NextDelay, i+1, wantDelay)
+					}
+				}
+			})
 		}
 	})
 }

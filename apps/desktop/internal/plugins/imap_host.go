@@ -527,9 +527,11 @@ func isIMAPAuthRejection(err error) bool {
 	if !errors.As(err, &imapErr) || imapErr == nil {
 		return false
 	}
-	switch imapErr.Type {
+	respType := imap.StatusResponseType(strings.ToUpper(strings.TrimSpace(string(imapErr.Type))))
+	switch respType {
 	case imap.StatusResponseTypeNo, imap.StatusResponseTypeBad:
-		switch imapErr.Code {
+		code := imap.ResponseCode(strings.ToUpper(strings.TrimSpace(string(imapErr.Code))))
+		switch code {
 		case imap.ResponseCodeUnavailable, imap.ResponseCodeServerBug, imap.ResponseCodeTryCreate:
 			return false
 		default:
