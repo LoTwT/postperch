@@ -248,11 +248,15 @@ interface MailboxCheckpoint {
   uid_validity: number;
   last_uid: number;
   initialized: boolean;
+  init_pending_uids?: number[];
+  init_cutoff_utc?: string;
+  init_watermark_uid?: number;
 }
 
 interface ImapCheckpoint {
   schema_version: 1;
   mailboxes: Record<string, MailboxCheckpoint>;
+  next_mailbox_index?: number;
 }
 
 interface CandidateEmail {
@@ -289,7 +293,7 @@ const MAX_POLL_INTERVAL_SECONDS = 86400;
 const SOFT_TIME_BUDGET_MS = 22000;
 const CONTINUATION_DELAY_MS = 10000;
 
-const MAX_FETCH_UIDS_PER_CALL = 50;
+const FETCH_CHUNK_SIZE = 6;
 const DEFAULT_MAX_BODY_BYTES = 32768;
 
 const MAX_TITLE_BYTES = 512;
@@ -699,6 +703,53 @@ function loadConfig(): PluginConfig {
 
 // --- Checkpoint Schema v1 ---
 
+function normalizeUniqueSortedUIDs(raw: unknown, maxLen: number): number[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return [];
+  }
+  const nums: number[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const v = raw[i];
+    if (typeof v === "number" && Number.isFinite(v) && Math.floor(v) === v && v > 0) {
+      nums.push(v);
+    }
+  }
+  if (nums.length === 0) {
+    return [];
+  }
+  nums.sort((a, b) => a - b);
+  const out: number[] = [];
+  for (let i = 0; i < nums.length && out.length < maxLen; i++) {
+    if (i === 0 || nums[i] !== nums[i - 1]) {
+      out.push(nums[i]);
+    }
+  }
+  return out;
+}
+
+function cloneMailboxCheckpoint(v: MailboxCheckpoint): MailboxCheckpoint {
+  const cp: MailboxCheckpoint = {
+    uid_validity: v.uid_validity,
+    last_uid: v.last_uid,
+    initialized: v.initialized,
+  };
+  if (!v.initialized && Array.isArray(v.init_pending_uids) && v.init_pending_uids.length > 0) {
+    cp.init_pending_uids = v.init_pending_uids.slice();
+    if (typeof v.init_cutoff_utc === "string" && v.init_cutoff_utc.trim() !== "") {
+      cp.init_cutoff_utc = v.init_cutoff_utc.trim();
+    }
+    if (
+      typeof v.init_watermark_uid === "number" &&
+      Number.isFinite(v.init_watermark_uid) &&
+      Math.floor(v.init_watermark_uid) === v.init_watermark_uid &&
+      v.init_watermark_uid >= 0
+    ) {
+      cp.init_watermark_uid = v.init_watermark_uid;
+    }
+  }
+  return cp;
+}
+
 function parseCheckpoint(raw: unknown): ImapCheckpoint {
   const out: ImapCheckpoint = {
     schema_version: 1,
@@ -710,6 +761,15 @@ function parseCheckpoint(raw: unknown): ImapCheckpoint {
   const obj = raw as Record<string, unknown>;
   if (obj["schema_version"] !== 1) {
     return out;
+  }
+  const rawNextIdx = obj["next_mailbox_index"];
+  if (
+    typeof rawNextIdx === "number" &&
+    Number.isFinite(rawNextIdx) &&
+    Math.floor(rawNextIdx) === rawNextIdx &&
+    rawNextIdx >= 0
+  ) {
+    out.next_mailbox_index = rawNextIdx;
   }
   const rawBoxes = obj["mailboxes"];
   if (!rawBoxes || typeof rawBoxes !== "object" || Array.isArray(rawBoxes)) {
@@ -738,11 +798,29 @@ function parseCheckpoint(raw: unknown): ImapCheckpoint {
       lu >= 0 &&
       typeof init === "boolean"
     ) {
-      out.mailboxes[mb] = {
+      const mbCP: MailboxCheckpoint = {
         uid_validity: uv,
         last_uid: lu,
         initialized: init,
       };
+      if (!init) {
+        const pending = normalizeUniqueSortedUIDs(
+          rec["init_pending_uids"],
+          MAX_MAX_INITIAL_MESSAGES_PER_MAILBOX
+        );
+        if (pending.length > 0) {
+          mbCP.init_pending_uids = pending;
+          const cutoff = rec["init_cutoff_utc"];
+          if (typeof cutoff === "string" && cutoff.trim() !== "") {
+            mbCP.init_cutoff_utc = cutoff.trim();
+          }
+          const wm = rec["init_watermark_uid"];
+          if (typeof wm === "number" && Number.isFinite(wm) && Math.floor(wm) === wm && wm >= 0) {
+            mbCP.init_watermark_uid = wm;
+          }
+        }
+      }
+      out.mailboxes[mb] = mbCP;
     }
   }
   return out;
@@ -751,28 +829,26 @@ function parseCheckpoint(raw: unknown): ImapCheckpoint {
 function cloneCheckpointWithMailbox(
   cp: ImapCheckpoint,
   mailbox: string,
-  nextMbCP: MailboxCheckpoint
+  nextMbCP: MailboxCheckpoint,
+  nextMailboxIndex?: number
 ): ImapCheckpoint {
   const boxes = newNullProtoMap<MailboxCheckpoint>();
   const keys = Object.keys(cp.mailboxes);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
-    const v = cp.mailboxes[k];
-    boxes[k] = {
-      uid_validity: v.uid_validity,
-      last_uid: v.last_uid,
-      initialized: v.initialized,
-    };
+    boxes[k] = cloneMailboxCheckpoint(cp.mailboxes[k]);
   }
-  boxes[mailbox] = {
-    uid_validity: nextMbCP.uid_validity,
-    last_uid: nextMbCP.last_uid,
-    initialized: nextMbCP.initialized,
-  };
-  return {
+  boxes[mailbox] = cloneMailboxCheckpoint(nextMbCP);
+  const out: ImapCheckpoint = {
     schema_version: 1,
     mailboxes: boxes,
   };
+  if (typeof nextMailboxIndex === "number" && nextMailboxIndex >= 0) {
+    out.next_mailbox_index = nextMailboxIndex;
+  } else if (typeof cp.next_mailbox_index === "number" && cp.next_mailbox_index >= 0) {
+    out.next_mailbox_index = cp.next_mailbox_index;
+  }
+  return out;
 }
 
 function serializeCheckpointPayload(cp: ImapCheckpoint): Record<string, unknown> {
@@ -781,16 +857,40 @@ function serializeCheckpointPayload(cp: ImapCheckpoint): Record<string, unknown>
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
     const v = cp.mailboxes[k];
-    boxes[k] = {
+    const rec: Record<string, unknown> = {
       uid_validity: v.uid_validity,
       last_uid: v.last_uid,
       initialized: v.initialized,
     };
+    if (!v.initialized && Array.isArray(v.init_pending_uids) && v.init_pending_uids.length > 0) {
+      rec["init_pending_uids"] = v.init_pending_uids.slice();
+      if (typeof v.init_cutoff_utc === "string" && v.init_cutoff_utc !== "") {
+        rec["init_cutoff_utc"] = v.init_cutoff_utc;
+      }
+      if (typeof v.init_watermark_uid === "number" && v.init_watermark_uid >= 0) {
+        rec["init_watermark_uid"] = v.init_watermark_uid;
+      }
+    }
+    boxes[k] = rec;
   }
-  return {
+  const out: Record<string, unknown> = {
     schema_version: 1,
     mailboxes: boxes,
   };
+  if (typeof cp.next_mailbox_index === "number" && cp.next_mailbox_index >= 0) {
+    out["next_mailbox_index"] = cp.next_mailbox_index;
+  }
+  return out;
+}
+
+function numberArraysEqual(a: number[] | undefined, b: number[] | undefined): boolean {
+  const la = a ? a.length : 0;
+  const lb = b ? b.length : 0;
+  if (la !== lb) return false;
+  for (let i = 0; i < la; i++) {
+    if ((a as number[])[i] !== (b as number[])[i]) return false;
+  }
+  return true;
 }
 
 function mailboxCheckpointEqual(
@@ -798,11 +898,21 @@ function mailboxCheckpointEqual(
   b: MailboxCheckpoint
 ): boolean {
   if (!a) return false;
-  return (
-    a.uid_validity === b.uid_validity &&
-    a.last_uid === b.last_uid &&
-    a.initialized === b.initialized
-  );
+  if (
+    a.uid_validity !== b.uid_validity ||
+    a.last_uid !== b.last_uid ||
+    a.initialized !== b.initialized
+  ) {
+    return false;
+  }
+  if (!a.initialized) {
+    return (
+      numberArraysEqual(a.init_pending_uids, b.init_pending_uids) &&
+      (a.init_cutoff_utc || "") === (b.init_cutoff_utc || "") &&
+      (a.init_watermark_uid ?? -1) === (b.init_watermark_uid ?? -1)
+    );
+  }
+  return true;
 }
 
 // --- Date Parsing & Formatting ---
@@ -1482,6 +1592,15 @@ function buildInitPollOptions(
   return opts;
 }
 
+function isIMAPReadLimitError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    lower.indexOf("read byte limit exceeded") >= 0 ||
+    lower.indexOf("response_too_large") >= 0
+  );
+}
+
 export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> {
   const runStartMs = Date.now();
   const cfg = loadConfig();
@@ -1497,6 +1616,8 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   let totalObservedUpdated = 0;
   let totalFetchedMessages = 0;
   let totalBatches = 0;
+  let maxBatchBytes = 0;
+  let runProgressed = false;
   let needsContinuation = false;
 
   const isSoftBudgetExceeded = (): boolean => Date.now() - runStartMs >= SOFT_TIME_BUDGET_MS;
@@ -1504,9 +1625,10 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
   const commitBatchAtomic = (
     entries: EntityBatchEntry[],
     mailbox: string,
-    nextMbCP: MailboxCheckpoint
+    nextMbCP: MailboxCheckpoint,
+    nextMailboxIdx?: number
   ): void => {
-    const nextCP = cloneCheckpointWithMailbox(curCP, mailbox, nextMbCP);
+    const nextCP = cloneCheckpointWithMailbox(curCP, mailbox, nextMbCP, nextMailboxIdx);
     const res = host.commitBatch(entries, serializeCheckpointPayload(nextCP), {
       expected_revision: currentRev,
     }) as CommitBatchResult;
@@ -1515,96 +1637,287 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     totalDeduplicated += res.deduplicated || 0;
     totalObservedUpdated += res.observed_updated || 0;
     totalBatches += 1;
+    runProgressed = true;
     curCP = nextCP;
   };
 
-  for (let mIdx = 0; mIdx < cfg.mailboxes.length; mIdx++) {
-    const mailbox = cfg.mailboxes[mIdx];
+  const mailboxCount = cfg.mailboxes.length;
+  const startIdx =
+    mailboxCount > 1 && typeof curCP.next_mailbox_index === "number"
+      ? curCP.next_mailbox_index % mailboxCount
+      : 0;
+
+  for (let step = 0; step < mailboxCount; step++) {
+    const mbIdx = (startIdx + step) % mailboxCount;
+    const mailbox = cfg.mailboxes[mbIdx];
+    const nextRRIdx = mailboxCount > 1 ? (mbIdx + 1) % mailboxCount : undefined;
 
     if (isSoftBudgetExceeded()) {
       needsContinuation = true;
       break;
     }
 
-    const remainingRunBudget = cfg.max_messages_per_run - totalFetchedMessages;
-    if (remainingRunBudget <= 0) {
+    const remainingRunBudgetAtStart = cfg.max_messages_per_run - totalFetchedMessages;
+    if (remainingRunBudgetAtStart <= 0) {
       needsContinuation = true;
       break;
     }
 
     const prevMbCP = hasOwn(curCP.mailboxes, mailbox) ? curCP.mailboxes[mailbox] : undefined;
-    let isInitMode = !prevMbCP || !prevMbCP.initialized || prevMbCP.uid_validity <= 0;
-    const cutoffMs =
-      cfg.initial_lookback_days > 0
-        ? runStartMs - cfg.initial_lookback_days * 86400000
-        : 0;
+    const hasResumableInit = Boolean(
+      prevMbCP &&
+        !prevMbCP.initialized &&
+        prevMbCP.uid_validity > 0 &&
+        Array.isArray(prevMbCP.init_pending_uids) &&
+        prevMbCP.init_pending_uids.length > 0
+    );
 
-    let pollRes: IMAPPollResult;
-    try {
-      if (isInitMode) {
-        const initLimit = Math.min(cfg.max_initial_messages_per_mailbox, remainingRunBudget);
-        pollRes = host.imap.poll(
-          buildInitPollOptions(mailbox, initLimit, cfg.initial_lookback_days, cutoffMs)
+    let inInitPhase = false;
+    let activeUidValidity = 0;
+    let trackedLastUID = 0;
+    let pendingInitUIDs: number[] = [];
+    let initWatermarkUID = 0;
+    let initCutoffISO: string | undefined = undefined;
+    let initCutoffMs: number | null = null;
+
+    let incUIDs: number[] = [];
+    let incWatermarkUID = 0;
+    let hitReadLimitOnPoll = false;
+
+    const runFreshInitPoll = (): boolean => {
+      const freshCutoffMs =
+        cfg.initial_lookback_days > 0
+          ? runStartMs - cfg.initial_lookback_days * 86400000
+          : null;
+      const freshCutoffISO =
+        freshCutoffMs !== null ? new Date(freshCutoffMs).toISOString() : undefined;
+
+      // R1: ALWAYS pass full max_initial_messages_per_mailbox (never shrink by remainingRunBudget).
+      let initPoll: IMAPPollResult;
+      try {
+        initPoll = host.imap.poll(
+          buildInitPollOptions(
+            mailbox,
+            cfg.max_initial_messages_per_mailbox,
+            cfg.initial_lookback_days,
+            freshCutoffMs || 0
+          )
         ) as IMAPPollResult;
-      } else {
-        // Incremental mode: MUST explicitly pass after_uid (including explicit 0 after empty-mailbox init).
-        pollRes = host.imap.poll({
-          mailbox,
-          after_uid: (prevMbCP as MailboxCheckpoint).last_uid,
-          limit: remainingRunBudget,
-        }) as IMAPPollResult;
-
-        if (pollRes.uid_validity !== (prevMbCP as MailboxCheckpoint).uid_validity) {
+      } catch (err) {
+        if (isIMAPReadLimitError(err) && runProgressed) {
           host.log(
             "warn",
-            "imap-source: UIDVALIDITY changed for mailbox " +
+            "imap-source: hit 6 MiB read limit during init poll for " +
               mailbox +
-              " (" +
-              String((prevMbCP as MailboxCheckpoint).uid_validity) +
-              " -> " +
-              String(pollRes.uid_validity) +
-              "); resetting checkpoint and re-initializing"
+              " after making progress; scheduling continuation"
           );
-          isInitMode = true;
-          const resetLimit = Math.min(cfg.max_initial_messages_per_mailbox, remainingRunBudget);
-          pollRes = host.imap.poll(
-            buildInitPollOptions(mailbox, resetLimit, cfg.initial_lookback_days, cutoffMs)
-          ) as IMAPPollResult;
+          hitReadLimitOnPoll = true;
+          needsContinuation = true;
+          return false;
+        }
+        throw formatImapError(err, cfg);
+      }
+
+      const sortedInitUIDs = normalizeUniqueSortedUIDs(
+        initPoll.uids,
+        MAX_MAX_INITIAL_MESSAGES_PER_MAILBOX
+      );
+      if (sortedInitUIDs.length === 0) {
+        // Empty mailbox, initial_lookback_days == 0, or empty lookback window: finalize immediately.
+        const doneCP: MailboxCheckpoint = {
+          uid_validity: initPoll.uid_validity,
+          last_uid: initPoll.watermark_uid,
+          initialized: true,
+        };
+        if (!mailboxCheckpointEqual(curCP.mailboxes[mailbox], doneCP)) {
+          commitBatchAtomic([], mailbox, doneCP, nextRRIdx);
+        }
+        return false;
+      }
+
+      inInitPhase = true;
+      activeUidValidity = initPoll.uid_validity;
+      trackedLastUID = 0;
+      pendingInitUIDs = sortedInitUIDs;
+      initWatermarkUID = initPoll.watermark_uid;
+      initCutoffISO = freshCutoffISO;
+      initCutoffMs = freshCutoffMs;
+      return true;
+    };
+
+    let shouldProcessQueue = true;
+
+    if (hasResumableInit) {
+      const resumable = prevMbCP as MailboxCheckpoint;
+      // Lightweight UIDVALIDITY verification (omit after_uid & since_date -> EXAMINE only).
+      let checkPoll: IMAPPollResult;
+      try {
+        checkPoll = host.imap.poll({ mailbox, limit: 1 }) as IMAPPollResult;
+      } catch (err) {
+        if (isIMAPReadLimitError(err) && runProgressed) {
+          host.log(
+            "warn",
+            "imap-source: hit 6 MiB read limit verifying UIDVALIDITY for " +
+              mailbox +
+              "; scheduling continuation"
+          );
+          needsContinuation = true;
+          break;
+        }
+        throw formatImapError(err, cfg);
+      }
+
+      if (checkPoll.uid_validity !== resumable.uid_validity) {
+        host.log(
+          "warn",
+          "imap-source: UIDVALIDITY changed while resuming init for " +
+            mailbox +
+            " (" +
+            String(resumable.uid_validity) +
+            " -> " +
+            String(checkPoll.uid_validity) +
+            "); restarting initialization"
+        );
+        shouldProcessQueue = runFreshInitPoll();
+      } else {
+        inInitPhase = true;
+        activeUidValidity = resumable.uid_validity;
+        trackedLastUID = resumable.last_uid;
+        pendingInitUIDs = (resumable.init_pending_uids as number[]).slice();
+        initWatermarkUID =
+          typeof resumable.init_watermark_uid === "number"
+            ? resumable.init_watermark_uid
+            : resumable.last_uid;
+        initCutoffISO = resumable.init_cutoff_utc;
+        initCutoffMs = initCutoffISO ? parseRFC5322DateMs(initCutoffISO) : null;
+      }
+    } else if (!prevMbCP || !prevMbCP.initialized || prevMbCP.uid_validity <= 0) {
+      shouldProcessQueue = runFreshInitPoll();
+    } else {
+      // Incremental mode: MUST explicitly pass after_uid (including explicit 0 after empty-mailbox init).
+      let incPoll: IMAPPollResult;
+      try {
+        incPoll = host.imap.poll({
+          mailbox,
+          after_uid: prevMbCP.last_uid,
+          limit: remainingRunBudgetAtStart,
+        }) as IMAPPollResult;
+      } catch (err) {
+        if (isIMAPReadLimitError(err) && runProgressed) {
+          host.log(
+            "warn",
+            "imap-source: hit 6 MiB read limit during incremental poll for " +
+              mailbox +
+              "; scheduling continuation"
+          );
+          needsContinuation = true;
+          break;
+        }
+        throw formatImapError(err, cfg);
+      }
+
+      if (incPoll.uid_validity !== prevMbCP.uid_validity) {
+        host.log(
+          "warn",
+          "imap-source: UIDVALIDITY changed for mailbox " +
+            mailbox +
+            " (" +
+            String(prevMbCP.uid_validity) +
+            " -> " +
+            String(incPoll.uid_validity) +
+            "); resetting checkpoint and re-initializing"
+        );
+        shouldProcessQueue = runFreshInitPoll();
+      } else {
+        inInitPhase = false;
+        activeUidValidity = incPoll.uid_validity;
+        trackedLastUID = prevMbCP.last_uid;
+        incUIDs = normalizeUniqueSortedUIDs(incPoll.uids, MAX_MAX_MESSAGES_PER_RUN);
+        incWatermarkUID = incPoll.watermark_uid;
+        if (incPoll.truncated) {
+          needsContinuation = true;
         }
       }
-    } catch (err) {
-      throw formatImapError(err, cfg);
     }
 
-    const activeUidValidity = pollRes.uid_validity;
-    let trackedLastUID = isInitMode ? 0 : (prevMbCP as MailboxCheckpoint).last_uid;
-    let mailboxCommittedAny = !isInitMode;
-
-    // Normalize returned UIDs in strict ascending order.
-    const pollUIDs: number[] = Array.isArray(pollRes.uids)
-      ? pollRes.uids
-          .filter((u) => typeof u === "number" && Number.isFinite(u) && u > 0)
-          .slice()
-          .sort((a, b) => a - b)
-      : [];
-
-    if (!isInitMode && pollRes.truncated) {
-      needsContinuation = true;
+    if (hitReadLimitOnPoll) {
+      break;
     }
+    if (!shouldProcessQueue) {
+      continue;
+    }
+
+    const buildMailboxCPAfterUID = (
+      cutoffUID: number,
+      isFinalIncrementalChunk: boolean
+    ): { cp: MailboxCheckpoint; nextPending: number[] } => {
+      if (inInitPhase) {
+        const remPending = pendingInitUIDs.filter((u) => u > cutoffUID);
+        if (remPending.length > 0) {
+          const cp: MailboxCheckpoint = {
+            uid_validity: activeUidValidity,
+            last_uid: Math.max(trackedLastUID, cutoffUID),
+            initialized: false,
+            init_pending_uids: remPending,
+            init_watermark_uid: initWatermarkUID,
+          };
+          if (initCutoffISO) {
+            cp.init_cutoff_utc = initCutoffISO;
+          }
+          return { cp, nextPending: remPending };
+        }
+        return {
+          cp: {
+            uid_validity: activeUidValidity,
+            last_uid: Math.max(trackedLastUID, cutoffUID, initWatermarkUID),
+            initialized: true,
+          },
+          nextPending: [],
+        };
+      }
+      const nextLast = isFinalIncrementalChunk
+        ? Math.max(trackedLastUID, cutoffUID, incWatermarkUID)
+        : Math.max(trackedLastUID, cutoffUID);
+      return {
+        cp: {
+          uid_validity: activeUidValidity,
+          last_uid: nextLast,
+          initialized: true,
+        },
+        nextPending: [],
+      };
+    };
 
     let mailboxAbortedEarly = false;
     let uidValidityRotatedMidSync = false;
+    let incOffset = 0;
 
-    // Fetch in host-compliant chunks (<= 50 UIDs per fetchMessages call).
-    for (let uOffset = 0; uOffset < pollUIDs.length; uOffset += MAX_FETCH_UIDS_PER_CALL) {
+    // Fetch in small R3-safe chunks (<= FETCH_CHUNK_SIZE = 6 UIDs per fetchMessages call)
+    // so large 450-512 KiB messages always make durable prefix progress well below 6 MiB.
+    while (true) {
+      const queueLen = inInitPhase ? pendingInitUIDs.length : incUIDs.length - incOffset;
+      if (queueLen <= 0) {
+        break;
+      }
+
       if (isSoftBudgetExceeded()) {
         needsContinuation = true;
         mailboxAbortedEarly = true;
         break;
       }
 
-      const chunkUIDs = pollUIDs.slice(uOffset, uOffset + MAX_FETCH_UIDS_PER_CALL);
-      const isLastChunkOfMailbox = uOffset + chunkUIDs.length >= pollUIDs.length;
+      const remRunBudget = cfg.max_messages_per_run - totalFetchedMessages;
+      if (remRunBudget <= 0) {
+        needsContinuation = true;
+        mailboxAbortedEarly = true;
+        break;
+      }
+
+      const chunkSize = Math.min(FETCH_CHUNK_SIZE, remRunBudget, queueLen);
+      const chunkUIDs = inInitPhase
+        ? pendingInitUIDs.slice(0, chunkSize)
+        : incUIDs.slice(incOffset, incOffset + chunkSize);
+      const isLastChunkOfInc = !inInitPhase && incOffset + chunkUIDs.length >= incUIDs.length;
 
       let fetchRes: IMAPFetchResult;
       try {
@@ -1614,11 +1927,21 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }) as IMAPFetchResult;
       } catch (err) {
+        if (isIMAPReadLimitError(err) && runProgressed) {
+          host.log(
+            "warn",
+            "imap-source: hit 6 MiB read limit while fetching " +
+              mailbox +
+              " after advancing prefix; scheduling continuation"
+          );
+          needsContinuation = true;
+          mailboxAbortedEarly = true;
+          break;
+        }
         throw formatImapError(err, cfg);
       }
 
       if (fetchRes.uid_validity !== activeUidValidity) {
-        // Server rotated UIDVALIDITY between poll and fetchMessages; retry on next continuation run.
         host.log(
           "warn",
           "imap-source: UIDVALIDITY rotated mid-sync for mailbox " +
@@ -1635,12 +1958,16 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
         break;
       }
 
+      totalFetchedMessages += chunkUIDs.length;
+      if (!inInitPhase) {
+        incOffset += chunkUIDs.length;
+      }
+
       const fetchedMsgs: IMAPMessageSummary[] = Array.isArray(fetchRes.messages)
         ? fetchRes.messages.slice().sort((a, b) => a.uid - b.uid)
         : [];
-      totalFetchedMessages += fetchedMsgs.length;
 
-      // Filter by exact UTC internal_date during initialization lookback and compute stable keys.
+      // Filter by exact locked UTC cutoff during initialization (including resumed init_pending_uids).
       const candidates: CandidateEmail[] = [];
       let chunkMaxSeenUID = chunkUIDs[chunkUIDs.length - 1];
       for (let i = 0; i < fetchedMsgs.length; i++) {
@@ -1648,9 +1975,9 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
         if (msg.uid > chunkMaxSeenUID) {
           chunkMaxSeenUID = msg.uid;
         }
-        if (isInitMode && cfg.initial_lookback_days > 0) {
+        if (inInitPhase && initCutoffMs !== null) {
           const internalMs = parseRFC5322DateMs(msg.internal_date || "");
-          if (internalMs !== null && internalMs < cutoffMs) {
+          if (internalMs !== null && internalMs < initCutoffMs) {
             continue;
           }
         }
@@ -1676,7 +2003,6 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           break;
         }
 
-        // 1. Collect maximal prefix with unique entity_key, unique external_id, and <= 50 candidates.
         const sliceCands: CandidateEmail[] = [];
         const sliceEntityKeys: string[] = [];
         const seenEK = newNullProtoMap<boolean>();
@@ -1697,13 +2023,11 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           sliceEntityKeys.push(cand.entityKey);
         }
 
-        // 2. Query real DB snapshot right before constructing this batch (zero in-batch seq guessing).
         const existingMap =
           sliceEntityKeys.length > 0
             ? (host.entities.lookup(sliceEntityKeys) as Record<string, EntityLookupSnapshot>)
             : newNullProtoMap<EntityLookupSnapshot>();
 
-        // 3. Build entries lazily while enforcing exact Go JSON byte cap (< 1.5 MiB).
         const batchEntries: EntityBatchEntry[] = [];
         let batchBytes = 2; // "[]"
         let batchEmitCount = 0;
@@ -1719,7 +2043,6 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           let entry: EntityBatchEntry | null = null;
           if (cfg.thread_grouping === "single") {
             if (existing) {
-              // Entity already persisted (e.g. cross-folder duplicate or UIDVALIDITY reset replay).
               consumed += 1;
               if (cand.uid > batchPrefixLastUID) {
                 batchPrefixLastUID = cand.uid;
@@ -1740,7 +2063,6 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
               ),
             };
           } else {
-            // thread mode
             if (!existing) {
               entry = {
                 entity_key: cand.entityKey,
@@ -1756,7 +2078,6 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
                 ),
               };
             } else if (existing.hash === cand.externalId) {
-              // Exact head replay: idempotent skip.
               consumed += 1;
               if (cand.uid > batchPrefixLastUID) {
                 batchPrefixLastUID = cand.uid;
@@ -1795,7 +2116,6 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
               batchEmitCount >= MAX_BATCH_EMIT_COUNT ||
               batchBytes + addedBytes > SAFE_BATCH_MAX_BYTES)
           ) {
-            // Cut batch before sIdx; sIdx will be re-evaluated in the next iteration with fresh lookup.
             break;
           }
 
@@ -1808,26 +2128,30 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           }
         }
 
-        const isFinalBatchOfMailbox =
-          isLastChunkOfMailbox && cursor + consumed >= candidates.length;
+        const isLastSubBatchOfChunk = cursor + consumed >= candidates.length;
+        const prefixCutoffUID = isLastSubBatchOfChunk
+          ? Math.max(batchPrefixLastUID, chunkMaxSeenUID)
+          : batchPrefixLastUID;
 
-        let commitLastUID = batchPrefixLastUID;
-        if (isFinalBatchOfMailbox) {
-          commitLastUID = Math.max(commitLastUID, chunkMaxSeenUID, pollRes.watermark_uid);
-        }
+        const nextState = buildMailboxCPAfterUID(
+          prefixCutoffUID,
+          isLastChunkOfInc && isLastSubBatchOfChunk
+        );
 
         if (batchEntries.length > 0) {
-          const nextMbCP: MailboxCheckpoint = {
-            uid_validity: activeUidValidity,
-            last_uid: commitLastUID,
-            initialized: true,
-          };
-          commitBatchAtomic(batchEntries, mailbox, nextMbCP);
-          trackedLastUID = commitLastUID;
-          mailboxCommittedAny = true;
+          if (batchBytes > maxBatchBytes) {
+            maxBatchBytes = batchBytes;
+          }
+          commitBatchAtomic(batchEntries, mailbox, nextState.cp, nextRRIdx);
+          trackedLastUID = nextState.cp.last_uid;
+          if (inInitPhase) {
+            pendingInitUIDs = nextState.nextPending;
+          }
         } else {
-          // All consumed candidates in this slice were skipped as duplicates.
-          trackedLastUID = commitLastUID;
+          trackedLastUID = nextState.cp.last_uid;
+          if (inInitPhase) {
+            pendingInitUIDs = nextState.nextPending;
+          }
         }
 
         cursor += consumed;
@@ -1836,31 +2160,46 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       if (mailboxAbortedEarly) {
         break;
       }
-      if (chunkMaxSeenUID > trackedLastUID) {
-        trackedLastUID = chunkMaxSeenUID;
+
+      // Persist chunk-level progress even when all messages in this chunk were filtered out or deduped.
+      const endState = buildMailboxCPAfterUID(chunkMaxSeenUID, isLastChunkOfInc);
+      trackedLastUID = endState.cp.last_uid;
+      if (inInitPhase) {
+        pendingInitUIDs = endState.nextPending;
+      }
+      if (!mailboxCheckpointEqual(curCP.mailboxes[mailbox], endState.cp)) {
+        commitBatchAtomic([], mailbox, endState.cp, nextRRIdx);
       }
     }
 
-    // Persist final mailbox checkpoint if not already written by the last commitBatch:
-    // - When completed normally: always persist initialized: true with max(trackedLastUID, watermark_uid).
-    // - When aborted early (soft budget): only advance checkpoint if this mailbox was already initialized
-    //   or had already committed at least one prefix batch, and UIDVALIDITY did not rotate mid-sync.
-    const canPersistFinalCP =
-      !mailboxAbortedEarly || (!uidValidityRotatedMidSync && mailboxCommittedAny);
-    if (canPersistFinalCP) {
-      const finalMbLastUID = mailboxAbortedEarly
-        ? trackedLastUID
-        : Math.max(trackedLastUID, pollRes.watermark_uid);
-      const finalMbCP: MailboxCheckpoint = {
+    // Finalize mailbox checkpoint state at end of mailbox processing.
+    if (inInitPhase) {
+      if (pendingInitUIDs.length > 0) {
+        needsContinuation = true;
+        if (!uidValidityRotatedMidSync) {
+          const pendingCP: MailboxCheckpoint = {
+            uid_validity: activeUidValidity,
+            last_uid: trackedLastUID,
+            initialized: false,
+            init_pending_uids: pendingInitUIDs.slice(),
+            init_watermark_uid: initWatermarkUID,
+          };
+          if (initCutoffISO) {
+            pendingCP.init_cutoff_utc = initCutoffISO;
+          }
+          if (!mailboxCheckpointEqual(curCP.mailboxes[mailbox], pendingCP)) {
+            commitBatchAtomic([], mailbox, pendingCP, nextRRIdx);
+          }
+        }
+      }
+    } else if (!mailboxAbortedEarly) {
+      const finalIncCP: MailboxCheckpoint = {
         uid_validity: activeUidValidity,
-        last_uid: finalMbLastUID,
+        last_uid: Math.max(trackedLastUID, incWatermarkUID),
         initialized: true,
       };
-      const latestPersistedMbCP = hasOwn(curCP.mailboxes, mailbox)
-        ? curCP.mailboxes[mailbox]
-        : undefined;
-      if (!mailboxCheckpointEqual(latestPersistedMbCP, finalMbCP)) {
-        commitBatchAtomic([], mailbox, finalMbCP);
+      if (!mailboxCheckpointEqual(curCP.mailboxes[mailbox], finalIncCP)) {
+        commitBatchAtomic([], mailbox, finalIncCP, nextRRIdx);
       }
     }
 
@@ -1885,6 +2224,8 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
       String(totalDeduplicated) +
       " batches=" +
       String(totalBatches) +
+      " max_batch_bytes=" +
+      String(maxBatchBytes) +
       " continuation=" +
       String(needsContinuation) +
       " next_delay_ms=" +
@@ -1900,6 +2241,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
     revision: currentRev,
     fetched: totalFetchedMessages,
     batches: totalBatches,
+    max_batch_bytes: maxBatchBytes,
     continuation: needsContinuation,
     next_delay_ms: nextDelayMs,
   };

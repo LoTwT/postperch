@@ -301,12 +301,16 @@
 
 ### 5.3 检查点、`internal_date` 窗口精筛与实体去重建模
 
-1. **多文件夹 `UIDVALIDITY + initialized + last_uid` 检查点**：
-   - 每个配置文件夹独立记录 `{ uid_validity, initialized, last_uid }`；
-   - **`initialized != true`（首次同步或检测到 `uid_validity` 变更重置后）**：调用 `host.imap.poll` 时**必须省略 `after_uid`**（`initial_lookback_days > 0` 时附带 `since_date`，为 `0` 时亦省略 `since_date`）；成功提交后写入 `initialized: true` 与 `last_uid: watermark_uid`；
+1. **多文件夹 `UIDVALIDITY + initialized + last_uid` 可恢复检查点与公平轮转**：
+   - 顶层检查点 v1 记录 `{ schema_version: 1, mailboxes: { [mb]: { uid_validity, initialized, last_uid, init_pending_uids?, init_cutoff_utc?, init_watermark_uid? } }, next_mailbox_index? }`；
+   - **多文件夹防饥饿轮转**：当配置多个文件夹时，按可选 `next_mailbox_index`（默认 `0`）环形轮转遍历，每次提交原子推进 `next_mailbox_index = (curIdx + 1) % mailboxes.length`，防止首个高流量文件夹持续来信饿死后续文件夹；
+   - **`initialized != true`（首次同步、可恢复初始化续传或检测到 `uid_validity` 变更重置后）**：
+     - 尚无 `init_pending_uids` 时，若本轮运行预算已耗尽则暂不 `poll` 直接续传；否则**始终以用户完整 `max_initial_messages_per_mailbox`（绝不用剩余运行预算缩小）**调用 `host.imap.poll` 并**省略 `after_uid`**（`initial_lookback_days > 0` 时附带 `since_date`，为 `0` 时亦省略 `since_date`）；
+     - 若返回 `uids` 为空，立即落盘 `{ uid_validity, last_uid: watermark_uid, initialized: true }`；否则将 `init_pending_uids`（升序待处理 UID 队列）、`init_cutoff_utc`（固化的 UTC 回看截止时间）与 `init_watermark_uid` 纳入可恢复队列并保持 `initialized: false`；
+     - 续传恢复 `init_pending_uids` 时，先轻量校验 `uid_validity`（变更则重启初始化），再按 `FETCH_CHUNK_SIZE = 6` 分块消费并**全程沿用固化的 `init_cutoff_utc` 执行 `internal_date >= init_cutoff_utc` 二次精筛**；每提交一批即从 `init_pending_uids` 剔除已处理 UID（含被时间窗过滤掉的 UID）并推进 `last_uid`；**仅当 `init_pending_uids` 全部消费完毕**才原子落盘 `initialized: true`、`last_uid: max(last_uid, init_watermark_uid)` 并清除全部 `init_*` 字段；
    - **`initialized == true`（增量轮询，含空箱初始化得到的 `last_uid == 0`）**：调用 `host.imap.poll` 时**必须显式传入 `after_uid: last_uid`**（例如 `after_uid: 0`），确保原本为空的邮箱随后收到 UID 1 新邮件时绝不漏收；
-   - **首次回看窗口精筛**：由于 IMAP `SINCE` 协议搜索仅按日期（忽略时区），首次回看时插件按宿主返回的精确 UTC `internal_date >= cutoffUTC` 执行二次精筛；
-   - **按实际序列化字节动态拆批与单条安全截断**：插件以**最终 UTF-8 JSON 序列化字节数（按 Go `encoding/json` 转义口径严格 `< 1.5 MiB` 留安全余量，且每批 `emit <= 50` 条、总条目 `<= 100`）**作为实际拆批依据，自动拆为多个顺序批次提交并强制携带 `expected_revision` CAS；若单封邮件在 Markdown 与 JSON 转义（如极端大量双引号/反斜杠）后单条 Entry 仍逼近或超出单批安全上限，插件对其渲染后的 `content` 按 UTF-8 码点边界安全截断并附加截断提示，保证单条可落库、绝不因 `1.5 MiB` 拒批或漏信；若某文件夹 `poll.truncated == true` 或单轮运行触达 `22s` 软超时，仅将已成功提交批次对应的 `last_uid` 原子写入检查点并返回 `next_delay_ms: 10000` 平滑续传。
+   - **首次回看窗口精筛**：由于 IMAP `SINCE` 协议搜索仅按日期（忽略时区），首次回看及跨轮恢复时插件均按宿主返回的精确 UTC `internal_date >= init_cutoff_utc` 执行二次精筛；
+   - **小分块拉取、6 MiB 读上限续传与按实际序列化字节动态拆批**：插件每次 `host.imap.fetchMessages` 以 `FETCH_CHUNK_SIZE = 6` 小分块拉取并立即提交前缀进度（确保多封 450–512 KiB 大正文邮件亦可在 6 MiB 宿主连接读上限内稳定推进；若本轮已有前缀推进后后续分块触发宿主 6 MiB 读上限，优雅中止本轮并返回 `next_delay_ms: 10000` 由下轮全新连接续传，零停滞）；每批严格以**最终 UTF-8 JSON 序列化字节数（按 Go `encoding/json` 转义口径严格 `< 1.5 MiB` 留安全余量，且每批 `emit <= 50` 条、总条目 `<= 100`）**作为实际拆批依据，强制携带 `expected_revision` CAS；若单封邮件在 Markdown 与 JSON 转义后仍逼近单批安全上限，按 UTF-8 码点边界安全截断 `content` 并附截断提示；若触达 `max_messages_per_run`、`poll.truncated == true`、`22s` 软超时、剩余 `init_pending_uids` 或推进后 6 MiB 读上限，均原子落盘当前前缀状态并返回 `next_delay_ms: 10000` 平滑续传。
 2. **稳定防抢注 `external_id`**：
    - 存在非空 `message_id` 时：
      `mail:msg:<sha256_32(lowercase(message_id) + "\x00" + internal_date + "\x00" + lowercase(first_from_addr))>`

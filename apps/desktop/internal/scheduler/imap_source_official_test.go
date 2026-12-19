@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
@@ -37,10 +38,15 @@ func (m *officialIMAPMemLiteral) Read(p []byte) (int, error) { return m.r.Read(p
 func (m *officialIMAPMemLiteral) Size() int64                { return m.size }
 
 // uidValidityOverrideSession wraps an imapmemserver session so tests can deterministically
-// rotate UIDVALIDITY without sleeping on Unix-second boundaries.
+// rotate UIDVALIDITY without sleeping on Unix-second boundaries and optionally inject a
+// one-shot slow Fetch delay to exercise the real 22s soft timeout.
 type uidValidityOverrideSession struct {
 	imapserver.Session
-	offset *atomic.Uint32
+	offset          *atomic.Uint32
+	slowFetchTarget *atomic.Int64
+	slowFetchCount  *atomic.Int64
+	slowFetchDelay  time.Duration
+	doneCh          <-chan struct{}
 }
 
 func (s *uidValidityOverrideSession) Select(mailbox string, options *imap.SelectOptions) (*imap.SelectData, error) {
@@ -51,6 +57,27 @@ func (s *uidValidityOverrideSession) Select(mailbox string, options *imap.Select
 	cp := *data
 	cp.UIDValidity += s.offset.Load()
 	return &cp, nil
+}
+
+func (s *uidValidityOverrideSession) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error {
+	if s.slowFetchTarget != nil && s.slowFetchDelay > 0 {
+		target := s.slowFetchTarget.Load()
+		// Trigger only on Stage-2 body part fetches (options without BodyStructure).
+		if target > 0 && options != nil && options.BodyStructure == nil && len(options.BodySection) > 0 {
+			n := s.slowFetchCount.Add(1)
+			if n == target {
+				s.slowFetchTarget.Store(0) // one-shot
+				timer := time.NewTimer(s.slowFetchDelay)
+				select {
+				case <-timer.C:
+				case <-s.doneCh:
+					timer.Stop()
+					return context.Canceled
+				}
+			}
+		}
+	}
+	return s.Session.Fetch(w, numSet, options)
 }
 
 type officialIMAPTestEnv struct {
@@ -66,6 +93,10 @@ type officialIMAPTestEnv struct {
 	memSrv            *imapmemserver.Server
 	user              *imapmemserver.User
 	uidValidityOffset atomic.Uint32
+	slowFetchTarget   atomic.Int64
+	slowFetchCount    atomic.Int64
+	slowFetchDelay    time.Duration
+	doneCh            chan struct{}
 
 	st        *store.SQLiteStore
 	bus       *service.ResourceEventBus
@@ -94,6 +125,7 @@ func newOfficialIMAPTestEnv(t *testing.T, host, username, password string) *offi
 		rootPool: &tls.Config{RootCAs: pool, ServerName: host, MinVersion: tls.VersionTLS12},
 		memSrv:   memSrv,
 		user:     u,
+		doneCh:   make(chan struct{}),
 		publicIP: "93.184.216.42",
 	}
 
@@ -109,10 +141,15 @@ func newOfficialIMAPTestEnv(t *testing.T, host, username, password string) *offi
 		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
 			env.memMu.RLock()
 			curMem := env.memSrv
+			delay := env.slowFetchDelay
 			env.memMu.RUnlock()
 			return &uidValidityOverrideSession{
-				Session: curMem.NewSession(),
-				offset:  &env.uidValidityOffset,
+				Session:         curMem.NewSession(),
+				offset:          &env.uidValidityOffset,
+				slowFetchTarget: &env.slowFetchTarget,
+				slowFetchCount:  &env.slowFetchCount,
+				slowFetchDelay:  delay,
+				doneCh:          env.doneCh,
 			}, nil, nil
 		},
 		Caps: imap.CapSet{
@@ -169,6 +206,7 @@ func newOfficialIMAPTestEnv(t *testing.T, host, username, password string) *offi
 	env.mgr = mgr
 
 	t.Cleanup(func() {
+		close(env.doneCh)
 		mgr.Close(context.Background())
 		detach()
 		bus.Wait()
@@ -861,18 +899,18 @@ func TestOfficialIMAPSourceExtremeJSONEscapingBloatDynamicSplitR4(t *testing.T) 
 	now := time.Now().UTC().Truncate(time.Second)
 	env := newOfficialIMAPTestEnv(t, "imap.bloat.example", "u@example.com", "pw-bloat")
 
-	// Each body is ~20 KiB of characters that expand heavily under Markdown escaping (\ -> \\, < -> \<)
-	// AND Go encoding/json escaping (" -> \", \ -> \\, < -> \u003c, > -> \u003e, & -> \u0026).
-	// 50 * 20 KiB = ~1 MiB raw text -> > 3 MiB serialized JSON total -> MUST split into multiple < 1.5 MiB batches.
-	bloatUnit := `"\\\<>&&"\\\<>&&"\\\<>&&`
-	bloatBody := strings.Repeat(bloatUnit, 850) // ~20.4 KiB per email
+	// Each body is ~20 KiB of characters (including 4-byte UTF-8 Emoji surrogate pairs) that expand
+	// heavily under Markdown escaping (\ -> \\, < -> \<) AND Go encoding/json escaping
+	// (" -> \", \ -> \\, < -> \u003c, > -> \u003e, & -> \u0026).
+	bloatUnit := `"\\\<>&&🚀"\\\<>&&🎉`
+	bloatBody := strings.Repeat(bloatUnit, 800) // ~20.8 KiB per email
 	longTo := strings.Repeat("Recipient Name <r@example.com>, ", 20) + "Final <final@example.com>"
 	for i := 1; i <= 50; i++ {
 		raw := strings.Join([]string{
 			fmt.Sprintf("Message-ID: <bloat-%02d@example.com>", i),
 			fmt.Sprintf("From: Sender %02d <sender%02d@example.com>", i, i),
 			"To: " + longTo,
-			fmt.Sprintf("Subject: Extreme Escaping Bloat #%02d %s", i, strings.Repeat(`"\\<&>`, 20)),
+			fmt.Sprintf("Subject: Extreme Escaping Bloat #%02d 🚀 %s", i, strings.Repeat(`"\\<&>`, 20)),
 			"Date: " + now.Add(-time.Duration(60-i)*time.Minute).Format(time.RFC1123Z),
 			"MIME-Version: 1.0",
 			`Content-Type: multipart/mixed; boundary="BLT"`,
@@ -914,10 +952,135 @@ func TestOfficialIMAPSourceExtremeJSONEscapingBloatDynamicSplitR4(t *testing.T) 
 	if batches < 2 {
 		t.Fatalf("expected dynamic splitting into >= 2 batches (< 1.5 MiB each), got batches=%d", batches)
 	}
+	maxBatchBytes := int(extractNumber(rawMap["max_batch_bytes"]))
+	if maxBatchBytes <= 0 || maxBatchBytes >= domain.MaxBatchSerializedBytes {
+		t.Fatalf("reported max_batch_bytes = %d, want 0 < bytes < %d", maxBatchBytes, domain.MaxBatchSerializedBytes)
+	}
 	cp := env.readCheckpoint(inst.InstanceID)["mailboxes"].(map[string]any)["INBOX"].(map[string]any)
 	if cp["last_uid"].(float64) != 50 {
 		t.Fatalf("expected checkpoint last_uid=50, got %#v", cp)
 	}
+
+	// Verify UTF-8 validity (no split Emoji surrogate pairs / U+FFFD) across all 50 stored messages,
+	// including actual Go json.Marshal size verification per message.
+	allMsgs, err := env.st.MessageList(ctx, domain.MessageListInput{Limit: domain.Ptr(100)})
+	if err != nil || len(allMsgs.Messages) != 50 {
+		t.Fatalf("MessageList expected 50 messages, got %d (err=%v)", len(allMsgs.Messages), err)
+	}
+	for _, m := range allMsgs.Messages {
+		if !utf8.ValidString(m.Title) || strings.ContainsRune(m.Title, '\uFFFD') {
+			t.Fatalf("message %s has invalid UTF-8 or U+FFFD in title", m.ExternalID)
+		}
+		if !utf8.ValidString(m.Content) || strings.ContainsRune(m.Content, '\uFFFD') {
+			t.Fatalf("message %s has invalid UTF-8 or U+FFFD in content", m.ExternalID)
+		}
+	}
+
+	// F2: Verify actual Go encoding/json serialized batch byte size < 1.5 MiB using a recording BatchCommitter
+	// directly against the real embedded imap-source.ts (including Emoji surrogate-pair safe title truncation).
+	imapItem, ok := official.OfficialCatalog().Get("postperch.imap-source")
+	if !ok {
+		t.Fatal("postperch.imap-source missing from OfficialCatalog")
+	}
+	recCommitter := &recordingJSONBatchCommitter{}
+	cfgMap := map[string]any{
+		"imap_host":                        env.host,
+		"imap_port":                        env.port,
+		"username":                         env.username,
+		"mailboxes":                        []string{"INBOX"},
+		"max_initial_messages_per_mailbox": 50,
+		"max_messages_per_run":             50,
+		"initial_lookback_days":            7,
+	}
+	approval, err := plugins.NewApprovalRecord(&imapItem.Manifest, imapItem.SourceBytes, cfgMap, now)
+	if err != nil {
+		t.Fatalf("NewApprovalRecord: %v", err)
+	}
+	approval.BindIMAPCredential(*approval.ApprovedIMAPEndpoint)
+	sb, err := plugins.NewSandbox(plugins.SandboxOptions{
+		InstanceID:     "rec-bloat-check",
+		Manifest:       &imapItem.Manifest,
+		Source:         imapItem.SourceBytes,
+		Approval:       approval,
+		Config:         cfgMap,
+		SecretProvider: NewSecretsStoreProvider(env.secStore),
+		BatchCommitter: recCommitter,
+		EntityLookup:   &emptyEntityLookup{},
+		TLSRootCAs:     env.rootPool.RootCAs,
+		Resolver:       staticIMAPResolver{strings.ToLower(env.host): {{IP: net.ParseIP(env.publicIP)}}},
+		RawDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, env.addr)
+		},
+		ProxyMode: domain.NetworkProxyModeDirect,
+	})
+	if err != nil {
+		t.Fatalf("NewSandbox: %v", err)
+	}
+	defer sb.Close()
+	_ = env.secStore.Set(pluginSecretKey("rec-bloat-check", "imap_password"), []byte(env.password))
+
+	// Append one extra message with an oversized Emoji-rich subject to exercise UTF-8 surrogate-pair truncation.
+	env.appendMail("INBOX", makeRawRFC822(map[string]string{
+		"Message-ID": "<emoji-trunc@example.com>",
+		"From":       "emoji@example.com",
+		"Subject":    strings.Repeat("🚀", 200), // 800 bytes -> must truncate cleanly at <= 512B without splitting surrogate pair
+		"Date":       now.Format(time.RFC1123Z),
+	}, strings.Repeat("🎉🚀<>\"\\", 500)), now)
+
+	if _, err := sb.Call(ctx, "sync", map[string]any{"instance_id": "rec-bloat-check", "revision": 0}); err != nil {
+		t.Fatalf("recording sandbox sync failed: %v", err)
+	}
+	if len(recCommitter.batchJSONSizes) < 2 {
+		t.Fatalf("expected >= 2 recorded batches, got %d", len(recCommitter.batchJSONSizes))
+	}
+	for i, sz := range recCommitter.batchJSONSizes {
+		if sz <= 0 || sz >= domain.MaxBatchSerializedBytes {
+			t.Fatalf("batch[%d] actual Go json.Marshal size = %d bytes, MUST be strictly < %d (1.5 MiB)", i, sz, domain.MaxBatchSerializedBytes)
+		}
+	}
+	if !recCommitter.sawTruncatedEmojiTitle {
+		t.Fatal("expected emoji subject message to be committed and validated for clean UTF-8 truncation")
+	}
+}
+
+type emptyEntityLookup struct{}
+
+func (*emptyEntityLookup) LookupEntities(_ context.Context, _ string, _ []string) (map[string]domain.EntityLookupSnapshot, error) {
+	return map[string]domain.EntityLookupSnapshot{}, nil
+}
+
+type recordingJSONBatchCommitter struct {
+	rev                    int64
+	batchJSONSizes         []int
+	sawTruncatedEmojiTitle bool
+}
+
+func (r *recordingJSONBatchCommitter) CommitBatch(_ context.Context, req plugins.BatchCommitRequest) (plugins.BatchCommitResult, error) {
+	raw, err := json.Marshal(req.Messages)
+	if err != nil {
+		return plugins.BatchCommitResult{}, err
+	}
+	r.batchJSONSizes = append(r.batchJSONSizes, len(raw))
+	for _, m := range req.Messages {
+		if emit, ok := m["emit"].(map[string]any); ok {
+			title, _ := emit["title"].(string)
+			content, _ := emit["content"].(string)
+			if !utf8.ValidString(title) || strings.ContainsRune(title, '\uFFFD') {
+				return plugins.BatchCommitResult{}, fmt.Errorf("invalid UTF-8/U+FFFD in title: %q", title)
+			}
+			if !utf8.ValidString(content) || strings.ContainsRune(content, '\uFFFD') {
+				return plugins.BatchCommitResult{}, fmt.Errorf("invalid UTF-8/U+FFFD in content")
+			}
+			if strings.HasPrefix(title, "🚀🚀🚀") && len(title) <= 512 {
+				r.sawTruncatedEmojiTitle = true
+			}
+		}
+	}
+	r.rev++
+	return plugins.BatchCommitResult{
+		Committed: len(req.Messages),
+		Revision:  r.rev,
+	}, nil
 }
 
 // TestOfficialIMAPSourceContinuationAndTestConnectionDiagnostics verifies:
@@ -967,7 +1130,8 @@ func TestOfficialIMAPSourceContinuationAndTestConnectionDiagnostics(t *testing.T
 
 	t.Run("testConnection_ok_missing_mailbox_and_auth_fail_zero_writes", func(t *testing.T) {
 		env := newOfficialIMAPTestEnv(t, "imap.tc.example", "alice@example.com", "correct-app-pass")
-		for i := 1; i <= 10; i++ {
+		// Create 13 additional mailboxes alongside INBOX -> 14 total available mailboxes (F2).
+		for i := 1; i <= 13; i++ {
 			env.createMailbox(fmt.Sprintf("Folder%02d", i))
 		}
 		env.appendMail("INBOX", makeRawRFC822(map[string]string{
@@ -995,7 +1159,7 @@ func TestOfficialIMAPSourceContinuationAndTestConnectionDiagnostics(t *testing.T
 			}
 		}
 
-		// 2. Missing configured mailbox -> Chinese error listing up to 8 server mailboxes
+		// 2. Missing configured mailbox -> Chinese error listing EXACTLY 8 of 14 available mailboxes (F2)
 		instMissing := env.installOfficialIMAP(map[string]any{
 			"mailboxes": []string{"INBOX", "NoSuchBox"},
 		}, "")
@@ -1003,8 +1167,15 @@ func TestOfficialIMAPSourceContinuationAndTestConnectionDiagnostics(t *testing.T
 		if err == nil {
 			t.Fatal("expected error for missing mailbox NoSuchBox")
 		}
-		if !strings.Contains(err.Error(), "NoSuchBox") || !strings.Contains(err.Error(), "服务端可用文件夹参考") {
-			t.Fatalf("expected missing mailbox Chinese suggestion error, got: %v", err)
+		errText := err.Error()
+		if !strings.Contains(errText, "NoSuchBox") || !strings.Contains(errText, "服务端可用文件夹参考：") || !strings.Contains(errText, "等共 14 个") {
+			t.Fatalf("expected missing mailbox Chinese suggestion error with 14 total folders, got: %v", err)
+		}
+		_, afterHint, _ := strings.Cut(errText, "服务端可用文件夹参考：")
+		suggestedList, _, _ := strings.Cut(afterHint, " 等共 ")
+		suggestedItems := strings.Split(suggestedList, "、")
+		if len(suggestedItems) != 8 {
+			t.Fatalf("expected suggestion list truncated to exact 8 folders, got %d (%v) in error: %s", len(suggestedItems), suggestedItems, errText)
 		}
 
 		// 3. Wrong password -> AUTHENTICATIONFAILED Chinese guidance
@@ -1054,4 +1225,387 @@ func TestOfficialIMAPSourceContinuationAndTestConnectionDiagnostics(t *testing.T
 			t.Fatalf("expected 0 dials on credential endpoint mismatch, got %d", env.dialCount.Load()-dialsBefore)
 		}
 	})
+}
+
+// TestOfficialIMAPSourceMultiMailboxResumableInitR1 verifies that multi-mailbox initial sync
+// never shrinks poll.limit by remainingRunBudget and never drops earlier UIDs in subsequent
+// mailboxes when the first mailbox consumes most of max_messages_per_run (R1).
+func TestOfficialIMAPSourceMultiMailboxResumableInitR1(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("default_budget_50_inbox49_other3", func(t *testing.T) {
+		env := newOfficialIMAPTestEnv(t, "imap.r1-50.example", "u@example.com", "pw-r1-50")
+		env.createMailbox("Other")
+		for i := 1; i <= 49; i++ {
+			env.appendMail("INBOX", makeRawRFC822(map[string]string{
+				"Message-ID": fmt.Sprintf("<r1-inbox-%02d@example.com>", i),
+				"From":       "inbox@example.com",
+				"Subject":    fmt.Sprintf("INBOX #%02d", i),
+				"Date":       now.Add(-time.Duration(60-i) * time.Minute).Format(time.RFC1123Z),
+			}, "inbox body"), now.Add(-time.Duration(60-i)*time.Minute))
+		}
+		for i := 1; i <= 3; i++ {
+			env.appendMail("Other", makeRawRFC822(map[string]string{
+				"Message-ID": fmt.Sprintf("<r1-other-%02d@example.com>", i),
+				"From":       "other@example.com",
+				"Subject":    fmt.Sprintf("Other #%02d", i),
+				"Date":       now.Add(-time.Duration(10-i) * time.Minute).Format(time.RFC1123Z),
+			}, "other body"), now.Add(-time.Duration(10-i)*time.Minute))
+		}
+
+		inst := env.installOfficialIMAP(map[string]any{
+			"mailboxes":                        []string{"INBOX", "Other"},
+			"max_initial_messages_per_mailbox": 50,
+			"max_messages_per_run":             50,
+			"initial_lookback_days":            7,
+		}, "")
+
+		sum1, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("SyncNow #1: %v", err)
+		}
+		if sum1.Committed != 50 || sum1.NextDelay != 10*time.Second {
+			t.Fatalf("Run #1 expected committed=50 nextDelay=10s, got committed=%d nextDelay=%v", sum1.Committed, sum1.NextDelay)
+		}
+		boxes1 := env.readCheckpoint(inst.InstanceID)["mailboxes"].(map[string]any)
+		otherCP1 := boxes1["Other"].(map[string]any)
+		if otherCP1["initialized"] != false {
+			t.Fatalf("Other must remain initialized=false with pending UIDs after Run #1, got %#v", otherCP1)
+		}
+		pending1, ok := otherCP1["init_pending_uids"].([]any)
+		if !ok || len(pending1) != 2 || pending1[0].(float64) != 2 || pending1[1].(float64) != 3 {
+			t.Fatalf("Other init_pending_uids = %#v, want [2, 3]", otherCP1["init_pending_uids"])
+		}
+
+		sum2, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("SyncNow #2: %v", err)
+		}
+		if sum2.Committed != 2 {
+			t.Fatalf("Run #2 expected remaining 2 emails from Other committed, got %d", sum2.Committed)
+		}
+		otherCP2 := env.readCheckpoint(inst.InstanceID)["mailboxes"].(map[string]any)["Other"].(map[string]any)
+		if otherCP2["initialized"] != true || otherCP2["last_uid"].(float64) != 3 {
+			t.Fatalf("Other final checkpoint = %#v, want initialized=true last_uid=3", otherCP2)
+		}
+		if _, hasPending := otherCP2["init_pending_uids"]; hasPending {
+			t.Fatalf("init_pending_uids must be cleared once initialized=true: %#v", otherCP2)
+		}
+		allMsgs, err := env.st.MessageList(ctx, domain.MessageListInput{Limit: domain.Ptr(100)})
+		if err != nil || len(allMsgs.Messages) != 52 {
+			t.Fatalf("expected all 52 messages (49 INBOX + 3 Other, zero missed), got %d (err=%v)", len(allMsgs.Messages), err)
+		}
+	})
+
+	t.Run("small_budget_3_inbox2_other3", func(t *testing.T) {
+		env := newOfficialIMAPTestEnv(t, "imap.r1-3.example", "u@example.com", "pw-r1-3")
+		env.createMailbox("Other")
+		for i := 1; i <= 2; i++ {
+			env.appendMail("INBOX", makeRawRFC822(map[string]string{
+				"Message-ID": fmt.Sprintf("<r1s-inbox-%d@example.com>", i),
+				"From":       "i@example.com",
+				"Subject":    fmt.Sprintf("I%d", i),
+				"Date":       now.Add(-time.Duration(10-i) * time.Minute).Format(time.RFC1123Z),
+			}, "body"), now.Add(-time.Duration(10-i)*time.Minute))
+		}
+		for i := 1; i <= 3; i++ {
+			env.appendMail("Other", makeRawRFC822(map[string]string{
+				"Message-ID": fmt.Sprintf("<r1s-other-%d@example.com>", i),
+				"From":       "o@example.com",
+				"Subject":    fmt.Sprintf("O%d", i),
+				"Date":       now.Add(-time.Duration(10-i) * time.Minute).Format(time.RFC1123Z),
+			}, "body"), now.Add(-time.Duration(10-i)*time.Minute))
+		}
+
+		inst := env.installOfficialIMAP(map[string]any{
+			"mailboxes":                        []string{"INBOX", "Other"},
+			"max_initial_messages_per_mailbox": 50,
+			"max_messages_per_run":             3,
+			"initial_lookback_days":            7,
+		}, "")
+
+		sum1, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || sum1.Committed != 3 || sum1.NextDelay != 10*time.Second {
+			t.Fatalf("Run #1: sum=%+v err=%v", sum1, err)
+		}
+		sum2, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil || sum2.Committed != 2 {
+			t.Fatalf("Run #2: sum=%+v err=%v", sum2, err)
+		}
+		allMsgs, err := env.st.MessageList(ctx, domain.MessageListInput{Limit: domain.Ptr(20)})
+		if err != nil || len(allMsgs.Messages) != 5 {
+			t.Fatalf("expected all 5 messages (2 INBOX + 3 Other), got %d (err=%v)", len(allMsgs.Messages), err)
+		}
+	})
+}
+
+// TestOfficialIMAPSourceRealSoftTimeoutResumableInitCutoffR2 verifies that hitting the real 22s
+// soft time budget mid-initialization preserves initialized: false + init_pending_uids +
+// locked init_cutoff_utc so the resumed run still filters out UID 51 (25h old, outside 1-day lookback)
+// while importing UID 52 (1h old), resulting in exact 51 persisted messages (R2).
+func TestOfficialIMAPSourceRealSoftTimeoutResumableInitCutoffR2(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env := newOfficialIMAPTestEnv(t, "imap.r2-soft.example", "u@example.com", "pw-r2")
+	env.slowFetchDelay = 22200 * time.Millisecond
+	env.slowFetchTarget.Store(2) // Stall 2nd Stage-2 FETCH chunk past the 22s soft budget (well under 30s hard timeout)
+
+	for i := 1; i <= 50; i++ {
+		env.appendMail("INBOX", makeRawRFC822(map[string]string{
+			"Message-ID": fmt.Sprintf("<r2-in-%02d@example.com>", i),
+			"From":       "a@example.com",
+			"Subject":    fmt.Sprintf("Inside Window UID%02d", i),
+			"Date":       now.Add(-2 * time.Hour).Format(time.RFC1123Z),
+		}, "within 1 day"), now.Add(-2*time.Hour))
+	}
+	// UID 51: 25 hours ago (outside 1-day exact cutoff, but matched by padded SINCE!)
+	env.appendMail("INBOX", makeRawRFC822(map[string]string{
+		"Message-ID": "<r2-out-51@example.com>",
+		"From":       "a@example.com",
+		"Subject":    "Outside 25h Cutoff UID51",
+		"Date":       now.Add(-25 * time.Hour).Format(time.RFC1123Z),
+	}, "must be filtered out on resumed init"), now.Add(-25*time.Hour))
+	// UID 52: 1 hour ago (inside 1-day cutoff)
+	env.appendMail("INBOX", makeRawRFC822(map[string]string{
+		"Message-ID": "<r2-in-52@example.com>",
+		"From":       "a@example.com",
+		"Subject":    "Inside Window UID52",
+		"Date":       now.Add(-1 * time.Hour).Format(time.RFC1123Z),
+	}, "must be imported on resumed init"), now.Add(-1*time.Hour))
+
+	inst := env.installOfficialIMAP(map[string]any{
+		"mailboxes":                        []string{"INBOX"},
+		"initial_lookback_days":            1,
+		"max_initial_messages_per_mailbox": 60,
+		"max_messages_per_run":             60,
+	}, "")
+
+	// Run #1: commits Chunk 1, hits real 22s soft timeout on Chunk 2, saves initialized: false + init_pending_uids + init_cutoff_utc
+	sum1, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("SyncNow #1 (real 22s soft timeout): %v", err)
+	}
+	if sum1.Committed < 6 || sum1.Committed >= 51 || sum1.NextDelay != 10*time.Second {
+		t.Fatalf("Run #1 expected partial commit (6..50) + 10s continuation, got committed=%d nextDelay=%v", sum1.Committed, sum1.NextDelay)
+	}
+	cp1 := env.readCheckpoint(inst.InstanceID)["mailboxes"].(map[string]any)["INBOX"].(map[string]any)
+	if cp1["initialized"] != false {
+		t.Fatalf("after soft timeout mid-init, initialized MUST stay false, got %#v", cp1)
+	}
+	if cutoffStr, _ := cp1["init_cutoff_utc"].(string); cutoffStr == "" {
+		t.Fatalf("expected locked init_cutoff_utc in resumable checkpoint, got %#v", cp1)
+	}
+	pending1, _ := cp1["init_pending_uids"].([]any)
+	if len(pending1) == 0 {
+		t.Fatalf("expected non-empty init_pending_uids after soft timeout, got %#v", cp1)
+	}
+
+	// Run #2 (fast, no delay): resumes init_pending_uids with locked init_cutoff_utc -> filters UID 51, imports UID 52!
+	sum2, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("SyncNow #2 (resume init): %v", err)
+	}
+	if sum1.Committed+sum2.Committed != 51 {
+		t.Fatalf("expected exact 51 total committed (UID 51 filtered, UID 52 imported), got %d + %d = %d",
+			sum1.Committed, sum2.Committed, sum1.Committed+sum2.Committed)
+	}
+	cp2 := env.readCheckpoint(inst.InstanceID)["mailboxes"].(map[string]any)["INBOX"].(map[string]any)
+	if cp2["initialized"] != true || cp2["last_uid"].(float64) != 52 {
+		t.Fatalf("final checkpoint after resumed init = %#v, want initialized=true last_uid=52", cp2)
+	}
+	if _, hasPending := cp2["init_pending_uids"]; hasPending {
+		t.Fatalf("init_pending_uids must be cleared after completion: %#v", cp2)
+	}
+	allMsgs, err := env.st.MessageList(ctx, domain.MessageListInput{Limit: domain.Ptr(100)})
+	if err != nil || len(allMsgs.Messages) != 51 {
+		t.Fatalf("expected exact 51 persisted messages, got %d (err=%v)", len(allMsgs.Messages), err)
+	}
+	sawUID52 := false
+	for _, m := range allMsgs.Messages {
+		if m.Title == "Outside 25h Cutoff UID51" {
+			t.Fatal("R2 violation: 25h-old UID 51 leaked into inbox after soft-timeout resumption!")
+		}
+		if m.Title == "Inside Window UID52" {
+			sawUID52 = true
+		}
+	}
+	if !sawUID52 {
+		t.Fatal("expected UID 52 (1h old) to be imported on resumed init")
+	}
+}
+
+// TestOfficialIMAPSourceLargeMessages6MiBContinuationR3 verifies that 16 emails each with a
+// 450 KiB plain-text body (7.2 MiB total > 6 MiB host countingConn limit) make durable prefix
+// progress via FETCH_CHUNK_SIZE=6 and continue smoothly across runs with zero stall (R3).
+func TestOfficialIMAPSourceLargeMessages6MiBContinuationR3(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	body450KiB := strings.Repeat("LargeEmailBodyLine-0123456789ABCDEF\r\n", 12450) // ~460 KiB (< 512 KiB part cap)
+
+	t.Run("incremental_16x450KiB_zero_stall", func(t *testing.T) {
+		env := newOfficialIMAPTestEnv(t, "imap.r3-inc.example", "u@example.com", "pw-r3-inc")
+		inst := env.installOfficialIMAP(map[string]any{
+			"mailboxes":            []string{"INBOX"},
+			"max_messages_per_run": 50,
+		}, "")
+		// Empty init (last_uid = 0, initialized = true)
+		if _, err := env.mgr.SyncNow(ctx, inst.InstanceID); err != nil {
+			t.Fatalf("empty init SyncNow: %v", err)
+		}
+
+		for i := 1; i <= 16; i++ {
+			env.appendMail("INBOX", makeRawRFC822(map[string]string{
+				"Message-ID": fmt.Sprintf("<r3-inc-%02d@example.com>", i),
+				"From":       "big@example.com",
+				"Subject":    fmt.Sprintf("Big Incremental #%02d", i),
+				"Date":       now.Add(-time.Duration(20-i) * time.Minute).Format(time.RFC1123Z),
+			}, body450KiB), now.Add(-time.Duration(20-i)*time.Minute))
+		}
+
+		totalCommitted := 0
+		rounds := 0
+		for rounds < 5 {
+			rounds++
+			sum, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+			if err != nil {
+				t.Fatalf("round %d SyncNow failed (must continue smoothly on 6 MiB read limit): %v", rounds, err)
+			}
+			if sum.Committed <= 0 {
+				t.Fatalf("round %d made zero progress (stalled!)", rounds)
+			}
+			totalCommitted += sum.Committed
+			if rounds == 1 && sum.NextDelay != 10*time.Second {
+				t.Fatalf("round 1 expected 10s continuation after 6 MiB limit, got %v", sum.NextDelay)
+			}
+			if totalCommitted >= 16 {
+				break
+			}
+		}
+		if totalCommitted != 16 || rounds < 2 {
+			t.Fatalf("expected 16 committed across >= 2 continuation rounds, got committed=%d rounds=%d", totalCommitted, rounds)
+		}
+		cp := env.readCheckpoint(inst.InstanceID)["mailboxes"].(map[string]any)["INBOX"].(map[string]any)
+		if cp["last_uid"].(float64) != 16 || cp["initialized"] != true {
+			t.Fatalf("final checkpoint = %#v, want last_uid=16 initialized=true", cp)
+		}
+	})
+
+	t.Run("initial_sync_16x450KiB_zero_stall", func(t *testing.T) {
+		env := newOfficialIMAPTestEnv(t, "imap.r3-init.example", "u@example.com", "pw-r3-init")
+		for i := 1; i <= 16; i++ {
+			env.appendMail("INBOX", makeRawRFC822(map[string]string{
+				"Message-ID": fmt.Sprintf("<r3-init-%02d@example.com>", i),
+				"From":       "big@example.com",
+				"Subject":    fmt.Sprintf("Big Initial #%02d", i),
+				"Date":       now.Add(-time.Duration(20-i) * time.Minute).Format(time.RFC1123Z),
+			}, body450KiB), now.Add(-time.Duration(20-i)*time.Minute))
+		}
+
+		inst := env.installOfficialIMAP(map[string]any{
+			"mailboxes":                        []string{"INBOX"},
+			"max_initial_messages_per_mailbox": 50,
+			"max_messages_per_run":             50,
+			"initial_lookback_days":            7,
+		}, "")
+
+		totalCommitted := 0
+		rounds := 0
+		for rounds < 5 {
+			rounds++
+			sum, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+			if err != nil {
+				t.Fatalf("init round %d SyncNow failed: %v", rounds, err)
+			}
+			if sum.Committed <= 0 {
+				t.Fatalf("init round %d made zero progress", rounds)
+			}
+			totalCommitted += sum.Committed
+			if rounds == 1 {
+				cp1 := env.readCheckpoint(inst.InstanceID)["mailboxes"].(map[string]any)["INBOX"].(map[string]any)
+				if cp1["initialized"] != false || sum.NextDelay != 10*time.Second {
+					t.Fatalf("init round 1 expected initialized=false + 10s continuation, got cp=%#v nextDelay=%v", cp1, sum.NextDelay)
+				}
+			}
+			if totalCommitted >= 16 {
+				break
+			}
+		}
+		if totalCommitted != 16 || rounds < 2 {
+			t.Fatalf("expected 16 committed across >= 2 rounds on initial sync, got committed=%d rounds=%d", totalCommitted, rounds)
+		}
+		cp := env.readCheckpoint(inst.InstanceID)["mailboxes"].(map[string]any)["INBOX"].(map[string]any)
+		if cp["last_uid"].(float64) != 16 || cp["initialized"] != true {
+			t.Fatalf("final init checkpoint = %#v, want last_uid=16 initialized=true", cp)
+		}
+		if _, hasPending := cp["init_pending_uids"]; hasPending {
+			t.Fatalf("init_pending_uids must be cleared after completion: %#v", cp)
+		}
+	})
+}
+
+// TestOfficialIMAPSourceMultiMailboxRoundRobinAntiStarvationF1 verifies that next_mailbox_index
+// rotates fairly across mailboxes when max_messages_per_run = 1 and INBOX continuously receives
+// new messages before every single sync round, preventing starvation of Other (F1).
+func TestOfficialIMAPSourceMultiMailboxRoundRobinAntiStarvationF1(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env := newOfficialIMAPTestEnv(t, "imap.f1-rr.example", "u@example.com", "pw-f1")
+	env.createMailbox("Other")
+
+	inst := env.installOfficialIMAP(map[string]any{
+		"mailboxes":            []string{"INBOX", "Other"},
+		"max_messages_per_run": 1,
+	}, "")
+
+	// Empty-init both mailboxes first
+	if _, err := env.mgr.SyncNow(ctx, inst.InstanceID); err != nil {
+		t.Fatalf("empty init: %v", err)
+	}
+
+	// Seed 2 waiting messages in Other
+	for i := 1; i <= 2; i++ {
+		env.appendMail("Other", makeRawRFC822(map[string]string{
+			"Message-ID": fmt.Sprintf("<f1-other-%d@example.com>", i),
+			"From":       "other@example.com",
+			"Subject":    fmt.Sprintf("Other Waiting #%d", i),
+			"Date":       now.Add(-time.Duration(10-i) * time.Minute).Format(time.RFC1123Z),
+		}, "other body"), now.Add(-time.Duration(10-i)*time.Minute))
+	}
+
+	// Before each of 4 rounds, a brand new email arrives in INBOX!
+	for round := 1; round <= 4; round++ {
+		env.appendMail("INBOX", makeRawRFC822(map[string]string{
+			"Message-ID": fmt.Sprintf("<f1-inbox-%d@example.com>", round),
+			"From":       "inbox@example.com",
+			"Subject":    fmt.Sprintf("INBOX Stream #%d", round),
+			"Date":       now.Add(time.Duration(round) * time.Minute).Format(time.RFC1123Z),
+		}, "inbox stream"), now.Add(time.Duration(round)*time.Minute))
+
+		sum, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+		if err != nil {
+			t.Fatalf("round %d SyncNow: %v", round, err)
+		}
+		if sum.Committed != 1 {
+			t.Fatalf("round %d expected 1 committed (budget=1), got %d", round, sum.Committed)
+		}
+	}
+
+	allMsgs, err := env.st.MessageList(ctx, domain.MessageListInput{Limit: domain.Ptr(20)})
+	if err != nil {
+		t.Fatalf("MessageList: %v", err)
+	}
+	otherCount := 0
+	inboxCount := 0
+	for _, m := range allMsgs.Messages {
+		if strings.HasPrefix(m.Title, "Other Waiting #") {
+			otherCount++
+		}
+		if strings.HasPrefix(m.Title, "INBOX Stream #") {
+			inboxCount++
+		}
+	}
+	if otherCount != 2 || inboxCount != 2 {
+		t.Fatalf("F1 round-robin starvation check failed: got inboxCount=%d otherCount=%d (want 2 and 2)", inboxCount, otherCount)
+	}
 }
