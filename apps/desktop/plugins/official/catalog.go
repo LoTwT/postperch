@@ -157,6 +157,9 @@ func NewCatalogFromSources(defs ...SourceDef) (*Catalog, error) {
 //go:embed github-source/github-source.ts
 var embeddedGitHubSourceTS []byte
 
+//go:embed imap-source/imap-source.ts
+var embeddedIMAPSourceTS []byte
+
 //go:embed rss-source/rss-source.ts
 var embeddedRSSSourceTS []byte
 
@@ -171,6 +174,11 @@ func mustBuildDefaultProductionCatalog() *Catalog {
 			Summary:       "只读同步公开 GitHub 仓库的 Issues、Pull Requests 与 Releases 状态变更（v1.2.0 基于宿主持久化实体无界跟踪、默认仅开放项、跳过草稿 PR/机器人并抑制元数据噪音，支持标签过滤与可选 PAT 提额，严格仅限公开仓库）。",
 			EntryFilename: "github-source.ts",
 			SourceBytes:   embeddedGitHubSourceTS,
+		},
+		SourceDef{
+			Summary:       "只读同步公网 IMAP 邮箱（强制 Implicit TLS 与系统根证书校验，仅 EXAMINE + BODY.PEEK 零改写远端状态、零附件下载、零追踪像素纯文本提取、默认不对本地 MCP 暴露，支持多文件夹水位增量同步、三类邮件自动分类与可选线程归并）。",
+			EntryFilename: "imap-source.ts",
+			SourceBytes:   embeddedIMAPSourceTS,
 		},
 		SourceDef{
 			Summary:       "只读订阅公网 RSS 2.0 与 Atom 1.0 Feed（支持多编码安全转码、线性无回溯 XML 解析、Feed 命名空间实体键、首次截断抑制基线、终批原子发布 ETag/Last-Modified 条件 GET 与可选内容更新提醒）。",
@@ -401,6 +409,10 @@ func cloneManifest(m plugins.Manifest) plugins.Manifest {
 	cp.Permissions.Secrets = slices.Clone(m.Permissions.Secrets)
 	cp.Permissions.OptionalSecrets = slices.Clone(m.Permissions.OptionalSecrets)
 	cp.Permissions.CryptoHMACSecrets = slices.Clone(m.Permissions.CryptoHMACSecrets)
+	if m.Permissions.IMAP != nil {
+		imapCopy := *m.Permissions.IMAP
+		cp.Permissions.IMAP = &imapCopy
+	}
 	if len(m.Permissions.AuthBindings) > 0 {
 		cp.Permissions.AuthBindings = make([]plugins.AuthBinding, len(m.Permissions.AuthBindings))
 		for i, b := range m.Permissions.AuthBindings {

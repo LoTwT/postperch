@@ -10,11 +10,11 @@
 - 本地搭建、运行 Desktop 纯 Go 质量门禁、运行独立 `testdata/ts-interop` TS MCP SDK 互操作测试、构建 macOS `.app`、执行外置 Canary 端到端验收或实机手工点验时，查阅 [开发与验证指南](development.md)。
 - 修改 `apps/desktop/VERSION`、排查版本漂移、构建签名/公证 `.app` 或准备正式发布时，查阅 [版本管理与发布说明](release.md)（版本变更与发布前必读）。
 - 设计、实现或验收 PostPerch Desktop 原生桌面端（`apps/desktop`）的总体架构、独立 SQLite Schema v5 与核心状态机、外部 MCP 安全边界（含已随 PR-1 落地的来源级 MCP 可见性开关）、MyGo 原生 UI 规范、凭据与版本治理、资源基线、第三方归属（含 PR-1 已落地的 IMAP 依赖）及分期演进记录时，查阅 [PostPerch Desktop 正式规格](specs/desktop.md)。
-- 设计、实现或验收基于 `MoeForge/moejs` 的插件宿主运行时、静态 Manifest 预审与制品 SHA-256 绑定、多仓公开权限契约与运行期公开仓门禁、官方插件目录与内容寻址升级/GC、安全网络与受控解压、凭据注入与全出口脱敏、Source / Target 生命周期、三款官方插件契约映射、Canary 隔离、历史发现追溯，以及已随 PR-1 落地的 `permissions.imap`、凭据-端点指纹绑定与只读 `host.imap` 宿主扩展契约时，查阅 [moejs 全插件化底座正式规格](specs/moejs-plugins.md)。
+- 设计、实现或验收基于 `MoeForge/moejs` 的插件宿主运行时、静态 Manifest 预审与制品 SHA-256 绑定、多仓公开权限契约与运行期公开仓门禁、官方插件目录与内容寻址升级/GC、安全网络与受控解压、凭据注入与全出口脱敏、Source / Target 生命周期、四款官方插件契约映射、Canary 隔离、历史发现追溯，以及已落地的 `permissions.imap`、凭据-端点指纹绑定与只读 `host.imap` 宿主扩展契约时，查阅 [moejs 全插件化底座正式规格](specs/moejs-plugins.md)。
 - 配置、使用、实现或验收 Desktop 官方只读 GitHub 公开仓库来源插件（`postperch.github-source v1.2.0`，位于 `apps/desktop/plugins/official/github-source/github-source.ts`）的权限边界、公开仓双重门禁、三流增量同步算法、宿主持久实体与检查点时，查阅 [GitHub 只读来源插件规格](specs/github-source.md)。
 - 配置、使用、实现或验收 Desktop 官方 RSS / Atom 订阅来源插件（`postperch.rss-source v1.0.0`，位于 `apps/desktop/plugins/official/rss-source/rss-source.ts`）的 RSS 2.0 / Atom 1.0 线性解析、多编码转码、同授权主机重定向边界、实体键命名空间、首次截断抑制基线、终批原子发布 ETag 与重装恢复边界时，查阅 [RSS / Atom 订阅来源插件规格](specs/rss-source.md)。
 - 配置、使用、实现或验收 Desktop 官方通用 Webhook / ntfy 外发目标插件（`postperch.webhook-target v1.0.0`，位于 `apps/desktop/plugins/official/webhook-target/webhook-target.ts`）的双格式载荷（`envelope`/`ntfy`）、历史快照外发语义、自定义请求头清洗、无副作用 `HEAD` 探测、可选 Bearer/HMAC 凭据与投递决策矩阵时，查阅 [Webhook / ntfy 外发目标插件规格](specs/webhook-target.md)。
-- 设计、实现或验收 Desktop 邮件接入路线 1 的宿主只读 `host.imap`（`permissions.imap`、凭据-端点指纹强绑定、`DialGuardedTLS` / `imaps` TUN Fake-IP / SOCKS 优先代理、协议白名单薄包装与 3 原语 DoS 护栏，已随 PR-1 落地）、来源级 MCP 隐藏联动与官方只读邮箱来源插件 `postperch.imap-source v1.0.0`（规划待 PR-2 落地）时，查阅 [IMAP 只读邮件来源规格](specs/imap-source.md)。
+- 配置、使用、实现或验收 Desktop 邮件接入路线 1 的宿主只读 `host.imap`（`permissions.imap`、凭据-端点指纹强绑定、`DialGuardedTLS` / `imaps` TUN Fake-IP / SOCKS 优先代理、协议白名单薄包装与 3 原语 DoS 护栏）、来源级 MCP 隐藏联动与官方只读邮箱来源插件 `postperch.imap-source v1.0.0`（位于 `apps/desktop/plugins/official/imap-source/imap-source.ts`，已落地为第 4 款官方内置非预装插件）时，查阅 [IMAP 只读邮件来源规格](specs/imap-source.md)。
 
 ### 历史归档参考规格（旧版 TS 栈已退场）
 

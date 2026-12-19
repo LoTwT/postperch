@@ -1,6 +1,6 @@
 # PostPerch Desktop 正式规格
 
-> **状态**：已定稿并持续随实现同步。M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）、M6-1 官方插件目录与受控代理/枚举 UI（`PR #25–#29`）、阶段 A 解耦与稳定性加固（`PR-A1`/`PR-A2` #30–#31）、阶段 B 一等事项实体模型、`github-source v1.2.0` 与异步单飞实体收件箱 UI（`PR-B1`–`PR-B3`），以及阶段 C 全部四步——`PR-C1`（Schema v5 FTS5 中英文全文搜索、UI 人工多选批量分拣与受控数据保留清理）、`PR-C2`（`host.crypto.hasHmacSecret`、已发 POST 后 `redirect_blocked` 语义对齐、可选凭据 UI 标识与官方 Target 插件 `postperch.webhook-target v1.0.0`）、`PR-C3`（官方 Source 插件 `postperch.rss-source v1.0.0`）与 `PR-C4`（自包含 `apps/desktop/testdata/ts-interop/` 夹具、单栈 CI 切换、旧版 TS 栈正式退场与全仓文档单栈化收口）——均已落实。Sunset Gate 已正式达成，当前仓库为纯 Go Desktop 单栈架构，三款官方业务插件（`github-source v1.2.0`、`webhook-target v1.0.0`、`rss-source v1.0.0`）全部就位。
+> **状态**：已定稿并持续随实现同步。M0–M5 纯 Go 底座（`PR-1a`–`PR-5`）、M6-1 官方插件目录与受控代理/枚举 UI（`PR #25–#29`）、阶段 A 解耦与稳定性加固（`PR-A1`/`PR-A2` #30–#31）、阶段 B 一等事项实体模型、`github-source v1.2.0` 与异步单飞实体收件箱 UI（`PR-B1`–`PR-B3`），以及阶段 C 全部四步——`PR-C1`（Schema v5 FTS5 中英文全文搜索、UI 人工多选批量分拣与受控数据保留清理）、`PR-C2`（`host.crypto.hasHmacSecret`、已发 POST 后 `redirect_blocked` 语义对齐、可选凭据 UI 标识与官方 Target 插件 `postperch.webhook-target v1.0.0`）、`PR-C3`（官方 Source 插件 `postperch.rss-source v1.0.0`）与 `PR-C4`（自包含 `apps/desktop/testdata/ts-interop/` 夹具、单栈 CI 切换、旧版 TS 栈正式退场与全仓文档单栈化收口）——以及邮件接入路线 1（`PR-0` `#44` 契约、`PR-1` `#45` 宿主只读 `host.imap` + 来源级 MCP 隐私开关、`PR-2` 官方 `postperch.imap-source v1.0.0`）均已落实。Sunset Gate 已正式达成，当前仓库为纯 Go Desktop 单栈架构，四款官方内置非预装业务插件（`github-source v1.2.0`、`imap-source v1.0.0`、`rss-source v1.0.0`、`webhook-target v1.0.0`）全部就位。
 > **当前版本**：`apps/desktop/VERSION` 为 `0.0.1-dev.0`（暂不创建 Tag、GitHub Release 或公开发布；M0-B 初始立项基线为 `bc2075fdc9ee9c49cc6f5e0cd9504a7344ea28b8`）。
 > **关联文档**：插件宿主与安全沙箱细则见 [moejs 全插件化底座规格](moejs-plugins.md)；产品版本治理见 [版本管理与发布说明](../release.md)；单栈架构与开发门禁见 [架构说明](../architecture.md) 与 [开发与验证指南](../development.md)。
 
@@ -32,7 +32,7 @@ PostPerch Desktop 是面向 macOS 的纯 Go 单二进制原生桌面应用，集
 | **外部 MCP 服务端** | `github.com/modelcontextprotocol/go-sdk@v1.9.1` | 仅本地回环 Streamable HTTP，默认关闭 |
 | **非 UTF-8 字符集解码** | `golang.org/x/text@v0.45.0` | 供宿主 `host.text.decode` 支持 GBK / GB18030 / Shift_JIS / ISO-8859-1 等 |
 | **环境变量代理与 `NO_PROXY` 解析** | `golang.org/x/net@v0.59.0` | 供 `internal/plugins/system_proxy.go` 经 `golang.org/x/net/http/httpproxy` 解析环境变量代理与 `NO_PROXY` 规则及 `idna` 域名规范化；HTTP/HTTPS/SOCKS5 代理传输由 Go 标准库 `net/http.Transport` 配合 `http.ProxyURL` 实现（PR-1 宿主 IMAP 同步复用既有 `golang.org/x/net/html` 纯文本提取与 `golang.org/x/net/proxy` SOCKS5 拨号，零额外引入） |
-| **只读 IMAP 客户端与 MIME 解析（PR-1 已落地）** | `github.com/emersion/go-imap/v2@v2.0.0-beta.10`（MIT）<br>`github.com/emersion/go-message@v0.18.2`（MIT）<br>`github.com/emersion/go-sasl@v0.0.0-20241020182733-b788ff22d5a6`（MIT） | 纯 Go 保持 `CGO_ENABLED=0`；供宿主 `host.imap` 协议级只读白名单薄包装（`imapclient` + 离线单测用内存 `imapserver`）、SASL PLAIN 认证与流式 MIME / RFC 2047 邮件头解码；详细契约见 [imap-source.md](imap-source.md)（PR-2 官方 `imap-source` 插件仍标规划） |
+| **只读 IMAP 客户端与 MIME 解析（PR-1 已落地）** | `github.com/emersion/go-imap/v2@v2.0.0-beta.10`（MIT）<br>`github.com/emersion/go-message@v0.18.2`（MIT）<br>`github.com/emersion/go-sasl@v0.0.0-20241020182733-b788ff22d5a6`（MIT） | 纯 Go 保持 `CGO_ENABLED=0`；供宿主 `host.imap` 协议级只读白名单薄包装（`imapclient` + 离线单测用内存 `imapserver`）、SASL PLAIN 认证与流式 MIME / RFC 2047 邮件头解码；配套 PR-2 官方 `postperch.imap-source v1.0.0` 插件已落地，详细契约见 [imap-source.md](imap-source.md) |
 
 ### 1.2 能力与行为对照表（零假功能红线）
 
@@ -43,7 +43,7 @@ PostPerch Desktop 是面向 macOS 的纯 Go 单二进制原生桌面应用，集
 | **保持与 TS 相同语义的行为** | • `message_create` 按 `(source_id, external_id)` 直接去重返回 `deduplicated: true`，不比较新旧消息内容<br>• 固定 3 位毫秒 UTC 时间戳（`2006-01-02T15:04:05.000Z`）与 `(received_at DESC, id DESC)` 文本键集分页<br>• `delivery_id` 目标按剩余尝试次数重试 vs `unknown` 目标不自动重试、`max_attempts` 上限与错误码<br>• 迟到 `delivery_report` 遇已过期租约时先提交过期结算及 Outbox 事件再返 `claim_not_active`<br>• 收件箱 5 分组（待分拣 / 跟进中 / 已归档 / 已忽略 / **Agent 忽略**）+ 可叠加「仅未读」与来源/标签筛选<br>• 打开消息不自动标为已读；无损标签保护；外发幂等 `request_id` 持久化恢复与 `unknown` 二次确认<br>• Paper · Sky 亮色视觉色板与防误操作护栏（对齐 [PostPerch v0.4 规格](postperch-v0.4.md)） |
 | **Desktop 主动强化的行为** | • **唯一核心所有权**：原生 UI 与内置插件进程内直调 Go Application Service，单实例常驻菜单栏<br>• **一等事项实体（`sources` / `entities`）与分拣联动矩阵（Schema v4→v5）**：`entities` 作为分拣/已读/标签/摘要唯一真源，支持 7×4 上游观测分拣联动（含可选 `auto_archive_on_terminal`、静默快照零副作用、`system` 内部状态机身份）、跨重装原子来源恢复与 `human_dismiss_protected` 防多步绕过保护<br>• **中英文全文搜索（Schema v5 FTS5）**：基于 `entity_search_docs` 稳定 `doc_id` 映射表 + `entity_search_fts`（FTS5 `trigram`），全部 7 处实体写路径事务内强一致维护；`>=3` rune 词项走双引号纯字面短语防语法注入，`1–2` rune 短词走字面量子串匹配，多词 `AND` 并与分组/来源/未读/标签筛选及键集分页无缝组合（同时覆盖 UI 与 MCP `entity_list`）<br>• **UI 人工多选批量分拣（仅限人工，不暴露 MCP）**：单 `BEGIN IMMEDIATE` 事务按锁定的 `{entity_id, expected_revision}` 逐项校验（仅 `triage_conflict`/`not_found` 记入部分失败，任何 SQL/FTS/事件写错或取消整批回滚），与标签筛选面板互斥收起守住 `900×600` 高度预算<br>• **受控数据保留与清理**：默认自动保留 30 天事件日志（至少保留 5,000 条实际记录），超期归档/已忽略实体老化清理默认关闭可按需开启；全程 `foreign_keys = ON` 破环微批删除并严格保护待分拣/跟进中/未决交付项；事件连续前缀清理单调推进 `events_pruned_through_seq` 并在 `event_list` 声明 `gap_detected`<br>• **原子分拣保护与三态补丁**：写事务内严格按人工保护/`human_dismiss_protected` → `triage_revision` CAS → `based_on_seq` 顺序校验；区分 `preserve`/`clear`/`set`；冲突返最新快照且确认覆盖仍走 CAS<br>• **交付目标强绑定（R5-a / R5-b）**：`target_configs` tombstone 软删 + 不可复用 `instance_id` + 事务内单调递增 `config_revision` + 持久化单调「可能已发送」事实 `send_attempted`<br>• **高精度 JSON 等价校验**：`delivery_report` 重复/冲突载荷与空写幂等保留大整数精度（防 `float64` 精度丢失）<br>• **外部 MCP 默认关闭与最小权限**：独立高熵 Bearer Token、轮换即断旧 SSE、仅 5 工具（`entity_list`/`entity_get`/`entity_triage`/`message_get`/`event_list`）与 2 资源 URI 白名单<br>• **统一 `moejs` 插件宿主**：静态 Manifest 预审 + SHA-256 哈希绑定授权、IP 级 SSRF、R2-a 宿主受控解压与全出口脱敏<br>• **桌面系统能力**：登录自启（第一期底座必选）、`Power.OnResume` + `KeepRunning` 休眠保活、编译期生产/开发凭据隔离 |
 | **明确停止支持或破坏性变更的能力** | • **破坏性独立 Desktop Schema（无旧 TS `v1` 导入）**：PostPerch 此前未投入真实使用，Desktop 从头建立独立数据目录与干净 Schema，**不实现旧 TS `v1` SQLite 数据库导入或双向共写**<br>• **取消直连 SQLite 的 `stdio` MCP**：杜绝多进程争抢写锁及分裂 EventBus / 租约闹钟（若远期确有需要，仅允许极薄的 `stdio → local HTTP` 代理）<br>• **取消外部 Agent `override_human`**：外部 MCP 工具白名单彻底排除 `override_human`，且不向外部 Agent 暴露 `message_create`、`message_set_read`、`delivery_create`、`delivery_claim`、`delivery_report` 或任何批量写工具 |
-| **已完成的三款官方业务插件与延后能力** | • 官方插件目录三款官方业务插件已全部就位：`postperch.github-source v1.2.0`（[github-source.md](github-source.md)）、`postperch.webhook-target v1.0.0`（[webhook-target.md](webhook-target.md)）与 `postperch.rss-source v1.0.0`（[rss-source.md](rss-source.md)）；Sunset Gate 已正式达成，旧版 TS 栈已于阶段 C `PR-C4` 正式退场并保留自包含 `apps/desktop/testdata/ts-interop/` 互操作夹具（底座验收继续使用外置 Canary 插件夹具）<br>• 后续延后能力：GitHub 私有仓隔离、插件市场与在线 npm 安装、深色模式、多语言、精准未读数字红点角标、收藏、自主无人值守常驻分拣 Agent、自动更新、Windows / Linux 分发、SQLite 在线备份与恢复 UI、正式发布 Tag / GitHub Release |
+| **已完成的四款官方业务插件与延后能力** | • 官方插件目录四款官方内置非预装业务插件已全部就位：`postperch.github-source v1.2.0`（[github-source.md](github-source.md)）、`postperch.imap-source v1.0.0`（[imap-source.md](imap-source.md)）、`postperch.rss-source v1.0.0`（[rss-source.md](rss-source.md)）与 `postperch.webhook-target v1.0.0`（[webhook-target.md](webhook-target.md)）；Sunset Gate 已正式达成，旧版 TS 栈已于阶段 C `PR-C4` 正式退场并保留自包含 `apps/desktop/testdata/ts-interop/` 互操作夹具（底座验收继续使用外置 Canary 插件夹具）<br>• 后续延后能力：GitHub 私有仓隔离、插件市场与在线 npm 安装、深色模式、多语言、精准未读数字红点角标、收藏、自主无人值守常驻分拣 Agent、自动更新、Windows / Linux 分发、SQLite 在线备份与恢复 UI、正式发布 Tag / GitHub Release |
 
 ---
 
@@ -297,7 +297,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 
 ### 5.4 来源级 MCP 可见性开关（PR-1 已落地）
 
-> **状态说明**：本节契约已随 PR-1（宿主只读 `host.imap` 与来源级 MCP 隐私开关）完整落地，零 SQLite Schema v5 变更；PR-2 官方 `postperch.imap-source` 插件仍标规划。
+> **状态说明**：本节契约已随 PR-1（宿主只读 `host.imap` 与来源级 MCP 隐私开关）完整落地，零 SQLite Schema v5 变更；配套 PR-2 官方 `postperch.imap-source v1.0.0` 插件亦已落地并完成端到端验收。
 
 为防止敏感来源内容（如邮箱验证码、账单与私密邮件）在用户不知情的情况下被本地 MCP 暴露给外部 AI 客户端，确立以下来源级 MCP 隔离契约：
 
@@ -478,7 +478,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | `modernc.org/sqlite` / `libc` | SQLite `3.54.1` 转译代码（及可选 `sqlite-vec` MIT） | Public Domain（`sqlite-vec` 为 MIT，仅导入 `vec/` 时链接） |
 | `modernc.org/libc` | `musl libc`、`NixOS/nixpkgs`、`go-netdb`、部分 Go 派生代码 | MIT / BSD-3-Clause |
 
-> 注：上述实测直接依赖（9 项）与链接间接模块（19 项 + Go 1.27.3 运行时）已随 PR-1 经 `go list -deps ./cmd/postperch` 与 `TestThirdPartyNoticesCoversAllLinkedModules` 核验同步归档入 `apps/desktop/THIRD_PARTY_NOTICES`（PR-2 官方 `postperch.imap-source` 插件仍标规划，不引入额外 Go 模块依赖）。
+> 注：上述实测直接依赖（9 项）与链接间接模块（19 项 + Go 1.27.3 运行时）已随 PR-1 经 `go list -deps ./cmd/postperch` 与 `TestThirdPartyNoticesCoversAllLinkedModules` 核验同步归档入 `apps/desktop/THIRD_PARTY_NOTICES`（PR-2 官方 `postperch.imap-source v1.0.0` 为纯 TypeScript 单文件插件，不引入额外 Go 模块依赖）。
 
 ---
 
