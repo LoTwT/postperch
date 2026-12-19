@@ -1196,8 +1196,11 @@ func (m *Manager) SetPluginSecrets(ctx context.Context, instanceID string, secre
 			}
 		}
 		m.invalidateSandbox(instanceID)
-		if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
-			m.sourceScheduler.EnsureScheduled(inst.InstanceID)
+		if inst.Kind == domain.PluginKindSource {
+			m.sourceScheduler.ResetErrorBackoff(inst.InstanceID)
+			if inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
+				m.sourceScheduler.EnsureScheduled(inst.InstanceID)
+			}
 		}
 		return nil
 	}()

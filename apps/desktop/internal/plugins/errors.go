@@ -48,6 +48,7 @@ var (
 	ErrUnsupportedEncoding   = errors.New("plugins: unsupported or stacked Content-Encoding")
 	ErrRepoPrivateForbidden  = errors.New("plugins: private repository is forbidden")
 	ErrIMAPReadLimitExceeded = errors.New("plugins: IMAP read byte limit exceeded")
+	ErrIMAPAuthFailed        = errors.New("plugins: IMAP authentication failed")
 )
 
 // NetworkErrorPhase is the stable machine-readable phase enum defined in docs/specs/moejs-plugins.md §4.5.

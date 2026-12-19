@@ -1657,3 +1657,68 @@ func toInt64(v any) int64 {
 		return -1
 	}
 }
+
+func TestIMAPAuthRejectionClassification(t *testing.T) {
+	authCases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "NO_AUTHENTICATIONFAILED",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAuthenticationFailed, Text: "Invalid credentials"},
+		},
+		{
+			name: "NO_AUTHORIZATIONFAILED",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAuthorizationFailed, Text: "Not authorized"},
+		},
+		{
+			name: "NO_EXPIRED",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeExpired, Text: "App password expired"},
+		},
+		{
+			name: "NO_empty_code_login_failed",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Text: "Login failed"},
+		},
+		{
+			name: "NO_ALERT_app_password_required",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAlert, Text: "Application-specific password required"},
+		},
+		{
+			name: "BAD_invalid_auth",
+			err:  &imap.Error{Type: imap.StatusResponseTypeBad, Text: "Invalid LOGIN arguments"},
+		},
+	}
+	for _, tc := range authCases {
+		t.Run("auth_"+tc.name, func(t *testing.T) {
+			wrapped := wrapIMAPAuthError("IMAP LOGIN", tc.err)
+			if !errors.Is(wrapped, ErrIMAPAuthFailed) {
+				t.Fatalf("expected ErrIMAPAuthFailed for %s, got %v", tc.name, wrapped)
+			}
+			var gotIMAP *imap.Error
+			if !errors.As(wrapped, &gotIMAP) {
+				t.Fatalf("expected wrapped error to preserve *imap.Error, got %v", wrapped)
+			}
+		})
+	}
+
+	nonAuthCases := []struct {
+		name string
+		err  error
+	}{
+		{name: "EOF", err: io.EOF},
+		{name: "UnexpectedEOF", err: io.ErrUnexpectedEOF},
+		{name: "DeadlineExceeded", err: context.DeadlineExceeded},
+		{name: "DNSError", err: &net.DNSError{Err: "no such host", Name: "imap.example.com"}},
+		{name: "NO_UNAVAILABLE", err: &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeUnavailable, Text: "Temporary System Error"}},
+		{name: "NO_SERVERBUG", err: &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeServerBug, Text: "Internal error"}},
+		{name: "BYE_disconnect", err: &imap.Error{Type: imap.StatusResponseTypeBye, Text: "Server shutting down"}},
+	}
+	for _, tc := range nonAuthCases {
+		t.Run("non_auth_"+tc.name, func(t *testing.T) {
+			wrapped := wrapIMAPAuthError("IMAP LOGIN", tc.err)
+			if errors.Is(wrapped, ErrIMAPAuthFailed) {
+				t.Fatalf("must NOT classify %s as ErrIMAPAuthFailed: %v", tc.name, wrapped)
+			}
+		})
+	}
+}

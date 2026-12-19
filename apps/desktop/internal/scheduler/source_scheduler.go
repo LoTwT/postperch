@@ -25,6 +25,14 @@ const (
 	DefaultSourceInitBackoff  = 5 * time.Second
 	DefaultSourceMaxBackoff   = 30 * time.Minute
 	DefaultResumeJitterMax    = 5 * time.Second
+
+	// Anti-risk-control backoff ladder for IMAP authentication failures (30m -> 6h -> 24h)
+	// and pre-dial credential endpoint mismatch (30m starting backoff) to avoid rapid retries
+	// triggering provider lockouts or log churn.
+	imapAuthBackoffFirst          = 30 * time.Minute
+	imapAuthBackoffSecond         = 6 * time.Hour
+	imapAuthBackoffMax            = 24 * time.Hour
+	imapCredentialMismatchBackoff = 30 * time.Minute
 )
 
 // SourceSchedulerOptions configures SourceScheduler timings and dependencies.
@@ -298,6 +306,22 @@ func (s *SourceScheduler) EnsureScheduled(instanceID string) {
 		return
 	}
 	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
+}
+
+// ResetErrorBackoff resets accumulated consecutive errors for instanceID (e.g., after
+// credentials are updated) and re-arms any lingering error-backoff timer to defaultPoll
+// without disturbing healthy timers.
+func (s *SourceScheduler) ResetErrorBackoff(instanceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slot, ok := s.slots[instanceID]
+	if !ok || slot.consecutiveErrors == 0 {
+		return
+	}
+	slot.consecutiveErrors = 0
+	if s.started && !s.stopped && slot.scheduled {
+		s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
+	}
 }
 
 // UnscheduleInstance cancels any armed timer for instanceID.
@@ -647,6 +671,7 @@ func (s *SourceScheduler) executeLockedWithCaller(
 			expect,
 			finishedAt,
 			finishedISO,
+			callErr,
 			redactedErr,
 		)
 		if !committed {
@@ -805,6 +830,7 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 	expect store.PluginApprovalExpectation,
 	finishedAt time.Time,
 	finishedISO string,
+	callErr error,
 	redactedErr string,
 ) (int, time.Duration, bool) {
 	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
@@ -827,7 +853,7 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 	s.mu.Lock()
 	consecErrs := slot.consecutiveErrors + 1
 	s.mu.Unlock()
-	backoff := clampDelay(computeExpBackoff(s.initBackoff, s.maxBackoff, consecErrs), s.minDelay, s.maxDelay)
+	backoff := s.computeErrorBackoff(callErr, consecErrs)
 
 	var nextRunPtr *string
 	shouldRearm := latest.Enabled && !latest.Paused && latest.Status != domain.PluginStatusReapprovalRequired && s.isActive()
@@ -1111,6 +1137,26 @@ func clampDelay(d, minD, maxD time.Duration) time.Duration {
 		return maxD
 	}
 	return d
+}
+
+func (s *SourceScheduler) computeErrorBackoff(callErr error, consecutiveErrors int) time.Duration {
+	var raw time.Duration
+	switch {
+	case errors.Is(callErr, plugins.ErrIMAPAuthFailed):
+		switch {
+		case consecutiveErrors <= 1:
+			raw = imapAuthBackoffFirst
+		case consecutiveErrors == 2:
+			raw = imapAuthBackoffSecond
+		default:
+			raw = imapAuthBackoffMax
+		}
+	case errors.Is(callErr, plugins.ErrIMAPCredentialEndpointMismatch):
+		raw = computeExpBackoff(imapCredentialMismatchBackoff, s.maxDelay, consecutiveErrors)
+	default:
+		raw = computeExpBackoff(s.initBackoff, s.maxBackoff, consecutiveErrors)
+	}
+	return clampDelay(raw, s.minDelay, s.maxDelay)
 }
 
 func computeExpBackoff(base, maxD time.Duration, consecutiveErrors int) time.Duration {

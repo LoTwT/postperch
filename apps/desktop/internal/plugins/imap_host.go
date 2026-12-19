@@ -440,12 +440,12 @@ func (sess *imapRunSession) getOrDial(s *Sandbox, rs *runState) (*readOnlyIMAPCl
 	if caps.Has(imap.CapLoginDisabled) && caps.Has(imap.AuthCap(sasl.Plain)) {
 		if err := client.Authenticate(sasl.NewPlainClient("", username, password)); err != nil {
 			abortAndClose()
-			return nil, checkIMAPHandshakeErr(cc, s, rs, fmt.Errorf("IMAP AUTHENTICATE PLAIN 认证失败: %w", err))
+			return nil, checkIMAPHandshakeErr(cc, s, rs, wrapIMAPAuthError("IMAP AUTHENTICATE PLAIN", err))
 		}
 	} else {
 		if err := client.Login(username, password).Wait(); err != nil {
 			abortAndClose()
-			return nil, checkIMAPHandshakeErr(cc, s, rs, fmt.Errorf("IMAP LOGIN 认证失败: %w", err))
+			return nil, checkIMAPHandshakeErr(cc, s, rs, wrapIMAPAuthError("IMAP LOGIN", err))
 		}
 	}
 
@@ -514,6 +514,37 @@ func checkIMAPHandshakeErr(cc *countingConn, s *Sandbox, rs *runState, err error
 		return activeErr
 	}
 	return err
+}
+
+// isIMAPAuthRejection reports whether an IMAP LOGIN / AUTHENTICATE error is an explicit
+// server-side rejection (NO/BAD status response, excluding transient server codes) rather
+// than a transport, DNS, EOF, or timeout error.
+func isIMAPAuthRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	var imapErr *imap.Error
+	if !errors.As(err, &imapErr) || imapErr == nil {
+		return false
+	}
+	switch imapErr.Type {
+	case imap.StatusResponseTypeNo, imap.StatusResponseTypeBad:
+		switch imapErr.Code {
+		case imap.ResponseCodeUnavailable, imap.ResponseCodeServerBug, imap.ResponseCodeTryCreate:
+			return false
+		default:
+			return true
+		}
+	default:
+		return false
+	}
+}
+
+func wrapIMAPAuthError(method string, err error) error {
+	if isIMAPAuthRejection(err) {
+		return fmt.Errorf("%s 认证失败: %w: %w", method, ErrIMAPAuthFailed, err)
+	}
+	return fmt.Errorf("%s 失败: %w", method, err)
 }
 
 // tryGracefulLogout attempts a best-effort LOGOUT ONLY while the run is still active,

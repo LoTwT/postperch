@@ -69,8 +69,8 @@
         "x-order": 5,
         "type": "integer",
         "title": "首次同步回看天数",
-        "description": "首次同步或 UIDVALIDITY 重置时回看的天数（0–30，默认 7）。填 0 表示仅记录当前水位、不导入任何历史邮件",
-        "default": 7,
+        "description": "首次同步或 UIDVALIDITY 重置时回看的天数（0–30，默认 3）。填 0 表示仅记录当前水位、不导入任何历史邮件",
+        "default": 3,
         "minimum": 0,
         "maximum": 30
       },
@@ -78,8 +78,8 @@
         "x-order": 6,
         "type": "integer",
         "title": "首次同步单文件夹最多拉取封数",
-        "description": "首次同步每个文件夹最多拉取的最新邮件封数（1–100，默认 50）",
-        "default": 50,
+        "description": "首次同步每个文件夹最多拉取的最新邮件封数（1–100，默认 30）",
+        "default": 30,
         "minimum": 1,
         "maximum": 100
       },
@@ -87,8 +87,8 @@
         "x-order": 7,
         "type": "integer",
         "title": "单轮同步最多拉取总封数",
-        "description": "单次 sync 最多拉取的邮件总封数（1–100，默认 50）；超出时自动推进已提交水位并在 10 秒后平滑续传",
-        "default": 50,
+        "description": "单次 sync 最多拉取的邮件总封数（1–100，默认 30）；超出时自动推进已提交水位并在 60 秒后平滑续传",
+        "default": 30,
         "minimum": 1,
         "maximum": 100
       },
@@ -108,9 +108,9 @@
         "x-order": 9,
         "type": "integer",
         "title": "轮询间隔（秒）",
-        "description": "正常同步完成后的下次轮询间隔秒数（60–86400，默认 300 秒 / 5 分钟）",
-        "default": 300,
-        "minimum": 60,
+        "description": "正常同步完成后的下次轮询间隔秒数（300–86400，默认 900 秒 / 15 分钟，兼顾 Gmail / iCloud / QQ / 163 防限流；建议 Gmail 使用固定代理节点、国内邮箱（QQ / 163）优先直连）",
+        "default": 900,
+        "minimum": 300,
         "maximum": 86400
       }
     }
@@ -274,24 +274,24 @@ const DEFAULT_MAILBOXES = ["INBOX"];
 const MIN_MAILBOXES = 1;
 const MAX_MAILBOXES = 10;
 
-const DEFAULT_INITIAL_LOOKBACK_DAYS = 7;
+const DEFAULT_INITIAL_LOOKBACK_DAYS = 3;
 const MIN_INITIAL_LOOKBACK_DAYS = 0;
 const MAX_INITIAL_LOOKBACK_DAYS = 30;
 
-const DEFAULT_MAX_INITIAL_MESSAGES_PER_MAILBOX = 50;
+const DEFAULT_MAX_INITIAL_MESSAGES_PER_MAILBOX = 30;
 const MIN_MAX_INITIAL_MESSAGES_PER_MAILBOX = 1;
 const MAX_MAX_INITIAL_MESSAGES_PER_MAILBOX = 100;
 
-const DEFAULT_MAX_MESSAGES_PER_RUN = 50;
+const DEFAULT_MAX_MESSAGES_PER_RUN = 30;
 const MIN_MAX_MESSAGES_PER_RUN = 1;
 const MAX_MAX_MESSAGES_PER_RUN = 100;
 
-const DEFAULT_POLL_INTERVAL_SECONDS = 300;
-const MIN_POLL_INTERVAL_SECONDS = 60;
+const DEFAULT_POLL_INTERVAL_SECONDS = 900;
+const MIN_POLL_INTERVAL_SECONDS = 300;
 const MAX_POLL_INTERVAL_SECONDS = 86400;
 
 const SOFT_TIME_BUDGET_MS = 22000;
-const CONTINUATION_DELAY_MS = 10000;
+const CONTINUATION_DELAY_MS = 60000;
 
 const FETCH_CHUNK_SIZE = 6;
 const DEFAULT_MAX_BODY_BYTES = 32768;
@@ -575,6 +575,32 @@ function parseStrictIntConfig(
   return num;
 }
 
+function parseClampedMinIntConfig(
+  raw: unknown,
+  fieldName: string,
+  defaultVal: number,
+  minVal: number,
+  maxVal: number
+): number {
+  if (raw === undefined || raw === null || raw === "") {
+    return defaultVal;
+  }
+  let num: number;
+  if (typeof raw === "number") {
+    num = raw;
+  } else if (typeof raw === "string" && /^-?\d+$/.test(raw.trim())) {
+    num = Number(raw.trim());
+  } else {
+    throw new Error("配置项 " + fieldName + " 必须为整数");
+  }
+  if (!Number.isFinite(num) || Math.floor(num) !== num || num > maxVal) {
+    throw new Error(
+      "配置项 " + fieldName + " 超出有效范围（允许 " + minVal + ".." + maxVal + "）"
+    );
+  }
+  return num < minVal ? minVal : num;
+}
+
 function parseMailboxesConfig(raw: unknown): string[] {
   if (raw === undefined || raw === null) {
     return DEFAULT_MAILBOXES.slice();
@@ -680,7 +706,8 @@ function loadConfig(): PluginConfig {
     threadGrouping = g;
   }
 
-  const pollIntervalSeconds = parseStrictIntConfig(
+  // Safely clamp legacy saved poll_interval_seconds < 300 up to MIN_POLL_INTERVAL_SECONDS.
+  const pollIntervalSeconds = parseClampedMinIntConfig(
     host.config.get("poll_interval_seconds"),
     "poll_interval_seconds",
     DEFAULT_POLL_INTERVAL_SECONDS,
@@ -1400,12 +1427,28 @@ function fitEntryToByteBudget(
 
 // --- Error Formatting & Chinese Diagnostics ---
 
-function formatImapError(err: unknown, cfg: PluginConfig): unknown {
+function isIMAPAuthError(raw: string, lower: string): boolean {
+  return (
+    lower.indexOf("authenticationfailed") >= 0 ||
+    lower.indexOf("authentication failed") >= 0 ||
+    lower.indexOf("invalid credentials") >= 0 ||
+    lower.indexOf("login failed") >= 0 ||
+    raw.indexOf("IMAP LOGIN 认证失败") >= 0 ||
+    raw.indexOf("IMAP AUTHENTICATE PLAIN 认证失败") >= 0
+  );
+}
+
+function formatImapError(
+  err: unknown,
+  cfg: PluginConfig,
+  preserveHostAuthError = false
+): unknown {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
 
   // 1. Preserve original host error object verbatim for lifecycle, credential-endpoint rebind,
-  //    missing secret, and read-limit errors so Go's errors.Is() sentinel checks stay intact.
+  //    missing secret, read-limit, and (in sync) auth-failure errors so Go's errors.Is() sentinel
+  //    checks stay intact.
   if (
     raw.indexOf("IMAP 服务器端点已变更") >= 0 ||
     lower.indexOf("credential endpoint binding mismatch") >= 0 ||
@@ -1413,7 +1456,8 @@ function formatImapError(err: unknown, cfg: PluginConfig): unknown {
     raw.indexOf("凭据为空") >= 0 ||
     lower.indexOf("run expired") >= 0 ||
     lower.indexOf("instance closed") >= 0 ||
-    lower.indexOf("read byte limit exceeded") >= 0
+    lower.indexOf("read byte limit exceeded") >= 0 ||
+    (preserveHostAuthError && isIMAPAuthError(raw, lower))
   ) {
     return err;
   }
@@ -1443,14 +1487,7 @@ function formatImapError(err: unknown, cfg: PluginConfig): unknown {
   }
 
   // 4. IMAP authentication failures (Gmail 2SV App Password / QQ & 163 Auth Code guidance).
-  if (
-    lower.indexOf("authenticationfailed") >= 0 ||
-    lower.indexOf("authentication failed") >= 0 ||
-    lower.indexOf("invalid credentials") >= 0 ||
-    lower.indexOf("login failed") >= 0 ||
-    raw.indexOf("IMAP LOGIN 认证失败") >= 0 ||
-    raw.indexOf("IMAP AUTHENTICATE PLAIN 认证失败") >= 0
-  ) {
+  if (isIMAPAuthError(raw, lower)) {
     return new Error(
       "IMAP 登录认证失败：请确认账号与专用密码/授权码是否正确（Gmail 需先开启两步验证 2SV 并使用 16 位应用专用密码；QQ/163/126 邮箱请使用 IMAP 客户端授权码而非网页登录密码；暂不支持 Outlook.com / Microsoft 365 OAuth2）。原始错误：" +
         raw
@@ -1715,7 +1752,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           needsContinuation = true;
           return false;
         }
-        throw formatImapError(err, cfg);
+        throw formatImapError(err, cfg, true);
       }
 
       const sortedInitUIDs = normalizeUniqueSortedUIDs(
@@ -1764,7 +1801,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           needsContinuation = true;
           break;
         }
-        throw formatImapError(err, cfg);
+        throw formatImapError(err, cfg, true);
       }
 
       if (checkPoll.uid_validity !== resumable.uid_validity) {
@@ -1813,7 +1850,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           needsContinuation = true;
           break;
         }
-        throw formatImapError(err, cfg);
+        throw formatImapError(err, cfg, true);
       }
 
       if (incPoll.uid_validity !== prevMbCP.uid_validity) {
@@ -1938,7 +1975,7 @@ export async function sync(ctx?: SyncContext): Promise<Record<string, unknown>> 
           mailboxAbortedEarly = true;
           break;
         }
-        throw formatImapError(err, cfg);
+        throw formatImapError(err, cfg, true);
       }
 
       if (fetchRes.uid_validity !== activeUidValidity) {
