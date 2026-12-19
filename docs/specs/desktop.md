@@ -316,8 +316,13 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
      - **`next_after_seq`**：`has_more == true` 时取 `events[last].Seq`；`has_more == false` 时取 `max(after_seq, visible_latest_seq)`（仅隐藏来源活动时游标绝不前移）；
      - **`pruned_through_seq` 与 `gap_detected`**：
        - 当 `visible_latest_seq > 0`：`pruned_through_seq = min(global_pruned_through_seq, visible_latest_seq)`，且 `gap_detected = (after_seq > 0 && after_seq < pruned_through_seq)`；
-       - 当 `visible_latest_seq == 0`：新客户端 `after_seq == 0` 时返回 `pruned_through_seq = 0`、`gap_detected = false`（不暴露隐藏来源曾被清理）；若旧客户端传入 `after_seq > 0 && after_seq < global_pruned_through_seq`，返回 `gap_detected = true` 且 `pruned_through_seq = global_pruned_through_seq`（确保旧游标不静默丢失清理缺口告警，并维持 `after_seq < pruned_through_seq` 不变量）；
-   - **诚实边界说明**：本机制保证对外部 MCP 的**零正文、零实体、零消息、零隐藏来源独立活动水位泄露**；同时由于 `events` 共用单表自增主键 `seq`，当可见来源与隐藏来源事件交错产生时，可见事件保留原 `seq` 不重编号（与既有按 `source_id`/`types` 过滤一致），且旧游标落入全局清理窗口时 `pruned_through_seq` 反映表级清理水位，不宣称消除表级序号跳号侧信道。
+       - 当 `visible_latest_seq == 0`（完整三分支）：
+         - `after_seq == 0` → `pruned_through_seq = 0`、`gap_detected = false`（不暴露隐藏来源曾被清理）；
+         - `0 < after_seq < global_pruned_through_seq` → `pruned_through_seq = global_pruned_through_seq`、`gap_detected = true`（确保旧游标不静默丢失清理缺口告警，并维持 `after_seq < pruned_through_seq` 不变量）；
+         - `after_seq > 0 && after_seq >= global_pruned_through_seq` → `pruned_through_seq = 0`、`gap_detected = false`。
+   - **隐私承诺与诚实边界**：
+     - **`entity_list` / `entity_get` / `entity_triage` / `message_get`**：对被排除来源返回空列表或与不存在完全一致的 `not_found`，不泄露任何正文、实体、消息或存在性；
+     - **`event_list`**：隐藏来源事件载荷绝不返回，且仅隐藏来源活动时 `events`、`latest_seq`、`next_after_seq` 均无变化；同时由于 `events` 共用单表自增主键 `seq`，当可见来源与隐藏来源事件交错产生时，可见事件保留原 `seq` 不重编号（与既有按 `source_id`/`types` 过滤一致），且正数 `after_seq` 落入全局清理窗口时保留表级 `pruned_through_seq` 兼容语义，不宣称消除表级全局 `seq` 跳号或正数游标落入全局清理窗口时的兼容语义。
 3. **UI 显式控制与权限预览**：
    - 在「设置与管理 → 插件管理」的插件详情页（所有 Source 插件通用）提供显式开关：**「允许本地 MCP（AI 客户端）检索此来源内容」**（GitHub / RSS 默认开启，IMAP 邮件来源默认关闭，用户可随时切换）；
    - 安装或重授权声明 `permissions.imap` 的插件时，权限审查弹窗新增「只读 IMAP 邮箱接入」块，明示目标服务器、端口、仅只读（`EXAMINE` + `BODY.PEEK`）、已同步邮件正文默认永久保存在本地 SQLite（可在数据保留设置中按需开启归档清理）及默认不向本地 MCP 暴露（可在插件详情页按需放开）。

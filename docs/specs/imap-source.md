@@ -32,7 +32,7 @@
 | 层级 | 负责内容 | 硬约束 |
 |---|---|---|
 | **宿主 Go 层（`internal/plugins/` + `internal/store/` + `internal/mcpserver/` + `internal/ui/`，随 PR-1 落地）** | `permissions.imap` 静态校验与派生审批、`ApprovedIMAPEndpoint` 与 `IMAPCredentialBoundEndpoint` 凭据-端点强绑定、`DialGuardedTLS`（Direct / SSRF / `imaps` TUN Fake-IP / SOCKS 优先代理 / HTTP(S) `CONNECT`）、强制 Implicit TLS（无 STARTTLS）、分阶段协议白名单（连接认证握手阶段仅宿主内部执行 `CAPABILITY` / `LOGIN` 或 `AUTHENTICATE PLAIN` / RFC 2971 `ID`；认证后只读薄包装仅暴露 `CAPABILITY` / `LIST` / `EXAMINE` / `UID SEARCH` / `UID FETCH BODY.PEEK[...]` / `LOGOUT`）、`poll` 合并水位初始化与过滤、`BODYSTRUCTURE` 迭代深度/part 护栏与严格零附件传输（零 `BODY.PEEK[]` 回退）、`golang.org/x/net/html` 宿主侧纯文本提取、单封/聚合正文与非正文元数据预算及底层 `countingConn` 硬字节限流、`Redactor`（含 IMAP quoted-string 与 SASL PLAIN 变体）、`context.AfterFunc` ≤ 1s 立即断连、**来源级 MCP 可见性开关** | 零具体邮箱商业务逻辑硬编码；零 SQLite Schema v5 变更；保持 `CGO_ENABLED=0`；强制禁用 `DebugWriter` |
-| **官方单文件插件（`apps/desktop/plugins/official/imap-source/imap-source.ts`，随 PR-2 落地）** | 邮箱配置（`config_schema` 驱动 UI，UI 零硬编码）、`UIDVALIDITY + initialized + last_uid` 多文件夹检查点、`internal_date` 窗口精筛、默认 `single` / 可选 `thread`（含批内顺序状态维护）实体建模、`host.entities.lookup` 去重与重放保护、按实际序列化字节动态拆批、纯文本安全 Markdown 转义与元信息/附件清单排版、`mail.direct` / `mail.newsletter` / `mail.automated` 启发式分类（配合 `kind_labels`）、只读 `testConnection()` 中文诊断 | 零预装、零特权；永不接触明文密码；无权指定或连接未审批端点；永不修改远端邮箱任何状态（含 `\Seen`） |
+| **官方单文件插件（`apps/desktop/plugins/official/imap-source/imap-source.ts`，随 PR-2 落地）** | 邮箱配置（`config_schema` 驱动 UI，UI 零硬编码）、`UIDVALIDITY + initialized + last_uid` 多文件夹检查点、`internal_date` 窗口精筛、默认 `single` / 可选 `thread`（同批每线程最多 1 条 + 批前现查 `host.entities.lookup`）实体建模、跨文件夹去重与重放保护、按实际序列化字节动态拆批、纯文本安全 Markdown 转义与元信息/附件清单排版、`mail.direct` / `mail.newsletter` / `mail.automated` 启发式分类（配合 `kind_labels`）、只读 `testConnection()` 中文诊断 | 零预装、零特权；永不接触明文密码；无权指定或连接未审批端点；永不修改远端邮箱任何状态（含 `\Seen`） |
 
 ### 1.3 锁定纯 Go 依赖（随 PR-1 引入，保持 `CGO_ENABLED=0`）
 
@@ -313,14 +313,17 @@
      （加入 `internal_date` 与首个发件人地址摘要盐：一方面防止攻击者伪造相同 `Message-ID` 抢注已有邮件 ID，另一方面使同一封邮件在 Gmail 多标签 / 多文件夹映射下保持幂等一致去重）；
    - 缺失 `message_id` 时：
      `mail:uid:<sha256_16(mailbox)>:<uid_validity>:<uid>`。
-3. **实体键（`entity_key`）与 `single` / `thread` 语义（含批内顺序状态维护）**：
+3. **实体键（`entity_key`）与 `single` / `thread` 语义（同批每线程最多 1 条 + 批前现查）**：
    - **`single`（默认，推荐）**：`entity_key` 直接等于 `external_id`；每封新邮件 emit `change: "created"`，必进收件箱、全量进入 FTS5 索引、零 `References` 头部伪造归并攻击面。
-   - **`thread`（可选）**：取 `rootID = references[0] || in_reply_to || message_id`，构造 `entity_key = "mail:thread:" + sha256_32(lowercase(rootID))`（无任一标识时回退为 `external_id`）。由于宿主 `commitBatch` 事务内对同一 `(source_key, entity_key)` 按数组顺序逐条应用并对照前序条目应用后的实时状态校验 `expect`，插件构建批次时必须执行以下批内顺序状态维护（防同批多封同线程邮件 CAS 冲突）：
-     1. 批量调用一次 `host.entities.lookup(uniqueEntityKeys)` 初始化内存投影表 `knownEntities: Record<string, { state, hash, seq }>`，并初始化本批去重集合 `seenExternalIDs`；
-     2. 按升序（时间 / UID 顺序）逐封处理邮件：
-        - 若 `external_id` 已在 `seenExternalIDs` 中，直接跳过（批内重复去重）；
-        - 若 `entity_key` 不在 `knownEntities` 中：emit `change: "created"`、`observed: { state: "received", hash: external_id }`、`expect: { exists: false }`，并**立即**将 `knownEntities[entity_key]` 更新为 `{ state: "received", hash: external_id, seq: 1 }`，同时将 `external_id` 记入 `seenExternalIDs`；
-        - 若 `entity_key` 已在 `knownEntities` 中（无论批前已入库还是**本批前序邮件刚创建**）：若 `knownEntities[entity_key].hash === external_id` 则跳过（重放/多文件夹幂等去重）；否则 emit `change: "update"`、`observed: { state: "received", hash: external_id }` 与衔接前序状态的 `expect: { exists: true, state: prev.state, hash: prev.hash, seq: prev.seq }`，并**立即**更新 `knownEntities[entity_key] = { state: "received", hash: external_id, seq: prev.seq + 1 }` 及 `seenExternalIDs`。
+   - **`thread`（可选）**：取 `rootID = references[0] || in_reply_to || message_id`，构造 `entity_key = "mail:thread:" + sha256_32(lowercase(rootID))`（无任一标识时回退为 `external_id`）。为彻底避免跨文件夹重放旧邮件被宿主幂等去重后导致内存预估 `seq` 与数据库真实 `seq` 分叉，插件采用**「同批每线程最多 1 条观测 + 批前现查 `host.entities.lookup`」**确定性算法：
+     1. 按 UID 严格升序遍历拉取到的邮件并组装待提交批次；
+     2. 规定**单个 `commitBatch` 批次内同一 `entity_key` 最多只包含 1 条观测**（并保持批内 `external_id` 去重、单批 `emit <= 50` 条且按 Go `encoding/json` 序列化字节 `< 1.5 MiB`）；
+     3. 当按 UID 升序扫描遇到其 `entity_key` 已出现在当前待提交批次中的邮件时，**立即在此之前切分批次**：先提交当前批次（携带该前缀最后一条邮件对应的 `last_uid` 原子更新检查点，保持检查点单调且崩溃安全），随后在构造下一批次之前**重新调用 `host.entities.lookup(uniqueEntityKeys)` 读取数据库真实落库状态**；
+     4. 每批构造 Entry 时严格对照本次 `lookup` 返回的数据库真实快照 `{ state, hash, seq }`：
+        - 不存在 → emit `change: "created"`、`observed: { state: "received", hash: external_id }`、`expect: { exists: false }`；
+        - 已存在且 `existing.hash === external_id` → 跳过（重放/多文件夹幂等去重）；
+        - 已存在且 `existing.hash !== external_id` → emit `change: "update"`、`observed: { state: "received", hash: external_id }`、`expect: { exists: true, state: existing.state, hash: existing.hash, seq: existing.seq }`。
+        由此即使前批某封旧邮件因命中历史 `(source_id, external_id)` 被宿主幂等去重而未推进 `seq`，下一批 `lookup` 亦自动拿到真实未变的 `{ state, hash, seq }`，后续新邮件携带的 `expect` 与数据库 100% 精确一致，绝无 CAS 冲突。
      - **行为明确告知**：在 [desktop.md §4.4](desktop.md#44-实体分拣联动矩阵防绕过人工保护与三态字段补丁r6--阶段-b) 的 7×4 观测分拣联动矩阵下，处于 `archived` 或 `dismissed` 的实体收到 `update` 时**仅追加时间线，不会自动回箱或置为未读**；因此默认采用 `single` 并在 `x-enum-labels` 中向用户明示该行为差异。
 4. **观测状态与时间**：
    - `observed.state` 固定为 `"received"`；
@@ -354,7 +357,7 @@
 2. **默认不对本地 MCP 暴露（零内容与独立活动水位泄露）**：
    - 首次绑定声明 `permissions.imap != nil` 的新 `source_key` 时，宿主在事务内将其原子加入 `app_settings` 的 `mcp_excluded_source_keys`（零 Schema v5 变更）；
    - 卸载实例后来源进入 `tombstoned` 状态时**保留**其排除记录，防止历史邮件在卸载后意外暴露给外部 AI 客户端；
-   - 全部 5 个外部 MCP 工具（`entity_list` / `entity_get` / `entity_triage` / `message_get` / `event_list`）统一拦截排除来源且零正文、零实体、零消息、零隐藏来源独立活动水位泄露（其中 `event_list` 精确水位/游标/`gap_detected` 规则及单表自增 `seq` 诚实边界说明见 [desktop.md §5.4](desktop.md#54-来源级-mcp-可见性开关规划随-pr-1-落地)）；
+   - 外部 MCP 拦截与诚实边界与 [desktop.md §5.4](desktop.md#54-来源级-mcp-可见性开关规划随-pr-1-落地) 保持完全一致：`entity_list` / `entity_get` / `entity_triage` / `message_get` 对被排除来源返回空列表或与不存在完全一致的 `not_found`，不泄露任何正文、实体、消息或存在性；`event_list` 绝不返回隐藏来源事件载荷，且仅隐藏来源活动时 `events`、`latest_seq`、`next_after_seq` 均无变化，同时诚实保留单表全局 `seq` 跳号与正数 `after_seq` 落入全局清理窗口时的 `pruned_through_seq` 兼容语义；
    - 用户可在插件详情页通过「允许本地 MCP（AI 客户端）检索此来源内容」开关按需显式放开或重新隐藏。
 3. **安装 / 重授权权限预览块**：
    - 当 Manifest 声明 `permissions.imap` 时，权限审查弹窗新增「只读 IMAP 邮箱接入」区块，清晰展示：目标服务器域名、端口、仅只读协议承诺（`EXAMINE` + `BODY.PEEK`，不标记已读/不删改）、已同步正文默认本地永久保存提示，以及默认不向本地 MCP 暴露提示。
@@ -369,7 +372,7 @@
 |---|---|---|
 | **PR-0：文档与契约先行** | 新增本文档 `docs/specs/imap-source.md`；同步更新 `docs/specs/moejs-plugins.md`、`docs/specs/desktop.md`、`docs/index.md`（及最小同步 `docs/architecture.md`） | 仅改 `docs/**`；`git diff --check` 零告警；相对链接与 `#anchor` 零死链；五份文档（`docs/specs/imap-source.md`、`moejs-plugins.md`、`desktop.md`、`docs/index.md`、`docs/architecture.md`）字段名/上限/版本号/状态标注 100% 一致 |
 | **PR-1：宿主只读 `host.imap` + 来源级 MCP 隐私开关** | `go.mod` 引入 `go-imap/v2 v2.0.0-beta.10` + `go-message v0.18.2` + `go-sasl` 及更新 `THIRD_PARTY_NOTICES`；`manifest.go` 新增 `permissions.imap` / `ApprovedIMAPEndpoint` / `IMAPCredentialBoundEndpoint`；`netguard.go` + `system_proxy.go` 新增 `DialGuardedTLS` + `imaps` Fake-IP + SOCKS 优先代理 + HTTP(S) `CONNECT`；`hostapi.go` + `imap_host.go` 实现两阶段协议白名单（认证握手 + 只读薄包装）、3 原语、`BODYSTRUCTURE` 护栏（零 `BODY.PEEK[]` 回退）、`x/net/html` 纯文本提取、元数据/正文预算、`countingConn`、`context.AfterFunc` 断连与 `Redactor` 补全；`store`/`mcpserver`/`ui` 实现来源级 MCP 隐藏开关与权限预览 UI | 全量纯 Go 门禁 + `-race` + TS MCP 互操作 + 下述 §7.2 全部 PR-1 强制自动化门禁通过 |
-| **PR-2：官方 `postperch.imap-source v1.0.0` 插件** | 新增 `apps/desktop/plugins/official/imap-source/imap-source.ts` 并注册官方目录（非预装）；实现多文件夹 `UIDVALIDITY + initialized + last_uid`、默认 `single`/可选 `thread`（含批内顺序状态维护）、`internal_date` 精筛、3 种 `kind_labels`、附件清单、按实际序列化字节动态拆批、中文 `testConnection()`；补齐 `scheduler` 集成测试与 `ui` E2E 测试并完成文档状态终核 | 全量纯 Go 门禁 + `-race` + TS MCP 互操作 + `build-macos.sh --verify-binary` + 下述 §7.2 全部 PR-2 强制自动化门禁通过 |
+| **PR-2：官方 `postperch.imap-source v1.0.0` 插件** | 新增 `apps/desktop/plugins/official/imap-source/imap-source.ts` 并注册官方目录（非预装）；实现多文件夹 `UIDVALIDITY + initialized + last_uid`、默认 `single`/可选 `thread`（同批每线程最多 1 条 + 批前现查 `host.entities.lookup`）、`internal_date` 精筛、3 种 `kind_labels`、附件清单、按实际序列化字节动态拆批、中文 `testConnection()`；补齐 `scheduler` 集成测试与 `ui` E2E 测试并完成文档状态终核 | 全量纯 Go 门禁 + `-race` + TS MCP 互操作 + `build-macos.sh --verify-binary` + 下述 §7.2 全部 PR-2 强制自动化门禁通过 |
 
 ### 7.2 强制自动化验收门禁清单（零外网依赖，离线内存 `imapserver` 闭环）
 
@@ -382,9 +385,9 @@
   6. **解析炸弹、Fuzz、严格零附件传输与字节/元数据硬上限**：`BODYSTRUCTURE` / `LIST` / `SEARCH` fuzz 测试；构造嵌套深度 `> 16`、总 part 数 `> 256` 的恶意 `BODYSTRUCTURE` 断言安全降级（`body_text: ""` / `body_source: "none"` / `body_truncated: true`）不崩溃；**构造 `BODYSTRUCTURE` 缺失且含小体积二进制附件的邮件，断言零 `BODY.PEEK[]` 整封回退、二进制附件网络传输 0 字节且安全降级并标 `body_truncated: true`**；验证正常邮件二进制附件 part 收到 0 次 `FETCH`；单 part `> 512 KiB` 拒拉；底层 `countingConn` 累计读超 `6 MiB` 立即中断报错；验证非正文元数据超限截断（`subject > 1 KiB`、地址总数 `> 64`、单头值 `> 1 KiB`、附件 `> 32` / `filename > 256 B`）及聚合正文 `<= 1 MiB` 护栏在 `moejs` 32 MiB 预算内无 OOM。
   7. **凭据-端点强绑定**：修改 `imap_host` 或 `imap_port` 且未同步重填 `imap_password` 时，拨号前直接拦截并返回中文提示，断言目标服务器实收 TCP 连接数为 `0`；验证 `SecretRef` 变更视为重新绑定；验证 Keychain 写入失败时不更新 `IMAPCredentialBoundEndpoint`；重新成功保存 `imap_password` 后刷新绑定为 `"<host_lower>:<port>"` 并正常建连。
   8. **全出口脱敏与 `DebugWriter` 禁用**：构造含 `\` 与 `"` 的密码及 SASL `PLAIN` 载荷，断言所有错误、日志、KV、消息与返回值中原文、quoted-string 转义形态与 SASL `PLAIN` Base64（含/不含 padding）均脱敏为 `[REDACTED]`，且未启用 `DebugWriter`。
-  9. **来源级 MCP 隐藏 5 工具拦截与 `event_list` 三组测试**：声明 `permissions.imap` 的新来源首次绑定自动加入 `mcp_excluded_source_keys`；全部 5 个 MCP 工具（`entity_list` / `entity_get` / `entity_triage` / `message_get` / `event_list`）均无法读取或探知被排除来源（`entity_get`/`entity_triage`/`message_get` 统一返 `not_found`，`entity_list`/`event_list` SQL 过滤不泄露）；卸载 `tombstoned` 后保留排除记录；显式打开开关后 5 工具正常可见。其中 `event_list` 专项覆盖三组用例：① 仅隐藏来源产生事件时 `events == []` 且 `latest_seq` / `next_after_seq` 均不变化；② 可见与隐藏来源事件交错时仅返回可见事件且游标正确推进；③ 清理后查询三子场景（`visible_latest_seq > 0`、`visible_latest_seq == 0` 且 `after_seq == 0` 新客户端、旧游标 `after_seq > 0` 落入全局清理区返 `gap_detected: true` 且 `pruned_through_seq == global_pruned_through_seq`）。
+  9. **来源级 MCP 隐藏 5 工具拦截与 `event_list` 专项测试**：声明 `permissions.imap` 的新来源首次绑定自动加入 `mcp_excluded_source_keys`；`entity_list` / `entity_get` / `entity_triage` / `message_get` 对被排除来源返回空列表或与不存在完全一致的 `not_found`（不泄露任何正文、实体、消息或存在性）；卸载 `tombstoned` 后保留排除记录；显式打开开关后 5 工具正常可见。其中 `event_list` 绝不返回隐藏来源事件载荷，并专项覆盖三组用例：① 仅隐藏来源产生事件时 `events == []` 且 `latest_seq` / `next_after_seq` 均无变化；② 可见与隐藏来源事件交错时仅返回可见事件（保留原 `seq`）且游标正确推进；③ 清理后查询四子场景（`visible_latest_seq > 0`；`visible_latest_seq == 0` 且 `after_seq == 0` 返 `pruned_through_seq = 0, gap_detected = false`；`visible_latest_seq == 0` 且 `0 < after_seq < global_pruned_through_seq` 返 `pruned_through_seq = global_pruned_through_seq, gap_detected = true`；**`visible_latest_seq == 0` 且 `after_seq > 0 && after_seq >= global_pruned_through_seq`（如 `100` / `120`）返 `pruned_through_seq = 0, gap_detected = false`**）。
 - **PR-2 插件与端到端强制门禁**：
-  1. `scheduler` 集成测试覆盖多文件夹 `UIDVALIDITY + initialized + last_uid`、`UIDVALIDITY` 变更重置、空箱初始化（`last_uid = 0`）后收到 UID 1 不漏收、`internal_date` 窗口精筛、Gmail 多标签同一封邮件 `external_id` 去重、恶意相同 `Message-ID` 防抢注、默认 `single` 建模、**`thread` 模式三组专项用例（① 同批新线程多封邮件顺序创建并追加零 CAS 回滚；② 同批已有线程多封新回复顺序追加；③ 跨文件夹重放幂等去重且检查点正确推进）**、**极端转义膨胀输入（50 封含大量双引号/反斜杠及长头/附件邮件）下按序列化字节自动拆批、单批 `< 1.5 MiB` 零超限、32 MiB 零 OOM 且 50 封零漏信**、`22s` 软超时续传、HTML 纯文本零追踪像素排版与附件清单、只读 `testConnection()` 中文诊断；
+  1. `scheduler` 集成测试覆盖多文件夹 `UIDVALIDITY + initialized + last_uid`、`UIDVALIDITY` 变更重置、空箱初始化（`last_uid = 0`）后收到 UID 1 不漏收、`internal_date` 窗口精筛、Gmail 多标签同一封邮件 `external_id` 去重、恶意相同 `Message-ID` 防抢注、默认 `single` 建模、**`thread` 模式三组专项用例（① 同批新线程多封邮件按每线程最多 1 条自动切分顺序提交、零 CAS 回滚；② 同批已有线程多封新回复按线程切分并批前现查顺序追加；③ 线程已有历史邮件 A、B（`seq = 2`），另一文件夹同批拉到旧邮件 A 与新邮件 C 时，自动按线程切分顺序提交：A 幂等去重跳过、下批重查真实状态后 C 正常追加、最终 `seq = 3`、检查点正确推进且零 CAS 回滚）**、**极端转义膨胀输入（50 封含大量双引号/反斜杠及长头/附件邮件）下按序列化字节自动拆批、单批 `< 1.5 MiB` 零超限、32 MiB 零 OOM 且 50 封零漏信**、`22s` 软超时续传、HTML 纯文本零追踪像素排版与附件清单、只读 `testConnection()` 中文诊断；
   2. `ui` E2E 测试覆盖官方目录导入 `postperch.imap-source`、权限预览「只读 IMAP 邮箱接入」块、安装默认 MCP 隐藏开关联动、以及 3 种 `kind_labels`（`直达邮件` / `订阅通讯` / `自动通知`）来源快捷筛选条验证；
   3. 完整运行纯 Go 门禁、`-race`、独立 `testdata/ts-interop` 互操作测试与 `build-macos.sh --verify-binary`。
 
