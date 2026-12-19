@@ -34,7 +34,7 @@ func TestDefaultProductionOfficialCatalogContainsOfficialPlugins(t *testing.T) {
 	if cat == nil {
 		t.Fatalf("OfficialCatalog() returned nil")
 	}
-	wantIDs := []string{"postperch.github-source", "postperch.rss-source", "postperch.webhook-target"}
+	wantIDs := []string{"postperch.github-source", "postperch.imap-source", "postperch.rss-source", "postperch.webhook-target"}
 	if cat.Len() != len(wantIDs) {
 		t.Fatalf("production catalog must contain %d official entries (%v), got %d", len(wantIDs), wantIDs, cat.Len())
 	}
@@ -211,6 +211,87 @@ func TestDefaultProductionOfficialCatalogContainsOfficialPlugins(t *testing.T) {
 	}
 	if reqs := rssMod.Requests(); len(reqs) != 0 {
 		t.Fatalf("rss-source.ts must have 0 module imports, got %v", reqs)
+	}
+
+	// 4. Validate postperch.imap-source v1.0.0
+	imapItem, ok := cat.Get("postperch.imap-source")
+	if !ok {
+		t.Fatalf("expected postperch.imap-source in OfficialCatalog()")
+	}
+	if imapItem.Name != "IMAP 只读邮箱来源" || imapItem.Version != "1.0.0" || imapItem.Role != plugins.RoleSource || imapItem.EntryFilename != "imap-source.ts" {
+		t.Fatalf("unexpected imap-source metadata: %+v", imapItem)
+	}
+	if err := ValidateSHA256Hex(imapItem.ArtifactSHA256); err != nil {
+		t.Fatalf("invalid imap-source artifact sha256: %v", err)
+	}
+	if imapItem.ManifestHash == "" {
+		t.Fatalf("expected non-empty imap-source ManifestHash")
+	}
+	if !slices.Equal(imapItem.Manifest.Exports, []string{"sync", "testConnection"}) {
+		t.Fatalf("unexpected imap-source exports: %v", imapItem.Manifest.Exports)
+	}
+	if imapItem.Manifest.Limits.RunTimeoutMS != 30000 {
+		t.Fatalf("unexpected imap-source limits: %+v", imapItem.Manifest.Limits)
+	}
+	wantIMAPKindLabels := map[string]string{
+		"mail.direct":     "直达邮件",
+		"mail.newsletter": "订阅通讯",
+		"mail.automated":  "自动通知",
+	}
+	if len(imapItem.Manifest.KindLabels) != len(wantIMAPKindLabels) {
+		t.Fatalf("imap-source KindLabels = %#v, want %#v", imapItem.Manifest.KindLabels, wantIMAPKindLabels)
+	}
+	for k, want := range wantIMAPKindLabels {
+		if got := imapItem.Manifest.KindLabels[k]; got != want {
+			t.Fatalf("imap-source KindLabels[%q] = %q, want %q", k, got, want)
+		}
+	}
+	imapNet := imapItem.Manifest.Permissions.Network
+	if len(imapNet.Hosts) != 0 || len(imapNet.DeriveHostsFromConfig) != 0 || imapNet.AllowPublicRedirects || imapNet.AllowLoopbackConfig {
+		t.Fatalf("imap-source network permissions must remain empty/disabled, got %+v", imapNet)
+	}
+	if !slices.Equal(imapItem.Manifest.Permissions.Secrets, []string{"imap_password"}) ||
+		len(imapItem.Manifest.Permissions.OptionalSecrets) != 0 ||
+		len(imapItem.Manifest.Permissions.AuthBindings) != 0 ||
+		len(imapItem.Manifest.Permissions.CryptoHMACSecrets) != 0 {
+		t.Fatalf("unexpected imap-source secret/auth permissions: %+v", imapItem.Manifest.Permissions)
+	}
+	imapPerm := imapItem.Manifest.Permissions.IMAP
+	if imapPerm == nil ||
+		imapPerm.FromConfigHostKey != "imap_host" ||
+		imapPerm.FromConfigPortKey != "imap_port" ||
+		imapPerm.FromConfigUsernameKey != "username" ||
+		imapPerm.SecretRef != "imap_password" ||
+		!imapPerm.RequireTLS {
+		t.Fatalf("unexpected imap-source permissions.imap: %+v", imapPerm)
+	}
+	// Mutating returned IMAP permission clone must not mutate immutable catalog.
+	imapItem.Manifest.Permissions.IMAP.FromConfigHostKey = "mutated"
+	imapAgain, _ := cat.Get("postperch.imap-source")
+	if imapAgain.Manifest.Permissions.IMAP.FromConfigHostKey != "imap_host" {
+		t.Fatalf("OfficialCatalog Permissions.IMAP mutated via returned clone: %+v", imapAgain.Manifest.Permissions.IMAP)
+	}
+	for _, field := range []string{
+		`"imap_host"`,
+		`"imap_port"`,
+		`"username"`,
+		`"mailboxes"`,
+		`"initial_lookback_days"`,
+		`"max_initial_messages_per_mailbox"`,
+		`"max_messages_per_run"`,
+		`"thread_grouping"`,
+		`"poll_interval_seconds"`,
+	} {
+		if !strings.Contains(string(imapItem.Manifest.ConfigSchema), field) {
+			t.Fatalf("imap-source config_schema missing field %s", field)
+		}
+	}
+	imapMod, err := moejs.CompileTS(imapItem.EntryFilename, string(imapItem.SourceBytes))
+	if err != nil {
+		t.Fatalf("moejs.CompileTS(imap-source.ts) failed: %v", err)
+	}
+	if reqs := imapMod.Requests(); len(reqs) != 0 {
+		t.Fatalf("imap-source.ts must have 0 module imports, got %v", reqs)
 	}
 }
 

@@ -93,9 +93,10 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 go run -tags postperch_dev ./cmd/postperch
 
 ### 2.4 官方插件目录（`apps/desktop/plugins/official/`）与外置 Canary 验收
 
-PostPerch Desktop 保持全新启动 **0 已安装插件、0 消息**，全部三款官方业务插件统一维护在 `apps/desktop/plugins/official/` 并经 `//go:embed` 注册到只读官方目录（[`apps/desktop/plugins/official/catalog.go`](../apps/desktop/plugins/official/catalog.go)，零特权，经由「官方插件目录 → 审查并导入」走完整 `PreviewArtifact` 与双哈希显式授权）：
+PostPerch Desktop 保持全新启动 **0 已安装插件、0 消息**，全部四款官方业务插件统一维护在 `apps/desktop/plugins/official/` 并经 `//go:embed` 注册到只读官方目录（[`apps/desktop/plugins/official/catalog.go`](../apps/desktop/plugins/official/catalog.go)，零特权，经由「官方插件目录 → 审查并导入」走完整 `PreviewArtifact` 与双哈希显式授权）：
 
 - 官方 GitHub 公开仓库来源插件（`v1.2.0`）：[`apps/desktop/plugins/official/github-source/github-source.ts`](../apps/desktop/plugins/official/github-source/github-source.ts)（规格见 [github-source.md](specs/github-source.md)）
+- 官方 IMAP 只读邮箱来源插件（`v1.0.0`）：[`apps/desktop/plugins/official/imap-source/imap-source.ts`](../apps/desktop/plugins/official/imap-source/imap-source.ts)（规格见 [imap-source.md](specs/imap-source.md)）
 - 官方通用 Webhook / ntfy 外发目标插件（`v1.0.0`）：[`apps/desktop/plugins/official/webhook-target/webhook-target.ts`](../apps/desktop/plugins/official/webhook-target/webhook-target.ts)（规格见 [webhook-target.md](specs/webhook-target.md)）
 - 官方 RSS / Atom 订阅来源插件（`v1.0.0`）：[`apps/desktop/plugins/official/rss-source/rss-source.ts`](../apps/desktop/plugins/official/rss-source/rss-source.ts)（规格见 [rss-source.md](specs/rss-source.md)）
 - 底座合成 Canary 外置夹具：[`apps/desktop/testdata/canary/canary-source.ts`](../apps/desktop/testdata/canary/canary-source.ts) 与 [`apps/desktop/testdata/canary/canary-target.ts`](../apps/desktop/testdata/canary/canary-target.ts)
@@ -105,14 +106,14 @@ PostPerch Desktop 保持全新启动 **0 已安装插件、0 消息**，全部�
 ```bash
 cd apps/desktop
 
-# 运行官方插件目录单测（精确 3 插件集合 + 真实 moejs.CompileTS 校验）
+# 运行官方插件目录单测（精确 4 插件集合 + 真实 moejs.CompileTS 校验）
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./plugins/official
 
-# 运行官方三款插件全链路本地 Mock 集成测试矩阵（零修改真插件）
-GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/scheduler -run 'TestOfficial(GitHubSource|WebhookTarget|RSSSource)'
+# 运行官方四款插件全链路本地 Mock 集成测试矩阵（零修改真插件）
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/scheduler -run 'TestOfficial(GitHubSource|IMAPSource|WebhookTarget|RSSSource)'
 
 # 运行真实 Desktop UI 官方目录导入 / 授权同步 / 外发 E2E
-GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficial(GitHubSource|WebhookTarget|RSSSource|CatalogUI)'
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -v -count=1 ./internal/ui -run 'TestOfficial(GitHubSource|IMAPSource|WebhookTarget|RSSSource|CatalogUI)'
 
 # 运行 M5 完整端到端验收（需 Node.js >= 26 与 @modelcontextprotocol/sdk，经
 # apps/desktop/testdata/ts-interop/node_modules 或 POSTPERCH_MCP_SDK_DIR 提供；强制不静默跳过）：
@@ -193,8 +194,8 @@ POSTPERCH_DATA_DIR=/private/tmp/postperch-manual-check \
 - `apps/desktop/internal/service/`：`F9` 释放写锁后逐监听器 `recover()` 异常隔离 EventBus 与 `NextDeadlineTimer` 单闹钟测试。
 - `apps/desktop/internal/secrets/`：编译期隔离测试（默认生产构建拒绝/忽略 `POSTPERCH_DEV_SECRETS_FILE`；`-tags postperch_dev` 验证 `0600` 与拒 symlink）。
 - `apps/desktop/internal/mcpserver/`：回环/`Host`/`Origin`/Bearer Token/精确 5 工具（`entity_list` 含 `query`、`entity_get`、`entity_triage`、`message_get`、`event_list` 含 `pruned_through_seq`/`gap_detected`）与 2 资源白名单/轮换断 SSE（`F12`）及受 `POSTPERCH_REQUIRE_TS_INTEROP=1` 门控的真实 TS `@modelcontextprotocol/sdk` Client 互操作测试（严格 2 级 SDK 探测：`POSTPERCH_MCP_SDK_DIR` > `apps/desktop/testdata/ts-interop/node_modules`）。
-- `apps/desktop/plugins/official/`：只读官方插件目录（`catalog.go`）、三款内嵌单文件官方插件源码（`github-source v1.2.0`、`webhook-target v1.0.0`、`rss-source v1.0.0`）与静态 Manifest / `moejs.CompileTS` 校验测试。
+- `apps/desktop/plugins/official/`：只读官方插件目录（`catalog.go`）、四款内嵌单文件官方插件源码（`github-source v1.2.0`、`imap-source v1.0.0`、`rss-source v1.0.0`、`webhook-target v1.0.0`）与静态 Manifest / `moejs.CompileTS` 校验测试。
 - `apps/desktop/internal/plugins/`：`moejs` 解释器无 JIT 断言、静态 Manifest 预审与 SHA-256 绑定、同步只读 `host.entities.lookup` 与 `commitBatch` 严格 `Entry`/强制 CAS/保留命名空间、`host.crypto.sha256` / `hasHmacSecret` / `hmacSha256`、多仓 GitHub `AuthBinding` 与运行期公开仓门禁、`R1-b` 超时/重入/`runGen` 过期拒写、`R2-a`/`F20` 受控解压双阶段上限、`R2-b` SHA-256 入站探针与全出口脱敏、`R3` IP 级 SSRF 与分层重定向（含 `GET`/`HEAD` 条件 `304` 放行与已发 `POST` 后 `may_have_sent` 语义），以及 `system_proxy.go` 受控代理探测与 HTTPS TUN Fake-IP（`198.18.0.0/15`）放行测试。
-- `apps/desktop/internal/scheduler/`：Source 调度与 `Retry-After`、Target Runner 托管生命周期（含 `may_have_sent` 与 `R5-a`/`R5-b` 协同）、内容寻址 `CatalogStore` 落盘与引用计数 GC、`ReauthorizePlugin` 原子升级、原子来源恢复（`RestoreSourceKey`）、`Power.OnResume`、以及 `github-source` / `webhook-target` / `rss-source` 真插件全链路本地 Mock 验收矩阵与 `R4`/`R5` 回归测试。
+- `apps/desktop/internal/scheduler/`：Source 调度与 `Retry-After`、Target Runner 托管生命周期（含 `may_have_sent` 与 `R5-a`/`R5-b` 协同）、内容寻址 `CatalogStore` 落盘与引用计数 GC、`ReauthorizePlugin` 原子升级、原子来源恢复（`RestoreSourceKey`）、`Power.OnResume`、以及 `github-source` / `imap-source` / `webhook-target` / `rss-source` 真插件全链路本地 Mock 验收矩阵与 `R4`/`R5`/`R6` 回归测试。
 - `apps/desktop/internal/application/`：单实例锁、开发/生产数据目录隔离、官方插件目录门面、桌面网络设置持久化与热刷新、自动与手动共享单飞的数据保留清理与安全关闭顺序、登录自启与优雅退出顺序测试。
-- `apps/desktop/internal/ui/`：Paper · Sky 主题与三栏护栏、异步单飞实体收件箱（`inboxReloadInFlight` + `inboxReloadQueued`、`listReqGen`/`detailReqGen` 乱序丢弃、确定性测试辅助 `waitForInboxIdle`）、全文搜索防抖/直查/防混组、人工多选批量分拣与 `900×600` 互斥收起、统一 `sources.display_name`、5 分组与草稿/冲突/无损标签/跨视口选区（`F1`/`F3`/`F4`）、观测时间线详情与双选中态（`selectedEntityID` + `selectedMessageID`、`BaseObservationSeq` 软提示、`900×600` 高度预算、历史快照精准外发与 `NavigateToMessage`）、按条件显示的交付记录与外发恢复、重装恢复历史来源显式弹窗与 `auto_archive_on_terminal` 开关、官方插件目录审查导入（含可选凭据标识与升级 diff）与三款官方插件 UI E2E、MCP 5 工具设置页/通用（网络与代理、数据保留与存储清理）/诊断与菜单栏联动，以及 `m5_acceptance_test.go`（`F15` 启动打点、外置 Canary 全链路端到端验收 + 独立门控的真实 TS MCP Client 子测、200 轮 `moejs` + SQLite 压测 `F6`/`F14`/`F18`）。
+- `apps/desktop/internal/ui/`：Paper · Sky 主题与三栏护栏、异步单飞实体收件箱（`inboxReloadInFlight` + `inboxReloadQueued`、`listReqGen`/`detailReqGen` 乱序丢弃、确定性测试辅助 `waitForInboxIdle`）、全文搜索防抖/直查/防混组、人工多选批量分拣与 `900×600` 互斥收起、统一 `sources.display_name`、5 分组与草稿/冲突/无损标签/跨视口选区（`F1`/`F3`/`F4`）、观测时间线详情与双选中态（`selectedEntityID` + `selectedMessageID`、`BaseObservationSeq` 软提示、`900×600` 高度预算、历史快照精准外发与 `NavigateToMessage`）、按条件显示的交付记录与外发恢复、重装恢复历史来源显式弹窗与 `auto_archive_on_terminal` 开关、官方插件目录审查导入（含可选凭据标识、IMAP 权限预览与升级 diff）与四款官方插件 UI E2E、MCP 5 工具设置页/通用（网络与代理、数据保留与存储清理）/诊断与菜单栏联动，以及 `m5_acceptance_test.go`（`F15` 启动打点、外置 Canary 全链路端到端验收 + 独立门控的真实 TS MCP Client 子测、200 轮 `moejs` + SQLite 压测 `F6`/`F14`/`F18`）。

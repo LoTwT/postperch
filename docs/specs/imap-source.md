@@ -1,7 +1,7 @@
 # IMAP 只读邮件来源规格（宿主 `host.imap` 与官方 `postperch.imap-source`）
 
-> **状态**：**PR-1（宿主只读 `host.imap` 基础设施与来源级 MCP 可见性开关）已落地；官方单文件插件 `postperch.imap-source v1.0.0` 处于规划态，待 PR-2 落地**。
-> **红线声明**：官方插件 `postperch.imap-source v1.0.0`（§5 及 §7.2 PR-2 范围）尚未合入仓库代码，在 PR-2 实际合入前严禁在官方目录或用户文案中提前暴露未上线的官方 IMAP 插件（严格遵守 [PostPerch Desktop 正式规格 §1.2](desktop.md#12-能力与行为对照表零假功能红线) 零假功能红线）。
+> **状态**：**全部 3-PR 已落地（PR-0 `#44` 契约文档、PR-1 `#45` 宿主只读 `host.imap` 基础设施与来源级 MCP 可见性开关、PR-2 官方单文件插件 `postperch.imap-source v1.0.0` 及目录注册与全链路验收）**。
+> **分发边界**：`postperch.imap-source v1.0.0` 已作为第 4 款官方内置业务插件注册至只读官方目录（`apps/desktop/plugins/official/catalog.go`），保持**零预装、零特权**，用户显式审查导入后走完整 `PreviewArtifact` 与双哈希授权，且首次绑定来源自动对本地 MCP 隐藏。
 > **关联文档**：插件宿主运行时与权限审批体系见 [moejs 全插件化底座正式规格](moejs-plugins.md)；锁定依赖、第三方归属与来源级 MCP 可见性开关见 [PostPerch Desktop 正式规格](desktop.md)。
 
 本文档定义 PostPerch Desktop 邮件接入路线 1 的完整契约，覆盖支持范围与显式非目标、宿主只读 `host.imap` 与协议白名单薄包装、`permissions.imap` 与凭据-端点指纹强绑定、`DialGuardedTLS` / `imaps` TUN Fake-IP / SOCKS 优先代理与断连零写字节不变量、收窄后的 3 个只读原语与 DoS 护栏、官方单文件插件 **`postperch.imap-source v1.0.0`**、隐私与 MCP 默认隐藏联动，以及 3-PR 强制验收门禁。
@@ -32,7 +32,7 @@
 | 层级 | 负责内容 | 硬约束 |
 |---|---|---|
 | **宿主 Go 层（`internal/plugins/` + `internal/store/` + `internal/mcpserver/` + `internal/ui/`，PR-1 已落地）** | `permissions.imap` 静态校验与派生审批、`ApprovedIMAPEndpoint` 与 `IMAPCredentialBoundEndpoint` 凭据-端点强绑定、`DialGuardedTLS`（Direct / SSRF / `imaps` TUN Fake-IP / SOCKS 优先代理 / HTTP(S) `CONNECT`）、强制 Implicit TLS（无 STARTTLS）、分阶段协议白名单（连接认证握手阶段仅宿主内部执行 `CAPABILITY` / `LOGIN` 或 `AUTHENTICATE PLAIN` / RFC 2971 `ID`；认证后只读薄包装仅暴露 `CAPABILITY` / `LIST` / `EXAMINE` / `UID SEARCH` / `UID FETCH BODY.PEEK[...]` / `LOGOUT`）、`poll` 合并水位初始化与过滤、`BODYSTRUCTURE` 迭代深度/part 护栏与严格零附件传输（零 `BODY.PEEK[]` 回退）、`golang.org/x/net/html` 宿主侧纯文本提取、单封/聚合正文与非正文元数据预算及底层 `countingConn` 硬字节限流、`Redactor`（含 IMAP quoted-string 与 SASL PLAIN 变体）、`context.AfterFunc` ≤ 1s 立即断连、**来源级 MCP 可见性开关** | 零具体邮箱商业务逻辑硬编码；零 SQLite Schema v5 变更；保持 `CGO_ENABLED=0`；强制禁用 `DebugWriter` |
-| **官方单文件插件（`apps/desktop/plugins/official/imap-source/imap-source.ts`，规划：待 PR-2 落地）** | 邮箱配置（`config_schema` 驱动 UI，UI 零硬编码）、`UIDVALIDITY + initialized + last_uid` 多文件夹检查点、`internal_date` 窗口精筛、默认 `single` / 可选 `thread`（同批每线程最多 1 条 + 批前现查 `host.entities.lookup`）实体建模、跨文件夹去重与重放保护、按实际序列化字节动态拆批、纯文本安全 Markdown 转义与元信息/附件清单排版、`mail.direct` / `mail.newsletter` / `mail.automated` 启发式分类（配合 `kind_labels`）、只读 `testConnection()` 中文诊断 | 零预装、零特权；永不接触明文密码；无权指定或连接未审批端点；永不修改远端邮箱任何状态（含 `\Seen`） |
+| **官方单文件插件（`apps/desktop/plugins/official/imap-source/imap-source.ts`，PR-2 已落地）** | 邮箱配置（`config_schema` 驱动 UI，UI 零硬编码）、`UIDVALIDITY + initialized + last_uid` 多文件夹检查点、`internal_date` 窗口精筛、默认 `single` / 可选 `thread`（同批每线程最多 1 条 + 批前现查 `host.entities.lookup`）实体建模、跨文件夹去重与重放保护、按实际序列化字节动态拆批、纯文本安全 Markdown 转义与元信息/附件清单排版、`mail.direct` / `mail.newsletter` / `mail.automated` 启发式分类（配合 `kind_labels`）、只读 `testConnection()` 中文诊断 | 零预装、零特权；永不接触明文密码；无权指定或连接未审批端点；永不修改远端邮箱任何状态（含 `\Seen`） |
 
 ### 1.3 锁定纯 Go 依赖（PR-1 已引入，保持 `CGO_ENABLED=0`）
 
@@ -281,8 +281,8 @@
   }
   ```
   - **启发式分类规则**：
-    - 存在非空 `List-Id` 或 `List-Unsubscribe` 头 → `mail.newsletter`；
-    - 否则若 `Auto-Submitted`（非 `"no"`）、`Precedence`（`bulk` / `list` / `junk` / `auto_reply`）或典型 `no-reply` / `noreply` / `mailer-daemon` 自动发件特征命中 → `mail.automated`；
+    - 存在非空 `List-Unsubscribe`、`List-Id` 或 `Precedence: list | bulk` 头 → `mail.newsletter`；
+    - 否则若 `Auto-Submitted`（非空且非 `"no"`）、`Precedence`（`auto_reply` / `auto-reply` / `junk`）或典型 `noreply@` / `no-reply@` / `notifications@` / `mailer-daemon@` 自动发件特征命中 → `mail.automated`；
     - 其余归为 `mail.direct`。
 
 ### 5.2 配置 Schema（`config_schema`，零 UI 硬编码）
@@ -371,8 +371,8 @@
 | PR | 范围 | 退出门禁 |
 |---|---|---|
 | **PR-0：文档与契约先行（已合入 `#44`）** | 新增本文档 `docs/specs/imap-source.md`；同步更新 `docs/specs/moejs-plugins.md`、`docs/specs/desktop.md`、`docs/index.md`（及最小同步 `docs/architecture.md`） | 仅改 `docs/**`；`git diff --check` 零告警；相对链接与 `#anchor` 零死链；五份文档（`docs/specs/imap-source.md`、`moejs-plugins.md`、`desktop.md`、`docs/index.md`、`docs/architecture.md`）字段名/上限/版本号/状态标注 100% 一致 |
-| **PR-1：宿主只读 `host.imap` + 来源级 MCP 隐私开关（已落地）** | `go.mod` 引入 `go-imap/v2 v2.0.0-beta.10` + `go-message v0.18.2` + `go-sasl v0.0.0-20241020182733-b788ff22d5a6` 及更新 `THIRD_PARTY_NOTICES`；`manifest.go` 新增 `permissions.imap` / `ApprovedIMAPEndpoint` / `IMAPCredentialBoundEndpoint`；`netguard.go` + `system_proxy.go` 新增 `DialGuardedTLS` + `imaps` Fake-IP + SOCKS 优先代理 + HTTP(S) `CONNECT`；`hostapi.go` + `imap_host.go` 实现两阶段协议白名单（认证握手 + 只读薄包装）、3 原语、`BODYSTRUCTURE` 护栏（零 `BODY.PEEK[]` 回退）、`x/net/html` 纯文本提取、元数据/正文预算、`countingConn`、`context.AfterFunc` 断连与 `Redactor` 补全；`store`/`mcpserver`/`ui` 实现来源级 MCP 隐藏开关与权限预览 UI | 全量纯 Go 门禁 + `-race` + TS MCP 互操作 + 下述 §7.2 全部 PR-1 强制自动化门禁通过 |
-| **PR-2：官方 `postperch.imap-source v1.0.0` 插件（规划：待 PR-2 落地）** | 新增 `apps/desktop/plugins/official/imap-source/imap-source.ts` 并注册官方目录（非预装）；实现多文件夹 `UIDVALIDITY + initialized + last_uid`、默认 `single`/可选 `thread`（同批每线程最多 1 条 + 批前现查 `host.entities.lookup`）、`internal_date` 精筛、3 种 `kind_labels`、附件清单、按实际序列化字节动态拆批、中文 `testConnection()`；补齐 `scheduler` 集成测试与 `ui` E2E 测试并完成文档状态终核 | 全量纯 Go 门禁 + `-race` + TS MCP 互操作 + `build-macos.sh --verify-binary` + 下述 §7.2 全部 PR-2 强制自动化门禁通过 |
+| **PR-1：宿主只读 `host.imap` + 来源级 MCP 隐私开关（已合入 `#45`）** | `go.mod` 引入 `go-imap/v2 v2.0.0-beta.10` + `go-message v0.18.2` + `go-sasl v0.0.0-20241020182733-b788ff22d5a6` 及更新 `THIRD_PARTY_NOTICES`；`manifest.go` 新增 `permissions.imap` / `ApprovedIMAPEndpoint` / `IMAPCredentialBoundEndpoint`；`netguard.go` + `system_proxy.go` 新增 `DialGuardedTLS` + `imaps` Fake-IP + SOCKS 优先代理 + HTTP(S) `CONNECT`；`hostapi.go` + `imap_host.go` 实现两阶段协议白名单（认证握手 + 只读薄包装）、3 原语、`BODYSTRUCTURE` 护栏（零 `BODY.PEEK[]` 回退）、`x/net/html` 纯文本提取、元数据/正文预算、`countingConn`、`context.AfterFunc` 断连与 `Redactor` 补全；`store`/`mcpserver`/`ui` 实现来源级 MCP 隐藏开关与权限预览 UI | 全量纯 Go 门禁 + `-race` + TS MCP 互操作 + 下述 §7.2 全部 PR-1 强制自动化门禁通过 |
+| **PR-2：官方 `postperch.imap-source v1.0.0` 插件（已落地）** | 新增 `apps/desktop/plugins/official/imap-source/imap-source.ts` 并注册官方目录（第 4 款官方内置非预装插件）；实现多文件夹 `UIDVALIDITY + initialized + last_uid`、默认 `single`/可选 `thread`（同批每线程最多 1 条 + 批前现查 `host.entities.lookup`）、`internal_date` 精筛、3 种 `kind_labels`、附件清单、按实际序列化字节动态拆批、中文 `testConnection()`；补齐 `scheduler` 集成测试与 `ui` E2E 测试并完成文档状态终核 | 全量纯 Go 门禁 + `-race` + TS MCP 互操作 + `build-macos.sh --verify-binary` + 下述 §7.2 全部 PR-2 强制自动化门禁通过 |
 
 ### 7.2 强制自动化验收门禁清单（零外网依赖，离线内存 `imapserver` 闭环）
 
