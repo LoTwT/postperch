@@ -71,6 +71,7 @@ type pluginDetailEditState struct {
 	ConfigSpecs      []configFieldSpec
 	BoundSource      *domain.Source
 	SourceMCPAllowed bool
+	SourceMCPLoadErr string
 	TargetConfig     *domain.TargetConfig
 	InFlightCount    int
 	SecretPresence   map[string]bool
@@ -105,6 +106,7 @@ type pluginsController struct {
 	// Source inbox linkage & MCP visibility toggle signals for selected active source instance
 	sourceAutoArchive *mygoui.Signal[bool]
 	sourceMCPAllowed  *mygoui.Signal[bool]
+	sourceMCPLoadErr  *mygoui.Signal[string]
 
 	// Target delivery strategy signals for selected target instance
 	targetIdemSig        *mygoui.Signal[string]
@@ -182,7 +184,8 @@ func (p *pluginsController) init() {
 	initSelID := ""
 	var initEdit *pluginDetailEditState
 	initSourceAutoArchive := false
-	initSourceMCPAllowed := true
+	initSourceMCPAllowed := false
+	initSourceMCPLoadErr := ""
 	initTargetIdem := string(domain.TargetIdempotencyUnknown)
 	initTargetMaxAttempts := "1"
 	if len(initList) > 0 {
@@ -192,6 +195,7 @@ func (p *pluginsController) init() {
 		if initEdit != nil && initEdit.BoundSource != nil {
 			initSourceAutoArchive = initEdit.BoundSource.AutoArchiveOnTerminal
 			initSourceMCPAllowed = initEdit.SourceMCPAllowed
+			initSourceMCPLoadErr = initEdit.SourceMCPLoadErr
 		}
 		if initEdit != nil && initEdit.TargetConfig != nil {
 			initTargetIdem = string(initEdit.TargetConfig.Idempotency)
@@ -213,6 +217,7 @@ func (p *pluginsController) init() {
 
 	p.sourceAutoArchive = mygoui.NewSignal(initSourceAutoArchive)
 	p.sourceMCPAllowed = mygoui.NewSignal(initSourceMCPAllowed)
+	p.sourceMCPLoadErr = mygoui.NewSignal(initSourceMCPLoadErr)
 	p.targetIdemSig = mygoui.NewSignal(initTargetIdem)
 	p.targetMaxAttemptsSig = mygoui.NewSignal(initTargetMaxAttempts)
 
@@ -306,11 +311,22 @@ func (p *pluginsController) loadPluginEditSnapshot(inst domain.PluginInstance) *
 	}
 
 	var boundSource *domain.Source
-	sourceMCPAllowed := true
+	sourceMCPAllowed := false
+	sourceMCPLoadErr := ""
 	if inst.Kind == domain.PluginKindSource {
 		boundSource = p.loadBoundSourceForInstance(inst.InstanceID)
 		if boundSource != nil {
-			if excluded, exErr := p.svc.GetMCPExcludedSourceKeys(context.Background()); exErr == nil {
+			excluded, exErr := p.svc.GetMCPExcludedSourceKeys(context.Background())
+			if exErr != nil {
+				sourceMCPLoadErr = "读取本地 MCP 可见性设置失败：" + sanitizeUserVisibleSummary(exErr.Error())
+				// Fail closed on first load (false), or preserve previously known state for the same source.
+				if p.editState != nil {
+					if prevES := p.editState.Peek(); prevES != nil && prevES.BoundSource != nil &&
+						prevES.BoundSource.SourceKey == boundSource.SourceKey && prevES.SourceMCPLoadErr == "" {
+						sourceMCPAllowed = prevES.SourceMCPAllowed
+					}
+				}
+			} else {
 				sourceMCPAllowed = !slices.Contains(excluded, boundSource.SourceKey)
 			}
 		}
@@ -344,7 +360,7 @@ func (p *pluginsController) loadPluginEditSnapshot(inst domain.PluginInstance) *
 	}
 	sourceKeyPart := ""
 	if boundSource != nil {
-		sourceKeyPart = fmt.Sprintf("%s:%t:%t", boundSource.SourceKey, boundSource.AutoArchiveOnTerminal, sourceMCPAllowed)
+		sourceKeyPart = fmt.Sprintf("%s:%t:%t:%s", boundSource.SourceKey, boundSource.AutoArchiveOnTerminal, sourceMCPAllowed, sourceMCPLoadErr)
 	}
 	imapBindPart := ""
 	if approval != nil {
@@ -362,6 +378,7 @@ func (p *pluginsController) loadPluginEditSnapshot(inst domain.PluginInstance) *
 		ConfigSpecs:      specs,
 		BoundSource:      boundSource,
 		SourceMCPAllowed: sourceMCPAllowed,
+		SourceMCPLoadErr: sourceMCPLoadErr,
 		TargetConfig:     boundTC,
 		InFlightCount:    inFlight,
 		SecretPresence:   secretPresence,
@@ -511,9 +528,11 @@ func (p *pluginsController) loadEditState(inst domain.PluginInstance, resetForm 
 	if snap.BoundSource != nil {
 		p.sourceAutoArchive.Set(snap.BoundSource.AutoArchiveOnTerminal)
 		p.sourceMCPAllowed.Set(snap.SourceMCPAllowed)
+		p.sourceMCPLoadErr.Set(snap.SourceMCPLoadErr)
 	} else {
 		p.sourceAutoArchive.Set(false)
-		p.sourceMCPAllowed.Set(true)
+		p.sourceMCPAllowed.Set(false)
+		p.sourceMCPLoadErr.Set("")
 	}
 
 	if resetForm {
@@ -882,6 +901,11 @@ func (p *pluginsController) OnSourceAutoArchiveChanged() {
 func (p *pluginsController) OnSourceMCPAllowedChanged() {
 	es := p.editState.Peek()
 	if es == nil || es.BoundSource == nil {
+		return
+	}
+	if es.SourceMCPLoadErr != "" {
+		p.sourceMCPAllowed.Set(es.SourceMCPAllowed)
+		p.errorMsg.Set(es.SourceMCPLoadErr)
 		return
 	}
 	wantAllowed := p.sourceMCPAllowed.Peek()

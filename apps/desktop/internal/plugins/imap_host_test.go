@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"mime"
 	"net"
 	"strings"
 	"sync"
@@ -1489,6 +1490,81 @@ func TestRedactorIMAPVariants(t *testing.T) {
 	// Bare username MUST NOT be redacted (avoid mangling normal diagnostics).
 	if !strings.Contains(redacted, "user="+user) {
 		t.Fatalf("expected bare username preserved, got %q", redacted)
+	}
+}
+
+// --- Round 1 Review Regressions (R1 & R2) ---
+
+func TestIMAPHTMLExtractionNoDoubleUnescape(t *testing.T) {
+	cases := []struct {
+		name string
+		html string
+		want string
+	}{
+		{
+			name: "NestedAmpLtPreserved",
+			html: `<p>Write &amp;lt; for less than</p>`,
+			want: `Write &lt; for less than`,
+		},
+		{
+			name: "NestedAmpAmpPreserved",
+			html: `<div>Use &amp;amp; for literal ampersand</div>`,
+			want: `Use &amp; for literal ampersand`,
+		},
+		{
+			name: "PlainEntityAndChinese",
+			html: `<p>中文正文：1 &lt; 2 &amp; 3 &gt; 0，转义写法 &amp;lt;tag&amp;gt;</p>`,
+			want: `中文正文：1 < 2 & 3 > 0，转义写法 &lt;tag&gt;`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractPlainTextFromHTML(tc.html)
+			if got != tc.want {
+				t.Fatalf("extractPlainTextFromHTML(%q)\n got: %q\nwant: %q", tc.html, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIMAPRFC2231MixedContinuationDecoding(t *testing.T) {
+	// 1. UTF-8 extended segment + plain segment with literal "%20": cross-check with stdlib mime.ParseMediaType.
+	headerUTF8 := `attachment; filename*0*=utf-8''%E6%8A%A5; filename*1="100%20.txt"`
+	_, stdParams, err := mime.ParseMediaType(headerUTF8)
+	if err != nil {
+		t.Fatalf("mime.ParseMediaType(%q): %v", headerUTF8, err)
+	}
+	gotUTF8 := extractParamRFC2231(map[string]string{
+		"filename*0*": "utf-8''%E6%8A%A5",
+		"filename*1":  "100%20.txt",
+	}, "filename")
+	const wantUTF8 = "报100%20.txt"
+	if gotUTF8 != wantUTF8 {
+		t.Fatalf("UTF-8 mixed continuation: got %q, want %q", gotUTF8, wantUTF8)
+	}
+	if stdParams["filename"] != gotUTF8 {
+		t.Fatalf("mismatch vs mime.ParseMediaType: got %q, stdlib=%q", gotUTF8, stdParams["filename"])
+	}
+
+	// 2. ISO-8859-1 extended segment + plain segment with literal "%25".
+	gotLatin1 := extractParamRFC2231(map[string]string{
+		"filename*0*": "iso-8859-1''caf%E9_",
+		"filename*1":  "50%25.txt",
+	}, "filename")
+	const wantLatin1 = "café_50%25.txt"
+	if gotLatin1 != wantLatin1 {
+		t.Fatalf("ISO-8859-1 mixed continuation: got %q, want %q", gotLatin1, wantLatin1)
+	}
+
+	// 3. Non-UTF-8 GBK extended segment (%B1%A8 = "报") + plain segment ("100%20.txt") + extended segment (%B8%E6 = "告")
+	gotGBK := extractParamRFC2231(map[string]string{
+		"filename*0*": "gbk''%B1%A8",
+		"filename*1":  "100%20_",
+		"filename*2*": "%B8%E6.txt",
+	}, "filename")
+	const wantGBK = "报100%20_告.txt"
+	if gotGBK != wantGBK {
+		t.Fatalf("GBK mixed continuation: got %q, want %q", gotGBK, wantGBK)
 	}
 }
 

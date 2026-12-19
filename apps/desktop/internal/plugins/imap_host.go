@@ -1381,8 +1381,10 @@ func extractPartFilename(sp *imap.BodyStructureSinglePart) string {
 	return sp.Filename()
 }
 
-// extractParamRFC2231 extracts a parameter value with basic RFC 2231 charset'lang'value
-// and continuation support (e.g. filename* / filename*0* + filename*1*).
+// extractParamRFC2231 extracts a parameter value with RFC 2231 charset'lang'value
+// and mixed extended/plain continuation support (e.g. filename* / filename*0* + filename*1).
+// Only segments with a trailing '*' undergo percent-decoding (with charset'lang' parsed from
+// the first extended segment); plain segments keep literal bytes verbatim (e.g. "100%20.txt").
 func extractParamRFC2231(params map[string]string, baseName string) string {
 	lowerMap := make(map[string]string, len(params))
 	for k, v := range params {
@@ -1393,27 +1395,55 @@ func extractParamRFC2231(params map[string]string, baseName string) string {
 		return decodeRFC2231Value(ext)
 	}
 	// Check split RFC 2231 continuations: filename*0 / filename*0*, filename*1 / filename*1*, ...
-	var combined strings.Builder
-	isExtended := false
+	type rfc2231Seg struct {
+		val      string
+		extended bool
+	}
+	var segs []rfc2231Seg
+	hasExtended := false
 	for idx := 0; idx < 64; idx++ {
 		kPlain := fmt.Sprintf("%s*%d", baseName, idx)
 		kExt := fmt.Sprintf("%s*%d*", baseName, idx)
 		if v, ok := lowerMap[kExt]; ok {
-			isExtended = true
-			combined.WriteString(v)
+			hasExtended = true
+			segs = append(segs, rfc2231Seg{val: v, extended: true})
 			continue
 		}
 		if v, ok := lowerMap[kPlain]; ok {
-			combined.WriteString(v)
+			segs = append(segs, rfc2231Seg{val: v, extended: false})
 			continue
 		}
 		break
 	}
-	if combined.Len() > 0 {
-		if isExtended {
-			return decodeRFC2231Value(combined.String())
+	if len(segs) > 0 {
+		if !hasExtended {
+			var plain strings.Builder
+			for _, seg := range segs {
+				plain.WriteString(seg.val)
+			}
+			return plain.String()
 		}
-		return combined.String()
+		var rawBytes []byte
+		charset := ""
+		parsedHeader := false
+		for _, seg := range segs {
+			if seg.extended {
+				val := seg.val
+				if !parsedHeader {
+					parsedHeader = true
+					if cs, rest, ok := strings.Cut(val, "'"); ok {
+						if _, encoded, ok2 := strings.Cut(rest, "'"); ok2 {
+							charset = cs
+							val = encoded
+						}
+					}
+				}
+				rawBytes = appendPercentDecodedBytes(rawBytes, val)
+			} else {
+				rawBytes = append(rawBytes, seg.val...)
+			}
+		}
+		return decodeRFC2231Bytes(rawBytes, charset)
 	}
 	if v, ok := lowerMap[baseName]; ok && v != "" {
 		return v
@@ -1424,31 +1454,35 @@ func extractParamRFC2231(params map[string]string, baseName string) string {
 func decodeRFC2231Value(raw string) string {
 	charset, rest, ok := strings.Cut(raw, "'")
 	if !ok {
-		return percentDecodeBytes(raw, "utf-8")
+		return decodeRFC2231Bytes(appendPercentDecodedBytes(nil, raw), "utf-8")
 	}
 	_, encoded, ok := strings.Cut(rest, "'")
 	if !ok {
-		return percentDecodeBytes(raw, "utf-8")
+		return decodeRFC2231Bytes(appendPercentDecodedBytes(nil, raw), "utf-8")
 	}
-	return percentDecodeBytes(encoded, charset)
+	return decodeRFC2231Bytes(appendPercentDecodedBytes(nil, encoded), charset)
 }
 
-func percentDecodeBytes(s, charset string) string {
-	buf := make([]byte, 0, len(s))
+func appendPercentDecodedBytes(dst []byte, s string) []byte {
 	for i := 0; i < len(s); i++ {
 		if s[i] == '%' && i+2 < len(s) {
 			if b, ok := parseHexByte(s[i+1], s[i+2]); ok {
-				buf = append(buf, b)
+				dst = append(dst, b)
 				i += 2
 				continue
 			}
 		}
-		buf = append(buf, s[i])
+		dst = append(dst, s[i])
 	}
-	if strings.TrimSpace(charset) == "" || strings.EqualFold(strings.TrimSpace(charset), "utf-8") {
+	return dst
+}
+
+func decodeRFC2231Bytes(buf []byte, charset string) string {
+	cs := strings.TrimSpace(charset)
+	if cs == "" || strings.EqualFold(cs, "utf-8") || strings.EqualFold(cs, "us-ascii") {
 		return string(buf)
 	}
-	decoded, err := decodeTextWithEncoding(buf, charset, MaxIMAPAttachmentFilenameBytes*4)
+	decoded, err := decodeTextWithEncoding(buf, cs, MaxIMAPAttachmentFilenameBytes*4)
 	if err != nil {
 		return string(buf)
 	}
@@ -2022,7 +2056,8 @@ func extractPlainTextFromHTML(src string) string {
 			if skipDepth > 0 {
 				continue
 			}
-			text := html.UnescapeString(string(z.Text()))
+			// html.Tokenizer.Text() already unescapes HTML entities once; never double-unescape.
+			text := string(z.Text())
 			for _, r := range text {
 				if r == '\r' || r == '\n' || r == '\t' || unicode.IsSpace(r) {
 					if !lastWasSpace && out.Len() > 0 {

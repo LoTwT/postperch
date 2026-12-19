@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -167,41 +168,49 @@ func TestMCPSourceLevelVisibilityAllFiveToolsAndIMAPDefaults(t *testing.T) {
 		t.Fatalf("expected empty list for explicit excluded source_key, got %#v", explicitListPayload)
 	}
 
-	// Tool 2: entity_get on excluded entity returns EXACT same not_found format as non-existent entity
+	// Tool 2: entity_get on excluded entity returns EXACT same not_found envelope as non-existent entity
 	resHiddenGet, hiddenGetPayload := callToolJSON(t, session, ToolEntityGet, map[string]any{"entity_id": imapObs.Entity.ID})
 	resMissingGet, missingGetPayload := callToolJSON(t, session, ToolEntityGet, map[string]any{"entity_id": "ent-does-not-exist"})
 	if !resHiddenGet.IsError || !resMissingGet.IsError {
 		t.Fatalf("expected IsError=true for both hidden and missing entity_get")
 	}
-	if hiddenGetPayload["error"].(map[string]any)["code"] != "not_found" ||
-		missingGetPayload["error"].(map[string]any)["code"] != "not_found" {
-		t.Fatalf("expected not_found error codes, got hidden=%#v missing=%#v", hiddenGetPayload, missingGetPayload)
-	}
+	assertIndistinguishableNotFoundEnvelope(t, "entity_get", hiddenGetPayload, imapObs.Entity.ID, missingGetPayload, "ent-does-not-exist")
 	// Verify zero leakage of private title/content in error payload.
 	rawHiddenGet, _ := json.Marshal(hiddenGetPayload)
-	if string(rawHiddenGet) == "" || slices.Contains([]string{string(rawHiddenGet)}, "998877") {
-		t.Fatalf("hidden entity_get leaked content: %s", string(rawHiddenGet))
+	for _, secret := range []string{"998877", "OTP Code", "Private bank"} {
+		if strings.Contains(string(rawHiddenGet), secret) {
+			t.Fatalf("hidden entity_get leaked %q in payload: %s", secret, string(rawHiddenGet))
+		}
 	}
 
-	// Tool 3: entity_triage on excluded human-triaged entity with WRONG revision MUST return not_found (NOT human_triage_protected or triage_conflict!) and make ZERO writes!
+	// Tool 3: entity_triage on excluded human-triaged entity with WRONG revision MUST return exact not_found
+	// identical to non-existent entity (NOT human_triage_protected or triage_conflict!) and make ZERO writes!
 	resHiddenTriage, hiddenTriagePayload := callToolJSON(t, session, ToolEntityTriage, map[string]any{
 		"entity_id":         imapObs.Entity.ID,
 		"triage_status":     "dismissed",
 		"expected_revision": 999,
 	})
-	if !resHiddenTriage.IsError || hiddenTriagePayload["error"].(map[string]any)["code"] != "not_found" {
-		t.Fatalf("expected not_found before Step 3/4 on hidden entity_triage, got %#v", hiddenTriagePayload)
+	resMissingTriage, missingTriagePayload := callToolJSON(t, session, ToolEntityTriage, map[string]any{
+		"entity_id":         "ent-does-not-exist",
+		"triage_status":     "dismissed",
+		"expected_revision": 999,
+	})
+	if !resHiddenTriage.IsError || !resMissingTriage.IsError {
+		t.Fatalf("expected IsError=true for both hidden and missing entity_triage")
 	}
+	assertIndistinguishableNotFoundEnvelope(t, "entity_triage", hiddenTriagePayload, imapObs.Entity.ID, missingTriagePayload, "ent-does-not-exist")
 	reloadedIMAP, err := h.store.EntityGet(ctx, domain.EntityGetInput{EntityID: imapObs.Entity.ID})
 	if err != nil || reloadedIMAP.Entity.TriageRevision != humanIMAP.TriageRevision || reloadedIMAP.Entity.TriageStatus != domain.TriageStatusArchived {
 		t.Fatalf("hidden entity_triage mutated DB! before=%+v after=%+v", humanIMAP, reloadedIMAP.Entity)
 	}
 
-	// Tool 4: message_get on excluded message returns not_found identical to non-existent message
+	// Tool 4: message_get on excluded message returns exact not_found envelope identical to non-existent message
 	resHiddenMsg, hiddenMsgPayload := callToolJSON(t, session, ToolMessageGet, map[string]any{"message_id": imapObs.Message.ID})
-	if !resHiddenMsg.IsError || hiddenMsgPayload["error"].(map[string]any)["code"] != "not_found" {
-		t.Fatalf("expected not_found on hidden message_get, got %#v", hiddenMsgPayload)
+	resMissingMsg, missingMsgPayload := callToolJSON(t, session, ToolMessageGet, map[string]any{"message_id": "msg-does-not-exist"})
+	if !resHiddenMsg.IsError || !resMissingMsg.IsError {
+		t.Fatalf("expected IsError=true for both hidden and missing message_get")
 	}
+	assertIndistinguishableNotFoundEnvelope(t, "message_get", hiddenMsgPayload, imapObs.Message.ID, missingMsgPayload, "msg-does-not-exist")
 
 	// Tool 5: event_list hides IMAP events and freezes latest_seq/next_after_seq at the visible RSS event seq!
 	resEv, evPayload := callToolJSON(t, session, ToolEventList, map[string]any{"after_seq": 0})
@@ -426,5 +435,40 @@ func setPrunedThroughSeqForTest(t *testing.T, dbPath string, seq int64) {
 		strconv.FormatInt(seq, 10),
 	); err != nil {
 		t.Fatalf("set events_pruned_through_seq: %v", err)
+	}
+}
+
+// assertIndistinguishableNotFoundEnvelope verifies that an excluded-source error response matches
+// a genuine non-existent ID error response byte-for-byte (after normalizing the queried ID) and
+// carries code=="not_found" with zero extra metadata or leakage.
+func assertIndistinguishableNotFoundEnvelope(
+	t *testing.T,
+	tool string,
+	hiddenPayload map[string]any,
+	hiddenID string,
+	missingPayload map[string]any,
+	missingID string,
+) {
+	t.Helper()
+	hiddenErr, ok1 := hiddenPayload["error"].(map[string]any)
+	missingErr, ok2 := missingPayload["error"].(map[string]any)
+	if !ok1 || !ok2 {
+		t.Fatalf("%s: expected error envelopes, got hidden=%#v missing=%#v", tool, hiddenPayload, missingPayload)
+	}
+	if hiddenErr["code"] != "not_found" || missingErr["code"] != "not_found" {
+		t.Fatalf("%s: expected not_found codes, got hidden=%#v missing=%#v", tool, hiddenPayload, missingPayload)
+	}
+	rawHidden, err := json.Marshal(hiddenPayload)
+	if err != nil {
+		t.Fatalf("%s: marshal hidden payload: %v", tool, err)
+	}
+	rawMissing, err := json.Marshal(missingPayload)
+	if err != nil {
+		t.Fatalf("%s: marshal missing payload: %v", tool, err)
+	}
+	normHidden := strings.ReplaceAll(string(rawHidden), hiddenID, "<ID>")
+	normMissing := strings.ReplaceAll(string(rawMissing), missingID, "<ID>")
+	if normHidden != normMissing {
+		t.Fatalf("%s: hidden and non-existent error envelopes differ:\n hidden: %s\nmissing: %s", tool, normHidden, normMissing)
 	}
 }

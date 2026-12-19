@@ -832,17 +832,39 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 									s.TextColor(paperSky.TextMuted),
 								)
 								renderSubtleHorizontalRule()
+								mcpToggleDisabled := es.SourceMCPLoadErr != ""
 								mygoui.Checkbox(
 									pc.sourceMCPAllowed,
 									"允许本地 MCP（AI 客户端）检索此来源内容",
 								).
 									Label("source-mcp-visible-checkbox").
+									Disabled(mcpToggleDisabled).
 									OnChange(pc.OnSourceMCPAllowedChanged).
 									Style(
 										s.Width(s.Fill),
 										s.FontSize(13),
 										s.TextColor(paperSky.TextPrimary),
+										s.When(func() bool { return mcpToggleDisabled }, s.TextColor(paperSky.TextMuted)),
 									)
+								if es.SourceMCPLoadErr != "" {
+									mygoui.Column().
+										Label("source-mcp-load-error").
+										Style(
+											s.Width(s.Fill),
+											s.Padding(8, 10),
+											s.Gap(4),
+											s.Radius(paperSky.RadiusControl),
+											s.Background(paperSky.DangerBg),
+										).
+										Children(func() {
+											mygoui.Text(es.SourceMCPLoadErr+"（已锁定开关以防误暴露，请检查本地设置后刷新重试）").Style(
+												s.Width(s.Fill),
+												s.FontSize(12),
+												s.FontWeight(s.Medium),
+												s.TextColor(paperSky.DangerFg),
+											)
+										})
+								}
 								mygoui.Text("IMAP 邮件来源默认关闭，以防验证码、账单和私密邮件在不知情时暴露给本地 AI 客户端；GitHub / RSS 等来源默认开启。关闭后全部外部 MCP 工具均无法检索或操作此来源的内容与事件，您可随时切换。").Style(
 									s.Width(s.Fill),
 									s.FontSize(12),

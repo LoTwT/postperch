@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
 	"github.com/LoTwT/postperch/apps/desktop/internal/scheduler"
 	mygoui "github.com/egoist/mygo/ui"
+	_ "modernc.org/sqlite"
 )
 
 func writeUIIMAPPluginArtifact(t *testing.T, dir string) string {
@@ -187,4 +189,81 @@ func TestUIIMAPReviewBlockSourceMCPToggleAndDerivedEndpointRebind(t *testing.T) 
 		t.Fatal("expected imap-credential-rebind-notice banner cleared after re-saving password")
 	}
 	assertNoForbiddenInternalCopy(t, tt, "app-secret-1", "app-secret-2")
+}
+
+// TestUISourceMCPVisibilityLoadErrorFailClosed (F1):
+// Verifies that when reading mcp_excluded_source_keys fails (e.g. corrupt persisted JSON),
+// the UI does NOT silently report sourceMCPAllowed=true: on first load it fails closed to false,
+// surfaces source-mcp-load-error, disables source-mcp-visible-checkbox, and blocks mutations.
+func TestUISourceMCPVisibilityLoadErrorFailClosed(t *testing.T) {
+	svc := newPR4cTestAppService(t, nil)
+	ctx := context.Background()
+	artPath := writeUIIMAPPluginArtifact(t, t.TempDir())
+
+	prev, err := svc.PreviewPlugin(artPath, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin: %v", err)
+	}
+	inst, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+		DisplayName:            "Corrupt MCP Setting Source",
+		ArtifactPath:           prev.ArtifactPath,
+		ExpectedArtifactSHA256: prev.ArtifactSHA256,
+		ExpectedManifestHash:   prev.ManifestHash,
+		Config: map[string]any{
+			"imap_host":     "imap.example.com",
+			"imap_port":     993,
+			"imap_username": "alice@example.com",
+		},
+		Secrets: map[string]string{"imap_password": "secret-f1"},
+		Enabled: domain.Ptr(true),
+		Paused:  true,
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin: %v", err)
+	}
+
+	// Corrupt app_settings.mcp_excluded_source_keys so GetMCPExcludedSourceKeys returns an error.
+	db, err := sql.Open("sqlite", svc.Paths().DBPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, '2026-01-01T00:00:00.000Z')
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		domain.SettingKeyMCPExcludedSourceKeys,
+		"{not-valid-json",
+	); err != nil {
+		_ = db.Close()
+		t.Fatalf("corrupt mcp_excluded_source_keys: %v", err)
+	}
+	_ = db.Close()
+
+	// 1. Direct controller snapshot on first load: must fail closed (SourceMCPAllowed=false) with explicit error.
+	ctrl := newPluginsController(svc, nil, MainViewOptions{})
+	snap := ctrl.loadPluginEditSnapshot(inst)
+	if snap.SourceMCPLoadErr == "" {
+		t.Fatal("expected non-empty SourceMCPLoadErr when mcp_excluded_source_keys is corrupt")
+	}
+	if snap.SourceMCPAllowed {
+		t.Fatal("first-load failure MUST fail closed to SourceMCPAllowed=false, never misleading true")
+	}
+
+	// 2. Rendered UI: navigate to Plugins Management -> must show source-mcp-load-error and keep toggle locked.
+	tt := mygoui.NewTester(NewMainViewWithOptions(svc, MainViewOptions{}), 1280, 800)
+	if err := tt.Click("nav-插件管理"); err != nil {
+		t.Fatalf("click nav-插件管理: %v", err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("source-mcp-load-error"); !ok {
+		scrollAreaDown(t, tt, "plugin-detail-scroll", 250)
+	}
+	if _, ok := tt.Find("source-mcp-load-error"); !ok {
+		t.Fatalf("expected source-mcp-load-error banner in UI, texts=%v", tt.Texts())
+	}
+	// Clicking the disabled checkbox must NOT overwrite the corrupt row or silently succeed.
+	_ = tt.Click("source-mcp-visible-checkbox")
+	tt.Frame()
+	if _, err := svc.GetMCPExcludedSourceKeys(ctx); err == nil {
+		t.Fatal("clicking disabled source-mcp-visible-checkbox during load error must not overwrite app_settings")
+	}
 }
