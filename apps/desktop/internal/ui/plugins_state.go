@@ -319,10 +319,11 @@ func (p *pluginsController) loadPluginEditSnapshot(inst domain.PluginInstance) *
 			excluded, exErr := p.svc.GetMCPExcludedSourceKeys(context.Background())
 			if exErr != nil {
 				sourceMCPLoadErr = "读取本地 MCP 可见性设置失败：" + sanitizeUserVisibleSummary(exErr.Error())
-				// Fail closed on first load (false), or preserve previously known state for the same source.
+				// Fail closed on first load or source switch (false); across consecutive
+				// read failures on the same source, keep the last known state from prevES.
 				if p.editState != nil {
 					if prevES := p.editState.Peek(); prevES != nil && prevES.BoundSource != nil &&
-						prevES.BoundSource.SourceKey == boundSource.SourceKey && prevES.SourceMCPLoadErr == "" {
+						prevES.BoundSource.SourceKey == boundSource.SourceKey {
 						sourceMCPAllowed = prevES.SourceMCPAllowed
 					}
 				}

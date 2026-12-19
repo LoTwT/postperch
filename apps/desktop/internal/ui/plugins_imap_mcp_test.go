@@ -267,3 +267,157 @@ func TestUISourceMCPVisibilityLoadErrorFailClosed(t *testing.T) {
 		t.Fatal("clicking disabled source-mcp-visible-checkbox during load error must not overwrite app_settings")
 	}
 }
+
+// TestUISourceMCPVisibilityConsecutiveLoadFailuresAndSwitch (R3):
+// Verifies that:
+//  1. After a source loads with SourceMCPAllowed=true, 3 consecutive read failures on the
+//     same SourceKey preserve SourceMCPAllowed=true while surfacing SourceMCPLoadErr and
+//     locking the checkbox.
+//  2. Once the setting recovers, Refresh clears SourceMCPLoadErr and reflects persisted state.
+//  3. Switching to a different SourceKey while reads fail conservatively falls back to
+//     SourceMCPAllowed=false (never leaking the previous source's true state).
+func TestUISourceMCPVisibilityConsecutiveLoadFailuresAndSwitch(t *testing.T) {
+	svc := newPR4cTestAppService(t, nil)
+	ctx := context.Background()
+	artPath := writeUIIMAPPluginArtifact(t, t.TempDir())
+
+	prev, err := svc.PreviewPlugin(artPath, "")
+	if err != nil {
+		t.Fatalf("PreviewPlugin: %v", err)
+	}
+	installSource := func(name, host string) domain.PluginInstance {
+		t.Helper()
+		inst, err := svc.InstallPlugin(ctx, scheduler.InstallPluginInput{
+			DisplayName:            name,
+			ArtifactPath:           prev.ArtifactPath,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+			Config: map[string]any{
+				"imap_host":     host,
+				"imap_port":     993,
+				"imap_username": "alice@example.com",
+			},
+			Secrets: map[string]string{"imap_password": "secret-r3"},
+			Enabled: domain.Ptr(true),
+			Paused:  true,
+		})
+		if err != nil {
+			t.Fatalf("InstallPlugin(%s): %v", name, err)
+		}
+		return inst
+	}
+
+	instA := installSource("Source A", "imap-a.example.com")
+	instB := installSource("Source B", "imap-b.example.com")
+
+	// Locate bound source keys and explicitly allow Source A in MCP (while Source B remains excluded by default).
+	ctrl := newPluginsController(svc, nil, MainViewOptions{})
+	defer ctrl.opCancel()
+	srcA := ctrl.loadBoundSourceForInstance(instA.InstanceID)
+	srcB := ctrl.loadBoundSourceForInstance(instB.InstanceID)
+	if srcA == nil || srcB == nil || srcA.SourceKey == "" || srcB.SourceKey == "" || srcA.SourceKey == srcB.SourceKey {
+		t.Fatalf("expected distinct bound source keys for instA/instB, got srcA=%+v srcB=%+v", srcA, srcB)
+	}
+	keyA := srcA.SourceKey
+	keyB := srcB.SourceKey
+	if _, err := svc.SetSourceMCPExcluded(ctx, keyA, false); err != nil {
+		t.Fatalf("SetSourceMCPExcluded(keyA, false): %v", err)
+	}
+	ctrl.init()
+
+	setRawMCPSetting := func(raw string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", svc.Paths().DBPath)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(
+			`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, '2026-01-01T00:00:00.000Z')
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			domain.SettingKeyMCPExcludedSourceKeys,
+			raw,
+		); err != nil {
+			t.Fatalf("update mcp_excluded_source_keys: %v", err)
+		}
+	}
+
+	// Select Source A and verify clean initial load: allowed=true, no error.
+	ctrl.SelectInstance(instA.InstanceID)
+	es := ctrl.editState.Peek()
+	if es == nil || es.BoundSource == nil || es.BoundSource.SourceKey != keyA {
+		t.Fatalf("expected editState bound to keyA=%q, got %+v", keyA, es)
+	}
+	if !es.SourceMCPAllowed || es.SourceMCPLoadErr != "" {
+		t.Fatalf("expected initial Source A allowed=true & no err, got allowed=%v err=%q", es.SourceMCPAllowed, es.SourceMCPLoadErr)
+	}
+
+	// Corrupt persisted setting and refresh 3 consecutive times on the SAME source.
+	setRawMCPSetting("{corrupt-json-r3")
+	for attempt := 1; attempt <= 3; attempt++ {
+		ctrl.Refresh(false)
+		es = ctrl.editState.Peek()
+		if es == nil || es.BoundSource == nil || es.BoundSource.SourceKey != keyA {
+			t.Fatalf("attempt %d: lost Source A selection", attempt)
+		}
+		if es.SourceMCPLoadErr == "" {
+			t.Fatalf("attempt %d: expected non-empty SourceMCPLoadErr", attempt)
+		}
+		if !es.SourceMCPAllowed || !ctrl.sourceMCPAllowed.Peek() {
+			t.Fatalf("attempt %d: consecutive load failure lost known SourceMCPAllowed=true (snap=%v sig=%v)",
+				attempt, es.SourceMCPAllowed, ctrl.sourceMCPAllowed.Peek())
+		}
+		if ctrl.sourceMCPLoadErr.Peek() == "" {
+			t.Fatalf("attempt %d: expected sourceMCPLoadErr signal non-empty", attempt)
+		}
+	}
+
+	// Attempt to toggle during failure must be rejected without mutating DB.
+	ctrl.sourceMCPAllowed.Set(false)
+	ctrl.OnSourceMCPAllowedChanged()
+	if !ctrl.sourceMCPAllowed.Peek() {
+		t.Fatal("OnSourceMCPAllowedChanged during load error must revert to preserved state (true)")
+	}
+	if _, err := svc.GetMCPExcludedSourceKeys(ctx); err == nil {
+		t.Fatal("OnSourceMCPAllowedChanged during load error must not overwrite corrupt DB row")
+	}
+
+	// Restore valid JSON (only keyB excluded) and refresh -> recovers cleanly.
+	validRaw, err := json.Marshal([]string{keyB})
+	if err != nil {
+		t.Fatalf("marshal valid excluded keys: %v", err)
+	}
+	setRawMCPSetting(string(validRaw))
+	ctrl.Refresh(false)
+	es = ctrl.editState.Peek()
+	if es.SourceMCPLoadErr != "" || ctrl.sourceMCPLoadErr.Peek() != "" {
+		t.Fatalf("expected recovery to clear SourceMCPLoadErr, got snap=%q sig=%q", es.SourceMCPLoadErr, ctrl.sourceMCPLoadErr.Peek())
+	}
+	if !es.SourceMCPAllowed || !ctrl.sourceMCPAllowed.Peek() {
+		t.Fatalf("expected recovered Source A allowed=true, got snap=%v sig=%v", es.SourceMCPAllowed, ctrl.sourceMCPAllowed.Peek())
+	}
+
+	// Corrupt again and switch selection to Source B (different SourceKey):
+	// MUST fail closed to false instead of inheriting Source A's true.
+	setRawMCPSetting("{corrupt-again-r3")
+	ctrl.SelectInstance(instB.InstanceID)
+	es = ctrl.editState.Peek()
+	if es == nil || es.BoundSource == nil || es.BoundSource.SourceKey != keyB {
+		t.Fatalf("expected editState bound to keyB=%q, got %+v", keyB, es)
+	}
+	if es.SourceMCPLoadErr == "" {
+		t.Fatal("expected SourceMCPLoadErr when switching to Source B under corrupt DB")
+	}
+	if es.SourceMCPAllowed || ctrl.sourceMCPAllowed.Peek() {
+		t.Fatalf("switching to different SourceKey under read failure MUST fail closed to false, got snap=%v sig=%v",
+			es.SourceMCPAllowed, ctrl.sourceMCPAllowed.Peek())
+	}
+
+	// Consecutive failure on Source B continues to stay conservatively false.
+	ctrl.Refresh(false)
+	es = ctrl.editState.Peek()
+	if es.SourceMCPLoadErr == "" || es.SourceMCPAllowed || ctrl.sourceMCPAllowed.Peek() {
+		t.Fatalf("expected Source B consecutive failure to stay false with error, got allowed=%v err=%q",
+			es.SourceMCPAllowed, es.SourceMCPLoadErr)
+	}
+}

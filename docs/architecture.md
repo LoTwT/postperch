@@ -2,7 +2,7 @@
 
 本文档说明 PostPerch 的整体架构、模块分层、依赖边界、唯一核心所有权及关键实现约束。
 
-**PostPerch Desktop（`apps/desktop`）** 是仓库当前唯一架构主线：面向 macOS 的纯 Go（`CGO_ENABLED=0`）单二进制原生桌面应用，集成单一权威 SQLite 核心（Schema v5 + FTS5）、MyGo 原生 UI、`moejs` 插件宿主运行时（含三款官方业务插件目录）与默认关闭的受控本地回环 Streamable HTTP MCP。详细设计与安全不变量见 [PostPerch Desktop 正式规格](specs/desktop.md) 与 [moejs 全插件化底座正式规格](specs/moejs-plugins.md)；规划中的邮件接入路线 1（零 Schema v5 变更，宿主只读 `host.imap` 与来源级 MCP 可见性开关随 PR-1 落地，第四款官方插件 `postperch.imap-source v1.0.0` 随 PR-2 落地）定稿契约见 [IMAP 只读邮件来源规格](specs/imap-source.md)。
+**PostPerch Desktop（`apps/desktop`）** 是仓库当前唯一架构主线：面向 macOS 的纯 Go（`CGO_ENABLED=0`）单二进制原生桌面应用，集成单一权威 SQLite 核心（Schema v5 + FTS5）、MyGo 原生 UI、`moejs` 插件宿主运行时（含三款官方业务插件目录）与默认关闭的受控本地回环 Streamable HTTP MCP。详细设计与安全不变量见 [PostPerch Desktop 正式规格](specs/desktop.md) 与 [moejs 全插件化底座正式规格](specs/moejs-plugins.md)；邮件接入路线 1（零 Schema v5 变更，宿主只读 `host.imap` 与来源级 MCP 可见性开关已随 PR-1 落地，第四款官方插件 `postperch.imap-source v1.0.0` 规划待 PR-2 落地）完整契约见 [IMAP 只读邮件来源规格](specs/imap-source.md)。
 
 > **历史栈退场说明**：早期开发里程碑 `v0.1`–`v0.4` 沉淀的 TypeScript 原型栈已于阶段 C `PR-C4` 完成 Sunset Gate 验收并正式退场；历史规格 [v0.1](specs/postperch-v0.1.md)、[v0.2](specs/postperch-v0.2.md)、[v0.3](specs/postperch-v0.3.md)、[v0.4](specs/postperch-v0.4.md) 仅作归档参考。用于验证 Go MCP 服务端与真实 `@modelcontextprotocol/sdk` 客户端互操作性的最小自包含夹具独立保留于 `apps/desktop/testdata/ts-interop/`。
 
