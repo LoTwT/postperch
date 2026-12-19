@@ -409,7 +409,7 @@ func TestOfficialGitHubSourceV120N3ScalePast300And3000NeverDropsCloseSignal(t *t
 				t.Fatalf("bulk round %d failed: %v", round+1, err)
 			}
 			totalCommitted += s.Committed
-			if s.NextDelay == 300*time.Second {
+			if s.NextDelay == 3600*time.Second {
 				break
 			}
 		}
