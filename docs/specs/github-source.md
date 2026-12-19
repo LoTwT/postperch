@@ -41,7 +41,7 @@
 | 13 | `exclude_labels` | `string[]` | 否 | `[]` | 可选；大小写不敏感命中任一标签则跳过，**优先级严格高于 `include_labels`**（不影响 Releases） |
 | 14 | `max_initial_items_per_stream` | `integer` | 否 | `20` | `1..200`；仅首次基准扫描（`watermark == null`）生效，**仅计入 `host.entities.lookup` 未命中的真正新实体**，按最新优先最多入库 `N` 条 |
 | 15 | `initial_lookback_hours` | `integer` | 否 | `24` | `1..168` 小时 |
-| 16 | `poll_interval_seconds` | `integer` | 否 | `300` | `60..86400` 秒 |
+| 16 | `poll_interval_seconds` | `integer` | 否 | `3600` | `60..86400` 秒（默认 `3600` 秒 / 1 小时；未配置 `github_pat` 时匿名配额仅 60 次/小时，缩短间隔或多仓监控建议配置只读 `github_pat` 提额至 5,000 次/小时） |
 | 17 | `max_content_bytes` | `integer` | 否 | `16384` | `1024..65536` UTF-8 字节（默认 16 KiB） |
 
 ---

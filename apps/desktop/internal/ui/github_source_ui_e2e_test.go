@@ -226,6 +226,9 @@ func TestOfficialGitHubSourceDesktopUIEndToEnd(t *testing.T) {
 	if sum.Committed != 3 {
 		t.Fatalf("expected 3 synced messages (Issue + PR + Release), got %d", sum.Committed)
 	}
+	if sum.NextDelay != 3600*time.Second {
+		t.Fatalf("expected default poll_interval_seconds 3600s, got %v", sum.NextDelay)
+	}
 
 	// Verify stored messages have zero PostPerch triage label pollution & valid safe URLs.
 	listOut, err := svc.ListMessages(ctx, domain.MessageListInput{})

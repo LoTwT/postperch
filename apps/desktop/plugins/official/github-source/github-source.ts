@@ -189,8 +189,8 @@
         "x-order": 16,
         "type": "integer",
         "title": "轮询间隔（秒）",
-        "description": "正常同步完成后的轮询间隔（60–86400 秒，默认 300 秒）",
-        "default": 300,
+        "description": "正常同步完成后的轮询间隔（60–86400 秒，默认 3600 秒 / 1 小时；未配置 github_pat 时匿名配额仅 60 次/小时，缩短间隔或多仓监控建议配置只读 github_pat 提额至 5,000 次/小时）",
+        "default": 3600,
         "minimum": 60,
         "maximum": 86400
       },
@@ -849,7 +849,7 @@ function loadConfig(): PluginConfig {
     include_labels: readLowerStringArrayConfig("include_labels"),
     exclude_labels: readLowerStringArrayConfig("exclude_labels"),
     max_initial_items_per_stream: readIntConfig("max_initial_items_per_stream", 20, 1, 200),
-    poll_interval_seconds: readIntConfig("poll_interval_seconds", 300, 60, 86400),
+    poll_interval_seconds: readIntConfig("poll_interval_seconds", 3600, 60, 86400),
     initial_lookback_hours: readIntConfig("initial_lookback_hours", 24, 1, 168),
     max_content_bytes: readIntConfig("max_content_bytes", 16384, 1024, 65536),
   };

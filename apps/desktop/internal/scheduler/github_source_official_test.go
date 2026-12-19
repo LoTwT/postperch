@@ -52,6 +52,7 @@ func installRealOfficialGitHubSource(
 		mOpts.BaseTransport = transport
 		mOpts.CatalogRootDir = t.TempDir()
 		mOpts.OfficialCatalog = official.OfficialCatalog()
+		mOpts.MaxPollDelay = DefaultSourceMaxDelay
 	})
 	matPath, err := h.mgr.MaterializeOfficialPlugin("postperch.github-source")
 	if err != nil {
@@ -908,8 +909,8 @@ func TestOfficialGitHubSourceStateMachinesAndDerivedPagination(t *testing.T) {
 	if sum2.Committed != 1 {
 		t.Fatalf("Run 2 should commit remaining 1 PR from page 6, got %d", sum2.Committed)
 	}
-	if sum2.NextDelay != 300*time.Second {
-		t.Fatalf("Run 2 complete should return poll_interval_seconds 300s, got %v", sum2.NextDelay)
+	if sum2.NextDelay != 3600*time.Second {
+		t.Fatalf("Run 2 complete should return default poll_interval_seconds 3600s, got %v", sum2.NextDelay)
 	}
 
 	cp2, _, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
@@ -1016,7 +1017,7 @@ func TestOfficialGitHubSourcePassIDsCap2000(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pass_ids cap sync failed: %v", err)
 	}
-	if int(extractNumber(res["next_delay_ms"])) != 300000 {
+	if int(extractNumber(res["next_delay_ms"])) != 3600000 {
 		t.Fatalf("expected scan to complete cleanly after overflow protection, got res=%+v", res)
 	}
 
@@ -1276,8 +1277,8 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 	ctx := context.Background()
 	nowISO := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
 
-	// R5 Scenario C: 6 healthy anonymous repos finish full logical sweep in 2 runs and RESTORE 300s poll interval!
-	t.Run("scenario_c_anonymous_6_repos_completes_logical_sweep_and_restores_300s", func(t *testing.T) {
+	// R5 Scenario C: 6 healthy anonymous repos finish full logical sweep in 2 runs and RESTORE default 3600s poll interval!
+	t.Run("scenario_c_anonymous_6_repos_completes_logical_sweep_and_restores_3600s", func(t *testing.T) {
 		repos := []string{"org/r1", "org/r2", "org/r3", "org/r4", "org/r5", "org/r6"}
 		var (
 			mu          sync.Mutex
@@ -1321,7 +1322,7 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 			t.Fatalf("Round 1 expected committed=4 next_delay=10s, got committed=%d delay=%v", sum1.Committed, sum1.NextDelay)
 		}
 
-		// Run 2: scans ONLY remaining r5 & r6 (does NOT re-scan r1..r4!) and restores configured 300s poll interval!
+		// Run 2: scans ONLY remaining r5 & r6 (does NOT re-scan r1..r4!) and restores default 3600s poll interval!
 		mu.Lock()
 		inRun2 = true
 		mu.Unlock()
@@ -1332,8 +1333,8 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 		if sum2.Committed != 2 {
 			t.Fatalf("Round 2 should commit remaining 2 tail repos (r5, r6), got %d", sum2.Committed)
 		}
-		if sum2.NextDelay != 300*time.Second {
-			t.Fatalf("Round 2 finishing logical sweep MUST restore 300s poll interval, got %v", sum2.NextDelay)
+		if sum2.NextDelay != 3600*time.Second {
+			t.Fatalf("Round 2 finishing logical sweep MUST restore 3600s poll interval, got %v", sum2.NextDelay)
 		}
 		mu.Lock()
 		if len(run2HitList) != 2 || run2HitList[0] != "org/r5" || run2HitList[1] != "org/r6" {
@@ -1392,8 +1393,8 @@ func TestOfficialGitHubSourceMultiRepoFairRotationAndFailureIsolation(t *testing
 		if sum2.Committed != 1 {
 			t.Fatalf("Run 2 expected 1 committed message from healthy 17th repo, got %d", sum2.Committed)
 		}
-		if sum2.NextDelay != 300*time.Second {
-			t.Fatalf("Run 2 finishing logical sweep expected 300s poll delay, got %v", sum2.NextDelay)
+		if sum2.NextDelay != 3600*time.Second {
+			t.Fatalf("Run 2 finishing logical sweep expected 3600s poll delay, got %v", sum2.NextDelay)
 		}
 	})
 
@@ -2002,7 +2003,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 				t.Fatalf("global 3000 cap run %d failed: %v", round+1, err)
 			}
 			totalCommitted += sum.Committed
-			if sum.NextDelay == 300*time.Second {
+			if sum.NextDelay == 3600*time.Second {
 				break
 			}
 		}
@@ -2038,7 +2039,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 				t.Fatalf("unchanged global rescan run %d failed: %v", round+1, err)
 			}
 			rescanCommitted += sumR.Committed
-			if sumR.NextDelay == 300*time.Second {
+			if sumR.NextDelay == 3600*time.Second {
 				break
 			}
 		}
