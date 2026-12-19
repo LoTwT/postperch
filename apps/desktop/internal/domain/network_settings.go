@@ -18,11 +18,12 @@ const (
 	NetworkProxyModeDirect NetworkProxyMode = "direct"
 )
 
-// Persisted app_settings keys for desktop network configuration.
+// Persisted app_settings keys for desktop network configuration and MCP privacy isolation.
 const (
 	SettingKeyNetworkProxyMode      = "network_proxy_mode"
 	SettingKeyNetworkProxyURL       = "network_proxy_url"
 	SettingKeyNetworkAllowTUNFakeIP = "network_allow_tun_fake_ip"
+	SettingKeyMCPExcludedSourceKeys = "mcp_excluded_source_keys"
 )
 
 func (m NetworkProxyMode) IsValid() bool {

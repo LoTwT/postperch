@@ -8,15 +8,19 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 // PluginRole identifies the sandbox capability profile ("source" or "target").
@@ -80,13 +84,36 @@ type Manifest struct {
 	Limits        ManifestLimits      `json:"limits,omitempty"`
 }
 
-// ManifestPermissions declares all static network, credential, and HMAC permissions.
+// ManifestPermissions declares all static network, credential, HMAC, and read-only IMAP permissions.
 type ManifestPermissions struct {
 	Network           NetworkPermissions `json:"network"`
 	Secrets           []string           `json:"secrets,omitempty"`
 	OptionalSecrets   []string           `json:"optional_secrets,omitempty"`
 	AuthBindings      []AuthBinding      `json:"auth_bindings,omitempty"`
 	CryptoHMACSecrets []string           `json:"crypto_hmac_secrets,omitempty"`
+	IMAP              *IMAPPermissions   `json:"imap,omitempty"`
+}
+
+// IMAPPermissions declares read-only Implicit-TLS IMAP access orthogonal to permissions.network.
+// v1 intentionally omits allow_starttls and allow_loopback_config.
+type IMAPPermissions struct {
+	FromConfigHostKey     string `json:"from_config_host_key"`
+	FromConfigPortKey     string `json:"from_config_port_key"`
+	FromConfigUsernameKey string `json:"from_config_username_key"`
+	SecretRef             string `json:"secret_ref"`
+	RequireTLS            bool   `json:"require_tls"`
+}
+
+// ApprovedIMAPEndpoint records the canonicalized IMAP server endpoint approved by the user.
+type ApprovedIMAPEndpoint struct {
+	Host      string `json:"host"`
+	Port      int    `json:"port"`
+	SecretRef string `json:"secret_ref"`
+}
+
+// EndpointKey returns the canonical "<host_lower>:<port>" projection used for credential binding.
+func (e ApprovedIMAPEndpoint) EndpointKey() string {
+	return fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(e.Host)), e.Port)
 }
 
 // NetworkPermissions declares static hosts, config-derived host keys, redirect policy, and loopback opt-in.
@@ -136,15 +163,38 @@ type ManifestLimits struct {
 // ApprovalRecord persists the user's explicit authorization bound to an exact artifact SHA-256
 // and approved permission/derived-host snapshot.
 type ApprovalRecord struct {
-	PluginID                   string              `json:"plugin_id"`
-	ApprovedRole               PluginRole          `json:"approved_role,omitempty"`
-	ArtifactHash               string              `json:"artifact_hash"`
-	ManifestHash               string              `json:"manifest_hash"`
-	ApprovedPermissions        ManifestPermissions `json:"approved_permissions"`
-	ApprovedHosts              []string            `json:"approved_hosts"`
-	ApprovedLoopbackAddrs      []string            `json:"approved_loopback_addrs,omitempty"`
-	ApprovedDerivedAuthBinding []AuthBinding       `json:"approved_derived_auth_bindings,omitempty"`
-	ApprovedAt                 time.Time           `json:"approved_at"`
+	PluginID                     string                `json:"plugin_id"`
+	ApprovedRole                 PluginRole            `json:"approved_role,omitempty"`
+	ArtifactHash                 string                `json:"artifact_hash"`
+	ManifestHash                 string                `json:"manifest_hash"`
+	ApprovedPermissions          ManifestPermissions   `json:"approved_permissions"`
+	ApprovedHosts                []string              `json:"approved_hosts"`
+	ApprovedLoopbackAddrs        []string              `json:"approved_loopback_addrs,omitempty"`
+	ApprovedDerivedAuthBinding   []AuthBinding         `json:"approved_derived_auth_bindings,omitempty"`
+	ApprovedIMAPEndpoint         *ApprovedIMAPEndpoint `json:"approved_imap_endpoint,omitempty"`
+	IMAPCredentialBoundEndpoint  string                `json:"imap_credential_bound_endpoint,omitempty"`
+	IMAPCredentialBoundSecretRef string                `json:"imap_credential_bound_secret_ref,omitempty"`
+	ApprovedAt                   time.Time             `json:"approved_at"`
+}
+
+// BindIMAPCredential binds the stored IMAP secret slot to the currently approved endpoint key.
+func (a *ApprovalRecord) BindIMAPCredential(ep ApprovedIMAPEndpoint) {
+	if a == nil {
+		return
+	}
+	a.IMAPCredentialBoundEndpoint = ep.EndpointKey()
+	a.IMAPCredentialBoundSecretRef = strings.TrimSpace(ep.SecretRef)
+}
+
+// IsIMAPCredentialBound reports whether the IMAP credential binding matches the approved endpoint
+// and secret slot without drift.
+func (a *ApprovalRecord) IsIMAPCredentialBound() bool {
+	if a == nil || a.ApprovedIMAPEndpoint == nil {
+		return false
+	}
+	return a.IMAPCredentialBoundEndpoint == a.ApprovedIMAPEndpoint.EndpointKey() &&
+		a.IMAPCredentialBoundSecretRef == strings.TrimSpace(a.ApprovedIMAPEndpoint.SecretRef) &&
+		a.IMAPCredentialBoundSecretRef != ""
 }
 
 // manifestWire accepts the canonical docs/specs/moejs-plugins.md schema plus convenient
@@ -326,6 +376,14 @@ func normalizeManifestPermissions(p ManifestPermissions) ManifestPermissions {
 	for i := range p.AuthBindings {
 		p.AuthBindings[i] = normalizeAuthBinding(p.AuthBindings[i])
 	}
+	if p.IMAP != nil {
+		cp := *p.IMAP
+		cp.FromConfigHostKey = strings.TrimSpace(cp.FromConfigHostKey)
+		cp.FromConfigPortKey = strings.TrimSpace(cp.FromConfigPortKey)
+		cp.FromConfigUsernameKey = strings.TrimSpace(cp.FromConfigUsernameKey)
+		cp.SecretRef = strings.TrimSpace(cp.SecretRef)
+		p.IMAP = &cp
+	}
 	return p
 }
 
@@ -446,6 +504,11 @@ func (m *Manifest) Validate() error {
 			return fmt.Errorf("%w: auth_bindings[%d]: %v", ErrManifestInvalid, i, err)
 		}
 	}
+	if m.Permissions.IMAP != nil {
+		if err := validateIMAPPermissions(m.Role, m.Permissions.IMAP, secretSet, optionalSeen); err != nil {
+			return err
+		}
+	}
 	if m.Limits.RunTimeoutMS < 0 || m.Limits.MemoryLimitBytes < 0 || m.Limits.MaxResponseBytes < 0 || m.Limits.MaxReturnBytes < 0 {
 		return fmt.Errorf("%w: limits must be non-negative", ErrManifestInvalid)
 	}
@@ -465,6 +528,227 @@ func hasManifestControlOrNUL(s string) bool {
 		}
 	}
 	return false
+}
+
+func validateIMAPPermissions(
+	role PluginRole,
+	imapPerm *IMAPPermissions,
+	secretSet map[string]struct{},
+	optionalSet map[string]struct{},
+) error {
+	if imapPerm == nil {
+		return nil
+	}
+	if role != RoleSource {
+		return fmt.Errorf("%w: permissions.imap is only allowed for %q plugins", ErrManifestInvalid, RoleSource)
+	}
+	if !imapPerm.RequireTLS {
+		return fmt.Errorf("%w: permissions.imap.require_tls must be true", ErrManifestInvalid)
+	}
+	for name, val := range map[string]string{
+		"from_config_host_key":     imapPerm.FromConfigHostKey,
+		"from_config_port_key":     imapPerm.FromConfigPortKey,
+		"from_config_username_key": imapPerm.FromConfigUsernameKey,
+		"secret_ref":               imapPerm.SecretRef,
+	} {
+		if val == "" || hasManifestControlOrNUL(val) {
+			return fmt.Errorf("%w: permissions.imap.%s must be a non-empty string without control characters", ErrManifestInvalid, name)
+		}
+	}
+	if _, ok := secretSet[imapPerm.SecretRef]; !ok {
+		return fmt.Errorf("%w: permissions.imap.secret_ref %q must be declared in permissions.secrets", ErrManifestInvalid, imapPerm.SecretRef)
+	}
+	if _, isOpt := optionalSet[imapPerm.SecretRef]; isOpt {
+		return fmt.Errorf("%w: permissions.imap.secret_ref %q cannot be listed in permissions.optional_secrets", ErrManifestInvalid, imapPerm.SecretRef)
+	}
+	return nil
+}
+
+const (
+	DefaultIMAPPort      = 993
+	MaxIMAPUsernameBytes = 256
+)
+
+// ValidateIMAPHost validates and normalizes an IMAP server domain name (rejecting IP literals,
+// loopback names, schemes, ports, paths, whitespace, and control characters).
+func ValidateIMAPHost(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("IMAP host is required")
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == 0 {
+			return "", fmt.Errorf("IMAP host must not contain whitespace or control characters")
+		}
+	}
+	if strings.Contains(trimmed, "://") || strings.ContainsAny(trimmed, ":/\\?#@*[]") {
+		return "", fmt.Errorf("IMAP host %q must be a bare domain name without scheme, port, or path", trimmed)
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return "", fmt.Errorf("IMAP host %q must be a domain name, not an IP literal", trimmed)
+	}
+	if net.ParseIP(trimmed) != nil {
+		return "", fmt.Errorf("IMAP host %q must be a domain name, not an IP literal", trimmed)
+	}
+	host := strings.TrimSuffix(strings.ToLower(trimmed), ".")
+	if host == "" || strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
+		return "", fmt.Errorf("IMAP host %q is not a valid domain name", trimmed)
+	}
+	ascii, err := idna.Lookup.ToASCII(host)
+	if err != nil || ascii == "" {
+		return "", fmt.Errorf("IMAP host %q is not a valid domain name", trimmed)
+	}
+	ascii = strings.ToLower(strings.TrimSuffix(ascii, "."))
+	if len(ascii) > 253 {
+		return "", fmt.Errorf("IMAP host %q exceeds maximum domain length", trimmed)
+	}
+	if _, err := netip.ParseAddr(ascii); err == nil {
+		return "", fmt.Errorf("IMAP host %q must be a domain name, not an IP literal", trimmed)
+	}
+	if isLoopbackHost(ascii) {
+		return "", fmt.Errorf("IMAP host %q cannot be a loopback address", trimmed)
+	}
+	labels := strings.Split(ascii, ".")
+	if len(labels) < 2 {
+		return "", fmt.Errorf("IMAP host %q must be a fully-qualified domain name", trimmed)
+	}
+	for _, label := range labels {
+		if len(label) < 1 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("IMAP host %q contains invalid domain label %q", trimmed, label)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return "", fmt.Errorf("IMAP host %q contains invalid character in label %q", trimmed, label)
+			}
+		}
+	}
+	// Reject all-numeric final labels (which also blocks shorthand IPv4 literals like 127.1 or 10.1).
+	lastLabel := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] < '0' || lastLabel[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return "", fmt.Errorf("IMAP host %q must be a domain name, not an IP literal", trimmed)
+	}
+	return ascii, nil
+}
+
+// ValidateIMAPPort validates an IMAP port value (integer in 1..65535).
+func ValidateIMAPPort(val any) (int, error) {
+	var port int64
+	switch n := val.(type) {
+	case int:
+		port = int64(n)
+	case int32:
+		port = int64(n)
+	case int64:
+		port = n
+	case uint:
+		if uint64(n) > 65535 {
+			return 0, fmt.Errorf("IMAP port must be between 1 and 65535")
+		}
+		port = int64(n)
+	case uint32:
+		port = int64(n)
+	case uint64:
+		if n > 65535 {
+			return 0, fmt.Errorf("IMAP port must be between 1 and 65535")
+		}
+		port = int64(n)
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < 1 || n > 65535 {
+			return 0, fmt.Errorf("IMAP port must be an integer between 1 and 65535")
+		}
+		port = int64(n)
+	case json.Number:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(n.String()), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("IMAP port must be an integer between 1 and 65535")
+		}
+		port = parsed
+	default:
+		return 0, fmt.Errorf("IMAP port must be an integer between 1 and 65535, got %T", val)
+	}
+	if port < 1 || port > 65535 {
+		return 0, fmt.Errorf("IMAP port %d must be between 1 and 65535", port)
+	}
+	return int(port), nil
+}
+
+// ValidateIMAPUsername validates an IMAP login username (non-empty after trim, <= 256 bytes, no CR/LF/NUL).
+func ValidateIMAPUsername(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return "", fmt.Errorf("IMAP username must not contain CR, LF, or NUL characters")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("IMAP username is required")
+	}
+	if len(trimmed) > MaxIMAPUsernameBytes {
+		return "", fmt.Errorf("IMAP username exceeds maximum length of %d bytes", MaxIMAPUsernameBytes)
+	}
+	return trimmed, nil
+}
+
+// ResolveIMAPConfig validates the backend IMAP config fields declared by permissions.imap
+// (independent of UI validation) and returns the canonical ApprovedIMAPEndpoint and username.
+func ResolveIMAPConfig(m *Manifest, config map[string]any) (*ApprovedIMAPEndpoint, string, error) {
+	if m == nil || m.Permissions.IMAP == nil {
+		return nil, "", nil
+	}
+	imapPerm := m.Permissions.IMAP
+
+	rawHostVal, ok := lookupConfigValue(config, imapPerm.FromConfigHostKey)
+	if !ok || rawHostVal == nil {
+		return nil, "", fmt.Errorf("%w: config key %q (IMAP host) is required", ErrManifestInvalid, imapPerm.FromConfigHostKey)
+	}
+	rawHostStr, ok := rawHostVal.(string)
+	if !ok {
+		return nil, "", fmt.Errorf("%w: config key %q must be a string", ErrManifestInvalid, imapPerm.FromConfigHostKey)
+	}
+	host, err := ValidateIMAPHost(rawHostStr)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: config key %q: %v", ErrManifestInvalid, imapPerm.FromConfigHostKey, err)
+	}
+
+	port := DefaultIMAPPort
+	if rawPortVal, hasPort := lookupConfigValue(config, imapPerm.FromConfigPortKey); hasPort && rawPortVal != nil {
+		p, err := ValidateIMAPPort(rawPortVal)
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: config key %q: %v", ErrManifestInvalid, imapPerm.FromConfigPortKey, err)
+		}
+		port = p
+	}
+
+	rawUserVal, ok := lookupConfigValue(config, imapPerm.FromConfigUsernameKey)
+	if !ok || rawUserVal == nil {
+		return nil, "", fmt.Errorf("%w: config key %q (IMAP username) is required", ErrManifestInvalid, imapPerm.FromConfigUsernameKey)
+	}
+	rawUserStr, ok := rawUserVal.(string)
+	if !ok {
+		return nil, "", fmt.Errorf("%w: config key %q must be a string", ErrManifestInvalid, imapPerm.FromConfigUsernameKey)
+	}
+	username, err := ValidateIMAPUsername(rawUserStr)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: config key %q: %v", ErrManifestInvalid, imapPerm.FromConfigUsernameKey, err)
+	}
+
+	return &ApprovedIMAPEndpoint{
+		Host:      host,
+		Port:      port,
+		SecretRef: imapPerm.SecretRef,
+	}, username, nil
+}
+
+// DeriveIMAPEndpointFromConfig validates and derives the canonical ApprovedIMAPEndpoint from config.
+func DeriveIMAPEndpointFromConfig(m *Manifest, config map[string]any) (*ApprovedIMAPEndpoint, error) {
+	ep, _, err := ResolveIMAPConfig(m, config)
+	return ep, err
 }
 
 func validateManifestKindLabels(role PluginRole, kindLabels map[string]string) error {
@@ -917,24 +1201,27 @@ func CanonicalAuthBindingKey(b AuthBinding) string {
 }
 
 // DerivedTargetsPreview captures the canonical, deterministic set of config-derived
-// network hosts, exact loopback ip:port targets, and resolved 5-tuple auth bindings
-// for a normalized manifest + config pair, bound to a canonical SHA-256 Fingerprint (N1).
+// network hosts, exact loopback ip:port targets, resolved 5-tuple auth bindings,
+// and approved read-only IMAP endpoint for a normalized manifest + config pair,
+// bound to a canonical SHA-256 Fingerprint (N1).
 type DerivedTargetsPreview struct {
-	Hosts        []string      `json:"hosts"`
-	Loopbacks    []string      `json:"loopbacks"`
-	AuthBindings []AuthBinding `json:"auth_bindings"`
-	Fingerprint  string        `json:"fingerprint"`
+	Hosts        []string              `json:"hosts"`
+	Loopbacks    []string              `json:"loopbacks"`
+	AuthBindings []AuthBinding         `json:"auth_bindings"`
+	IMAPEndpoint *ApprovedIMAPEndpoint `json:"imap_endpoint,omitempty"`
+	Fingerprint  string                `json:"fingerprint"`
 }
 
 type derivedTargetsFingerprintPayload struct {
-	Hosts        []string      `json:"hosts"`
-	Loopbacks    []string      `json:"loopbacks"`
-	AuthBindings []AuthBinding `json:"auth_bindings"`
+	Hosts        []string              `json:"hosts"`
+	Loopbacks    []string              `json:"loopbacks"`
+	AuthBindings []AuthBinding         `json:"auth_bindings"`
+	IMAPEndpoint *ApprovedIMAPEndpoint `json:"imap_endpoint,omitempty"`
 }
 
 // PreviewDerivedTargets normalizes a copy of m identically to backend approval logic,
-// resolves all config-derived hosts, exact loopback addresses, and 5-tuple auth bindings,
-// and computes a deterministic SHA-256 hex fingerprint covering the complete derived set (N1).
+// resolves all config-derived hosts, exact loopback addresses, 5-tuple auth bindings, and
+// IMAP endpoint, and computes a deterministic SHA-256 hex fingerprint covering the complete derived set (N1).
 func PreviewDerivedTargets(m *Manifest, config map[string]any) (DerivedTargetsPreview, error) {
 	if m == nil {
 		return DerivedTargetsPreview{}, fmt.Errorf("%w: nil manifest", ErrManifestInvalid)
@@ -953,6 +1240,10 @@ func PreviewDerivedTargets(m *Manifest, config map[string]any) (DerivedTargetsPr
 		return DerivedTargetsPreview{}, err
 	}
 	_, derivedAuthBindings, err := ResolveAuthBindings(&cp, config)
+	if err != nil {
+		return DerivedTargetsPreview{}, err
+	}
+	imapEndpoint, err := DeriveIMAPEndpointFromConfig(&cp, config)
 	if err != nil {
 		return DerivedTargetsPreview{}, err
 	}
@@ -975,6 +1266,7 @@ func PreviewDerivedTargets(m *Manifest, config map[string]any) (DerivedTargetsPr
 		Hosts:        payloadHosts,
 		Loopbacks:    payloadLoopbacks,
 		AuthBindings: payloadAuth,
+		IMAPEndpoint: imapEndpoint,
 	})
 	if err != nil {
 		return DerivedTargetsPreview{}, fmt.Errorf("marshal derived targets fingerprint payload: %w", err)
@@ -985,6 +1277,7 @@ func PreviewDerivedTargets(m *Manifest, config map[string]any) (DerivedTargetsPr
 		Hosts:        hosts,
 		Loopbacks:    loopbacks,
 		AuthBindings: canonicalAuth,
+		IMAPEndpoint: imapEndpoint,
 		Fingerprint:  hex.EncodeToString(sum[:]),
 	}, nil
 }
@@ -1061,6 +1354,7 @@ func NewApprovalRecord(m *Manifest, artifactBytes []byte, config map[string]any,
 		ApprovedHosts:              allHosts,
 		ApprovedLoopbackAddrs:      preview.Loopbacks,
 		ApprovedDerivedAuthBinding: preview.AuthBindings,
+		ApprovedIMAPEndpoint:       cloneApprovedIMAPEndpoint(preview.IMAPEndpoint),
 		ApprovedAt:                 now.UTC(),
 	}, nil
 }
@@ -1118,15 +1412,18 @@ func UpdateApprovalDerivedTargets(
 		now = time.Now().UTC()
 	}
 	return &ApprovalRecord{
-		PluginID:                   current.PluginID,
-		ApprovedRole:               current.ApprovedRole,
-		ArtifactHash:               current.ArtifactHash,
-		ManifestHash:               current.ManifestHash,
-		ApprovedPermissions:        cloneManifestPermissions(current.ApprovedPermissions),
-		ApprovedHosts:              allHosts,
-		ApprovedLoopbackAddrs:      preview.Loopbacks,
-		ApprovedDerivedAuthBinding: preview.AuthBindings,
-		ApprovedAt:                 now.UTC(),
+		PluginID:                     current.PluginID,
+		ApprovedRole:                 current.ApprovedRole,
+		ArtifactHash:                 current.ArtifactHash,
+		ManifestHash:                 current.ManifestHash,
+		ApprovedPermissions:          cloneManifestPermissions(current.ApprovedPermissions),
+		ApprovedHosts:                allHosts,
+		ApprovedLoopbackAddrs:        preview.Loopbacks,
+		ApprovedDerivedAuthBinding:   preview.AuthBindings,
+		ApprovedIMAPEndpoint:         cloneApprovedIMAPEndpoint(preview.IMAPEndpoint),
+		IMAPCredentialBoundEndpoint:  current.IMAPCredentialBoundEndpoint,
+		IMAPCredentialBoundSecretRef: current.IMAPCredentialBoundSecretRef,
+		ApprovedAt:                   now.UTC(),
 	}, nil
 }
 
@@ -1202,6 +1499,19 @@ func VerifyApproval(m *Manifest, artifactBytes []byte, config map[string]any, ap
 			}
 		}
 	}
+
+	if cp.Permissions.IMAP != nil {
+		derivedIMAP, err := DeriveIMAPEndpointFromConfig(&cp, config)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrApprovalRequired, err)
+		}
+		if approval.ApprovedIMAPEndpoint == nil ||
+			!strings.EqualFold(derivedIMAP.Host, strings.TrimSpace(approval.ApprovedIMAPEndpoint.Host)) ||
+			derivedIMAP.Port != approval.ApprovedIMAPEndpoint.Port ||
+			derivedIMAP.SecretRef != strings.TrimSpace(approval.ApprovedIMAPEndpoint.SecretRef) {
+			return fmt.Errorf("%w: %w: imap endpoint %s:%d", ErrApprovalRequired, ErrDerivedHostNotAuthorized, derivedIMAP.Host, derivedIMAP.Port)
+		}
+	}
 	return nil
 }
 
@@ -1230,6 +1540,14 @@ func checkPermissionsExpanded(approved, current ManifestPermissions) (string, bo
 	for _, cur := range current.AuthBindings {
 		if !authBindingCoveredBy(cur, approved.AuthBindings) {
 			return fmt.Sprintf("auth_binding for secret %q on %s://%s expanded", cur.SecretRef, cur.Scheme, cur.Host), true
+		}
+	}
+	if current.IMAP != nil {
+		if approved.IMAP == nil {
+			return "imap permission added", true
+		}
+		if *current.IMAP != *approved.IMAP {
+			return "imap permission changed", true
 		}
 	}
 	return "", false
@@ -1303,6 +1621,10 @@ func cloneManifestPermissions(p ManifestPermissions) ManifestPermissions {
 		CryptoHMACSecrets: slices.Clone(p.CryptoHMACSecrets),
 		AuthBindings:      make([]AuthBinding, len(p.AuthBindings)),
 	}
+	if p.IMAP != nil {
+		cp := *p.IMAP
+		out.IMAP = &cp
+	}
 	for i, b := range p.AuthBindings {
 		out.AuthBindings[i] = AuthBinding{
 			SecretRef:          b.SecretRef,
@@ -1325,6 +1647,14 @@ func cloneManifestPermissions(p ManifestPermissions) ManifestPermissions {
 		}
 	}
 	return out
+}
+
+func cloneApprovedIMAPEndpoint(ep *ApprovedIMAPEndpoint) *ApprovedIMAPEndpoint {
+	if ep == nil {
+		return nil
+	}
+	cp := *ep
+	return &cp
 }
 
 func isSubset(sub, super []string) bool {

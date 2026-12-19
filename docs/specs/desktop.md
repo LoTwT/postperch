@@ -32,7 +32,7 @@ PostPerch Desktop 是面向 macOS 的纯 Go 单二进制原生桌面应用，集
 | **外部 MCP 服务端** | `github.com/modelcontextprotocol/go-sdk@v1.9.1` | 仅本地回环 Streamable HTTP，默认关闭 |
 | **非 UTF-8 字符集解码** | `golang.org/x/text@v0.45.0` | 供宿主 `host.text.decode` 支持 GBK / GB18030 / Shift_JIS / ISO-8859-1 等 |
 | **环境变量代理与 `NO_PROXY` 解析** | `golang.org/x/net@v0.59.0` | 供 `internal/plugins/system_proxy.go` 经 `golang.org/x/net/http/httpproxy` 解析环境变量代理与 `NO_PROXY` 规则及 `idna` 域名规范化；HTTP/HTTPS/SOCKS5 代理传输由 Go 标准库 `net/http.Transport` 配合 `http.ProxyURL` 实现（PR-1 宿主 IMAP 同步复用既有 `golang.org/x/net/html` 纯文本提取与 `golang.org/x/net/proxy` SOCKS5 拨号，零额外引入） |
-| **只读 IMAP 客户端与 MIME 解析（规划：随 PR-1 宿主 IMAP 基础设施引入）** | `github.com/emersion/go-imap/v2@v2.0.0-beta.10`（MIT）<br>`github.com/emersion/go-message@v0.18.2`（MIT）<br>`github.com/emersion/go-sasl`（MIT，随 `go-imap/v2` 锁定精确伪版本） | 纯 Go 保持 `CGO_ENABLED=0`；供宿主 `host.imap` 协议级只读白名单薄包装（`imapclient` + 离线单测用内存 `imapserver`）与流式 MIME / RFC 2047 邮件头解码；详细契约见 [imap-source.md](imap-source.md) |
+| **只读 IMAP 客户端与 MIME 解析（PR-1 已落地）** | `github.com/emersion/go-imap/v2@v2.0.0-beta.10`（MIT）<br>`github.com/emersion/go-message@v0.18.2`（MIT）<br>`github.com/emersion/go-sasl@v0.0.0-20241020182733-b788ff22d5a6`（MIT） | 纯 Go 保持 `CGO_ENABLED=0`；供宿主 `host.imap` 协议级只读白名单薄包装（`imapclient` + 离线单测用内存 `imapserver`）、SASL PLAIN 认证与流式 MIME / RFC 2047 邮件头解码；详细契约见 [imap-source.md](imap-source.md)（PR-2 官方 `imap-source` 插件仍标规划） |
 
 ### 1.2 能力与行为对照表（零假功能红线）
 
@@ -173,7 +173,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | `source_checkpoints` | Source 插件检查点：`instance_id PRIMARY KEY`、`revision INTEGER NOT NULL DEFAULT 0`、`checkpoint_json`、`updated_at`（严格按新 `instance_id` 隔离，与批次提交同事务原子落盘） |
 | `plugin_kv` | 按 `instance_id` 强隔离的轻量键值表：`(instance_id, key)` 主键、`value`、`updated_at`（用于 `ETag`/`Last-Modified` 等非关键缓存） |
 | `pending_dispatches` | Desktop 本地外发未决意图持久化表：以 `request_id` 为主键，记录 `(message_id, target_id, target_instance_id, created_at, status)`，支持同一 `(message_id, target_id)` 并存多笔独立未决意图与跨重启恢复核对 |
-| `app_settings` | （v3 新增）桌面端通用键值设置表：`key TEXT PRIMARY KEY`、`value TEXT NOT NULL`、`updated_at TEXT NOT NULL`；用于持久化桌面级非敏感配置（`network_proxy_mode`、`network_proxy_url`、`network_allow_tun_fake_ip`、`retention_settings`、单调清理水位 `events_pruned_through_seq`，以及规划随 PR-1 落地的来源级 MCP 隐藏列表 `mcp_excluded_source_keys`，零 Schema v5 变更，严禁存明文凭据） |
+| `app_settings` | （v3 新增）桌面端通用键值设置表：`key TEXT PRIMARY KEY`、`value TEXT NOT NULL`、`updated_at TEXT NOT NULL`；用于持久化桌面级非敏感配置（`network_proxy_mode`、`network_proxy_url`、`network_allow_tun_fake_ip`、`retention_settings`、单调清理水位 `events_pruned_through_seq`，以及 PR-1 已落地的来源级 MCP 隐藏列表 `mcp_excluded_source_keys`，零 Schema v5 变更，严禁存明文凭据） |
 | `entity_search_docs` & `entity_search_fts` | （v5 新增）全文搜索稳定整数映射表与 FTS5 虚表：`entity_search_docs(doc_id INTEGER PRIMARY KEY AUTOINCREMENT, entity_id TEXT NOT NULL UNIQUE REFERENCES entities(id), labels_text TEXT NOT NULL DEFAULT '')` 与 `entity_search_fts USING fts5(title, content, summary, labels_text, tokenize = 'trigram')`（`entity_search_fts.rowid == entity_search_docs.doc_id`，`VACUUM` 安全）；仅索引 `entities`（`summary`、`labels_text`）与当前 head 消息（`title`、`content`），由全部 7 处实体写路径事务内强一致维护 |
 
 ### 4.2 连接、事务、清理回滚与 EventBus 纪律
@@ -295,9 +295,9 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
   - **真实持久化单调资源水位（`F13`）**：`resource_watermarks` 表在与事件写入同一事务内按资源归属原子持久化单调高水位——**`postperch://events` 随全部事件原子推进，`postperch://inbox` 随全部 `domain.IsInboxEvent`（`message.*` 与 `entity.*`）事件原子推进**；`resources/read` 返回 `{ "uri": ..., "latest_seq": <int64> }` 直接读取对应资源的持久化高水位（**严禁使用 `COUNT(*)`，也不依赖删除最大序号行即会回退的裸 `MAX(seq)`**），确保在跳号或受控事件前缀清理后资源水位亦严格单调不回退；
   - **统一事件驱动与防泄漏清理**：`resources/updated` 通知统一订阅核心提交后 EventBus（覆盖原生 UI、内置插件、外部 MCP 全部写入，以及受控实体清理后通过不落库纯通知 `NotifyResourceURIs(postperch://inbox)` 触发的刷新）；按 `Mcp-Session-Id` 登记订阅并在客户端异常断连、会话关闭或 Token 轮换时自动退订清理，确保零订阅句柄泄漏。
 
-### 5.4 来源级 MCP 可见性开关（规划：随 PR-1 落地）
+### 5.4 来源级 MCP 可见性开关（PR-1 已落地）
 
-> **状态说明**：本节契约已于 PR-0 定稿，将随 PR-1（宿主只读 `host.imap` 与来源级 MCP 隐私开关）落地实现，零 SQLite Schema v5 变更；在 PR-1 合入前不向界面暴露未实现开关。
+> **状态说明**：本节契约已随 PR-1（宿主只读 `host.imap` 与来源级 MCP 隐私开关）完整落地，零 SQLite Schema v5 变更；PR-2 官方 `postperch.imap-source` 插件仍标规划。
 
 为防止敏感来源内容（如邮箱验证码、账单与私密邮件）在用户不知情的情况下被本地 MCP 暴露给外部 AI 客户端，确立以下来源级 MCP 隔离契约：
 
@@ -427,7 +427,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 
 `PR-5` 必须在仓库与 `.app` Bundle 资源内交付完整的 `THIRD_PARTY_NOTICES` 文件，逐项覆盖编译进最终二进制的全部 Go 模块及其携带的上游数据/移植代码声明（以下清单依据 M1 最终产物 `go version -m` 实际链接列表与各模块上游 LICENSE / NOTICE 核实）：
 
-#### A. 直接依赖模块（6 项，与 `apps/desktop/go.mod` 与 `THIRD_PARTY_NOTICES` 一致）
+#### A. 直接依赖模块（9 项，与 `apps/desktop/go.mod` 与 `THIRD_PARTY_NOTICES` 一致）
 
 | 模块 | 锁定版本 | 许可证 | 说明与上游附带声明 |
 |---|---|---|---|
@@ -436,7 +436,10 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | `modernc.org/sqlite` | `v1.64.0` | BSD-3-Clause | 纯 Go SQLite 驱动；**编译产物携带上游 `LICENSE-3RD-PARTY.md` 第 1 节**（见下表 C） |
 | `github.com/modelcontextprotocol/go-sdk` | `v1.9.1` | MIT / Apache-2.0（许可证过渡双条款） | 官方 Go MCP SDK |
 | `golang.org/x/text` | `v0.45.0` | BSD-3-Clause | 字符集解码 |
-| `golang.org/x/net` | `v0.59.0` | BSD-3-Clause | `golang.org/x/net/http/httpproxy` 环境变量代理、`NO_PROXY` 规则解析与 `idna` 域名规范化（HTTP/HTTPS/SOCKS5 代理传输由 Go 标准库 `net/http.Transport` 配合 `http.ProxyURL` 实现） |
+| `golang.org/x/net` | `v0.59.0` | BSD-3-Clause | `golang.org/x/net/http/httpproxy` 环境变量代理、`NO_PROXY` 规则解析、`idna` 域名规范化，以及 PR-1 复用的 `golang.org/x/net/html` 邮件 HTML 纯文本提取与 `golang.org/x/net/proxy` SOCKS5 拨号 |
+| `github.com/emersion/go-imap/v2` | `v2.0.0-beta.10` | MIT | PR-1 已落地：宿主只读 `host.imap` 客户端薄包装（`imapclient`）与离线单测用内存 `imapserver` |
+| `github.com/emersion/go-message` | `v0.18.2` | MIT | PR-1 已落地：流式 MIME 结构解析与 RFC 2047 邮件头解码 |
+| `github.com/emersion/go-sasl` | `v0.0.0-20241020182733-b788ff22d5a6` | MIT | PR-1 已落地：SASL `PLAIN` 认证支持 |
 
 #### B. 实际编译入二进制的间接 Go 模块与 Go 运行时（19 个间接模块 + Go 运行时）
 
@@ -475,17 +478,7 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 | `modernc.org/sqlite` / `libc` | SQLite `3.54.1` 转译代码（及可选 `sqlite-vec` MIT） | Public Domain（`sqlite-vec` 为 MIT，仅导入 `vec/` 时链接） |
 | `modernc.org/libc` | `musl libc`、`NixOS/nixpkgs`、`go-netdb`、部分 Go 派生代码 | MIT / BSD-3-Clause |
 
-> 注：若 `PR-1a`–`PR-5` 期间实际依赖图有任何增删，`PR-5` 必须以最终 `go version -m` 与 `go list -m all` 重新核对并同步更新 `THIRD_PARTY_NOTICES`。
-
-#### D. 规划新增依赖（随 PR-1 宿主 IMAP 基础设施引入，尚未合入 `apps/desktop/go.mod`）
-
-以下 3 项纯 Go 模块（保持 `CGO_ENABLED=0`）将在 PR-1 引入 `apps/desktop/go.mod` 时同步归档入 `apps/desktop/THIRD_PARTY_NOTICES`（详细契约见 [imap-source.md §1.3](imap-source.md#13-锁定纯-go-依赖随-pr-1-引入保持-cgo_enabled0)）：
-
-| 模块 | 锁定版本 | 许可证 | 说明 |
-|---|---|---|---|
-| `github.com/emersion/go-imap/v2` | `v2.0.0-beta.10` | MIT | 宿主只读 `host.imap` 客户端薄包装（`imapclient`）与离线单测用内存 `imapserver` |
-| `github.com/emersion/go-message` | `v0.18.2` | MIT | 流式 MIME 结构解析与 RFC 2047 邮件头解码 |
-| `github.com/emersion/go-sasl` | 随 `go-imap/v2` 锁定精确伪版本 | MIT | 随 `go-imap/v2` 引入的 SASL 认证支持 |
+> 注：上述实测直接依赖（9 项）与链接间接模块（19 项 + Go 1.27.3 运行时）已随 PR-1 经 `go list -deps ./cmd/postperch` 与 `TestThirdPartyNoticesCoversAllLinkedModules` 核验同步归档入 `apps/desktop/THIRD_PARTY_NOTICES`（PR-2 官方 `postperch.imap-source` 插件仍标规划，不引入额外 Go 模块依赖）。
 
 ---
 

@@ -134,6 +134,40 @@ type runState struct {
 	mu             sync.Mutex
 	hostErrors     map[*engine.Object]error
 	lastExpiredErr error
+	imapSess       *imapRunSession
+}
+
+func (rs *runState) getOrCreateIMAPSession() *imapRunSession {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.imapSess == nil {
+		rs.imapSess = newIMAPRunSession()
+	}
+	return rs.imapSess
+}
+
+func (rs *runState) tryGracefulIMAPLogout(s *Sandbox) {
+	if rs == nil {
+		return
+	}
+	rs.mu.Lock()
+	sess := rs.imapSess
+	rs.mu.Unlock()
+	if sess != nil {
+		sess.tryGracefulLogout(s, rs)
+	}
+}
+
+func (rs *runState) forceCloseIMAPTeardown() {
+	if rs == nil {
+		return
+	}
+	rs.mu.Lock()
+	sess := rs.imapSess
+	rs.mu.Unlock()
+	if sess != nil {
+		sess.forceCloseTeardown()
+	}
 }
 
 func isReadOnlyHook(hookName string) bool {
@@ -458,6 +492,9 @@ func installHostAPI(rt *moejs.Runtime, s *Sandbox, rs *runState) error {
 		entitiesObj.Freeze(realm)
 		setFrozenProp(realm, hostObj, "entities", engine.ObjectValue(entitiesObj))
 	}
+
+	// host.imap — ONLY exposed for Source plugins declaring permissions.imap.
+	installHostIMAPAPI(rt, realm, hostObj, s, rs)
 
 	// host.log
 	setFrozenProp(realm, hostObj, "log", rt.Function("log", 2, func(r *engine.Realm, _ engine.Value, args []engine.Value) (engine.Value, error) {

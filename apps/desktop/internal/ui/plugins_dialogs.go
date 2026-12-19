@@ -271,7 +271,7 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 												}
 											})
 									}
-									if isReauth && (len(rs.ResolvedDerivedHosts) > 0 || len(rs.ResolvedLoopbacks) > 0 || len(rs.ResolvedDerivedAuth) > 0) {
+									if isReauth && (len(rs.ResolvedDerivedHosts) > 0 || len(rs.ResolvedLoopbacks) > 0 || len(rs.ResolvedDerivedAuth) > 0 || rs.ResolvedIMAPEndpoint != nil) {
 										mygoui.Column().
 											Label("reauth-resolved-derived").
 											Style(s.Width(s.Fill), s.Gap(4)).
@@ -286,6 +286,9 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 												}
 												if len(rs.ResolvedLoopbacks) > 0 {
 													renderPluginMetaRow("当前派生回环地址", strings.Join(rs.ResolvedLoopbacks, "、"), true)
+												}
+												if rs.ResolvedIMAPEndpoint != nil {
+													renderPluginMetaRow("当前派生只读 IMAP 端点", fmt.Sprintf("imaps://%s:%d（凭据=%s）", rs.ResolvedIMAPEndpoint.Host, rs.ResolvedIMAPEndpoint.Port, rs.ResolvedIMAPEndpoint.SecretRef), true)
 												}
 												for _, db := range rs.ResolvedDerivedAuth {
 													mygoui.Text("• "+formatAuthBindingDetail(db)).Style(
@@ -302,8 +305,69 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 									}
 								})
 
+							// Dedicated Read-Only IMAP Email Access Permission Block
+							if m.Permissions.IMAP != nil {
+								imapPerm := m.Permissions.IMAP
+								mygoui.Column().
+									Label("review-imap-permissions").
+									Style(
+										s.Width(s.Fill),
+										s.Padding(12, 14),
+										s.Gap(6),
+										s.Radius(paperSky.RadiusSurface),
+										s.Background(paperSky.SurfaceCanvas),
+										s.BorderWidth(1),
+										s.BorderColor(paperSky.BorderSubtle),
+									).
+									Children(func() {
+										mygoui.Text("只读 IMAP 邮箱接入").Style(
+											s.FontSize(13),
+											s.FontWeight(s.Semibold),
+											s.TextColor(paperSky.TextPrimary),
+										)
+										if isReauth {
+											endpointText := fmt.Sprintf("由配置 %s / %s 派生", imapPerm.FromConfigHostKey, imapPerm.FromConfigPortKey)
+											if rs.ResolvedIMAPEndpoint != nil {
+												endpointText = fmt.Sprintf("imaps://%s:%d", rs.ResolvedIMAPEndpoint.Host, rs.ResolvedIMAPEndpoint.Port)
+											}
+											userText := fmt.Sprintf("由配置 %s 提供", imapPerm.FromConfigUsernameKey)
+											if rs.ResolvedIMAPUsername != "" {
+												userText = rs.ResolvedIMAPUsername
+											}
+											renderPluginMetaRow("目标服务器与端口", endpointText, true)
+											renderPluginMetaRow("邮箱账号", userText, true)
+										} else {
+											mygoui.DynamicOn(
+												func() string {
+													return pc.reviewDerivedPreview.Get().Fingerprint
+												},
+												func(_ string) {
+													dp := pc.reviewDerivedPreview.Peek()
+													endpointText := fmt.Sprintf("填写下方 %s 与 %s 后实时显示", imapPerm.FromConfigHostKey, imapPerm.FromConfigPortKey)
+													if dp.IMAPEndpoint != nil {
+														endpointText = fmt.Sprintf("imaps://%s:%d", dp.IMAPEndpoint.Host, dp.IMAPEndpoint.Port)
+													}
+													userText := fmt.Sprintf("填写下方 %s 后实时显示", imapPerm.FromConfigUsernameKey)
+													if dp.IMAPUsername != "" {
+														userText = dp.IMAPUsername
+													}
+													renderPluginMetaRow("目标服务器与端口", endpointText, true)
+													renderPluginMetaRow("邮箱账号", userText, true)
+												},
+											)
+										}
+										renderPluginMetaRow("凭据槽位", imapPerm.SecretRef+"（应用专用密码，强绑定至主机与端口）", true)
+										renderPluginMetaRow("传输与只读限制", "强制 Implicit TLS（TLS 1.2+，禁明文与 STARTTLS）· 仅只读（EXAMINE + BODY.PEEK，绝不标记已读/移动/删除，不下载附件正文）", false)
+										mygoui.Text("本地存储与隐私说明：已同步的邮件正文默认永久保存在本地 SQLite 数据库中（可在「数据保留」设置中按需开启归档清理）；该邮箱来源安装后默认不向本地 MCP（AI 客户端）暴露，您可在插件详情页按需手动开启。").Style(
+											s.Width(s.Fill),
+											s.FontSize(12),
+											s.TextColor(paperSky.TextSecondary),
+										)
+									})
+							}
+
 							// Install-mode live derived targets & 5-tuple auth preview (updates as user edits config fields)
-							if !isReauth && (len(m.Permissions.Network.DeriveHostsFromConfig) > 0 || len(collectAuthDerivedConfigKeys(&m)) > 0) {
+							if !isReauth && (len(m.Permissions.Network.DeriveHostsFromConfig) > 0 || len(collectAuthDerivedConfigKeys(&m)) > 0 || m.Permissions.IMAP != nil) {
 								mygoui.Column().
 									Label("install-resolved-derived").
 									Style(
@@ -335,8 +399,8 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 													)
 													return
 												}
-												if len(dp.Hosts) == 0 && len(dp.Loopbacks) == 0 && len(dp.AuthBindings) == 0 {
-													mygoui.Text("在下方填写配置项后，此处将实时预览具体派生域名与五元组凭据注入路径。").Style(
+												if len(dp.Hosts) == 0 && len(dp.Loopbacks) == 0 && len(dp.AuthBindings) == 0 && dp.IMAPEndpoint == nil {
+													mygoui.Text("在下方填写配置项后，此处将实时预览具体派生域名、只读 IMAP 端点与五元组凭据注入路径。").Style(
 														s.Width(s.Fill),
 														s.FontSize(12),
 														s.TextColor(paperSky.TextMuted),
@@ -348,6 +412,9 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 												}
 												if len(dp.Loopbacks) > 0 {
 													renderPluginMetaRow("实时派生回环地址", strings.Join(dp.Loopbacks, "、"), true)
+												}
+												if dp.IMAPEndpoint != nil {
+													renderPluginMetaRow("实时派生只读 IMAP 端点", fmt.Sprintf("imaps://%s:%d（凭据=%s）", dp.IMAPEndpoint.Host, dp.IMAPEndpoint.Port, dp.IMAPEndpoint.SecretRef), true)
 												}
 												for _, db := range dp.AuthBindings {
 													mygoui.Text("• "+formatAuthBindingDetail(db)).Style(

@@ -282,6 +282,11 @@ func (s *SQLiteStore) PluginInstanceActivateWithSourceAndTarget(
 				); err != nil {
 					return fmt.Errorf("create active source for instance %q: %w", cur.InstanceID, err)
 				}
+				if manifestDeclaresIMAP(cur.ApprovedManifestJSON) {
+					if err := addMCPExcludedSourceKeyTx(ctx, wtx.conn, cur.InstanceID, nowISO); err != nil {
+						return fmt.Errorf("exclude new imap source %q from mcp: %w", cur.InstanceID, err)
+					}
+				}
 			}
 		}
 
@@ -637,6 +642,11 @@ func (s *SQLiteStore) PluginInstanceCreateWithTarget(
 				nowISO,
 			); err != nil {
 				return fmt.Errorf("create active source for plugin instance %q: %w", inst.InstanceID, err)
+			}
+			if manifestDeclaresIMAP(inst.ApprovedManifestJSON) {
+				if err := addMCPExcludedSourceKeyTx(ctx, wtx.conn, inst.InstanceID, nowISO); err != nil {
+					return fmt.Errorf("exclude new imap source %q from mcp: %w", inst.InstanceID, err)
+				}
 			}
 		}
 
@@ -1490,6 +1500,120 @@ func (s *SQLiteStore) PluginInstanceDelete(ctx context.Context, instanceID strin
 		}
 		return nil
 	})
+}
+
+// PluginInstanceUpdateApprovalRecord atomically updates only approval_record_json on a finalized
+// plugin instance without clearing reapproval_required or mutating config_json (used when binding
+// or clearing IMAP credential-endpoint metadata after Keychain operations succeed).
+func (s *SQLiteStore) PluginInstanceUpdateApprovalRecord(
+	ctx context.Context,
+	instanceID string,
+	approvalRecordJSON json.RawMessage,
+) (domain.PluginInstance, error) {
+	if strings.TrimSpace(instanceID) == "" {
+		return domain.PluginInstance{}, domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+	if len(approvalRecordJSON) == 0 || !json.Valid(approvalRecordJSON) {
+		return domain.PluginInstance{}, domain.InvalidArgument("approval_record_json must be valid JSON")
+	}
+
+	var updated domain.PluginInstance
+	err := s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		cur, err := scanPluginInstance(
+			wtx.conn.QueryRowContext(
+				ctx,
+				"SELECT "+pluginInstanceSelectColumns+" FROM plugin_instances WHERE instance_id = ?",
+				instanceID,
+			),
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.NotFound(fmt.Sprintf("plugin instance %q not found", instanceID))
+		}
+		if err != nil {
+			return fmt.Errorf("load plugin instance %q: %w", instanceID, err)
+		}
+		if reserved, err := isInstallReservedTx(ctx, wtx.conn, instanceID); err != nil {
+			return err
+		} else if reserved {
+			return domain.Conflict(fmt.Sprintf("plugin instance %q installation is not finalized", instanceID))
+		}
+
+		nowISO := domain.FormatUTC(s.clock.Now())
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			`UPDATE plugin_instances
+			 SET approval_record_json = ?, updated_at = ?
+			 WHERE instance_id = ?`,
+			string(approvalRecordJSON),
+			nowISO,
+			instanceID,
+		); err != nil {
+			return fmt.Errorf("update plugin instance approval record %q: %w", instanceID, err)
+		}
+
+		updated = cur.Clone()
+		updated.ApprovalRecordJSON = append(json.RawMessage(nil), approvalRecordJSON...)
+		updated.UpdatedAt = nowISO
+		return nil
+	})
+	if err != nil {
+		return domain.PluginInstance{}, err
+	}
+	return updated, nil
+}
+
+// PluginInstanceUpdateReservedApprovalRecord atomically updates approval_record_json on an
+// unfinalized Phase-1 reserved plugin instance after verifying ownership via reservationToken.
+func (s *SQLiteStore) PluginInstanceUpdateReservedApprovalRecord(
+	ctx context.Context,
+	instanceID string,
+	reservationToken string,
+	approvalRecordJSON json.RawMessage,
+) error {
+	if strings.TrimSpace(instanceID) == "" {
+		return domain.InvalidArgument("instance_id must be a non-empty string")
+	}
+	if strings.TrimSpace(reservationToken) == "" {
+		return domain.InvalidArgument("reservation_token must be a non-empty string")
+	}
+	if len(approvalRecordJSON) == 0 || !json.Valid(approvalRecordJSON) {
+		return domain.InvalidArgument("approval_record_json must be valid JSON")
+	}
+
+	return s.withImmediateTx(ctx, func(ctx context.Context, wtx *writeTx) error {
+		if err := verifyInstallReservationTokenTx(ctx, wtx.conn, instanceID, reservationToken); err != nil {
+			return err
+		}
+		nowISO := domain.FormatUTC(s.clock.Now())
+		if _, err := wtx.conn.ExecContext(
+			ctx,
+			`UPDATE plugin_instances
+			 SET approval_record_json = ?, updated_at = ?
+			 WHERE instance_id = ?`,
+			string(approvalRecordJSON),
+			nowISO,
+			instanceID,
+		); err != nil {
+			return fmt.Errorf("update reserved approval record %q: %w", instanceID, err)
+		}
+		return nil
+	})
+}
+
+func manifestDeclaresIMAP(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var probe struct {
+		Permissions struct {
+			IMAP json.RawMessage `json:"imap"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(probe.Permissions.IMAP))
+	return trimmed != "" && trimmed != "null"
 }
 
 func derivePluginStatus(enabled, paused bool, fallback domain.PluginInstanceStatus) domain.PluginInstanceStatus {

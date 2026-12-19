@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -35,11 +36,12 @@ type ValidatedMessageTriageInput struct {
 }
 
 type ValidatedEventListInput struct {
-	AfterSeq int64
-	Types    []EventType
-	SourceID *string
-	TargetID *string
-	Limit    int
+	AfterSeq         int64
+	Types            []EventType
+	SourceID         *string
+	TargetID         *string
+	Limit            int
+	ExcludeSourceIDs []string
 }
 
 func requireNonEmptyString(field, value string) error {
@@ -270,18 +272,19 @@ func ValidateMessageTriageInput(in MessageTriageInput) (ValidatedMessageTriageIn
 }
 
 type ValidatedEntityListInput struct {
-	SourceKey    *string
-	Kind         *string
-	ReadStatus   *ReadStatus
-	TriageStatus *TriageStatus
-	TriagedBy    *TriageActor
-	Label        *string
-	Query        string
-	FTSTerms     []string
-	ShortTerms   []string
-	Limit        int
-	Cursor       *KeysetCursor
-	CursorTSUTC  string
+	SourceKey         *string
+	Kind              *string
+	ReadStatus        *ReadStatus
+	TriageStatus      *TriageStatus
+	TriagedBy         *TriageActor
+	Label             *string
+	Query             string
+	FTSTerms          []string
+	ShortTerms        []string
+	Limit             int
+	Cursor            *KeysetCursor
+	CursorTSUTC       string
+	ExcludeSourceKeys []string
 }
 
 func hasASCIIControlOrNUL(s string) bool {
@@ -317,7 +320,8 @@ func ValidateEntityListInput(in EntityListInput) (ValidatedEntityListInput, erro
 		return ValidatedEntityListInput{}, err
 	}
 	out := ValidatedEntityListInput{
-		Limit: limit,
+		Limit:             limit,
+		ExcludeSourceKeys: normalizeExcludedSourceKeys(in.ExcludeSourceKeys),
 	}
 	if in.SourceKey != nil {
 		if err := requireNonEmptyString("source_key", *in.SourceKey); err != nil {
@@ -443,14 +447,16 @@ func ValidateEntitySetReadInput(in EntitySetReadInput) error {
 }
 
 type ValidatedEntityTriageInput struct {
-	EntityID         string
-	TriageStatus     TriageStatus
-	Actor            TriageActor
-	ExpectedRevision int64
-	BasedOnSeq       *int64
-	Summary          FieldPatch[string]
-	Labels           FieldPatch[[]string]
-	ExplicitStatus   bool
+	EntityID            string
+	TriageStatus        TriageStatus
+	Actor               TriageActor
+	ExpectedRevision    int64
+	BasedOnSeq          *int64
+	Summary             FieldPatch[string]
+	Labels              FieldPatch[[]string]
+	ExplicitStatus      bool
+	ExcludeSourceKeys   []string
+	EnforceMCPExclusion bool
 }
 
 func ValidateEntityTriageInput(in EntityTriageInput) (ValidatedEntityTriageInput, error) {
@@ -517,14 +523,16 @@ func ValidateEntityTriageInput(in EntityTriageInput) (ValidatedEntityTriageInput
 	}
 
 	return ValidatedEntityTriageInput{
-		EntityID:         in.EntityID,
-		TriageStatus:     in.TriageStatus,
-		Actor:            in.Actor,
-		ExpectedRevision: in.ExpectedRevision,
-		BasedOnSeq:       basedOnSeq,
-		Summary:          summaryPatch,
-		Labels:           labelsPatch,
-		ExplicitStatus:   in.ExplicitStatus,
+		EntityID:            in.EntityID,
+		TriageStatus:        in.TriageStatus,
+		Actor:               in.Actor,
+		ExpectedRevision:    in.ExpectedRevision,
+		BasedOnSeq:          basedOnSeq,
+		Summary:             summaryPatch,
+		Labels:              labelsPatch,
+		ExplicitStatus:      in.ExplicitStatus,
+		ExcludeSourceKeys:   normalizeExcludedSourceKeys(in.ExcludeSourceKeys),
+		EnforceMCPExclusion: in.EnforceMCPExclusion,
 	}, nil
 }
 
@@ -744,8 +752,9 @@ func ValidateEventListInput(in EventListInput) (ValidatedEventListInput, error) 
 	}
 
 	out := ValidatedEventListInput{
-		AfterSeq: in.AfterSeq,
-		Limit:    limit,
+		AfterSeq:         in.AfterSeq,
+		Limit:            limit,
+		ExcludeSourceIDs: normalizeExcludedSourceKeys(in.ExcludeSourceIDs),
 	}
 
 	if in.Types != nil {
@@ -1071,4 +1080,28 @@ func ValidateDeliveryReportInput(in DeliveryReportInput) error {
 	default:
 		return InvalidArgument(`outcome must be one of "delivered", "failed", or "unknown"`)
 	}
+}
+
+func normalizeExcludedSourceKeys(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(keys))
+	out := make([]string, 0, len(keys))
+	for _, raw := range keys {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
 }

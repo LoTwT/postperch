@@ -37,15 +37,17 @@ var (
 	ErrPromiseUnsettled           = errors.New("plugins: exported async hook returned an unsettled promise")
 
 	// Pre-send / pre-hop network policy rejections (blocked target receives 0 requests).
-	ErrSSRFBlocked           = errors.New("plugins: SSRF blocked")
-	ErrDomainDenied          = errors.New("plugins: domain not in allowlist")
-	ErrRedirectBlocked       = errors.New("plugins: redirect blocked")
-	ErrRepoNotVerifiedPublic = errors.New("plugins: repository not verified public in current run")
+	ErrSSRFBlocked                    = errors.New("plugins: SSRF blocked")
+	ErrDomainDenied                   = errors.New("plugins: domain not in allowlist")
+	ErrRedirectBlocked                = errors.New("plugins: redirect blocked")
+	ErrRepoNotVerifiedPublic          = errors.New("plugins: repository not verified public in current run")
+	ErrIMAPCredentialEndpointMismatch = errors.New("plugins: IMAP credential endpoint binding mismatch")
 
 	// Post-response network rejections (upstream received request; 0 bytes exposed to JS).
-	ErrResponseTooLarge     = errors.New("plugins: response exceeds max byte limit")
-	ErrUnsupportedEncoding  = errors.New("plugins: unsupported or stacked Content-Encoding")
-	ErrRepoPrivateForbidden = errors.New("plugins: private repository is forbidden")
+	ErrResponseTooLarge      = errors.New("plugins: response exceeds max byte limit")
+	ErrUnsupportedEncoding   = errors.New("plugins: unsupported or stacked Content-Encoding")
+	ErrRepoPrivateForbidden  = errors.New("plugins: private repository is forbidden")
+	ErrIMAPReadLimitExceeded = errors.New("plugins: IMAP read byte limit exceeded")
 )
 
 // NetworkErrorPhase is the stable machine-readable phase enum defined in docs/specs/moejs-plugins.md §4.5.
@@ -190,13 +192,13 @@ func ClassifyNetworkError(err error) (NetworkErrorPhase, bool) {
 	switch {
 	case errors.Is(err, ErrSSRFBlocked):
 		return PhaseSSRFBlocked, false
-	case errors.Is(err, ErrDomainDenied), errors.Is(err, ErrRepoNotVerifiedPublic):
+	case errors.Is(err, ErrDomainDenied), errors.Is(err, ErrRepoNotVerifiedPublic), errors.Is(err, ErrIMAPCredentialEndpointMismatch):
 		return PhaseDomainDenied, false
 	case errors.Is(err, ErrRepoPrivateForbidden):
 		return PhaseDomainDenied, true
 	case errors.Is(err, ErrRedirectBlocked):
 		return PhaseRedirectBlocked, false
-	case errors.Is(err, ErrResponseTooLarge):
+	case errors.Is(err, ErrResponseTooLarge), errors.Is(err, ErrIMAPReadLimitExceeded):
 		return PhaseResponseTooLarge, true
 	case errors.Is(err, ErrUnsupportedEncoding):
 		return PhaseUnsupportedEncoding, true

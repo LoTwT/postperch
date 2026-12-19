@@ -709,6 +709,22 @@ func (a *AppService) SetSourceAutoArchiveOnTerminal(ctx context.Context, sourceK
 	return a.store.SetSourceAutoArchiveOnTerminal(ctx, sourceKey, enabled)
 }
 
+// GetMCPExcludedSourceKeys returns the sorted list of source_keys hidden from local MCP clients.
+func (a *AppService) GetMCPExcludedSourceKeys(ctx context.Context) ([]string, error) {
+	if a == nil || a.store == nil {
+		return []string{}, nil
+	}
+	return a.store.GetMCPExcludedSourceKeys(ctx)
+}
+
+// SetSourceMCPExcluded toggles whether sourceKey is hidden from local MCP clients.
+func (a *AppService) SetSourceMCPExcluded(ctx context.Context, sourceKey string, excluded bool) ([]string, error) {
+	if a == nil || a.store == nil {
+		return nil, domain.InvalidArgument("application store unavailable")
+	}
+	return a.store.SetSourceMCPExcluded(ctx, sourceKey, excluded)
+}
+
 // ListEntities queries inbox entities with filters and stable (last_activity_at DESC, id DESC) keyset pagination.
 func (a *AppService) ListEntities(ctx context.Context, in domain.EntityListInput) (domain.EntityListOutput, error) {
 	return a.store.EntityList(ctx, in)

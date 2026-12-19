@@ -13,13 +13,13 @@ linked into the shipped `PostPerch` executable.
 
 Table of Contents
 -----------------
-  Section 1. Direct Go Module Dependencies (6 modules)
+  Section 1. Direct Go Module Dependencies (9 modules)
   Section 2. Linked Indirect Go Modules & Go Runtime (19 modules + Go 1.27.3)
   Section 3. Upstream Data Tables & Ported Code Compiled into Binary
   Section 4. Full Verbatim License Texts & Notices
 
 ================================================================================
-SECTION 1. DIRECT GO MODULE DEPENDENCIES (6 MODULES)
+SECTION 1. DIRECT GO MODULE DEPENDENCIES (9 MODULES)
 ================================================================================
 
 1.1 github.com/egoist/mygo v1.0.0-beta.2
@@ -57,6 +57,23 @@ SECTION 1. DIRECT GO MODULE DEPENDENCIES (6 MODULES)
     License: BSD-3-Clause
     Copyright: Copyright 2009 The Go Authors.
     See: Section 4.5 (BSD-3-Clause - Go Authors / golang.org/x/*)
+
+1.7 github.com/emersion/go-imap/v2 v2.0.0-beta.10
+    License: MIT
+    Copyright: Copyright (c) 2013 The Go-IMAP Authors
+               Copyright (c) 2016 Proton Technologies AG
+               Copyright (c) 2023 Simon Ser
+    See: Section 4.19 (MIT - emersion/go-imap/v2)
+
+1.8 github.com/emersion/go-message v0.18.2
+    License: MIT
+    Copyright: Copyright (c) 2016 emersion
+    See: Section 4.20 (MIT - emersion/go-message)
+
+1.9 github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
+    License: MIT
+    Copyright: Copyright (c) 2016 emersion
+    See: Section 4.21 (MIT - emersion/go-sasl)
 
 ================================================================================
 SECTION 2. LINKED INDIRECT GO MODULES & GO RUNTIME (19 MODULES + GO 1.27.3)
@@ -1439,3 +1456,80 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
 ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+4.19 github.com/emersion/go-imap/v2 v2.0.0-beta.10 (MIT)
+--------------------------------------------------------------------------------
+The MIT License (MIT)
+
+Copyright (c) 2013 The Go-IMAP Authors
+Copyright (c) 2016 Proton Technologies AG
+Copyright (c) 2023 Simon Ser
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+4.20 github.com/emersion/go-message v0.18.2 (MIT)
+--------------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2016 emersion
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+4.21 github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6 (MIT)
+--------------------------------------------------------------------------------
+The MIT License (MIT)
+
+Copyright (c) 2016 emersion
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

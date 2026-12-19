@@ -269,15 +269,16 @@ func (i EntityListItem) Clone() EntityListItem {
 }
 
 type EntityListInput struct {
-	SourceKey    *string       `json:"source_key,omitempty"`
-	Kind         *string       `json:"kind,omitempty"`
-	ReadStatus   *ReadStatus   `json:"read_status,omitempty"`
-	TriageStatus *TriageStatus `json:"triage_status,omitempty"`
-	TriagedBy    *TriageActor  `json:"triaged_by,omitempty"`
-	Label        *string       `json:"label,omitempty"`
-	Query        string        `json:"query,omitempty"`
-	Limit        *int          `json:"limit,omitempty"`
-	Cursor       *string       `json:"cursor,omitempty"`
+	SourceKey         *string       `json:"source_key,omitempty"`
+	Kind              *string       `json:"kind,omitempty"`
+	ReadStatus        *ReadStatus   `json:"read_status,omitempty"`
+	TriageStatus      *TriageStatus `json:"triage_status,omitempty"`
+	TriagedBy         *TriageActor  `json:"triaged_by,omitempty"`
+	Label             *string       `json:"label,omitempty"`
+	Query             string        `json:"query,omitempty"`
+	Limit             *int          `json:"limit,omitempty"`
+	Cursor            *string       `json:"cursor,omitempty"`
+	ExcludeSourceKeys []string      `json:"-"`
 }
 
 type EntityListOutput struct {
@@ -338,6 +339,11 @@ type EntityTriageInput struct {
 	// When false and TriageStatus == current.TriageStatus, human saves never alter status
 	// ownership or human_dismiss_protected.
 	ExplicitStatus bool `json:"-"`
+	// ExcludeSourceKeys and EnforceMCPExclusion are internal-only fields (never JSON-decoded
+	// from external callers) used by the external MCP server to intercept hidden sources inside
+	// the write transaction before human-protection or CAS checks.
+	ExcludeSourceKeys   []string `json:"-"`
+	EnforceMCPExclusion bool     `json:"-"`
 }
 
 // EntityBatchTriageItem binds a target entity_id to the triage_revision locked at selection time.
@@ -573,11 +579,12 @@ type MessageTriageInput struct {
 }
 
 type EventListInput struct {
-	AfterSeq int64       `json:"after_seq,omitempty"`
-	Types    []EventType `json:"types,omitempty"`
-	SourceID *string     `json:"source_id,omitempty"`
-	TargetID *string     `json:"target_id,omitempty"`
-	Limit    *int        `json:"limit,omitempty"`
+	AfterSeq         int64       `json:"after_seq,omitempty"`
+	Types            []EventType `json:"types,omitempty"`
+	SourceID         *string     `json:"source_id,omitempty"`
+	TargetID         *string     `json:"target_id,omitempty"`
+	Limit            *int        `json:"limit,omitempty"`
+	ExcludeSourceIDs []string    `json:"-"`
 }
 
 type EventListOutput struct {
