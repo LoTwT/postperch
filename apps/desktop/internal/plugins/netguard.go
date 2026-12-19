@@ -1,8 +1,12 @@
 package plugins
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +23,7 @@ import (
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
+	"golang.org/x/net/proxy"
 )
 
 // SecretProvider retrieves secret values on demand inside the Go host.
@@ -78,6 +83,19 @@ type NetworkPolicy struct {
 	// hardened SSRF-guarded *http.Transport (plus isolated proxyTransport when a proxy applies).
 	// All outer NetworkGuard security layers remain enforced either way.
 	BaseTransport http.RoundTripper
+	// ApprovedIMAPEndpoint is the single approved read-only IMAP server endpoint (orthogonal to AllowedHosts).
+	ApprovedIMAPEndpoint *ApprovedIMAPEndpoint
+	// IMAPCredentialBoundEndpoint records the "<host_lower>:<port>" endpoint key last bound when the
+	// IMAP secret was successfully saved. DialGuardedTLS blocks before dialing if it differs.
+	IMAPCredentialBoundEndpoint string
+	// IMAPCredentialBoundSecretRef records the secret_ref bound alongside IMAPCredentialBoundEndpoint.
+	IMAPCredentialBoundSecretRef string
+	// TLSRootCAs optionally overrides system root CAs for offline TLS tests (nil in production => system roots;
+	// InsecureSkipVerify is NEVER enabled).
+	TLSRootCAs *x509.CertPool
+	// RawDialContext optionally replaces only the lowest-level net.Dialer.DialContext AFTER
+	// guardedDialContext has completed DNS resolution and per-IP SSRF / TUN Fake-IP validation (for offline tests).
+	RawDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NetworkGuard enforces SSRF, domain allowlist, layered redirect policy, R2-a decompression,
@@ -99,6 +117,11 @@ type NetworkGuard struct {
 	diagnostics          *RingBuffer[NetworkDiagnostic]
 	diagnosticHook       func(NetworkDiagnostic)
 	dialer               *net.Dialer
+	rawDialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
+	tlsRootCAs           *x509.CertPool
+	approvedIMAP         *ApprovedIMAPEndpoint
+	imapBoundEndpoint    string
+	imapBoundSecretRef   string
 	customBaseTransport  bool
 
 	mu               sync.RWMutex
@@ -176,6 +199,11 @@ func NewNetworkGuard(policy NetworkPolicy) (*NetworkGuard, error) {
 		redactor:             policy.Redactor,
 		diagnostics:          policy.Diagnostics,
 		diagnosticHook:       policy.DiagnosticHook,
+		rawDialContext:       policy.RawDialContext,
+		tlsRootCAs:           policy.TLSRootCAs,
+		approvedIMAP:         cloneApprovedIMAPEndpoint(policy.ApprovedIMAPEndpoint),
+		imapBoundEndpoint:    strings.ToLower(strings.TrimSpace(policy.IMAPCredentialBoundEndpoint)),
+		imapBoundSecretRef:   strings.TrimSpace(policy.IMAPCredentialBoundSecretRef),
 		derivedBindings:      make(map[string]AuthBinding),
 		verifiedPublic:       make(map[string]bool),
 		proxyTransports:      make(map[string]*http.Transport),
@@ -505,9 +533,12 @@ func (g *NetworkGuard) registerProxyUserinfoSecrets(proxyURL *url.URL) {
 	if g == nil || g.redactor == nil || proxyURL == nil || proxyURL.User == nil {
 		return
 	}
-	g.redactor.AddSecret(proxyURL.User.String())
+	userInfoStr := proxyURL.User.String()
+	g.redactor.AddSecret(userInfoStr)
 	if pass, hasPass := proxyURL.User.Password(); hasPass && pass != "" {
 		g.redactor.AddSecret(pass)
+		basicVal := "Basic " + base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username()+":"+pass))
+		g.redactor.AddSecret(basicVal)
 	}
 }
 
@@ -1161,7 +1192,15 @@ func (g *NetworkGuard) guardedDialContext(ctx context.Context, dialer *net.Diale
 	var lastErr error
 	for _, ip := range resolvedIPs {
 		target := net.JoinHostPort(ip.String(), port)
-		conn, dialErr := dialer.DialContext(ctx, network, target)
+		var (
+			conn    net.Conn
+			dialErr error
+		)
+		if g.rawDialContext != nil {
+			conn, dialErr = g.rawDialContext(ctx, network, target)
+		} else {
+			conn, dialErr = dialer.DialContext(ctx, network, target)
+		}
 		if dialErr == nil {
 			return conn, nil
 		}
@@ -1196,21 +1235,31 @@ func (g *NetworkGuard) validateDialIP(
 	}
 	// Controlled TUN Fake-IP (198.18.0.0/15) exception requires ALL 4 conditions:
 	//   1. allowTUNFakeIP == true
-	//   2. Request scheme is strictly "https" (OS TLS cert verification against origHost enforced)
-	//   3. Original host is an allowlisted domain name (NEVER a raw IP literal)
+	//   2. Request scheme is strictly "https" (allowlisted HTTP host) OR "imaps" (approved IMAP host),
+	//      both with mandatory OS TLS cert chain + ServerName verification
+	//   3. Original host is an approved domain name (NEVER a raw IP literal)
 	//   4. Resolved IP falls in 198.18.0.0/15
 	if tunFakeIPPrefix.Contains(ip) {
-		origIsAllowlistedDomain := !isLiteralIP &&
+		origIsAllowlistedHTTPS := !isLiteralIP &&
 			hasMeta &&
+			meta.scheme == "https" &&
 			meta.origHost != "" &&
 			strings.EqualFold(meta.origHost, host) &&
 			!isLiteralIPHost(meta.origHost) &&
 			g.isHostAllowed(meta.origHost)
 
-		if allowTUNFakeIP && hasMeta && meta.scheme == "https" && origIsAllowlistedDomain {
+		origIsApprovedIMAPS := !isLiteralIP &&
+			hasMeta &&
+			meta.scheme == "imaps" &&
+			meta.origHost != "" &&
+			strings.EqualFold(meta.origHost, host) &&
+			!isLiteralIPHost(meta.origHost) &&
+			g.isApprovedIMAPHost(meta.origHost)
+
+		if allowTUNFakeIP && (origIsAllowlistedHTTPS || origIsApprovedIMAPS) {
 			return nil
 		}
-		if !allowTUNFakeIP && hasMeta && meta.scheme == "https" && origIsAllowlistedDomain {
+		if !allowTUNFakeIP && (origIsAllowlistedHTTPS || origIsApprovedIMAPS) {
 			return fmt.Errorf(
 				"%w: 目标域名 %s 解析到了 %s（疑似本机 TUN Fake-IP 网段 198.18.0.0/15），可在「通用设置 → 网络与代理」开启 Fake-IP 放行或配置代理",
 				ErrSSRFBlocked,
@@ -1218,7 +1267,7 @@ func (g *NetworkGuard) validateDialIP(
 				ip.String(),
 			)
 		}
-		if hasMeta && meta.scheme != "https" && origIsAllowlistedDomain {
+		if hasMeta && meta.scheme != "https" && meta.scheme != "imaps" && !isLiteralIP && meta.origHost != "" && strings.EqualFold(meta.origHost, host) && !isLiteralIPHost(meta.origHost) && g.isHostAllowed(meta.origHost) {
 			return fmt.Errorf(
 				"%w: target %s resolved to TUN Fake-IP range %s (only allowlisted HTTPS domains are permitted)",
 				ErrSSRFBlocked,
@@ -1318,6 +1367,417 @@ func (g *NetworkGuard) isHostAllowed(host string) bool {
 		}
 	}
 	return false
+}
+
+func (g *NetworkGuard) isApprovedIMAPHost(host string) bool {
+	if g == nil || g.approvedIMAP == nil {
+		return false
+	}
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	approved := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(g.approvedIMAP.Host)), ".")
+	return h != "" && approved != "" && h == approved
+}
+
+// MaxProxyConnectHeaderBytes is the strict upper bound (16 KiB) for HTTP/HTTPS proxy CONNECT response headers.
+const MaxProxyConnectHeaderBytes = 16384
+
+type guardedTLSConn struct {
+	*tls.Conn
+	raw net.Conn
+}
+
+func (c *guardedTLSConn) underlyingRawConn() net.Conn {
+	return c.raw
+}
+
+type proxyTLSConn struct {
+	*tls.Conn
+	raw net.Conn
+}
+
+func (c *proxyTLSConn) underlyingRawConn() net.Conn {
+	return c.raw
+}
+
+func (g *NetworkGuard) resolveEffectiveTCPProxy(ctx context.Context, host string, port int) (*url.URL, error) {
+	g.mu.RLock()
+	mode := g.proxyMode
+	manualURL := g.manualProxyURL
+	sp := g.systemProxy
+	g.mu.RUnlock()
+
+	switch mode {
+	case domain.NetworkProxyModeDirect, "":
+		return nil, nil
+	case domain.NetworkProxyModeManual:
+		if manualURL == nil {
+			return nil, nil
+		}
+		cp := *manualURL
+		return &cp, nil
+	case domain.NetworkProxyModeSystem:
+		if sp == nil {
+			return nil, nil
+		}
+		return sp.ProxyForTCP(ctx, host, port)
+	default:
+		return nil, nil
+	}
+}
+
+// DialGuardedTLS establishes an Implicit TLS (TLS 1.2+, system root CA verification, ServerName == host)
+// connection to the single approved read-only IMAP endpoint, enforcing:
+//  1. Active runCtx / runGen validation before dialing and before TLS handshake;
+//  2. Exact match against ApprovedIMAPEndpoint and IMAPCredentialBoundEndpoint (plus SecretRef);
+//  3. Controlled imaps TUN Fake-IP (198.18.0.0/15) and SSRF blocking on direct connections;
+//  4. SOCKS5-preferred proxy selection, HTTP CONNECT and HTTPS TLS-over-TLS CONNECT with strict 16 KiB header cap;
+//  5. Unified NetworkDiagnostic RingBuffer recording and full redaction.
+func (g *NetworkGuard) DialGuardedTLS(ctx context.Context, endpoint ApprovedIMAPEndpoint) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(endpoint.Host)), ".")
+	normSecretRef := strings.TrimSpace(endpoint.SecretRef)
+	diagURL := fmt.Sprintf("imaps://%s:%d", normHost, endpoint.Port)
+	recordErr := func(err error) error {
+		return g.recordIMAPDialError(diagURL, err)
+	}
+	recordPhaseErr := func(phase NetworkErrorPhase, mayHaveSent bool, err error) error {
+		return g.recordIMAPDialPhaseError(diagURL, phase, mayHaveSent, err)
+	}
+
+	if err := checkRunValidator(ctx); err != nil {
+		return nil, recordErr(err)
+	}
+
+	if g.approvedIMAP == nil {
+		return nil, recordErr(fmt.Errorf("%w: no IMAP endpoint approved for this plugin", ErrDomainDenied))
+	}
+	approvedHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(g.approvedIMAP.Host)), ".")
+	approvedSecretRef := strings.TrimSpace(g.approvedIMAP.SecretRef)
+	if normHost == "" || endpoint.Port < 1 || endpoint.Port > 65535 {
+		return nil, recordErr(fmt.Errorf("%w: invalid IMAP endpoint %s:%d", ErrDomainDenied, normHost, endpoint.Port))
+	}
+	if isLiteralIPHost(normHost) || isLoopbackHost(normHost) {
+		return nil, recordErr(fmt.Errorf("%w: IMAP endpoint %q cannot be an IP literal or loopback address", ErrSSRFBlocked, normHost))
+	}
+	if normHost != approvedHost || endpoint.Port != g.approvedIMAP.Port || normSecretRef != approvedSecretRef {
+		return nil, recordErr(fmt.Errorf("%w: IMAP endpoint %s:%d is not approved", ErrDomainDenied, normHost, endpoint.Port))
+	}
+
+	expectedBoundKey := g.approvedIMAP.EndpointKey()
+	if g.imapBoundEndpoint != expectedBoundKey || g.imapBoundSecretRef != approvedSecretRef || approvedSecretRef == "" {
+		return nil, recordPhaseErr(
+			PhaseDomainDenied,
+			false,
+			fmt.Errorf(
+				"%w: IMAP 服务器端点已变更，为防止旧密码发往新服务器，请重新输入并保存 %s 凭据",
+				ErrIMAPCredentialEndpointMismatch,
+				approvedSecretRef,
+			),
+		)
+	}
+
+	dialCtx := context.WithValue(ctx, requestDialMetaKey{}, requestDialMeta{
+		scheme:   "imaps",
+		origHost: approvedHost,
+	})
+
+	var (
+		proxyURL *url.URL
+		proxyErr error
+	)
+	bypassProxy := isLoopbackHost(approvedHost)
+	if !bypassProxy {
+		if literal, parseErr := netip.ParseAddr(approvedHost); parseErr == nil && isRestrictedIP(literal.Unmap()) {
+			bypassProxy = true
+		}
+	}
+	if !bypassProxy {
+		proxyURL, proxyErr = g.resolveEffectiveTCPProxy(dialCtx, approvedHost, g.approvedIMAP.Port)
+		if proxyErr != nil {
+			return nil, recordErr(proxyErr)
+		}
+	}
+
+	targetAddr := net.JoinHostPort(approvedHost, strconv.Itoa(g.approvedIMAP.Port))
+	var (
+		rawConn net.Conn
+		dialErr error
+	)
+	if proxyURL == nil {
+		rawConn, dialErr = g.guardedDialContext(dialCtx, g.dialer, "tcp", targetAddr)
+	} else {
+		g.registerProxyUserinfoSecrets(proxyURL)
+		rawConn, dialErr = g.dialViaTCPProxy(dialCtx, proxyURL, approvedHost, g.approvedIMAP.Port)
+	}
+	if dialErr != nil {
+		return nil, recordErr(dialErr)
+	}
+
+	if err := checkRunValidator(dialCtx); err != nil {
+		_ = rawConn.Close()
+		return nil, recordErr(err)
+	}
+
+	// Mandatory Implicit TLS with TLS 1.2+ and full certificate + ServerName verification (NEVER InsecureSkipVerify).
+	tlsCfg := &tls.Config{
+		ServerName: approvedHost,
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    g.tlsRootCAs,
+	}
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+		_ = rawConn.Close()
+		return nil, recordErr(err)
+	}
+
+	if err := checkRunValidator(dialCtx); err != nil {
+		_ = rawConn.Close()
+		return nil, recordErr(err)
+	}
+
+	underlyingRaw := rawConn
+	if p, ok := rawConn.(interface{ underlyingRawConn() net.Conn }); ok && p.underlyingRawConn() != nil {
+		underlyingRaw = p.underlyingRawConn()
+	}
+	return &guardedTLSConn{
+		Conn: tlsConn,
+		raw:  underlyingRaw,
+	}, nil
+}
+
+func (g *NetworkGuard) dialViaTCPProxy(
+	ctx context.Context,
+	proxyURL *url.URL,
+	targetHost string,
+	targetPort int,
+) (net.Conn, error) {
+	proxyHost := proxyURL.Hostname()
+	proxyPort := proxyURL.Port()
+	if proxyPort == "" {
+		proxyPort = defaultPortForScheme(proxyURL.Scheme)
+	}
+	if proxyHost == "" || proxyPort == "" {
+		return nil, fmt.Errorf("invalid proxy address: missing host or port")
+	}
+	proxyAddr := net.JoinHostPort(proxyHost, proxyPort)
+	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(targetPort))
+
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "socks5", "socks5h":
+		var auth *proxy.Auth
+		if proxyURL.User != nil {
+			pass, _ := proxyURL.User.Password()
+			auth = &proxy.Auth{
+				User:     proxyURL.User.Username(),
+				Password: pass,
+			}
+		}
+		socksDialer, err := proxy.SOCKS5("tcp", proxyAddr, auth, g.dialer)
+		if err != nil {
+			return nil, fmt.Errorf("configure SOCKS5 proxy: %w", err)
+		}
+		if ctxDialer, ok := socksDialer.(proxy.ContextDialer); ok {
+			return ctxDialer.DialContext(ctx, "tcp", targetAddr)
+		}
+		return socksDialer.Dial("tcp", targetAddr)
+
+	case "http", "https":
+		baseConn, err := g.dialer.DialContext(ctx, "tcp", proxyAddr)
+		if err != nil {
+			return nil, err
+		}
+		proxyConn := baseConn
+		if strings.EqualFold(proxyURL.Scheme, "https") {
+			outerTLS := tls.Client(baseConn, &tls.Config{
+				ServerName: proxyHost,
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    g.tlsRootCAs,
+			})
+			if err := outerTLS.HandshakeContext(ctx); err != nil {
+				_ = baseConn.Close()
+				return nil, err
+			}
+			proxyConn = outerTLS
+		}
+
+		if err := g.performProxyCONNECT(ctx, proxyConn, baseConn, proxyURL, targetAddr, targetPort); err != nil {
+			_ = baseConn.Close()
+			return nil, err
+		}
+		if outerTLS, ok := proxyConn.(*tls.Conn); ok {
+			return &proxyTLSConn{Conn: outerTLS, raw: baseConn}, nil
+		}
+		return proxyConn, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
+	}
+}
+
+func (g *NetworkGuard) performProxyCONNECT(
+	ctx context.Context,
+	proxyConn net.Conn,
+	rawBaseConn net.Conn,
+	proxyURL *url.URL,
+	targetAddr string,
+	targetPort int,
+) error {
+	stopAbort := context.AfterFunc(ctx, func() {
+		_ = rawBaseConn.SetDeadline(time.Now())
+		_ = rawBaseConn.Close()
+	})
+	defer stopAbort()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = proxyConn.SetDeadline(deadline)
+	} else {
+		_ = proxyConn.SetDeadline(time.Now().Add(g.dialer.Timeout))
+	}
+	defer func() {
+		_ = proxyConn.SetDeadline(time.Time{})
+	}()
+
+	var reqBuf bytes.Buffer
+	fmt.Fprintf(&reqBuf, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetAddr, targetAddr)
+	if proxyURL.User != nil {
+		pass, _ := proxyURL.User.Password()
+		cred := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + pass))
+		fmt.Fprintf(&reqBuf, "Proxy-Authorization: Basic %s\r\n", cred)
+	}
+	reqBuf.WriteString("\r\n")
+
+	if _, err := proxyConn.Write(reqBuf.Bytes()); err != nil {
+		return err
+	}
+
+	headerBytes, err := readProxyCONNECTHeader(proxyConn, MaxProxyConnectHeaderBytes)
+	if err != nil {
+		return err
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(headerBytes)), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		return fmt.Errorf("parse proxy CONNECT response: %w", err)
+	}
+	_ = resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusProxyAuthRequired:
+		return &NetworkError{
+			Phase:       PhaseNetworkError,
+			MayHaveSent: false,
+			Err:         fmt.Errorf("代理服务器需要认证（HTTP 407），请检查代理凭据配置或改用无需认证的 SOCKS5 代理/TUN 模式"),
+		}
+	case http.StatusForbidden, http.StatusMethodNotAllowed:
+		return &NetworkError{
+			Phase:       PhaseNetworkError,
+			MayHaveSent: false,
+			Err: fmt.Errorf(
+				"HTTP 代理拒绝建立到端口 %d 的 CONNECT 隧道（HTTP %d）。多数 HTTP 代理默认仅允许 443 端口，建议改用 SOCKS5 代理或开启 TUN 模式",
+				targetPort,
+				resp.StatusCode,
+			),
+		}
+	default:
+		return &NetworkError{
+			Phase:       PhaseNetworkError,
+			MayHaveSent: false,
+			Err:         fmt.Errorf("proxy CONNECT tunnel rejected with HTTP %d (%s)", resp.StatusCode, resp.Status),
+		}
+	}
+}
+
+// readProxyCONNECTHeader reads the HTTP CONNECT response header bytes up to and including "\r\n\r\n"
+// without consuming a single byte past the header boundary and enforcing a strict maxBytes cap
+// (exact maxBytes succeeds; maxBytes+1 fails with ErrResponseTooLarge).
+func readProxyCONNECTHeader(r io.Reader, maxBytes int) ([]byte, error) {
+	buf := make([]byte, 0, 512)
+	var one [1]byte
+	for {
+		n, err := r.Read(one[:])
+		if n > 0 {
+			if len(buf) >= maxBytes {
+				return nil, fmt.Errorf("%w: proxy CONNECT response headers exceed %d bytes", ErrResponseTooLarge, maxBytes)
+			}
+			buf = append(buf, one[0])
+			l := len(buf)
+			if l >= 4 && buf[l-4] == '\r' && buf[l-3] == '\n' && buf[l-2] == '\r' && buf[l-1] == '\n' {
+				return buf, nil
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, fmt.Errorf("%w: proxy closed connection before completing CONNECT headers", io.ErrUnexpectedEOF)
+			}
+			return nil, err
+		}
+	}
+}
+
+func (g *NetworkGuard) recordIMAPDialError(diagURL string, err error) error {
+	if err == nil {
+		return nil
+	}
+	phase, mayHaveSent := ClassifyNetworkError(err)
+	rawMsg := err.Error()
+	var existing *NetworkError
+	if errors.As(err, &existing) && existing != nil {
+		if existing.Phase != "" {
+			phase = existing.Phase
+		}
+		mayHaveSent = existing.MayHaveSent
+		if existing.Message != "" {
+			rawMsg = existing.Message
+		}
+		if existing.Err != nil {
+			err = existing.Err
+		}
+	}
+	return g.recordIMAPDialResolvedError(diagURL, phase, mayHaveSent, rawMsg, err)
+}
+
+func (g *NetworkGuard) recordIMAPDialPhaseError(diagURL string, phase NetworkErrorPhase, mayHaveSent bool, err error) error {
+	if err == nil {
+		return nil
+	}
+	return g.recordIMAPDialResolvedError(diagURL, phase, mayHaveSent, err.Error(), err)
+}
+
+func (g *NetworkGuard) recordIMAPDialResolvedError(
+	diagURL string,
+	phase NetworkErrorPhase,
+	mayHaveSent bool,
+	rawMsg string,
+	err error,
+) error {
+	redactedMsg := cleanNetworkErrorMessage(phase, g.redactor.RedactString(ScrubURLUserinfo(rawMsg)))
+	redactedURL := g.redactor.RedactString(ScrubURLUserinfo(diagURL))
+	netErr := &NetworkError{
+		Phase:       phase,
+		Message:     redactedMsg,
+		MayHaveSent: mayHaveSent,
+		Err:         WrapRedactedError(err, g.redactor),
+	}
+	diag := NetworkDiagnostic{
+		Timestamp:   time.Now().UTC(),
+		Method:      "IMAPS",
+		URL:         redactedURL,
+		Phase:       phase,
+		MayHaveSent: mayHaveSent,
+		Message:     redactedMsg,
+		Err:         netErr,
+	}
+	if g.diagnostics != nil {
+		g.diagnostics.Push(diag)
+	}
+	if g.diagnosticHook != nil {
+		g.diagnosticHook(diag)
+	}
+	return netErr
 }
 
 func (g *NetworkGuard) allBindingsSnapshot() []AuthBinding {

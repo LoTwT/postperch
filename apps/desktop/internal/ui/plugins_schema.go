@@ -48,6 +48,7 @@ type configFieldSpec struct {
 	Order       *int
 	DerivesHost bool
 	DerivesAuth bool
+	DerivesIMAP bool
 }
 
 func (sp configFieldSpec) EnumOptionLabel(val string) string {
@@ -118,22 +119,41 @@ func collectAuthDerivedConfigKeys(m *plugins.Manifest) []string {
 	return keys
 }
 
+func collectIMAPDerivedConfigKeys(m *plugins.Manifest) []string {
+	if m == nil || m.Permissions.IMAP == nil {
+		return nil
+	}
+	var keys []string
+	if k := strings.TrimSpace(m.Permissions.IMAP.FromConfigHostKey); k != "" {
+		keys = append(keys, k)
+	}
+	if k := strings.TrimSpace(m.Permissions.IMAP.FromConfigPortKey); k != "" && !slices.Contains(keys, k) {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
 func parseConfigSchemaForManifest(m *plugins.Manifest) []configFieldSpec {
 	if m == nil {
 		return nil
 	}
-	return parseConfigSchemaWithAuthKeys(
+	return parseConfigSchemaWithDerivedKeys(
 		m.ConfigSchema,
 		m.Permissions.Network.DeriveHostsFromConfig,
 		collectAuthDerivedConfigKeys(m),
+		collectIMAPDerivedConfigKeys(m),
 	)
 }
 
 func parseConfigSchema(raw json.RawMessage, deriveKeys []string) []configFieldSpec {
-	return parseConfigSchemaWithAuthKeys(raw, deriveKeys, nil)
+	return parseConfigSchemaWithDerivedKeys(raw, deriveKeys, nil, nil)
 }
 
 func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, authDeriveKeys []string) []configFieldSpec {
+	return parseConfigSchemaWithDerivedKeys(raw, deriveKeys, authDeriveKeys, nil)
+}
+
+func parseConfigSchemaWithDerivedKeys(raw json.RawMessage, deriveKeys []string, authDeriveKeys []string, imapDeriveKeys []string) []configFieldSpec {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -156,12 +176,17 @@ func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, aut
 	for _, k := range authDeriveKeys {
 		authDeriveSet[k] = struct{}{}
 	}
+	imapDeriveSet := make(map[string]struct{}, len(imapDeriveKeys))
+	for _, k := range imapDeriveKeys {
+		imapDeriveSet[k] = struct{}{}
+	}
 
 	specs := make([]configFieldSpec, 0, len(doc.Properties))
 	for key, prop := range doc.Properties {
 		_, req := reqSet[key]
 		_, derives := deriveSet[key]
 		_, derivesAuth := authDeriveSet[key]
+		_, derivesIMAP := imapDeriveSet[key]
 		label := strings.TrimSpace(prop.Title)
 		if label == "" {
 			label = key
@@ -196,6 +221,7 @@ func parseConfigSchemaWithAuthKeys(raw json.RawMessage, deriveKeys []string, aut
 			Order:       parseSchemaOrder(prop.Order),
 			DerivesHost: derives,
 			DerivesAuth: derivesAuth,
+			DerivesIMAP: derivesIMAP,
 		})
 	}
 
@@ -806,6 +832,8 @@ type derivedTargetsDiff struct {
 	NewLoopbackAddrs   []string
 	NewAuthEndpoints   []string
 	NewAuthBindingKeys []string
+	NewIMAPEndpoint    string
+	IMAPSecretRef      string
 	NeedsApproval      bool
 	DerivedFingerprint string
 }
@@ -858,11 +886,17 @@ func computeDerivedTargetsDiff(
 			diff.NewAuthBindingKeys = append(diff.NewAuthBindingKeys, key)
 		}
 	}
+	if preview.IMAPEndpoint != nil {
+		if currentApproval.ApprovedIMAPEndpoint == nil || *currentApproval.ApprovedIMAPEndpoint != *preview.IMAPEndpoint {
+			diff.NewIMAPEndpoint = fmt.Sprintf("imaps://%s:%d", preview.IMAPEndpoint.Host, preview.IMAPEndpoint.Port)
+			diff.IMAPSecretRef = preview.IMAPEndpoint.SecretRef
+		}
+	}
 	slices.Sort(diff.NewHosts)
 	slices.Sort(diff.NewLoopbackAddrs)
 	slices.Sort(diff.NewAuthEndpoints)
 	slices.Sort(diff.NewAuthBindingKeys)
-	diff.NeedsApproval = len(diff.NewHosts) > 0 || len(diff.NewLoopbackAddrs) > 0 || len(diff.NewAuthEndpoints) > 0 || len(diff.NewAuthBindingKeys) > 0
+	diff.NeedsApproval = len(diff.NewHosts) > 0 || len(diff.NewLoopbackAddrs) > 0 || len(diff.NewAuthEndpoints) > 0 || len(diff.NewAuthBindingKeys) > 0 || diff.NewIMAPEndpoint != ""
 	diff.DerivedFingerprint = preview.Fingerprint
 	return diff, nil
 }
@@ -1017,6 +1051,9 @@ func decodePluginConfigMap(raw json.RawMessage) map[string]any {
 //     default to false.
 func isSecretSlotOptional(m *plugins.Manifest, secretRef string) bool {
 	if m == nil || strings.TrimSpace(secretRef) == "" {
+		return false
+	}
+	if m.Permissions.IMAP != nil && m.Permissions.IMAP.SecretRef == secretRef {
 		return false
 	}
 	matchedBinding := false

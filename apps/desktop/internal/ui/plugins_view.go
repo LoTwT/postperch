@@ -712,6 +712,15 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 							if es.Approval != nil && len(es.Approval.ApprovedLoopbackAddrs) > 0 {
 								renderPluginMetaRow("已授权本机回环地址", strings.Join(es.Approval.ApprovedLoopbackAddrs, "、"), true)
 							}
+							if es.Approval != nil && es.Approval.ApprovedIMAPEndpoint != nil {
+								imapEp := fmt.Sprintf("imaps://%s:%d（仅只读 · Implicit TLS）", es.Approval.ApprovedIMAPEndpoint.Host, es.Approval.ApprovedIMAPEndpoint.Port)
+								renderPluginMetaRow("已授权只读 IMAP 端点", imapEp, true)
+								bindText := "已绑定凭据"
+								if !es.Approval.IsIMAPCredentialBound() {
+									bindText = fmt.Sprintf("待重新输入保存「%s」以绑定新端点", es.Approval.ApprovedIMAPEndpoint.SecretRef)
+								}
+								renderPluginMetaRow("IMAP 凭据-端点绑定", bindText, false)
+							}
 							lastRun := "尚未运行"
 							if inst.LastRunAt != nil && *inst.LastRunAt != "" {
 								lastRun = formatCompactTimestamp(*inst.LastRunAt)
@@ -763,7 +772,33 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 							}
 						})
 
-					// 3b. Source Inbox Linkage Toggle (auto_archive_on_terminal)
+					// 3a. IMAP Credential-Endpoint Rebind Banner when host/port/secret_ref is not yet bound
+					if es.Approval != nil && es.Approval.ApprovedIMAPEndpoint != nil && !es.Approval.IsIMAPCredentialBound() {
+						ep := es.Approval.ApprovedIMAPEndpoint
+						mygoui.Column().
+							Label("imap-credential-rebind-notice").
+							Style(
+								s.Width(s.Fill),
+								s.Padding(12, 14),
+								s.Gap(6),
+								s.Radius(paperSky.RadiusSurface),
+								s.Background(paperSky.WarningBg),
+							).
+							Children(func() {
+								mygoui.Text("IMAP 服务器端点待重新绑定凭据").Style(
+									s.FontSize(13),
+									s.FontWeight(s.Semibold),
+									s.TextColor(paperSky.WarningFg),
+								)
+								mygoui.Text(fmt.Sprintf("当前授权端点为 imaps://%s:%d，但尚未完成凭据与该端点的安全绑定（例如首次未填写密码，或刚刚修改了服务器主机/端口）。为防凭据误发至其他服务器，拨号已被拦截；请在下方「凭据管理」重新输入并保存「%s」后再测试连接或同步。", ep.Host, ep.Port, ep.SecretRef)).Style(
+									s.Width(s.Fill),
+									s.FontSize(12),
+									s.TextColor(paperSky.TextSecondary),
+								)
+							})
+					}
+
+					// 3b. Source Inbox Linkage & MCP Visibility Toggles
 					if inst.Kind == domain.PluginKindSource && es.BoundSource != nil {
 						mygoui.Column().
 							Label("source-linkage-section").
@@ -775,7 +810,7 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 								s.Background(paperSky.SurfaceCanvas),
 							).
 							Children(func() {
-								mygoui.Text("收件箱联动设置").Style(
+								mygoui.Text("收件箱联动与本地 MCP 隐私设置").Style(
 									s.FontSize(13),
 									s.FontWeight(s.Semibold),
 									s.TextColor(paperSky.TextPrimary),
@@ -792,6 +827,45 @@ func renderSelectedPluginDetail(pc *pluginsController, inst domain.PluginInstanc
 										s.TextColor(paperSky.TextPrimary),
 									)
 								mygoui.Text("默认关闭。开启后，仅对仍处于「待分拣」且未被人工决定保护的事项在上游进入终态（如关闭或合并）时由系统自动归档。").Style(
+									s.Width(s.Fill),
+									s.FontSize(12),
+									s.TextColor(paperSky.TextMuted),
+								)
+								renderSubtleHorizontalRule()
+								mcpToggleDisabled := es.SourceMCPLoadErr != ""
+								mygoui.Checkbox(
+									pc.sourceMCPAllowed,
+									"允许本地 MCP（AI 客户端）检索此来源内容",
+								).
+									Label("source-mcp-visible-checkbox").
+									Disabled(mcpToggleDisabled).
+									OnChange(pc.OnSourceMCPAllowedChanged).
+									Style(
+										s.Width(s.Fill),
+										s.FontSize(13),
+										s.TextColor(paperSky.TextPrimary),
+										s.When(func() bool { return mcpToggleDisabled }, s.TextColor(paperSky.TextMuted)),
+									)
+								if es.SourceMCPLoadErr != "" {
+									mygoui.Column().
+										Label("source-mcp-load-error").
+										Style(
+											s.Width(s.Fill),
+											s.Padding(8, 10),
+											s.Gap(4),
+											s.Radius(paperSky.RadiusControl),
+											s.Background(paperSky.DangerBg),
+										).
+										Children(func() {
+											mygoui.Text(es.SourceMCPLoadErr+"（已锁定开关以防误暴露，请检查本地设置后刷新重试）").Style(
+												s.Width(s.Fill),
+												s.FontSize(12),
+												s.FontWeight(s.Medium),
+												s.TextColor(paperSky.DangerFg),
+											)
+										})
+								}
+								mygoui.Text("IMAP 邮件来源默认关闭，以防验证码、账单和私密邮件在不知情时暴露给本地 AI 客户端；GitHub / RSS 等来源默认开启。关闭后全部外部 MCP 工具均无法检索或操作此来源的内容与事件，您可随时切换。").Style(
 									s.Width(s.Fill),
 									s.FontSize(12),
 									s.TextColor(paperSky.TextMuted),
@@ -910,12 +984,29 @@ func renderPluginDynamicConfigSection(pc *pluginsController, inst domain.PluginI
 							if len(d.NewAuthEndpoints) > 0 {
 								parts = append(parts, "新增凭据绑定端点："+strings.Join(d.NewAuthEndpoints, "、"))
 							}
+							if d.NewIMAPEndpoint != "" {
+								parts = append(parts, "新增只读 IMAP 端点："+d.NewIMAPEndpoint)
+							}
 							return strings.Join(parts, "；")
 						}).Style(
 							s.Width(s.Fill),
 							s.FontSize(12),
 							s.TextColor(paperSky.TextSecondary),
 						)
+						mygoui.Show(func() bool { return pc.derivedDiff.Get().NewIMAPEndpoint != "" }, func() {
+							mygoui.Text(func() string {
+								secretRef := pc.derivedDiff.Get().IMAPSecretRef
+								if secretRef == "" {
+									secretRef = "imap_password"
+								}
+								return fmt.Sprintf("安全提示：修改 IMAP 主机或端口后，既有密码不会自动发往新服务器；保存配置后请在下方「凭据管理」重新输入并保存「%s」以刷新端点绑定。", secretRef)
+							}).Style(
+								s.Width(s.Fill),
+								s.FontSize(12),
+								s.FontWeight(s.Medium),
+								s.TextColor(paperSky.WarningFg),
+							)
+						})
 						mygoui.Checkbox(
 							pc.approveDerived,
 							"我确认授权此插件访问上述新增配置派生地址",
@@ -1090,6 +1181,14 @@ func renderSchemaConfigField(
 				)
 			} else if spec.DerivesAuth {
 				mygoui.Text("派生凭据路径").Style(
+					s.FontSize(12),
+					s.TextColor(paperSky.TextAccent),
+					s.Background(paperSky.AccentSoft),
+					s.Padding(0, 6),
+					s.Radius(4),
+				)
+			} else if spec.DerivesIMAP {
+				mygoui.Text("派生 IMAP 端点").Style(
 					s.FontSize(12),
 					s.TextColor(paperSky.TextAccent),
 					s.Background(paperSky.AccentSoft),

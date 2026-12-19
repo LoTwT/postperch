@@ -2,9 +2,11 @@ package plugins
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -34,6 +36,8 @@ type SandboxOptions struct {
 	Redactor            *Redactor
 	Resolver            IPResolver
 	BaseTransport       http.RoundTripper
+	TLSRootCAs          *x509.CertPool
+	RawDialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
 	ProxyMode           domain.NetworkProxyMode
 	ProxyURL            string
 	AllowTUNFakeIP      bool
@@ -140,7 +144,7 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 		redactor = NewRedactor()
 	}
 	if opts.SecretProvider != nil {
-		if err := preRegisterSecrets(context.Background(), instanceID, &manifestCopy, opts.SecretProvider, redactor); err != nil {
+		if err := preRegisterSecrets(context.Background(), instanceID, &manifestCopy, opts.Config, opts.SecretProvider, redactor); err != nil {
 			return nil, err
 		}
 	}
@@ -185,26 +189,31 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 	}
 
 	netGuard, err := NewNetworkGuard(NetworkPolicy{
-		InstanceID:           instanceID,
-		AllowedHosts:         allAllowedHosts,
-		AllowPublicRedirects: manifestCopy.Permissions.Network.AllowPublicRedirects,
-		MaxRedirects:         effectiveMaxRedirects(manifestCopy.Permissions.Network),
-		AllowLoopbackConfig:  manifestCopy.Permissions.Network.AllowLoopbackConfig,
-		AllowedLoopbackAddrs: derivedLoopbacks,
-		DeclaredSecrets:      slices.Clone(manifestCopy.Permissions.Secrets),
-		AuthBindings:         effectiveAuthBindings,
-		MaxCompressedBytes:   maxCompBytes,
-		MaxResponseBytes:     maxRespBytes,
-		Resolver:             opts.Resolver,
-		BaseTransport:        opts.BaseTransport,
-		ProxyMode:            opts.ProxyMode,
-		ProxyURL:             opts.ProxyURL,
-		AllowTUNFakeIP:       opts.AllowTUNFakeIP,
-		SystemProxyDetector:  opts.SystemProxyDetector,
-		SecretProvider:       opts.SecretProvider,
-		Redactor:             redactor,
-		Diagnostics:          NewRingBuffer[NetworkDiagnostic](diagCap),
-		DiagnosticHook:       opts.DiagnosticHook,
+		InstanceID:                   instanceID,
+		AllowedHosts:                 allAllowedHosts,
+		AllowPublicRedirects:         manifestCopy.Permissions.Network.AllowPublicRedirects,
+		MaxRedirects:                 effectiveMaxRedirects(manifestCopy.Permissions.Network),
+		AllowLoopbackConfig:          manifestCopy.Permissions.Network.AllowLoopbackConfig,
+		AllowedLoopbackAddrs:         derivedLoopbacks,
+		DeclaredSecrets:              slices.Clone(manifestCopy.Permissions.Secrets),
+		AuthBindings:                 effectiveAuthBindings,
+		MaxCompressedBytes:           maxCompBytes,
+		MaxResponseBytes:             maxRespBytes,
+		Resolver:                     opts.Resolver,
+		BaseTransport:                opts.BaseTransport,
+		TLSRootCAs:                   opts.TLSRootCAs,
+		RawDialContext:               opts.RawDialContext,
+		ApprovedIMAPEndpoint:         cloneApprovedIMAPEndpoint(opts.Approval.ApprovedIMAPEndpoint),
+		IMAPCredentialBoundEndpoint:  opts.Approval.IMAPCredentialBoundEndpoint,
+		IMAPCredentialBoundSecretRef: opts.Approval.IMAPCredentialBoundSecretRef,
+		ProxyMode:                    opts.ProxyMode,
+		ProxyURL:                     opts.ProxyURL,
+		AllowTUNFakeIP:               opts.AllowTUNFakeIP,
+		SystemProxyDetector:          opts.SystemProxyDetector,
+		SecretProvider:               opts.SecretProvider,
+		Redactor:                     redactor,
+		Diagnostics:                  NewRingBuffer[NetworkDiagnostic](diagCap),
+		DiagnosticHook:               opts.DiagnosticHook,
 	})
 	if err != nil {
 		return nil, err
@@ -301,7 +310,7 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 	// Refresh secret registrations before each run in case secrets were populated/rotated.
 	// Fail closed immediately on any secret backend failure BEFORE executing any JS (R6).
 	if s.secrets != nil {
-		if err := preRegisterSecrets(ctx, s.instanceID, &s.manifest, s.secrets, s.redactor); err != nil {
+		if err := preRegisterSecrets(ctx, s.instanceID, &s.manifest, s.config, s.secrets, s.redactor); err != nil {
 			return nil, err
 		}
 	}
@@ -380,10 +389,11 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 		}
 	}()
 
-	// Strict teardown order: invalidate runGen, stop watchdog, wait for watchdog exit,
-	// cancel runCtx, close webapi (aborts in-flight fetch/bodies/timers), terminate loop.
+	// Strict teardown order: invalidate runGen, force-close any IMAP conn with ZERO bytes written (R01),
+	// stop watchdog, wait for watchdog exit, cancel runCtx, close webapi, terminate loop.
 	defer func() {
 		s.invalidateRun(gen)
+		rs.forceCloseIMAPTeardown()
 		close(stopWatch)
 		<-watchExited
 		cancel()
@@ -442,6 +452,7 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 	}
 
 	if finalVal.IsUndefined() {
+		rs.tryGracefulIMAPLogout(s)
 		return nil, nil
 	}
 	goVal, err := rt.ToGoWith(finalVal, moejs.DecodeOptions{MaxBytes: s.maxReturnBytes})
@@ -451,6 +462,7 @@ func (s *Sandbox) Call(ctx context.Context, hookName string, args ...any) (any, 
 		}
 		return nil, s.redactor.RedactError(err)
 	}
+	rs.tryGracefulIMAPLogout(s)
 	return s.redactor.RedactValue(goVal), nil
 }
 
@@ -610,7 +622,7 @@ func (s *Sandbox) checkRunActive(runCtx context.Context, gen uint64) error {
 	return nil
 }
 
-func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, provider SecretProvider, redactor *Redactor) error {
+func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, cfg map[string]any, provider SecretProvider, redactor *Redactor) error {
 	if provider == nil || m == nil || redactor == nil {
 		return nil
 	}
@@ -630,6 +642,21 @@ func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, pro
 			seenRefs[ref] = struct{}{}
 		}
 	}
+	imapSecretRef := ""
+	imapUsername := ""
+	if m.Permissions.IMAP != nil {
+		if m.Permissions.IMAP.SecretRef != "" {
+			imapSecretRef = m.Permissions.IMAP.SecretRef
+			seenRefs[imapSecretRef] = struct{}{}
+		}
+		if len(cfg) > 0 && m.Permissions.IMAP.FromConfigUsernameKey != "" {
+			if rawUser, ok := lookupConfigValue(cfg, m.Permissions.IMAP.FromConfigUsernameKey); ok {
+				if userStr, ok := rawUser.(string); ok {
+					imapUsername = strings.TrimSpace(userStr)
+				}
+			}
+		}
+	}
 	for ref := range seenRefs {
 		val, err := provider.GetSecret(ctx, instanceID, ref)
 		if err != nil {
@@ -643,6 +670,9 @@ func preRegisterSecrets(ctx context.Context, instanceID string, m *Manifest, pro
 			continue
 		}
 		redactor.AddSecret(val)
+		if imapSecretRef != "" && ref == imapSecretRef {
+			redactor.AddIMAPCredentials(imapUsername, val)
+		}
 		for _, b := range m.Permissions.AuthBindings {
 			if b.SecretRef == ref && b.HeaderTemplate != "" {
 				redactor.AddSecret(strings.ReplaceAll(b.HeaderTemplate, "{{secret}}", val))

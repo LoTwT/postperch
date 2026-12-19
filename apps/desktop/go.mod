@@ -5,6 +5,9 @@ go 1.27.3
 require (
 	github.com/MoeForge/moejs v0.2.0-alpha.3
 	github.com/egoist/mygo v1.0.0-beta.2
+	github.com/emersion/go-imap/v2 v2.0.0-beta.10
+	github.com/emersion/go-message v0.18.2
+	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/net v0.59.0
 	golang.org/x/text v0.45.0

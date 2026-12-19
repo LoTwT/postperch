@@ -49,11 +49,26 @@ func (s *SQLiteStore) EventList(
 
 	var output domain.EventListOutput
 	err = s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
-		latestSeq, err := readSnapshotLatestEventsSeq(ctx, conn)
-		if err != nil {
-			return err
+		var (
+			latestSeq        int64
+			globalPrunedSeq  int64
+			prunedThroughSeq int64
+			gapDetected      bool
+			err              error
+		)
+		hasExcluded := len(validated.ExcludeSourceIDs) > 0
+		if hasExcluded {
+			latestSeq, err = readSnapshotVisibleLatestEventsSeq(ctx, conn, validated.ExcludeSourceIDs)
+			if err != nil {
+				return err
+			}
+		} else {
+			latestSeq, err = readSnapshotLatestEventsSeq(ctx, conn)
+			if err != nil {
+				return err
+			}
 		}
-		prunedThroughSeq, err := readSnapshotEventsPrunedThroughSeq(ctx, conn)
+		globalPrunedSeq, err = readSnapshotEventsPrunedThroughSeq(ctx, conn)
 		if err != nil {
 			return err
 		}
@@ -76,6 +91,14 @@ func (s *SQLiteStore) EventList(
 		if validated.SourceID != nil {
 			conditions = append(conditions, "source_id = ?")
 			args = append(args, *validated.SourceID)
+		}
+		if hasExcluded {
+			placeholders := make([]string, len(validated.ExcludeSourceIDs))
+			for i, srcID := range validated.ExcludeSourceIDs {
+				placeholders[i] = "?"
+				args = append(args, srcID)
+			}
+			conditions = append(conditions, "(source_id IS NULL OR source_id NOT IN ("+strings.Join(placeholders, ", ")+"))")
 		}
 		if validated.TargetID != nil {
 			conditions = append(conditions, "target_id = ?")
@@ -118,7 +141,27 @@ func (s *SQLiteStore) EventList(
 			nextAfterSeq = max(validated.AfterSeq, latestSeq)
 		}
 
-		gapDetected := validated.AfterSeq > 0 && validated.AfterSeq < prunedThroughSeq
+		if hasExcluded {
+			if latestSeq > 0 {
+				prunedThroughSeq = min(globalPrunedSeq, latestSeq)
+				gapDetected = validated.AfterSeq > 0 && validated.AfterSeq < prunedThroughSeq
+			} else {
+				// Complete 3-branch visible_latest_seq == 0 semantics (desktop.md §5.4):
+				// - after_seq == 0 -> pruned=0, gap=false
+				// - 0 < after_seq < globalPrunedSeq -> pruned=globalPrunedSeq, gap=true
+				// - after_seq > 0 && after_seq >= globalPrunedSeq -> pruned=0, gap=false
+				if validated.AfterSeq > 0 && validated.AfterSeq < globalPrunedSeq {
+					prunedThroughSeq = globalPrunedSeq
+					gapDetected = true
+				} else {
+					prunedThroughSeq = 0
+					gapDetected = false
+				}
+			}
+		} else {
+			prunedThroughSeq = globalPrunedSeq
+			gapDetected = validated.AfterSeq > 0 && validated.AfterSeq < prunedThroughSeq
+		}
 
 		output = domain.EventListOutput{
 			Events:           events,
@@ -134,6 +177,22 @@ func (s *SQLiteStore) EventList(
 		return domain.EventListOutput{}, err
 	}
 	return output, nil
+}
+
+func readSnapshotVisibleLatestEventsSeq(ctx context.Context, conn *sql.Conn, excludedSourceIDs []string) (int64, error) {
+	placeholders := make([]string, len(excludedSourceIDs))
+	args := make([]any, len(excludedSourceIDs))
+	for i, srcID := range excludedSourceIDs {
+		placeholders[i] = "?"
+		args[i] = srcID
+	}
+	query := "SELECT COALESCE(MAX(seq), 0) FROM events WHERE (source_id IS NULL OR source_id NOT IN (" +
+		strings.Join(placeholders, ", ") + "))"
+	var maxSeq int64
+	if err := conn.QueryRowContext(ctx, query, args...).Scan(&maxSeq); err != nil {
+		return 0, fmt.Errorf("read visible max event seq in snapshot: %w", err)
+	}
+	return maxSeq, nil
 }
 
 func readSnapshotLatestEventsSeq(ctx context.Context, conn *sql.Conn) (int64, error) {

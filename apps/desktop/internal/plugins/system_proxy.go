@@ -169,6 +169,123 @@ func (d *SystemProxyDetector) ProxyForRequest(req *http.Request) (*url.URL, erro
 	return d.proxyFromEnv(req)
 }
 
+// ProxyForTCP resolves the effective upstream proxy URL for a non-HTTP TCP/TLS connection
+// (such as IMAPS on port 993), or (nil, nil) for direct.
+// It honors ExceptionsList / NO_PROXY and prefers SOCKSProxy over HTTPSProxy when both are enabled.
+func (d *SystemProxyDetector) ProxyForTCP(ctx context.Context, host string, port int) (*url.URL, error) {
+	if d == nil {
+		return nil, nil
+	}
+	normHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if normHost == "" || port < 1 || port > 65535 {
+		return nil, nil
+	}
+	portStr := strconv.Itoa(port)
+
+	if d.isDarwin {
+		cfg, ok := d.loadMacOSSystemProxy(ctx)
+		if ok && cfg.HasAnyProxy() {
+			if matchesProxyExceptions(normHost, portStr, cfg.ExceptionsList) {
+				return nil, nil
+			}
+			// Prefer SOCKSProxy over HTTPSProxy for raw TCP/TLS protocols (such as IMAPS).
+			if cfg.SOCKSProxy != "" {
+				return parseResolvedProxyURL(cfg.SOCKSProxy)
+			}
+			if cfg.HTTPSProxy != "" {
+				return parseResolvedProxyURL(cfg.HTTPSProxy)
+			}
+		}
+	}
+
+	return d.proxyForTCPFromEnv(ctx, normHost, portStr)
+}
+
+func (d *SystemProxyDetector) proxyForTCPFromEnv(ctx context.Context, host, portStr string) (*url.URL, error) {
+	targetURL := &url.URL{
+		Scheme: "https",
+		Host:   net.JoinHostPort(host, portStr),
+	}
+	if d.envProxyFunc != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodConnect, targetURL.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		u, err := d.envProxyFunc(req)
+		if err != nil {
+			return nil, err
+		}
+		if u != nil {
+			return parseResolvedProxyURL(u.String())
+		}
+		return nil, nil
+	}
+
+	noProxy := d.getEnvCaseInsensitive("NO_PROXY")
+	allProxyRaw := strings.TrimSpace(d.getEnvCaseInsensitive("ALL_PROXY"))
+	httpsProxyRaw := strings.TrimSpace(d.getEnvCaseInsensitive("HTTPS_PROXY"))
+
+	// If ALL_PROXY is a SOCKS5 proxy, prefer it over HTTPS_PROXY for TCP tunnels (honoring NO_PROXY).
+	if allProxyRaw != "" {
+		parsedAll, err := parseResolvedProxyURL(allProxyRaw)
+		if err != nil {
+			return nil, err
+		}
+		if parsedAll != nil && (parsedAll.Scheme == "socks5" || parsedAll.Scheme == "socks5h") {
+			proxyFn := (&httpproxy.Config{
+				HTTPSProxy: parsedAll.String(),
+				NoProxy:    noProxy,
+			}).ProxyFunc()
+			u, err := proxyFn(targetURL)
+			if err != nil {
+				return nil, fmt.Errorf("invalid proxy URL: %s", ScrubURLUserinfo(err.Error()))
+			}
+			if u != nil {
+				return parseResolvedProxyURL(u.String())
+			}
+			return nil, nil
+		}
+	}
+
+	if httpsProxyRaw != "" {
+		proxyFn := (&httpproxy.Config{
+			HTTPSProxy: httpsProxyRaw,
+			NoProxy:    noProxy,
+		}).ProxyFunc()
+		u, err := proxyFn(targetURL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy URL: %s", ScrubURLUserinfo(err.Error()))
+		}
+		if u != nil {
+			return parseResolvedProxyURL(u.String())
+		}
+	}
+
+	if allProxyRaw != "" {
+		parsedAll, err := parseResolvedProxyURL(allProxyRaw)
+		if err != nil {
+			return nil, err
+		}
+		if parsedAll != nil {
+			proxyFn := (&httpproxy.Config{
+				HTTPSProxy: parsedAll.String(),
+				NoProxy:    noProxy,
+			}).ProxyFunc()
+			u, err := proxyFn(targetURL)
+			if err != nil {
+				return nil, fmt.Errorf("invalid proxy URL: %s", ScrubURLUserinfo(err.Error()))
+			}
+			if u != nil {
+				return parseResolvedProxyURL(u.String())
+			}
+		}
+	}
+	return nil, nil
+}
+
 func (d *SystemProxyDetector) loadMacOSSystemProxy(reqCtx context.Context) (SystemProxyConfig, bool) {
 	now := d.now()
 	d.mu.Lock()

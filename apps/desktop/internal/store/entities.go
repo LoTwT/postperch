@@ -194,6 +194,14 @@ func (s *SQLiteStore) EntityList(
 			conditions = append(conditions, "e.source_key = ?")
 			args = append(args, *validated.SourceKey)
 		}
+		if len(validated.ExcludeSourceKeys) > 0 {
+			placeholders := make([]string, len(validated.ExcludeSourceKeys))
+			for i, key := range validated.ExcludeSourceKeys {
+				placeholders[i] = "?"
+				args = append(args, key)
+			}
+			conditions = append(conditions, "e.source_key NOT IN ("+strings.Join(placeholders, ", ")+")")
+		}
 		if validated.Kind != nil {
 			conditions = append(conditions, "m.kind = ?")
 			args = append(args, *validated.Kind)
@@ -725,6 +733,22 @@ func (s *SQLiteStore) entityTriageTx(
 	}
 	if err != nil {
 		return domain.Entity{}, false, fmt.Errorf("query entity %q: %w", validated.EntityID, err)
+	}
+
+	// Step 2b: Source-level MCP visibility enforcement inside the write transaction BEFORE
+	// human-protection, CAS, or based_on_seq checks so excluded sources return indistinguishable
+	// not_found with zero side effects or metadata leakage.
+	if len(validated.ExcludeSourceKeys) > 0 && slices.Contains(validated.ExcludeSourceKeys, current.SourceKey) {
+		return domain.Entity{}, false, domain.NotFound(fmt.Sprintf("entity %q not found", validated.EntityID))
+	}
+	if validated.EnforceMCPExclusion {
+		excludedKeys, exErr := readMCPExcludedSourceKeysTx(ctx, wtx.conn)
+		if exErr != nil {
+			return domain.Entity{}, false, exErr
+		}
+		if slices.Contains(excludedKeys, current.SourceKey) {
+			return domain.Entity{}, false, domain.NotFound(fmt.Sprintf("entity %q not found", validated.EntityID))
+		}
 	}
 
 	// Step 3: Double human protection BEFORE expected_revision CAS and based_on_seq.

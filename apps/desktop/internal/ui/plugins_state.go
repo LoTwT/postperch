@@ -35,6 +35,8 @@ type reviewDerivedPreviewState struct {
 	Hosts        []string
 	Loopbacks    []string
 	AuthBindings []plugins.AuthBinding
+	IMAPEndpoint *plugins.ApprovedIMAPEndpoint
+	IMAPUsername string
 	Error        string
 	Fingerprint  string
 }
@@ -54,22 +56,26 @@ type pluginReviewState struct {
 	ResolvedDerivedHosts []string
 	ResolvedLoopbacks    []string
 	ResolvedDerivedAuth  []plugins.AuthBinding
+	ResolvedIMAPEndpoint *plugins.ApprovedIMAPEndpoint
+	ResolvedIMAPUsername string
 	TombstonedSources    []domain.Source
 	Generation           int
 }
 
 type pluginDetailEditState struct {
-	InstanceID     string
-	RevisionKey    string
-	Manifest       *plugins.Manifest
-	Approval       *plugins.ApprovalRecord
-	BaseConfig     map[string]any
-	ConfigSpecs    []configFieldSpec
-	BoundSource    *domain.Source
-	TargetConfig   *domain.TargetConfig
-	InFlightCount  int
-	SecretPresence map[string]bool
-	DerivedDiff    derivedTargetsDiff
+	InstanceID       string
+	RevisionKey      string
+	Manifest         *plugins.Manifest
+	Approval         *plugins.ApprovalRecord
+	BaseConfig       map[string]any
+	ConfigSpecs      []configFieldSpec
+	BoundSource      *domain.Source
+	SourceMCPAllowed bool
+	SourceMCPLoadErr string
+	TargetConfig     *domain.TargetConfig
+	InFlightCount    int
+	SecretPresence   map[string]bool
+	DerivedDiff      derivedTargetsDiff
 }
 
 type pluginsController struct {
@@ -97,8 +103,10 @@ type pluginsController struct {
 	approvedDerivedFingerprint *mygoui.Signal[string]
 	derivedDiff                *mygoui.Signal[derivedTargetsDiff]
 
-	// Source auto_archive_on_terminal toggle signal for selected active source instance
+	// Source inbox linkage & MCP visibility toggle signals for selected active source instance
 	sourceAutoArchive *mygoui.Signal[bool]
+	sourceMCPAllowed  *mygoui.Signal[bool]
+	sourceMCPLoadErr  *mygoui.Signal[string]
 
 	// Target delivery strategy signals for selected target instance
 	targetIdemSig        *mygoui.Signal[string]
@@ -176,6 +184,8 @@ func (p *pluginsController) init() {
 	initSelID := ""
 	var initEdit *pluginDetailEditState
 	initSourceAutoArchive := false
+	initSourceMCPAllowed := false
+	initSourceMCPLoadErr := ""
 	initTargetIdem := string(domain.TargetIdempotencyUnknown)
 	initTargetMaxAttempts := "1"
 	if len(initList) > 0 {
@@ -184,6 +194,8 @@ func (p *pluginsController) init() {
 		initEdit = p.buildInitialEditState(first)
 		if initEdit != nil && initEdit.BoundSource != nil {
 			initSourceAutoArchive = initEdit.BoundSource.AutoArchiveOnTerminal
+			initSourceMCPAllowed = initEdit.SourceMCPAllowed
+			initSourceMCPLoadErr = initEdit.SourceMCPLoadErr
 		}
 		if initEdit != nil && initEdit.TargetConfig != nil {
 			initTargetIdem = string(initEdit.TargetConfig.Idempotency)
@@ -204,6 +216,8 @@ func (p *pluginsController) init() {
 	p.testingInstances = mygoui.NewSignalFunc(map[string]bool{}, maps.Equal)
 
 	p.sourceAutoArchive = mygoui.NewSignal(initSourceAutoArchive)
+	p.sourceMCPAllowed = mygoui.NewSignal(initSourceMCPAllowed)
+	p.sourceMCPLoadErr = mygoui.NewSignal(initSourceMCPLoadErr)
 	p.targetIdemSig = mygoui.NewSignal(initTargetIdem)
 	p.targetMaxAttemptsSig = mygoui.NewSignal(initTargetMaxAttempts)
 
@@ -297,8 +311,26 @@ func (p *pluginsController) loadPluginEditSnapshot(inst domain.PluginInstance) *
 	}
 
 	var boundSource *domain.Source
+	sourceMCPAllowed := false
+	sourceMCPLoadErr := ""
 	if inst.Kind == domain.PluginKindSource {
 		boundSource = p.loadBoundSourceForInstance(inst.InstanceID)
+		if boundSource != nil {
+			excluded, exErr := p.svc.GetMCPExcludedSourceKeys(context.Background())
+			if exErr != nil {
+				sourceMCPLoadErr = "读取本地 MCP 可见性设置失败：" + sanitizeUserVisibleSummary(exErr.Error())
+				// Fail closed on first load or source switch (false); across consecutive
+				// read failures on the same source, keep the last known state from prevES.
+				if p.editState != nil {
+					if prevES := p.editState.Peek(); prevES != nil && prevES.BoundSource != nil &&
+						prevES.BoundSource.SourceKey == boundSource.SourceKey {
+						sourceMCPAllowed = prevES.SourceMCPAllowed
+					}
+				}
+			} else {
+				sourceMCPAllowed = !slices.Contains(excluded, boundSource.SourceKey)
+			}
+		}
 	}
 
 	var boundTC *domain.TargetConfig
@@ -329,19 +361,28 @@ func (p *pluginsController) loadPluginEditSnapshot(inst domain.PluginInstance) *
 	}
 	sourceKeyPart := ""
 	if boundSource != nil {
-		sourceKeyPart = fmt.Sprintf("%s:%t", boundSource.SourceKey, boundSource.AutoArchiveOnTerminal)
+		sourceKeyPart = fmt.Sprintf("%s:%t:%t:%s", boundSource.SourceKey, boundSource.AutoArchiveOnTerminal, sourceMCPAllowed, sourceMCPLoadErr)
+	}
+	imapBindPart := ""
+	if approval != nil {
+		if approval.ApprovedIMAPEndpoint != nil {
+			imapBindPart = approval.ApprovedIMAPEndpoint.EndpointKey() + "|" + approval.ApprovedIMAPEndpoint.SecretRef
+		}
+		imapBindPart += "|" + approval.IMAPCredentialBoundEndpoint + "|" + approval.IMAPCredentialBoundSecretRef
 	}
 	return &pluginDetailEditState{
-		InstanceID:     inst.InstanceID,
-		RevisionKey:    fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s", inst.InstanceID, inst.ApprovedSHA256, inst.UpdatedAt, targetRev, inFlight, sourceKeyPart, formatSecretPresenceKey(secretPresence)),
-		Manifest:       manifest,
-		Approval:       approval,
-		BaseConfig:     baseCfg,
-		ConfigSpecs:    specs,
-		BoundSource:    boundSource,
-		TargetConfig:   boundTC,
-		InFlightCount:  inFlight,
-		SecretPresence: secretPresence,
+		InstanceID:       inst.InstanceID,
+		RevisionKey:      fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s", inst.InstanceID, inst.ApprovedSHA256, inst.UpdatedAt, targetRev, inFlight, sourceKeyPart, imapBindPart, formatSecretPresenceKey(secretPresence)),
+		Manifest:         manifest,
+		Approval:         approval,
+		BaseConfig:       baseCfg,
+		ConfigSpecs:      specs,
+		BoundSource:      boundSource,
+		SourceMCPAllowed: sourceMCPAllowed,
+		SourceMCPLoadErr: sourceMCPLoadErr,
+		TargetConfig:     boundTC,
+		InFlightCount:    inFlight,
+		SecretPresence:   secretPresence,
 	}
 }
 
@@ -487,8 +528,12 @@ func (p *pluginsController) loadEditState(inst domain.PluginInstance, resetForm 
 
 	if snap.BoundSource != nil {
 		p.sourceAutoArchive.Set(snap.BoundSource.AutoArchiveOnTerminal)
+		p.sourceMCPAllowed.Set(snap.SourceMCPAllowed)
+		p.sourceMCPLoadErr.Set(snap.SourceMCPLoadErr)
 	} else {
 		p.sourceAutoArchive.Set(false)
+		p.sourceMCPAllowed.Set(false)
+		p.sourceMCPLoadErr.Set("")
 	}
 
 	if resetForm {
@@ -852,6 +897,35 @@ func (p *pluginsController) OnSourceAutoArchiveChanged() {
 	p.Refresh(false)
 }
 
+// OnSourceMCPAllowedChanged persists the source-level MCP visibility setting for the selected
+// active source plugin instance via AppService.SetSourceMCPExcluded.
+func (p *pluginsController) OnSourceMCPAllowedChanged() {
+	es := p.editState.Peek()
+	if es == nil || es.BoundSource == nil {
+		return
+	}
+	if es.SourceMCPLoadErr != "" {
+		p.sourceMCPAllowed.Set(es.SourceMCPAllowed)
+		p.errorMsg.Set(es.SourceMCPLoadErr)
+		return
+	}
+	wantAllowed := p.sourceMCPAllowed.Peek()
+	p.errorMsg.Set("")
+	p.feedbackMsg.Set("")
+	if _, err := p.svc.SetSourceMCPExcluded(context.Background(), es.BoundSource.SourceKey, !wantAllowed); err != nil {
+		p.sourceMCPAllowed.Set(es.SourceMCPAllowed)
+		p.errorMsg.Set("更新本地 MCP 可见性设置失败：" + sanitizeUserVisibleSummary(err.Error()))
+		return
+	}
+	p.sourceMCPAllowed.Set(wantAllowed)
+	if wantAllowed {
+		p.feedbackMsg.Set("已允许本地 MCP（AI 客户端）检索此来源内容。")
+	} else {
+		p.feedbackMsg.Set("已对本地 MCP（AI 客户端）隐藏此来源内容。")
+	}
+	p.Refresh(false)
+}
+
 // SelectReviewRestoreMode switches the Source install dialog between "new" (新建独立来源)
 // and "restore" (恢复历史来源), preserving the "new" mode's default or user-edited display name.
 func (p *pluginsController) SelectReviewRestoreMode(mode string) {
@@ -920,7 +994,7 @@ func (p *pluginsController) recomputeReviewDerivedTargets() {
 		return
 	}
 	m := &rs.Preview.Manifest
-	if len(m.Permissions.Network.DeriveHostsFromConfig) == 0 && len(collectAuthDerivedConfigKeys(m)) == 0 {
+	if len(m.Permissions.Network.DeriveHostsFromConfig) == 0 && len(collectAuthDerivedConfigKeys(m)) == 0 && m.Permissions.IMAP == nil {
 		p.reviewDerivedPreview.Set(reviewDerivedPreviewState{})
 		return
 	}
@@ -940,12 +1014,17 @@ func (p *pluginsController) recomputeReviewDerivedTargets() {
 	}
 
 	draftCfg := buildDraftConfigForDerivedPreview(rs.ConfigSpecs, strVals, boolVals)
+	var imapUser string
+	if m.Permissions.IMAP != nil {
+		imapUser = strings.TrimSpace(strVals[m.Permissions.IMAP.FromConfigUsernameKey])
+	}
 	preview, err := plugins.PreviewDerivedTargets(m, draftCfg)
 	if err != nil {
 		errMsg := sanitizeUserVisibleSummary(err.Error())
 		p.reviewDerivedPreview.Set(reviewDerivedPreviewState{
-			Error:       errMsg,
-			Fingerprint: "err:" + errMsg,
+			IMAPUsername: imapUser,
+			Error:        errMsg,
+			Fingerprint:  "err:" + errMsg + "|u:" + imapUser,
 		})
 		return
 	}
@@ -953,7 +1032,9 @@ func (p *pluginsController) recomputeReviewDerivedTargets() {
 		Hosts:        preview.Hosts,
 		Loopbacks:    preview.Loopbacks,
 		AuthBindings: preview.AuthBindings,
-		Fingerprint:  preview.Fingerprint,
+		IMAPEndpoint: preview.IMAPEndpoint,
+		IMAPUsername: imapUser,
+		Fingerprint:  preview.Fingerprint + "|u:" + imapUser,
 	})
 }
 
@@ -999,6 +1080,15 @@ func (p *pluginsController) OpenReauthorizePreview(instanceID string, newArtifac
 	resolvedHosts := resolvedPreview.Hosts
 	resolvedLoopbacks := resolvedPreview.Loopbacks
 	resolvedDerivedAuth := resolvedPreview.AuthBindings
+	resolvedIMAPEndpoint := resolvedPreview.IMAPEndpoint
+	resolvedIMAPUsername := ""
+	if preview.Manifest.Permissions.IMAP != nil {
+		if rawUser, ok := curCfg[preview.Manifest.Permissions.IMAP.FromConfigUsernameKey]; ok {
+			if sUser, isStr := rawUser.(string); isStr {
+				resolvedIMAPUsername = strings.TrimSpace(sUser)
+			}
+		}
+	}
 	diffs := buildManifestPermissionDiffs(
 		oldManifest,
 		&preview.Manifest,
@@ -1035,6 +1125,8 @@ func (p *pluginsController) OpenReauthorizePreview(instanceID string, newArtifac
 		ResolvedDerivedHosts: resolvedHosts,
 		ResolvedLoopbacks:    resolvedLoopbacks,
 		ResolvedDerivedAuth:  resolvedDerivedAuth,
+		ResolvedIMAPEndpoint: resolvedIMAPEndpoint,
+		ResolvedIMAPUsername: resolvedIMAPUsername,
 		Generation:           p.reviewGen,
 	})
 	p.reviewOpen.Set(true)
@@ -1269,6 +1361,12 @@ func (p *pluginsController) SaveSelectedConfig() {
 	p.derivedDiff.Set(derivedTargetsDiff{})
 	if es.TargetConfig != nil {
 		p.feedbackMsg.Set(fmt.Sprintf("已保存配置并升级目标配置版本（v%d → v%d），既有在途交付保持原版本绑定。", es.TargetConfig.ConfigRevision, es.TargetConfig.ConfigRevision+1))
+	} else if diff.NewIMAPEndpoint != "" {
+		secretName := diff.IMAPSecretRef
+		if secretName == "" {
+			secretName = "imap_password"
+		}
+		p.feedbackMsg.Set(fmt.Sprintf("已保存「%s」新 IMAP 服务器配置（%s）。请在下方「凭据管理」重新输入并保存「%s」以刷新端点绑定后再测试连接或同步。", updated.DisplayName, diff.NewIMAPEndpoint, secretName))
 	} else {
 		p.feedbackMsg.Set(fmt.Sprintf("已保存「%s」配置。", updated.DisplayName))
 	}
@@ -1650,6 +1748,23 @@ func buildManifestPermissionDiffs(
 		}
 	}
 
+	// Compare IMAP permission declarations.
+	switch {
+	case oldM.Permissions.IMAP == nil && newM.Permissions.IMAP != nil:
+		diffs = append(diffs, fmt.Sprintf("新增只读 IMAP 邮箱接入权限（凭据槽位=%s，强制 Implicit TLS）", newM.Permissions.IMAP.SecretRef))
+	case oldM.Permissions.IMAP != nil && newM.Permissions.IMAP == nil:
+		diffs = append(diffs, "移除只读 IMAP 邮箱接入权限")
+	case oldM.Permissions.IMAP != nil && newM.Permissions.IMAP != nil:
+		if *oldM.Permissions.IMAP != *newM.Permissions.IMAP {
+			diffs = append(diffs, fmt.Sprintf("只读 IMAP 邮箱接入声明变更（主机键=%s、端口键=%s、账号键=%s、凭据槽位=%s）",
+				newM.Permissions.IMAP.FromConfigHostKey,
+				newM.Permissions.IMAP.FromConfigPortKey,
+				newM.Permissions.IMAP.FromConfigUsernameKey,
+				newM.Permissions.IMAP.SecretRef,
+			))
+		}
+	}
+
 	// R2: Compare concrete config-derived targets resolved from current configuration against oldApproval.
 	if oldApproval != nil && len(curCfg) > 0 {
 		if derivedDiff, err := computeDerivedTargetsDiff(newM, oldApproval, curCfg); err == nil && derivedDiff.NeedsApproval {
@@ -1661,6 +1776,9 @@ func buildManifestPermissionDiffs(
 			}
 			if len(derivedDiff.NewAuthEndpoints) > 0 {
 				diffs = append(diffs, "当前配置新派生凭据端点："+strings.Join(derivedDiff.NewAuthEndpoints, "、"))
+			}
+			if derivedDiff.NewIMAPEndpoint != "" {
+				diffs = append(diffs, "当前配置新派生只读 IMAP 端点："+derivedDiff.NewIMAPEndpoint)
 			}
 		}
 	}
@@ -1725,7 +1843,8 @@ func pluginInstancesEqual(a, b []domain.PluginInstance) bool {
 			!equalPtr(a[i].LastRunAt, b[i].LastRunAt) ||
 			!equalPtr(a[i].LastErrorSummary, b[i].LastErrorSummary) ||
 			!equalPtr(a[i].NextRunAt, b[i].NextRunAt) ||
-			string(a[i].ConfigJSON) != string(b[i].ConfigJSON) {
+			string(a[i].ConfigJSON) != string(b[i].ConfigJSON) ||
+			string(a[i].ApprovalRecordJSON) != string(b[i].ApprovalRecordJSON) {
 			return false
 		}
 	}
@@ -1735,6 +1854,8 @@ func pluginInstancesEqual(a, b []domain.PluginInstance) bool {
 func derivedTargetsDiffEqual(a, b derivedTargetsDiff) bool {
 	return a.NeedsApproval == b.NeedsApproval &&
 		a.DerivedFingerprint == b.DerivedFingerprint &&
+		a.NewIMAPEndpoint == b.NewIMAPEndpoint &&
+		a.IMAPSecretRef == b.IMAPSecretRef &&
 		slices.Equal(a.NewHosts, b.NewHosts) &&
 		slices.Equal(a.NewLoopbackAddrs, b.NewLoopbackAddrs) &&
 		slices.Equal(a.NewAuthEndpoints, b.NewAuthEndpoints) &&

@@ -2,10 +2,12 @@ package scheduler
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -121,6 +123,8 @@ type ManagerOptions struct {
 	TimerScheduler      service.TimerScheduler
 	Resolver            plugins.IPResolver
 	BaseTransport       http.RoundTripper
+	TLSRootCAs          *x509.CertPool
+	RawDialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
 	NetworkSettings     *domain.NetworkSettings
 	SystemProxyDetector *plugins.SystemProxyDetector
 	CatalogRootDir      string
@@ -182,6 +186,8 @@ type Manager struct {
 	idGen           domain.IDGenerator
 	resolver        plugins.IPResolver
 	baseTransport   http.RoundTripper
+	tlsRootCAs      *x509.CertPool
+	rawDialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 	systemProxy     *plugins.SystemProxyDetector
 	catalogStore    *CatalogStore
 	officialCatalog *official.Catalog
@@ -278,6 +284,8 @@ func NewManager(opts ManagerOptions) *Manager {
 		idGen:           idGen,
 		resolver:        opts.Resolver,
 		baseTransport:   opts.BaseTransport,
+		tlsRootCAs:      opts.TLSRootCAs,
+		rawDialContext:  opts.RawDialContext,
 		systemProxy:     sysProxy,
 		catalogStore:    catStore,
 		officialCatalog: cat,
@@ -810,6 +818,34 @@ func (m *Manager) InstallPlugin(ctx context.Context, in InstallPluginInput) (dom
 			}
 		}
 
+		// Bind IMAP credential-endpoint ONLY AFTER Keychain write succeeded (never on failure).
+		if manifest.Permissions.IMAP != nil && approval.ApprovedIMAPEndpoint != nil {
+			if pwdVal, ok := in.Secrets[manifest.Permissions.IMAP.SecretRef]; ok && pwdVal != "" {
+				approval.BindIMAPCredential(*approval.ApprovedIMAPEndpoint)
+				boundApprovalJSON, marshalErr := json.Marshal(approval)
+				if marshalErr != nil {
+					dbCleanupErr := m.store.PluginInstanceRollbackReserved(context.Background(), reserved.InstanceID, reservationToken)
+					var secCleanupErr error
+					if dbCleanupErr == nil {
+						secCleanupErr = m.deleteInstanceSecretsErr(reserved.InstanceID, writtenRefs)
+					}
+					return domain.PluginInstance{}, errors.Join(
+						fmt.Errorf("marshal bound approval record: %w", marshalErr),
+						dbCleanupErr,
+						secCleanupErr,
+					)
+				}
+				if bindErr := m.store.PluginInstanceUpdateReservedApprovalRecord(ctx, reserved.InstanceID, reservationToken, boundApprovalJSON); bindErr != nil {
+					dbCleanupErr := m.store.PluginInstanceRollbackReserved(context.Background(), reserved.InstanceID, reservationToken)
+					var secCleanupErr error
+					if dbCleanupErr == nil {
+						secCleanupErr = m.deleteInstanceSecretsErr(reserved.InstanceID, writtenRefs)
+					}
+					return domain.PluginInstance{}, errors.Join(bindErr, dbCleanupErr, secCleanupErr)
+				}
+			}
+		}
+
 		// Phase 2: atomically verify reservationToken, bind/restore source or publish target_configs, and activate.
 		activated, _, activateErr := m.store.PluginInstanceActivateWithSourceAndTarget(
 			ctx,
@@ -917,6 +953,13 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 		approval, err := plugins.NewApprovalRecord(manifest, artifactBytes, cfg, m.clock.Now())
 		if err != nil {
 			return domain.PluginInstance{}, safeRedactError(redactor, redactorErr, err)
+		}
+		if manifest.Permissions.IMAP != nil && len(inst.ApprovalRecordJSON) > 0 {
+			var oldApproval plugins.ApprovalRecord
+			if json.Unmarshal(inst.ApprovalRecordJSON, &oldApproval) == nil {
+				approval.IMAPCredentialBoundEndpoint = oldApproval.IMAPCredentialBoundEndpoint
+				approval.IMAPCredentialBoundSecretRef = oldApproval.IMAPCredentialBoundSecretRef
+			}
 		}
 
 		// Verify compilation before approving (using the exact verified bytes).
@@ -1124,9 +1167,32 @@ func (m *Manager) SetPluginSecrets(ctx context.Context, instanceID string, secre
 				return fmt.Errorf("%w: secret %q not declared in manifest", plugins.ErrSecretNotAuthorized, ref)
 			}
 		}
-		for ref, val := range secretValues {
-			if err := m.secProvider.SetSecret(instanceID, ref, val); err != nil {
+		refs := make([]string, 0, len(secretValues))
+		for ref := range secretValues {
+			refs = append(refs, ref)
+		}
+		slices.Sort(refs)
+		for _, ref := range refs {
+			if err := m.secProvider.SetSecret(instanceID, ref, secretValues[ref]); err != nil {
 				return fmt.Errorf("store plugin secret %q: %w", ref, err)
+			}
+		}
+		if manifest.Permissions.IMAP != nil {
+			if pwdVal, ok := secretValues[manifest.Permissions.IMAP.SecretRef]; ok && pwdVal != "" {
+				var approval plugins.ApprovalRecord
+				if err := json.Unmarshal(inst.ApprovalRecordJSON, &approval); err != nil {
+					return fmt.Errorf("decode approval record: %w", err)
+				}
+				if approval.ApprovedIMAPEndpoint != nil {
+					approval.BindIMAPCredential(*approval.ApprovedIMAPEndpoint)
+					approvalJSON, err := json.Marshal(&approval)
+					if err != nil {
+						return fmt.Errorf("marshal approval record: %w", err)
+					}
+					if _, err := m.store.PluginInstanceUpdateApprovalRecord(ctx, instanceID, approvalJSON); err != nil {
+						return fmt.Errorf("persist imap credential endpoint binding: %w", err)
+					}
+				}
 			}
 		}
 		m.invalidateSandbox(instanceID)
@@ -1162,6 +1228,18 @@ func (m *Manager) DeletePluginSecret(ctx context.Context, instanceID, secretRef 
 		}
 		if err := m.secProvider.DeleteSecret(instanceID, secretRef); err != nil {
 			return fmt.Errorf("delete plugin secret %q: %w", secretRef, err)
+		}
+		if manifest.Permissions.IMAP != nil && secretRef == manifest.Permissions.IMAP.SecretRef {
+			var approval plugins.ApprovalRecord
+			if err := json.Unmarshal(inst.ApprovalRecordJSON, &approval); err == nil {
+				approval.IMAPCredentialBoundEndpoint = ""
+				approval.IMAPCredentialBoundSecretRef = ""
+				if approvalJSON, marshalErr := json.Marshal(&approval); marshalErr == nil {
+					if _, updErr := m.store.PluginInstanceUpdateApprovalRecord(ctx, instanceID, approvalJSON); updErr != nil {
+						return fmt.Errorf("clear imap credential endpoint binding: %w", updErr)
+					}
+				}
+			}
 		}
 		m.invalidateSandbox(instanceID)
 		if inst.Kind == domain.PluginKindSource && inst.Enabled && !inst.Paused && inst.Status != domain.PluginStatusReapprovalRequired {
@@ -1845,7 +1923,7 @@ func (m *Manager) acquireVerifiedSandboxWithMeta(
 		return inst, nil, startGen, expect, func() {}, plugins.ErrRunExpired
 	}
 	nGen := m.networkGen
-	cacheKey := fmt.Sprintf("%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), nGen, runTimeoutOverride.Nanoseconds())
+	cacheKey := fmt.Sprintf("%s|%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), string(inst.ApprovalRecordJSON), nGen, runTimeoutOverride.Nanoseconds())
 	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == cacheKey {
 		release := m.registerActiveRunLocked(inst.InstanceID, existing)
 		m.mu.Unlock()
@@ -1877,7 +1955,7 @@ func (m *Manager) acquireVerifiedSandboxWithMeta(
 		return inst, nil, startGen, expect, func() {}, plugins.ErrRunExpired
 	}
 	latestGen := m.networkGen
-	latestKey := fmt.Sprintf("%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), latestGen, runTimeoutOverride.Nanoseconds())
+	latestKey := fmt.Sprintf("%s|%s|%s|%d|%d", actualHash, string(inst.ConfigJSON), string(inst.ApprovalRecordJSON), latestGen, runTimeoutOverride.Nanoseconds())
 	if existing, ok := m.sandboxes[inst.InstanceID]; ok && m.sandboxKey[inst.InstanceID] == latestKey {
 		release = m.registerActiveRunLocked(inst.InstanceID, existing)
 		m.mu.Unlock()
@@ -1978,6 +2056,8 @@ func (m *Manager) buildSandbox(
 		Redactor:            redactor,
 		Resolver:            m.resolver,
 		BaseTransport:       m.baseTransport,
+		TLSRootCAs:          m.tlsRootCAs,
+		RawDialContext:      m.rawDialContext,
 		ProxyMode:           netSettings.ProxyMode,
 		ProxyURL:            netSettings.ProxyURL,
 		AllowTUNFakeIP:      netSettings.AllowTUNFakeIP,
@@ -2131,6 +2211,19 @@ func (m *Manager) buildInstanceRedactor(ctx context.Context, inst domain.PluginI
 			seenRefs[ref] = struct{}{}
 		}
 	}
+	var imapUsername string
+	if approvedManifest.Permissions.IMAP != nil {
+		if approvedManifest.Permissions.IMAP.SecretRef != "" {
+			seenRefs[approvedManifest.Permissions.IMAP.SecretRef] = struct{}{}
+		}
+		if cfg, cfgErr := decodeConfigJSON(inst.ConfigJSON); cfgErr == nil {
+			if rawUser, ok := cfg[approvedManifest.Permissions.IMAP.FromConfigUsernameKey]; ok {
+				if s, isStr := rawUser.(string); isStr {
+					imapUsername = strings.TrimSpace(s)
+				}
+			}
+		}
+	}
 	if len(seenRefs) == 0 {
 		return r, nil
 	}
@@ -2152,6 +2245,9 @@ func (m *Manager) buildInstanceRedactor(ctx context.Context, inst domain.PluginI
 			continue
 		}
 		r.AddSecret(val)
+		if approvedManifest.Permissions.IMAP != nil && ref == approvedManifest.Permissions.IMAP.SecretRef {
+			r.AddIMAPCredentials(imapUsername, val)
+		}
 		for _, b := range approvedManifest.Permissions.AuthBindings {
 			if b.SecretRef == ref && b.HeaderTemplate != "" {
 				r.AddSecret(strings.ReplaceAll(b.HeaderTemplate, "{{secret}}", val))

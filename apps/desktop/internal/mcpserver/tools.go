@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
@@ -150,6 +152,11 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore, logger 
 		if err := decodeStrictJSONObject(req.Params.Arguments, entityListAllowedKeys, nil, &in, true); err != nil {
 			return domainErrorToolResult(err), nil
 		}
+		excluded, err := st.GetMCPExcludedSourceKeys(ctx)
+		if err != nil {
+			return handleStoreToolError(logger, ToolEntityList, err)
+		}
+		in.ExcludeSourceKeys = excluded
 		out, err := st.EntityList(ctx, in)
 		if err != nil {
 			return handleStoreToolError(logger, ToolEntityList, err)
@@ -181,6 +188,13 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore, logger 
 		out, err := st.EntityGet(ctx, in)
 		if err != nil {
 			return handleStoreToolError(logger, ToolEntityGet, err)
+		}
+		excluded, err := st.GetMCPExcludedSourceKeys(ctx)
+		if err != nil {
+			return handleStoreToolError(logger, ToolEntityGet, err)
+		}
+		if slices.Contains(excluded, out.Entity.SourceKey) {
+			return domainErrorToolResult(domain.NotFound(fmt.Sprintf("entity %q not found", in.EntityID))), nil
 		}
 		if out.Observations == nil {
 			out.Observations = []domain.EntityObservationSummary{}
@@ -225,13 +239,14 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore, logger 
 		}
 
 		ent, err := st.EntityTriage(ctx, domain.EntityTriageInput{
-			EntityID:         args.EntityID,
-			TriageStatus:     args.TriageStatus,
-			Actor:            domain.TriageActorAgent,
-			ExpectedRevision: *args.ExpectedRevision,
-			BasedOnSeq:       args.BasedOnSeq,
-			Summary:          args.Summary,
-			Labels:           args.Labels,
+			EntityID:            args.EntityID,
+			TriageStatus:        args.TriageStatus,
+			Actor:               domain.TriageActorAgent,
+			ExpectedRevision:    *args.ExpectedRevision,
+			BasedOnSeq:          args.BasedOnSeq,
+			Summary:             args.Summary,
+			Labels:              args.Labels,
+			EnforceMCPExclusion: true,
 		})
 		if err != nil {
 			return handleStoreToolError(logger, ToolEntityTriage, err)
@@ -258,6 +273,13 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore, logger 
 		out, err := st.MessageGetBoundedDeliveries(ctx, args.MessageID, domain.DefaultMessageGetDeliveriesLimit)
 		if err != nil {
 			return handleStoreToolError(logger, ToolMessageGet, err)
+		}
+		excluded, err := st.GetMCPExcludedSourceKeys(ctx)
+		if err != nil {
+			return handleStoreToolError(logger, ToolMessageGet, err)
+		}
+		if slices.Contains(excluded, out.Message.SourceID) {
+			return domainErrorToolResult(domain.NotFound(fmt.Sprintf("message %q not found", args.MessageID))), nil
 		}
 		summaries := make([]DeliverySummary, 0, len(out.Deliveries))
 		for _, del := range out.Deliveries {
@@ -309,6 +331,11 @@ func registerWhitelistedTools(server *mcp.Server, st *store.SQLiteStore, logger 
 		if err := decodeStrictJSONObject(req.Params.Arguments, eventListAllowedKeys, nil, &in, true); err != nil {
 			return domainErrorToolResult(err), nil
 		}
+		excluded, err := st.GetMCPExcludedSourceKeys(ctx)
+		if err != nil {
+			return handleStoreToolError(logger, ToolEventList, err)
+		}
+		in.ExcludeSourceIDs = excluded
 		out, err := st.EventList(ctx, in)
 		if err != nil {
 			return handleStoreToolError(logger, ToolEventList, err)

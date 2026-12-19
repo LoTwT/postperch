@@ -61,6 +61,9 @@ func (r *Redactor) AddSecret(secret string) {
 	}
 
 	addPattern(secret)
+	if escaped := escapeIMAPQuotedString(secret); escaped != secret {
+		addPattern(escaped)
+	}
 	rawBytes := []byte(secret)
 	addPattern(base64.StdEncoding.EncodeToString(rawBytes))
 	addPattern(base64.RawStdEncoding.EncodeToString(rawBytes))
@@ -71,6 +74,55 @@ func (r *Redactor) AddSecret(secret string) {
 		return
 	}
 
+	r.rebuildPatternsLocked()
+}
+
+// AddIMAPCredentials registers an IMAP password (raw, Base64, IMAP LOGIN quoted-string escaped)
+// and the combined SASL PLAIN base64("\x00"+username+"\x00"+password) payload variants (padded
+// and unpadded) without redacting the non-secret username itself.
+func (r *Redactor) AddIMAPCredentials(username, password string) {
+	if r == nil || password == "" {
+		return
+	}
+	r.AddSecret(password)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	added := false
+	addPattern := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, exists := r.rawSet[p]; exists {
+			return
+		}
+		r.rawSet[p] = struct{}{}
+		added = true
+	}
+
+	if escaped := escapeIMAPQuotedString(password); escaped != password {
+		addPattern(escaped)
+	}
+
+	saslPlain := []byte("\x00" + username + "\x00" + password)
+	addPattern(base64.StdEncoding.EncodeToString(saslPlain))
+	addPattern(base64.RawStdEncoding.EncodeToString(saslPlain))
+	addPattern(base64.URLEncoding.EncodeToString(saslPlain))
+	addPattern(base64.RawURLEncoding.EncodeToString(saslPlain))
+
+	if username != "" {
+		saslWithAuthzid := []byte(username + "\x00" + username + "\x00" + password)
+		addPattern(base64.StdEncoding.EncodeToString(saslWithAuthzid))
+		addPattern(base64.RawStdEncoding.EncodeToString(saslWithAuthzid))
+	}
+
+	if added {
+		r.rebuildPatternsLocked()
+	}
+}
+
+func (r *Redactor) rebuildPatternsLocked() {
 	patterns := make([][]byte, 0, len(r.rawSet))
 	for p := range r.rawSet {
 		patterns = append(patterns, []byte(p))
@@ -82,6 +134,21 @@ func (r *Redactor) AddSecret(secret string) {
 		return string(patterns[i]) < string(patterns[j])
 	})
 	r.patterns = patterns
+}
+
+func escapeIMAPQuotedString(s string) string {
+	if !strings.ContainsAny(s, `\"`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' || s[i] == '"' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // RedactString replaces all occurrences of registered secrets (including mixed-case %XX,
