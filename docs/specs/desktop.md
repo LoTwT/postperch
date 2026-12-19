@@ -305,12 +305,19 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
    - 在既有 `app_settings` 表新增键 `domain.SettingKeyMCPExcludedSourceKeys = "mcp_excluded_source_keys"`，值为确定性排序去重的 JSON 字符串数组（`[]string`，保存所有禁止向外部 MCP 暴露的 `source_key`）；
    - 提供 `SQLiteStore.GetMCPExcludedSourceKeys(ctx)` 与 `SetSourceMCPExcluded(ctx, sourceKey, excluded)`；
    - **IMAP 来源默认隐藏与卸载保底**：在 `PluginSourceBind` / 首次绑定声明 `permissions.imap != nil` 的新 `source_key` 且尚未记录显式偏好时，同事务将其原子加入 `mcp_excluded_source_keys`（默认对外部 MCP 隐藏；GitHub / RSS 等非 IMAP 来源默认保持可见）；卸载实例后来源转为 `tombstoned` 时**保留**其排除记录，确保历史邮件绝不会在卸载后突然泄漏给 MCP。
-2. **全部 5 个外部 MCP 工具统一拦截（零存在性泄露）**：
+2. **全部 5 个外部 MCP 工具统一拦截与 `event_list` 精确水位/游标语义**：
    - **`entity_list`**：通过内部非 JSON 导出字段 `EntityListInput.ExcludeSourceKeys`（`json:"-"`）在 SQL 层过滤，即便外部调用方显式指定被隐藏的 `source_key` 也仅返回空列表；
    - **`entity_get`**：查询实体后若 `Entity.SourceKey` 位于排除集合内，直接返回 `domain.NotFound("entity not found")`；
    - **`entity_triage`**：在写事务内及校验前核对实体 `source_key`，若位于排除集合内直接返回 `domain.NotFound("entity not found")` 且零写入；
    - **`message_get`**：若 `Message.SourceID` 位于排除集合内，直接返回 `domain.NotFound("message not found")`；
-   - **`event_list`**：通过内部非 JSON 导出字段 `EventListInput.ExcludeSourceIDs`（`json:"-"`）在 SQL 层过滤，保证分页、游标与 `gap_detected` 语义完全一致且零信息泄露。
+   - **`event_list`**：通过内部非 JSON 导出字段 `EventListInput.ExcludeSourceIDs`（`json:"-"`）在同一只读快照事务内精确计算全部返回字段：
+     - **`events`**：SQL 层附加 `(source_id IS NULL OR source_id NOT IN (...))` 过滤（即使显式传入隐藏 `source_id` 也返回空列表）；
+     - **`latest_seq`**：在同一次只读快照事务中**仅计算可见来源事件的 `COALESCE(MAX(seq), 0)`**（不读取全局 `resource_watermarks` 或全表 `MAX(seq)`），确保仅隐藏来源产生新事件时 `latest_seq` 纹丝不动；
+     - **`next_after_seq`**：`has_more == true` 时取 `events[last].Seq`；`has_more == false` 时取 `max(after_seq, visible_latest_seq)`（仅隐藏来源活动时游标绝不前移）；
+     - **`pruned_through_seq` 与 `gap_detected`**：
+       - 当 `visible_latest_seq > 0`：`pruned_through_seq = min(global_pruned_through_seq, visible_latest_seq)`，且 `gap_detected = (after_seq > 0 && after_seq < pruned_through_seq)`；
+       - 当 `visible_latest_seq == 0`：新客户端 `after_seq == 0` 时返回 `pruned_through_seq = 0`、`gap_detected = false`（不暴露隐藏来源曾被清理）；若旧客户端传入 `after_seq > 0 && after_seq < global_pruned_through_seq`，返回 `gap_detected = true` 且 `pruned_through_seq = global_pruned_through_seq`（确保旧游标不静默丢失清理缺口告警，并维持 `after_seq < pruned_through_seq` 不变量）；
+   - **诚实边界说明**：本机制保证对外部 MCP 的**零正文、零实体、零消息、零隐藏来源独立活动水位泄露**；同时由于 `events` 共用单表自增主键 `seq`，当可见来源与隐藏来源事件交错产生时，可见事件保留原 `seq` 不重编号（与既有按 `source_id`/`types` 过滤一致），且旧游标落入全局清理窗口时 `pruned_through_seq` 反映表级清理水位，不宣称消除表级序号跳号侧信道。
 3. **UI 显式控制与权限预览**：
    - 在「设置与管理 → 插件管理」的插件详情页（所有 Source 插件通用）提供显式开关：**「允许本地 MCP（AI 客户端）检索此来源内容」**（GitHub / RSS 默认开启，IMAP 邮件来源默认关闭，用户可随时切换）；
    - 安装或重授权声明 `permissions.imap` 的插件时，权限审查弹窗新增「只读 IMAP 邮箱接入」块，明示目标服务器、端口、仅只读（`EXAMINE` + `BODY.PEEK`）、已同步邮件正文默认永久保存在本地 SQLite（可在数据保留设置中按需开启归档清理）及默认不向本地 MCP 暴露（可在插件详情页按需放开）。
