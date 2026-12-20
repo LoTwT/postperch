@@ -160,6 +160,7 @@
 
 1. **连接认证握手阶段（仅宿主内部调用，不向 JS 暴露）**：
    - 建连并完成 Implicit TLS 握手后，由宿主依次执行：`CAPABILITY` → `LOGIN`（或 `AUTHENTICATE PLAIN`，由 `go-imap/v2` 按服务端能力择一执行，凭据仅由宿主从 Keychain 注入）；
+   - 当 `LOGIN` / `AUTHENTICATE` 收到服务端显式认证拒绝（`*imap.Error` 的 `NO`/`BAD` 状态响应，排除 `UNAVAILABLE`/`SERVERBUG`/`TRYCREATE` 等临时服务端故障，且绝不误判网络超时、EOF、连接重置或 DNS 错误）时，宿主以导出哨兵错误 `plugins.ErrIMAPAuthFailed` 包装并经 `moejs` 沙箱透传（`sync()` 保留原宿主错误对象不经 `new Error(...)` 吞掉），由 `SourceScheduler` 触发防风控长退避阶梯：**第 1 次连续失败 `30m`、第 2 次 `6h`、第 3 次及以上 `24h`**（受 `[minDelay, maxDelay]` 夹紧）；`ErrIMAPCredentialEndpointMismatch` 亦以 `30m` 起步退避避免高频空转日志。用户经 `SetPluginSecrets` 更新凭据后自动重置错误退避，配合手动 `SyncNow` 可立即恢复同步；
    - 若服务端能力声明支持 `ID`，在认证成功后、`EXAMINE` 之前自动发送 RFC 2971 `ID`（客户端名固定为 `PostPerch`，版本号从 `internal/buildinfo` 动态派生，以兼容 163 / 126 邮箱等要求客户端身份声明的服务端）。
 2. **认证后只读操作阶段（独立薄包装 `readOnlyIMAPClient` 白名单）**：
    - 编译期仅暴露以下只读命令，彻底杜绝写命令调用面：
@@ -293,11 +294,11 @@
 | 2 | `imap_port` | `integer` | 否 | `993` | 范围 `1..65535`，Implicit TLS 端口（默认 `993`） |
 | 3 | `username` | `string` | 是 | - | 邮箱登录账号（如完整邮箱地址） |
 | 4 | `mailboxes` | `string[]` | 否 | `["INBOX"]` | `minItems: 1`、`maxItems: 10`，待同步文件夹列表 |
-| 5 | `initial_lookback_days` | `integer` | 否 | `7` | 范围 `0..30`；首次同步回看天数，`0` 表示**仅记录当前水位、不导入任何历史邮件** |
-| 6 | `max_initial_messages_per_mailbox` | `integer` | 否 | `50` | 范围 `1..100`；首次同步每个文件夹最多拉取封数 |
-| 7 | `max_messages_per_run` | `integer` | 否 | `50` | 范围 `1..100`；单轮 `sync` 最多拉取总封数 |
+| 5 | `initial_lookback_days` | `integer` | 否 | `3` | 范围 `0..30`；首次同步回看天数，`0` 表示**仅记录当前水位、不导入任何历史邮件** |
+| 6 | `max_initial_messages_per_mailbox` | `integer` | 否 | `30` | 范围 `1..100`；首次同步每个文件夹最多拉取封数 |
+| 7 | `max_messages_per_run` | `integer` | 否 | `30` | 范围 `1..100`；单轮 `sync` 最多拉取总封数（默认单轮最多 5 个 6 封分块） |
 | 8 | `thread_grouping` | `string` (`enum`) | 否 | `"single"` | 枚举 `["single", "thread"]`；`x-enum-labels`：`{"single": "每封邮件独立事项（推荐）", "thread": "按邮件线程归并（已归档会话收新回复不自动回箱）"}` |
-| 9 | `poll_interval_seconds` | `integer` | 否 | `300` | 范围 `60..86400`；轮询间隔秒数（默认 5 分钟） |
+| 9 | `poll_interval_seconds` | `integer` | 否 | `900` | 范围 `300..86400`（默认 `900` 秒 / 15 分钟，兼顾 Gmail / iCloud / QQ / 163 防限流；建议 Gmail 使用固定代理节点、国内邮箱 QQ / 163 优先直连；运行时对 `< 300` 的存量配置安全夹紧至 `300`） |
 
 ### 5.3 检查点、`internal_date` 窗口精筛与实体去重建模
 
@@ -310,7 +311,7 @@
      - 续传恢复 `init_pending_uids` 时，先轻量校验 `uid_validity`（变更则重启初始化），再按 `FETCH_CHUNK_SIZE = 6` 分块消费并**全程沿用固化的 `init_cutoff_utc` 执行 `internal_date >= init_cutoff_utc` 二次精筛**；每提交一批即从 `init_pending_uids` 剔除已处理 UID（含被时间窗过滤掉的 UID）并推进 `last_uid`；**仅当 `init_pending_uids` 全部消费完毕**才原子落盘 `initialized: true`、`last_uid: max(last_uid, init_watermark_uid)` 并清除全部 `init_*` 字段；
    - **`initialized == true`（增量轮询，含空箱初始化得到的 `last_uid == 0`）**：调用 `host.imap.poll` 时**必须显式传入 `after_uid: last_uid`**（例如 `after_uid: 0`），确保原本为空的邮箱随后收到 UID 1 新邮件时绝不漏收；
    - **首次回看窗口精筛**：由于 IMAP `SINCE` 协议搜索仅按日期（忽略时区），首次回看及跨轮恢复时插件均按宿主返回的精确 UTC `internal_date >= init_cutoff_utc` 执行二次精筛；
-   - **小分块拉取、6 MiB 读上限续传与按实际序列化字节动态拆批**：插件每次 `host.imap.fetchMessages` 以 `FETCH_CHUNK_SIZE = 6` 小分块拉取并立即提交前缀进度（确保多封 450–512 KiB 大正文邮件亦可在 6 MiB 宿主连接读上限内稳定推进；若本轮已有前缀推进后后续分块触发宿主 6 MiB 读上限，优雅中止本轮并返回 `next_delay_ms: 10000` 由下轮全新连接续传，零停滞）；每批严格以**最终 UTF-8 JSON 序列化字节数（按 Go `encoding/json` 转义口径严格 `< 1.5 MiB` 留安全余量，且每批 `emit <= 50` 条、总条目 `<= 100`）**作为实际拆批依据，强制携带 `expected_revision` CAS；若单封邮件在 Markdown 与 JSON 转义后仍逼近单批安全上限，按 UTF-8 码点边界安全截断 `content` 并附截断提示；若触达 `max_messages_per_run`、`poll.truncated == true`、`22s` 软超时、剩余 `init_pending_uids` 或推进后 6 MiB 读上限，均原子落盘当前前缀状态并返回 `next_delay_ms: 10000` 平滑续传。
+   - **小分块拉取、6 MiB 读上限续传与按实际序列化字节动态拆批**：插件每次 `host.imap.fetchMessages` 以 `FETCH_CHUNK_SIZE = 6` 小分块拉取并立即提交前缀进度（确保多封 450–512 KiB 大正文邮件亦可在 6 MiB 宿主连接读上限内稳定推进；若本轮已有前缀推进后后续分块触发宿主 6 MiB 读上限，优雅中止本轮并返回 `next_delay_ms: 60000` 由下轮全新连接续传，零停滞）；每批严格以**最终 UTF-8 JSON 序列化字节数（按 Go `encoding/json` 转义口径严格 `< 1.5 MiB` 留安全余量，且每批 `emit <= 50` 条、总条目 `<= 100`）**作为实际拆批依据，强制携带 `expected_revision` CAS；若单封邮件在 Markdown 与 JSON 转义后仍逼近单批安全上限，按 UTF-8 码点边界安全截断 `content` 并附截断提示；**仅当存在未完成的待处理工作**（如剩余 `init_pending_uids`、增量截断 `poll.truncated == true`、单轮预算 `max_messages_per_run` / `22s` 软超时 / 推进后 `6 MiB` 读上限提前暂停，或同步中途检测到 `UIDVALIDITY` 轮转）时，原子落盘当前前缀状态并返回 `next_delay_ms: 60000`（60 秒）平滑续传；**已完成本轮全部待办工作时返回正常 `poll_interval_seconds * 1000`**。
 2. **稳定防抢注 `external_id`**：
    - 存在非空 `message_id` 时：
      `mail:msg:<sha256_32(lowercase(message_id) + "\x00" + internal_date + "\x00" + lowercase(first_from_addr))>`

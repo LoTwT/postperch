@@ -323,10 +323,13 @@ func TestOfficialIMAPSourceDesktopUIEndToEnd(t *testing.T) {
 		t.Fatalf("expected TestConnection success with INBOX summary, got:\n%s", tcFeedback)
 	}
 
-	// 6. Trigger SyncNow -> ingests all 3 email kinds.
+	// 6. Trigger SyncNow -> ingests all 3 email kinds with default 900s conservative poll interval.
 	sum, err := svc.SyncPluginNow(ctx, inst.InstanceID)
 	if err != nil || sum.Committed != 3 {
 		t.Fatalf("SyncPluginNow(postperch.imap-source): sum=%+v err=%v", sum, err)
+	}
+	if sum.NextDelay != 900*time.Second {
+		t.Fatalf("expected default poll_interval_seconds 900s, got %v", sum.NextDelay)
 	}
 
 	allEnts, err := svc.ListEntities(ctx, domain.EntityListInput{})

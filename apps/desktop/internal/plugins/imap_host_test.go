@@ -1657,3 +1657,123 @@ func toInt64(v any) int64 {
 		return -1
 	}
 }
+
+func TestIMAPAuthRejectionClassification(t *testing.T) {
+	authCases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "NO_AUTHENTICATIONFAILED",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAuthenticationFailed, Text: "Invalid credentials"},
+		},
+		{
+			name: "NO_AUTHORIZATIONFAILED",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAuthorizationFailed, Text: "Not authorized"},
+		},
+		{
+			name: "NO_EXPIRED",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeExpired, Text: "App password expired"},
+		},
+		{
+			name: "NO_empty_code_login_failed",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Text: "Login failed"},
+		},
+		{
+			name: "NO_ALERT_app_password_required",
+			err:  &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAlert, Text: "Application-specific password required"},
+		},
+		{
+			name: "BAD_invalid_auth",
+			err:  &imap.Error{Type: imap.StatusResponseTypeBad, Text: "Invalid LOGIN arguments"},
+		},
+	}
+	for _, tc := range authCases {
+		t.Run("auth_"+tc.name, func(t *testing.T) {
+			wrapped := wrapIMAPAuthError("IMAP LOGIN", tc.err)
+			if !errors.Is(wrapped, ErrIMAPAuthFailed) {
+				t.Fatalf("expected ErrIMAPAuthFailed for %s, got %v", tc.name, wrapped)
+			}
+			var gotIMAP *imap.Error
+			if !errors.As(wrapped, &gotIMAP) {
+				t.Fatalf("expected wrapped error to preserve *imap.Error, got %v", wrapped)
+			}
+		})
+	}
+
+	nonAuthCases := []struct {
+		name string
+		err  error
+	}{
+		{name: "EOF", err: io.EOF},
+		{name: "UnexpectedEOF", err: io.ErrUnexpectedEOF},
+		{name: "DeadlineExceeded", err: context.DeadlineExceeded},
+		{name: "DNSError", err: &net.DNSError{Err: "no such host", Name: "imap.example.com"}},
+		{name: "NO_UNAVAILABLE", err: &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeUnavailable, Text: "Temporary System Error"}},
+		{name: "NO_lowercase_unavailable", err: &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCode("unavailable"), Text: "Temporary System Error"}},
+		{name: "NO_SERVERBUG", err: &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeServerBug, Text: "Internal error"}},
+		{name: "NO_mixedcase_ServerBug", err: &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCode("ServerBug"), Text: "Internal error"}},
+		{name: "NO_mixedcase_TryCreate", err: &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCode("TryCreate"), Text: "Try again"}},
+		{name: "BYE_disconnect", err: &imap.Error{Type: imap.StatusResponseTypeBye, Text: "Server shutting down"}},
+	}
+	for _, tc := range nonAuthCases {
+		t.Run("non_auth_"+tc.name, func(t *testing.T) {
+			wrapped := wrapIMAPAuthError("IMAP LOGIN", tc.err)
+			if errors.Is(wrapped, ErrIMAPAuthFailed) {
+				t.Fatalf("must NOT classify %s as ErrIMAPAuthFailed: %v", tc.name, wrapped)
+			}
+		})
+	}
+}
+
+func TestIMAPAuthWireLowercaseAndMixedCaseTransientCodesNotAuthFailed(t *testing.T) {
+	cases := []struct {
+		name     string
+		wireCode string
+	}{
+		{name: "lowercase_unavailable", wireCode: "unavailable"},
+		{name: "mixedcase_ServerBug", wireCode: "ServerBug"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			host := fmt.Sprintf("imap.%s.test", strings.ReplaceAll(strings.ToLower(tc.name), "_", "-"))
+			cert, pool := newTestIMAPCert(t, host)
+			addr, _ := startScriptedTLSIMAPServer(t, cert, func(tag, cmd string, send func(string)) bool {
+				upper := strings.ToUpper(cmd)
+				switch {
+				case strings.HasPrefix(upper, "CAPABILITY"):
+					send("* CAPABILITY IMAP4rev1")
+					send(tag + " OK CAPABILITY completed")
+					return false
+				case strings.HasPrefix(upper, "LOGIN "):
+					send(fmt.Sprintf("%s NO [%s] Temporary server issue", tag, tc.wireCode))
+					return true
+				default:
+					send(tag + " OK done")
+					return false
+				}
+			})
+			_, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				t.Fatalf("SplitHostPort(%q): %v", addr, err)
+			}
+			var port int
+			if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil {
+				t.Fatalf("parse port %q: %v", portStr, err)
+			}
+			js := `export function sync() { return host.imap.poll({ mailbox: "INBOX" }); }`
+			sb := buildTestIMAPSandbox(t, js, host, port, "alice@example.com", "secret-pw", pool, addr, nil)
+			_, callErr := sb.Call(context.Background(), "sync", map[string]any{})
+			if callErr == nil {
+				t.Fatalf("expected error for wire [%s], got nil", tc.wireCode)
+			}
+			if errors.Is(callErr, ErrIMAPAuthFailed) {
+				t.Fatalf("wire [%s] must NOT be classified as ErrIMAPAuthFailed: %v", tc.wireCode, callErr)
+			}
+			var imapErr *imap.Error
+			if !errors.As(callErr, &imapErr) || !strings.EqualFold(string(imapErr.Code), tc.wireCode) {
+				t.Fatalf("expected parsed *imap.Error with code %q, got imapErr=%+v (err=%v)", tc.wireCode, imapErr, callErr)
+			}
+		})
+	}
+}

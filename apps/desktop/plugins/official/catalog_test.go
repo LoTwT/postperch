@@ -1,6 +1,7 @@
 package official
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -285,6 +286,45 @@ func TestDefaultProductionOfficialCatalogContainsOfficialPlugins(t *testing.T) {
 		if !strings.Contains(string(imapItem.Manifest.ConfigSchema), field) {
 			t.Fatalf("imap-source config_schema missing field %s", field)
 		}
+	}
+	var imapSchema struct {
+		Properties map[string]struct {
+			Default     any    `json:"default"`
+			Minimum     *int   `json:"minimum"`
+			Maximum     *int   `json:"maximum"`
+			Description string `json:"description"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(imapItem.Manifest.ConfigSchema, &imapSchema); err != nil {
+		t.Fatalf("unmarshal imap-source config_schema: %v", err)
+	}
+	checkIntProp := func(name string, wantDefault float64, wantMin, wantMax int) {
+		t.Helper()
+		prop, ok := imapSchema.Properties[name]
+		if !ok {
+			t.Fatalf("imap-source config_schema missing property %q", name)
+		}
+		if got, ok := prop.Default.(float64); !ok || got != wantDefault {
+			t.Fatalf("imap-source %s default = %#v, want %.0f", name, prop.Default, wantDefault)
+		}
+		if prop.Minimum == nil || *prop.Minimum != wantMin {
+			t.Fatalf("imap-source %s minimum = %v, want %d", name, prop.Minimum, wantMin)
+		}
+		if prop.Maximum == nil || *prop.Maximum != wantMax {
+			t.Fatalf("imap-source %s maximum = %v, want %d", name, prop.Maximum, wantMax)
+		}
+	}
+	checkIntProp("poll_interval_seconds", 900, 300, 86400)
+	checkIntProp("initial_lookback_days", 3, 0, 30)
+	checkIntProp("max_initial_messages_per_mailbox", 30, 1, 100)
+	checkIntProp("max_messages_per_run", 30, 1, 100)
+	for _, want := range []string{"900 秒", "Gmail", "iCloud", "QQ", "163"} {
+		if !strings.Contains(imapSchema.Properties["poll_interval_seconds"].Description, want) {
+			t.Fatalf("poll_interval_seconds description missing %q: %s", want, imapSchema.Properties["poll_interval_seconds"].Description)
+		}
+	}
+	if !strings.Contains(imapSchema.Properties["max_messages_per_run"].Description, "60 秒") {
+		t.Fatalf("max_messages_per_run description missing 60 秒 continuation note: %s", imapSchema.Properties["max_messages_per_run"].Description)
 	}
 	imapMod, err := moejs.CompileTS(imapItem.EntryFilename, string(imapItem.SourceBytes))
 	if err != nil {

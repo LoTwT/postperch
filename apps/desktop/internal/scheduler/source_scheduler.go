@@ -25,6 +25,14 @@ const (
 	DefaultSourceInitBackoff  = 5 * time.Second
 	DefaultSourceMaxBackoff   = 30 * time.Minute
 	DefaultResumeJitterMax    = 5 * time.Second
+
+	// Anti-risk-control backoff ladder for IMAP authentication failures (30m -> 6h -> 24h)
+	// and pre-dial credential endpoint mismatch (30m starting backoff) to avoid rapid retries
+	// triggering provider lockouts or log churn.
+	imapAuthBackoffFirst          = 30 * time.Minute
+	imapAuthBackoffSecond         = 6 * time.Hour
+	imapAuthBackoffMax            = 24 * time.Hour
+	imapCredentialMismatchBackoff = 30 * time.Minute
 )
 
 // SourceSchedulerOptions configures SourceScheduler timings and dependencies.
@@ -52,12 +60,33 @@ type SourceRunSummary struct {
 	RawResult         any           `json:"-"`
 }
 
+type sourceBackoffClass uint8
+
+const (
+	sourceBackoffNormal sourceBackoffClass = iota
+	sourceBackoffIMAPAuthFailed
+	sourceBackoffIMAPEndpointMismatch
+)
+
+func classifySourceErrorBackoff(callErr error) sourceBackoffClass {
+	switch {
+	case errors.Is(callErr, plugins.ErrIMAPAuthFailed):
+		return sourceBackoffIMAPAuthFailed
+	case errors.Is(callErr, plugins.ErrIMAPCredentialEndpointMismatch):
+		return sourceBackoffIMAPEndpointMismatch
+	default:
+		return sourceBackoffNormal
+	}
+}
+
 type sourceSlot struct {
-	runMu             sync.Mutex
-	timer             service.TimerHandle
-	timerGen          uint64
-	consecutiveErrors int
-	scheduled         bool
+	runMu              sync.Mutex
+	timer              service.TimerHandle
+	timerGen           uint64
+	consecutiveErrors  int
+	backoffClass       sourceBackoffClass
+	backoffClassErrors int
+	scheduled          bool
 }
 
 // SourceScheduler manages independent per-instance timers, anti-overlap mutexes,
@@ -99,6 +128,7 @@ type SourceScheduler struct {
 	beforeCommitSuccess         func(inst domain.PluginInstance, summary SourceRunSummary)
 	beforeReleaseExpiredRunning func(inst domain.PluginInstance, token uint64)
 	beforeOnResumeRearm         func()
+	beforeResetBackoffPersist   func(inst domain.PluginInstance)
 	onStoreCleanupErr           func(err error)
 }
 
@@ -268,12 +298,31 @@ func (s *SourceScheduler) scheduleInstanceIfEligibleLocked(instanceID string) {
 		latest.Status == domain.PluginStatusReapprovalRequired {
 		return
 	}
-	s.ScheduleInstance(latest.InstanceID)
+	delay := s.computeAutoArmDelay(latest, s.clock.Now(), s.defaultPoll)
+	s.scheduleInstanceWithDelay(latest.InstanceID, delay)
+}
+
+func (s *SourceScheduler) computeAutoArmDelay(inst domain.PluginInstance, now time.Time, fallback time.Duration) time.Duration {
+	if inst.Status == domain.PluginStatusError && inst.NextRunAt != nil {
+		raw := strings.TrimSpace(*inst.NextRunAt)
+		if raw != "" {
+			if nextRunAt, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+				if remaining := nextRunAt.Sub(now); remaining > fallback {
+					return clampDelay(remaining, s.minDelay, s.maxDelay)
+				}
+			}
+		}
+	}
+	return fallback
 }
 
 // ScheduleInstance ensures an independent timer is armed for instanceID.
 // No-op before Start() or after Stop() (N1).
 func (s *SourceScheduler) ScheduleInstance(instanceID string) {
+	s.scheduleInstanceWithDelay(instanceID, s.defaultPoll)
+}
+
+func (s *SourceScheduler) scheduleInstanceWithDelay(instanceID string, delay time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.started || s.stopped {
@@ -281,7 +330,7 @@ func (s *SourceScheduler) ScheduleInstance(instanceID string) {
 	}
 	slot := s.getOrCreateSlotLocked(instanceID)
 	slot.scheduled = true
-	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
+	s.armSlotLocked(instanceID, slot, delay, "scheduled")
 }
 
 // EnsureScheduled ensures an enabled Source instance has a timer armed without duplicating or
@@ -298,6 +347,112 @@ func (s *SourceScheduler) EnsureScheduled(instanceID string) {
 		return
 	}
 	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
+}
+
+// ResetErrorBackoff clears accumulated error backoff under the per-instance lifecycle lock,
+// atomically syncing SQLite status/last_error_summary/next_run_at for runnable instances before
+// resetting in-memory counters and re-arming the timer to defaultPoll (fail-closed on DB error).
+func (s *SourceScheduler) ResetErrorBackoff(ctx context.Context, instanceID string) error {
+	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
+	defer unlockLifecycle()
+	return s.resetErrorBackoffLocked(ctx, instanceID)
+}
+
+// resetErrorBackoffLocked implements ResetErrorBackoff while the caller already holds
+// m.lockInstanceLifecycle(instanceID).
+func (s *SourceScheduler) resetErrorBackoffLocked(ctx context.Context, instanceID string) error {
+	getCtx, releaseGet, ok := s.enterStoreAccess(ctx, 2*time.Second)
+	if !ok {
+		return plugins.ErrInstanceClosed
+	}
+	latest, err := s.manager.store.PluginInstanceGet(getCtx, instanceID)
+	releaseGet()
+	if err != nil {
+		return err
+	}
+	if latest.Kind != domain.PluginKindSource {
+		return nil
+	}
+
+	// Disabled, paused, or reapproval-required instances: clear in-memory backoff counters only,
+	// without altering persisted status or arming any timer.
+	if !latest.Enabled || latest.Paused || latest.Status == domain.PluginStatusReapprovalRequired {
+		s.mu.Lock()
+		if slot, ok := s.slots[instanceID]; ok {
+			slot.consecutiveErrors = 0
+			slot.backoffClass = sourceBackoffNormal
+			slot.backoffClassErrors = 0
+		}
+		s.mu.Unlock()
+		return nil
+	}
+
+	s.mu.Lock()
+	slot := s.slots[instanceID]
+	hasMemErrors := slot != nil && (slot.consecutiveErrors > 0 || slot.backoffClassErrors > 0)
+	schedulerActive := s.started && !s.stopped
+	s.mu.Unlock()
+
+	if !hasMemErrors && latest.Status != domain.PluginStatusError {
+		return nil
+	}
+
+	nextStatus := domain.PluginStatusIdle
+	if latest.Status == domain.PluginStatusRunning {
+		nextStatus = domain.PluginStatusRunning
+	}
+	var nextRunPtr *string
+	if schedulerActive {
+		nextISO := domain.FormatUTC(s.clock.Now().Add(s.defaultPoll))
+		nextRunPtr = &nextISO
+	}
+	expect := store.PluginApprovalExpectation{
+		ArtifactPath:       latest.ArtifactPath,
+		ApprovedSHA256:     latest.ApprovedSHA256,
+		ApprovalRecordJSON: latest.ApprovalRecordJSON,
+	}
+
+	if hook := s.beforeResetBackoffPersist; hook != nil {
+		hook(latest.Clone())
+	}
+
+	persistCtx, releasePersist, ok := s.enterStoreAccess(ctx, 2*time.Second)
+	if !ok {
+		return plugins.ErrInstanceClosed
+	}
+	_, matched, persistErr := s.manager.store.PluginInstanceRecordRunStateIfMatching(
+		persistCtx,
+		instanceID,
+		expect,
+		nextStatus,
+		nil,
+		nil,
+		nextRunPtr,
+	)
+	releasePersist()
+	if persistErr != nil {
+		return persistErr
+	}
+	if !matched {
+		return plugins.ErrRunExpired
+	}
+
+	s.mu.Lock()
+	if curSlot := s.slots[instanceID]; curSlot != nil {
+		curSlot.consecutiveErrors = 0
+		curSlot.backoffClass = sourceBackoffNormal
+		curSlot.backoffClassErrors = 0
+		if s.started && !s.stopped {
+			curSlot.scheduled = true
+			s.armSlotLocked(instanceID, curSlot, s.defaultPoll, "scheduled")
+		}
+	} else if s.started && !s.stopped {
+		newSlot := s.getOrCreateSlotLocked(instanceID)
+		newSlot.scheduled = true
+		s.armSlotLocked(instanceID, newSlot, s.defaultPoll, "scheduled")
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // UnscheduleInstance cancels any armed timer for instanceID.
@@ -391,7 +546,8 @@ func (s *SourceScheduler) rearmInstanceOnResumeLocked(instanceID string) {
 	slot := s.getOrCreateSlotLocked(latest.InstanceID)
 	slot.scheduled = true
 	jitter := s.computeResumeJitter()
-	s.armSlotLocked(latest.InstanceID, slot, jitter, "resume")
+	delay := s.computeAutoArmDelay(latest, s.clock.Now(), jitter)
+	s.armSlotLocked(latest.InstanceID, slot, delay, "resume")
 }
 
 // SyncNow executes a Source plugin sync synchronously. If the instance is already running,
@@ -647,6 +803,7 @@ func (s *SourceScheduler) executeLockedWithCaller(
 			expect,
 			finishedAt,
 			finishedISO,
+			callErr,
 			redactedErr,
 		)
 		if !committed {
@@ -805,6 +962,7 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 	expect store.PluginApprovalExpectation,
 	finishedAt time.Time,
 	finishedISO string,
+	callErr error,
 	redactedErr string,
 ) (int, time.Duration, bool) {
 	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
@@ -824,10 +982,15 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 		return 0, 0, false
 	}
 
+	errClass := classifySourceErrorBackoff(callErr)
 	s.mu.Lock()
 	consecErrs := slot.consecutiveErrors + 1
+	classErrs := 1
+	if slot.backoffClassErrors > 0 && slot.backoffClass == errClass {
+		classErrs = slot.backoffClassErrors + 1
+	}
 	s.mu.Unlock()
-	backoff := clampDelay(computeExpBackoff(s.initBackoff, s.maxBackoff, consecErrs), s.minDelay, s.maxDelay)
+	backoff := s.computeErrorBackoff(errClass, classErrs)
 
 	var nextRunPtr *string
 	shouldRearm := latest.Enabled && !latest.Paused && latest.Status != domain.PluginStatusReapprovalRequired && s.isActive()
@@ -857,6 +1020,8 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 	s.clearActiveRunningTokenIfMatch(instanceID, runToken)
 	s.mu.Lock()
 	slot.consecutiveErrors = consecErrs
+	slot.backoffClass = errClass
+	slot.backoffClassErrors = classErrs
 	s.mu.Unlock()
 	if shouldRearm {
 		s.rearmIfActive(instanceID, slot, backoff)
@@ -929,6 +1094,8 @@ func (s *SourceScheduler) commitSourceSuccessIfCurrent(
 	s.clearActiveRunningTokenIfMatch(instanceID, runToken)
 	s.mu.Lock()
 	slot.consecutiveErrors = 0
+	slot.backoffClass = sourceBackoffNormal
+	slot.backoffClassErrors = 0
 	s.mu.Unlock()
 	if shouldRearm {
 		s.rearmIfActive(instanceID, slot, nextDelay)
@@ -1111,6 +1278,26 @@ func clampDelay(d, minD, maxD time.Duration) time.Duration {
 		return maxD
 	}
 	return d
+}
+
+func (s *SourceScheduler) computeErrorBackoff(errClass sourceBackoffClass, classErrors int) time.Duration {
+	var raw time.Duration
+	switch errClass {
+	case sourceBackoffIMAPAuthFailed:
+		switch {
+		case classErrors <= 1:
+			raw = imapAuthBackoffFirst
+		case classErrors == 2:
+			raw = imapAuthBackoffSecond
+		default:
+			raw = imapAuthBackoffMax
+		}
+	case sourceBackoffIMAPEndpointMismatch:
+		raw = computeExpBackoff(imapCredentialMismatchBackoff, s.maxDelay, classErrors)
+	default:
+		raw = computeExpBackoff(s.initBackoff, s.maxBackoff, classErrors)
+	}
+	return clampDelay(raw, s.minDelay, s.maxDelay)
 }
 
 func computeExpBackoff(base, maxD time.Duration, consecutiveErrors int) time.Duration {
