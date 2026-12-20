@@ -133,13 +133,14 @@ type ManagerOptions struct {
 	DiagnosticCapacity  int
 
 	// Source scheduler tuning (all optional with safe production defaults).
-	DefaultPollInterval time.Duration
-	MinPollDelay        time.Duration
-	MaxPollDelay        time.Duration
-	InitialBackoff      time.Duration
-	MaxBackoff          time.Duration
-	ResumeJitterMax     time.Duration
-	RandInt63n          func(n int64) int64
+	DefaultPollInterval     time.Duration
+	MinPollDelay            time.Duration
+	MaxPollDelay            time.Duration
+	InitialBackoff          time.Duration
+	MaxBackoff              time.Duration
+	ResumeJitterMax         time.Duration
+	SyncAllPerSourceTimeout time.Duration
+	RandInt63n              func(n int64) int64
 
 	// Target runner tuning (optional).
 	TargetRetryDelay        time.Duration
@@ -309,15 +310,16 @@ func NewManager(opts ManagerOptions) *Manager {
 	m.entityLookup = &SQLiteEntityLookupStore{store: opts.Store, gate: m.enterStoreAccess}
 
 	m.sourceScheduler = newSourceScheduler(m, SourceSchedulerOptions{
-		Clock:               clock,
-		TimerScheduler:      opts.TimerScheduler,
-		DefaultPollInterval: opts.DefaultPollInterval,
-		MinPollDelay:        opts.MinPollDelay,
-		MaxPollDelay:        opts.MaxPollDelay,
-		InitialBackoff:      opts.InitialBackoff,
-		MaxBackoff:          opts.MaxBackoff,
-		ResumeJitterMax:     opts.ResumeJitterMax,
-		RandInt63n:          opts.RandInt63n,
+		Clock:                  clock,
+		TimerScheduler:         opts.TimerScheduler,
+		DefaultPollInterval:    opts.DefaultPollInterval,
+		MinPollDelay:           opts.MinPollDelay,
+		MaxPollDelay:           opts.MaxPollDelay,
+		InitialBackoff:         opts.InitialBackoff,
+		MaxBackoff:             opts.MaxBackoff,
+		ResumeJitterMax:        opts.ResumeJitterMax,
+		PerInstanceSyncTimeout: opts.SyncAllPerSourceTimeout,
+		RandInt63n:             opts.RandInt63n,
 	})
 	m.targetRunner = newTargetRunner(m, TargetRunnerOptions{
 		LeaseTTL:                opts.LeaseTTL,
@@ -993,10 +995,31 @@ func (m *Manager) ReauthorizePlugin(ctx context.Context, in ReauthorizePluginInp
 		if err != nil {
 			return domain.PluginInstance{}, err
 		}
+		hadPriorBackoff := inst.Status == domain.PluginStatusError || inst.NextRunAt != nil
 		m.invalidateSandbox(inst.InstanceID)
 		m.sourceScheduler.clearRunningToken(inst.InstanceID)
-		if saved.Kind == domain.PluginKindSource && saved.Enabled && !saved.Paused {
-			m.sourceScheduler.ScheduleInstance(saved.InstanceID)
+		if saved.Kind == domain.PluginKindSource {
+			shouldResetBackoff := saved.Enabled && !saved.Paused && saved.Status != domain.PluginStatusReapprovalRequired
+			if manifest.Permissions.IMAP != nil && !approval.IsIMAPCredentialBound() {
+				shouldResetBackoff = false
+			}
+			if shouldResetBackoff {
+				if resetErr := m.sourceScheduler.resetErrorBackoffWithPriorLocked(ctx, saved.InstanceID, hadPriorBackoff); resetErr != nil {
+					return domain.PluginInstance{}, fmt.Errorf("reset source error backoff: %w", resetErr)
+				}
+				if refreshed, getErr := m.store.PluginInstanceGet(ctx, saved.InstanceID); getErr == nil {
+					saved = refreshed
+				}
+			} else if !saved.Enabled || saved.Paused {
+				_ = m.sourceScheduler.resetErrorBackoffLocked(ctx, saved.InstanceID)
+			}
+			if saved.Enabled && !saved.Paused && saved.Status != domain.PluginStatusReapprovalRequired {
+				if !hadPriorBackoff {
+					m.sourceScheduler.ScheduleInstance(saved.InstanceID)
+				} else {
+					m.sourceScheduler.EnsureScheduled(saved.InstanceID)
+				}
+			}
 		}
 		return saved, nil
 	}()
@@ -1125,10 +1148,23 @@ func (m *Manager) UpdatePluginConfig(ctx context.Context, in UpdatePluginConfigI
 
 		// N2 + R8: Advance instanceGen and invalidate cached sandboxes + active probes ONLY AFTER
 		// atomic DB commit succeeds. Keep sourceScheduler updates inside lifecycleMu (P1-15).
+		hadPriorBackoff := inst.Status == domain.PluginStatusError || inst.NextRunAt != nil
 		m.invalidateSandbox(inst.InstanceID)
 		m.sourceScheduler.clearRunningToken(inst.InstanceID)
 		if updated.Status != domain.PluginStatusReapprovalRequired &&
 			updated.Kind == domain.PluginKindSource && updated.Enabled && !updated.Paused {
+			shouldResetBackoff := true
+			if manifest.Permissions.IMAP != nil && !nextApproval.IsIMAPCredentialBound() {
+				shouldResetBackoff = false
+			}
+			if shouldResetBackoff {
+				if resetErr := m.sourceScheduler.resetErrorBackoffWithPriorLocked(ctx, updated.InstanceID, hadPriorBackoff); resetErr != nil {
+					return domain.PluginInstance{}, nil, fmt.Errorf("reset source error backoff: %w", resetErr)
+				}
+				if refreshed, getErr := m.store.PluginInstanceGet(ctx, updated.InstanceID); getErr == nil {
+					updated = refreshed
+				}
+			}
 			m.sourceScheduler.EnsureScheduled(updated.InstanceID)
 		}
 		return updated, updatedTargets, nil
@@ -2423,6 +2459,7 @@ func safeRedactError(redactor *plugins.Redactor, redactorErr error, err error) e
 		for _, candidate := range []error{
 			plugins.ErrApprovalRequired,
 			plugins.ErrArtifactHashMismatch,
+			plugins.ErrManifestHashMismatch,
 			plugins.ErrPermissionExpanded,
 			plugins.ErrInstanceDisabled,
 			plugins.ErrInstanceClosed,

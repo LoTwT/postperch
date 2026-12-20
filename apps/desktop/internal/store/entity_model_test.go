@@ -1744,3 +1744,164 @@ func TestR5EntityTriagedEventRecordsActualActor(t *testing.T) {
 		t.Fatalf("expected auto-archive event actor=system triaged_by=system, got actor=%q triaged_by=%q", actor, triagedBy)
 	}
 }
+
+// TestP1_8AgentUntriagedNoOpIdempotentAndPreservesHumanOwnership verifies P1-8:
+//  1. Agent no-op on untriaged (same status, no summary/labels change) returns idempotently
+//     without incrementing triage_revision or writing a bogus entity.triaged event.
+//  2. After human explicitly returns an entity to untriaged (triaged_by="human"), an agent
+//     updating only summary/labels while keeping triage_status="untriaged" MUST preserve
+//     triaged_by="human" so subsequent upstream terminal events with auto_archive_on_terminal
+//     do NOT auto-archive the human-kept entity.
+func TestP1_8AgentUntriagedNoOpIdempotentAndPreservesHumanOwnership(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t, Options{})
+	if _, err := st.PluginInstanceCreate(ctx, domain.PluginInstance{
+		InstanceID:           "src-p18",
+		PluginID:             "postperch.github-source",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "P1-8 Source",
+		ArtifactPath:         "/p/gh.ts",
+		ApprovedSHA256:       "aaa",
+		ApprovedManifestJSON: json.RawMessage(`{"id":"postperch.github-source","role":"source"}`),
+		ApprovalRecordJSON:   json.RawMessage(`{}`),
+		Enabled:              true,
+	}); err != nil {
+		t.Fatalf("PluginInstanceCreate: %v", err)
+	}
+	if _, err := st.SetSourceAutoArchiveOnTerminal(ctx, "src-p18", true); err != nil {
+		t.Fatalf("SetSourceAutoArchiveOnTerminal: %v", err)
+	}
+
+	countTriagedEvents := func(entityID string) int {
+		t.Helper()
+		var n int
+		if err := st.db.QueryRowContext(
+			ctx,
+			`SELECT COUNT(*) FROM events WHERE type = ? AND entity_id = ?`,
+			string(domain.EventEntityTriaged),
+			entityID,
+		).Scan(&n); err != nil {
+			t.Fatalf("count entity.triaged events: %v", err)
+		}
+		return n
+	}
+
+	// 1. Fresh untriaged entity -> Agent no-op (untriaged, preserve summary & labels) -> idempotent!
+	obs1, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey: "src-p18", EntityKey: "github:18:issue:1", ObservedState: "open", ObservedHash: "h1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID: "p18:1:1", Change: domain.ObservationChangeCreated,
+			Kind: "issue", Title: "P1-8 NoOp", Content: "Body", ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EntityObserve e1: %v", err)
+	}
+	noopRes, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         obs1.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: obs1.Entity.TriageRevision,
+	})
+	if err != nil {
+		t.Fatalf("Agent no-op EntityTriage: %v", err)
+	}
+	if noopRes.TriageRevision != obs1.Entity.TriageRevision {
+		t.Fatalf("P1-8: Agent no-op incremented triage_revision from %d to %d", obs1.Entity.TriageRevision, noopRes.TriageRevision)
+	}
+	if noopRes.TriagedBy != nil {
+		t.Fatalf("P1-8: Agent no-op mutated triaged_by to %v, want nil", *noopRes.TriagedBy)
+	}
+	if gotEv := countTriagedEvents(obs1.Entity.ID); gotEv != 0 {
+		t.Fatalf("P1-8: Agent no-op emitted %d entity.triaged events, want 0", gotEv)
+	}
+
+	// 2. Human triages entity to follow_up, then returns it to untriaged (triaged_by="human").
+	obs2, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey: "src-p18", EntityKey: "github:18:issue:2", ObservedState: "open", ObservedHash: "h1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID: "p18:2:1", Change: domain.ObservationChangeCreated,
+			Kind: "issue", Title: "P1-8 Human Kept", Content: "Body", ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EntityObserve e2: %v", err)
+	}
+	followed, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         obs2.Entity.ID,
+		TriageStatus:     domain.TriageStatusTriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: obs2.Entity.TriageRevision,
+	})
+	if err != nil {
+		t.Fatalf("human follow_up: %v", err)
+	}
+	returned, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         obs2.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: followed.TriageRevision,
+	})
+	if err != nil {
+		t.Fatalf("human return to untriaged: %v", err)
+	}
+	if returned.TriagedBy == nil || *returned.TriagedBy != domain.TriageActorHuman {
+		t.Fatalf("expected triaged_by=human after human returned to untriaged, got %+v", returned.TriagedBy)
+	}
+	evCountBefore := countTriagedEvents(obs2.Entity.ID)
+
+	// 2a. Agent no-op on human-returned untriaged -> strictly idempotent, preserves triaged_by="human".
+	noopHuman, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         obs2.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: returned.TriageRevision,
+	})
+	if err != nil {
+		t.Fatalf("agent no-op on human-returned untriaged: %v", err)
+	}
+	if noopHuman.TriageRevision != returned.TriageRevision ||
+		noopHuman.TriagedBy == nil || *noopHuman.TriagedBy != domain.TriageActorHuman ||
+		countTriagedEvents(obs2.Entity.ID) != evCountBefore {
+		t.Fatalf("P1-8: agent no-op on human-returned entity was not idempotent: %+v", noopHuman)
+	}
+
+	// 2b. Agent enriches ONLY summary & labels while keeping triage_status="untriaged" ->
+	// MUST preserve triaged_by="human" so human protection against auto_archive_on_terminal survives!
+	enriched, err := st.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         obs2.Entity.ID,
+		TriageStatus:     domain.TriageStatusUntriaged,
+		Actor:            domain.TriageActorAgent,
+		ExpectedRevision: returned.TriageRevision,
+		Summary:          domain.Set("Agent summary note"),
+		Labels:           domain.Set([]string{"needs-review"}),
+	})
+	if err != nil {
+		t.Fatalf("agent enrich summary/labels on human-returned untriaged: %v", err)
+	}
+	if enriched.TriageRevision != returned.TriageRevision+1 {
+		t.Fatalf("expected triage_revision=%d, got %d", returned.TriageRevision+1, enriched.TriageRevision)
+	}
+	if enriched.TriagedBy == nil || *enriched.TriagedBy != domain.TriageActorHuman {
+		t.Fatalf("P1-8: agent summary/labels update overwrote triaged_by=%v (want human)", enriched.TriagedBy)
+	}
+	if enriched.Summary == nil || *enriched.Summary != "Agent summary note" || len(enriched.Labels) != 1 || enriched.Labels[0] != "needs-review" {
+		t.Fatalf("expected agent summary & labels persisted, got summary=%v labels=%v", enriched.Summary, enriched.Labels)
+	}
+
+	// 2c. Upstream closes the issue with auto_archive_on_terminal=true -> MUST NOT auto-archive!
+	termRes, err := st.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey: "src-p18", EntityKey: "github:18:issue:2", ObservedState: "closed", ObservedHash: "h2",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID: "p18:2:2", Change: domain.ObservationChangeTerminal,
+			Kind: "issue", Title: "P1-8 Human Kept Closed", Content: "Closed upstream", ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EntityObserve terminal: %v", err)
+	}
+	if termRes.AutoArchived || termRes.Entity.TriageStatus != domain.TriageStatusUntriaged {
+		t.Fatalf("P1-8: human-kept untriaged entity was auto-archived after agent metadata enrichment: autoArchived=%v status=%q",
+			termRes.AutoArchived, termRes.Entity.TriageStatus)
+	}
+}

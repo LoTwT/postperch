@@ -3122,8 +3122,6 @@ function syncReleasesStream(
         if (typeof relId !== "number" || !Number.isInteger(relId) || relId <= 0) continue;
 
         if (rel["draft"] === true) continue;
-        const isPrerelease = rel["prerelease"] === true;
-        if (!cfg.include_prereleases && isPrerelease) continue;
 
         const effectiveRaw =
           typeof rel["published_at"] === "string" && (rel["published_at"] as string).trim() !== ""
@@ -3150,6 +3148,9 @@ function syncReleasesStream(
           allValidOlderThanStopBefore = false;
           nextCandidateWM = maxISO(nextCandidateWM, effectiveISO);
         }
+
+        const isPrerelease = rel["prerelease"] === true;
+        if (!cfg.include_prereleases && isPrerelease) continue;
 
         const tagName = truncateCodePoints(sanitizeInline(rel["tag_name"]), MAX_TAG_CHARS, "…");
         const releaseName = truncateCodePoints(sanitizeInline(rel["name"]), MAX_RELEASE_NAME_CHARS, "…");

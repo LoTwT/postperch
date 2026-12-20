@@ -1208,24 +1208,98 @@ function computeEntityKey(
 
 // --- Safe Markdown Formatting & Escaping ---
 
-function escapeMarkdownInline(raw: string): string {
-  if (!/[\\`*_[\]()!<>|#~]/.test(raw)) {
-    return raw;
-  }
-  return raw.replace(/([\\`*_[\]()!<>|#~])/g, "\\$1");
+function isAsciiAlphaCode(c: number): boolean {
+  return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
 }
 
-// Escapes untrusted plain-text email body so it can NEVER inject Markdown images (![]()),
-// links ([]()), raw HTML tags (<img ...>), code fences, headings, or blockquotes.
-function escapeMarkdownBody(raw: string): string {
-  const normalized = normalizeMultilineText(raw);
-  const escapedInline = /[\\`[\]!<>_*~]/.test(normalized)
-    ? normalized.replace(/([\\`[\]!<>_*~])/g, "\\$1")
-    : normalized;
-  if (!/(?:^|\n)[ \t]*[#\-+=]/.test(escapedInline)) {
-    return escapedInline;
+function isHtmlTagNameCode(c: number): boolean {
+  return isAsciiAlphaCode(c) || (c >= 0x30 && c <= 0x39) || c === 0x2d;
+}
+
+function isMarkdownWhitespaceCode(c: number): boolean {
+  return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c;
+}
+
+// Returns true when raw[ltIndex] == '<' begins a CommonMark raw HTML tag, closing tag,
+// comment, declaration, or processing instruction (e.g. <img ...>, <svg>, </p>, <!--, <?),
+// while leaving email autolinks (<alice_dev@example.com>), URI autolinks (<https://...>),
+// and ordinary comparisons (a < b) untouched.
+function isUnsafeHtmlTriggerAt(raw: string, ltIndex: number): boolean {
+  const len = raw.length;
+  if (ltIndex + 1 >= len) {
+    return false;
   }
-  return escapedInline.replace(/(^|\n)([ \t]*)([#\-+=])/g, "$1$2\\$3");
+  const next = raw.charCodeAt(ltIndex + 1);
+  if (next === 0x2f || next === 0x21 || next === 0x3f) {
+    return true;
+  }
+  if (!isAsciiAlphaCode(next)) {
+    return false;
+  }
+  let j = ltIndex + 2;
+  while (j < len && isHtmlTagNameCode(raw.charCodeAt(j))) {
+    j++;
+  }
+  if (j >= len) {
+    return true;
+  }
+  const after = raw.charCodeAt(j);
+  return isMarkdownWhitespaceCode(after) || after === 0x2f || after === 0x3e;
+}
+
+// Narrow linear O(N) Markdown neutralization aligned with rss-source's escapeRawMarkdownText:
+// neutralizes CommonMark image triggers (![) and raw HTML tags (<img, <svg, </..., <!--, etc.)
+// with backslash-parity safety so zero external <img> nodes can ever be rendered, while leaving
+// URLs, email addresses, attachment names, '_', '~', '(', ')', standalone '!', and leading
+// '-', '+', '=' untouched for direct copy-paste readability.
+function neutralizeUnsafeMarkdown(raw: string): string {
+  const len = raw.length;
+  let parts: string[] | null = null;
+  let segStart = 0;
+
+  for (let i = 0; i < len; i++) {
+    const c = raw.charCodeAt(i);
+    const isImgTrigger = c === 0x21 && i + 1 < len && raw.charCodeAt(i + 1) === 0x5b;
+    const isHtmlTrigger = !isImgTrigger && c === 0x3c && isUnsafeHtmlTriggerAt(raw, i);
+    if (!isImgTrigger && !isHtmlTrigger) {
+      continue;
+    }
+
+    let slashStart = i;
+    while (slashStart > segStart && raw.charCodeAt(slashStart - 1) === 0x5c) {
+      slashStart--;
+    }
+    if (!parts) parts = [];
+    if (slashStart > segStart) {
+      parts.push(raw.slice(segStart, slashStart));
+    }
+    if (i > slashStart) {
+      const slashes = raw.slice(slashStart, i);
+      parts.push(slashes, slashes);
+    }
+    if (isImgTrigger) {
+      parts.push("\\!\\[");
+      segStart = i + 2;
+      i++;
+    } else {
+      parts.push("\\<");
+      segStart = i + 1;
+    }
+  }
+
+  if (!parts) return raw;
+  if (segStart < len) parts.push(raw.slice(segStart));
+  return parts.join("");
+}
+
+function escapeMarkdownInline(raw: string): string {
+  return neutralizeUnsafeMarkdown(raw);
+}
+
+// Neutralizes untrusted plain-text email body against external Markdown images (![...])
+// and raw HTML tags (<img ...>) without breaking URLs, addresses, or plain text copyability.
+function escapeMarkdownBody(raw: string): string {
+  return neutralizeUnsafeMarkdown(normalizeMultilineText(raw));
 }
 
 function formatByteSize(bytes: number): string {

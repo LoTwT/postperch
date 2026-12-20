@@ -144,6 +144,10 @@ const RESERVED_HEADERS: Record<string, boolean> = {
   host: true,
   "content-length": true,
   "content-type": true,
+  "accept-encoding": true,
+  "transfer-encoding": true,
+  connection: true,
+  expect: true,
   "x-postperch-delivery-id": true,
   "x-postperch-signature-256": true,
 };

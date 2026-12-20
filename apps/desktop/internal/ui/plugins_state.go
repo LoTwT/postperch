@@ -146,6 +146,8 @@ type pluginsController struct {
 	reviewCfgBoolSignals    map[string]*mygoui.Signal[bool]
 	reviewSecretInputs      map[string]*mygoui.Signal[string]
 	reviewGen               int
+	reviewBusy              *mygoui.Signal[bool]
+	reviewSubmitting        atomic.Bool
 
 	// Uninstall secondary confirmation modal
 	uninstallOpen   *mygoui.Signal[bool]
@@ -240,6 +242,7 @@ func (p *pluginsController) init() {
 	p.reviewLoopbackConfirmed = mygoui.NewSignal(false)
 	p.reviewError = mygoui.NewSignal("")
 	p.reviewDerivedPreview = mygoui.NewSignalFunc(reviewDerivedPreviewState{}, reviewDerivedPreviewEqual)
+	p.reviewBusy = mygoui.NewSignal(false)
 
 	p.uninstallOpen = mygoui.NewSignal(false)
 	p.uninstallTarget = mygoui.NewSignal[*domain.PluginInstance](nil)
@@ -1148,10 +1151,16 @@ func (p *pluginsController) clearReviewTransientState() {
 }
 
 func (p *pluginsController) CancelReview() {
+	if p.reviewSubmitting.Load() {
+		return
+	}
 	p.clearReviewTransientState()
 }
 
 func (p *pluginsController) ConfirmReview() {
+	if p.closed.Load() || p.parent == nil || p.parent.closed.Load() {
+		return
+	}
 	rs := p.reviewState.Peek()
 	if rs == nil || rs.Preview == nil {
 		return
@@ -1161,36 +1170,64 @@ func (p *pluginsController) ConfirmReview() {
 		p.reviewError.Set("请先勾选确认本机回环地址访问风险")
 		return
 	}
+	if !p.reviewSubmitting.CompareAndSwap(false, true) {
+		return
+	}
+	p.reviewError.Set("")
 
-	ctx := context.Background()
 	if rs.Mode == reviewModeReauthorize {
 		// Strictly bind re-authorization / upgrade to exact previewed SHA-256 and Manifest Hash (R7).
-		updated, err := p.svc.ReauthorizePlugin(ctx, scheduler.ReauthorizePluginInput{
+		reauthIn := scheduler.ReauthorizePluginInput{
 			InstanceID:             rs.TargetInstanceID,
 			NewArtifactPath:        rs.NewArtifactPath,
 			ExpectedArtifactSHA256: preview.ArtifactSHA256,
 			ExpectedManifestHash:   preview.ManifestHash,
-		})
-		if err != nil {
-			if rs.IsUpgrade {
-				p.reviewError.Set("升级授权失败：" + sanitizeUserVisibleSummary(err.Error()))
-			} else {
-				p.reviewError.Set("重新授权失败：" + sanitizeUserVisibleSummary(err.Error()))
+		}
+		isUpgrade := rs.IsUpgrade
+		newVersion := preview.Manifest.Version
+		p.reviewBusy.Set(true)
+		p.parent.asyncInFlight.Add(1)
+		p.parent.bgWG.Add(1)
+		go func() {
+			defer p.parent.bgWG.Done()
+			ctx, cancel := context.WithTimeout(p.opCtx, manualSyncTimeout)
+			defer cancel()
+			updated, err := p.svc.ReauthorizePlugin(ctx, reauthIn)
+			if p.closed.Load() || p.parent.closed.Load() {
+				p.reviewSubmitting.Store(false)
+				p.parent.finishAsyncOp()
+				return
 			}
-			return
-		}
-		p.clearReviewTransientState()
-		p.switchSelectedInstance(updated.InstanceID, true)
-		if rs.IsUpgrade {
-			p.feedbackMsg.Set(fmt.Sprintf("已将「%s」原子升级至 v%s 并完成授权，原有配置、凭据与运行状态已保留。", updated.DisplayName, preview.Manifest.Version))
-		} else {
-			p.feedbackMsg.Set(fmt.Sprintf("已重新授权「%s」，制品校验已恢复正常。", updated.DisplayName))
-		}
-		p.Refresh(true)
+			p.parent.uiCtx.Post(func() {
+				defer p.parent.finishAsyncOp()
+				p.reviewSubmitting.Store(false)
+				p.reviewBusy.Set(false)
+				if p.closed.Load() || p.parent.closed.Load() {
+					return
+				}
+				if err != nil {
+					if isUpgrade {
+						p.reviewError.Set("升级授权失败：" + sanitizeUserVisibleSummary(err.Error()))
+					} else {
+						p.reviewError.Set("重新授权失败：" + sanitizeUserVisibleSummary(err.Error()))
+					}
+					return
+				}
+				p.clearReviewTransientState()
+				p.switchSelectedInstance(updated.InstanceID, true)
+				if isUpgrade {
+					p.feedbackMsg.Set(fmt.Sprintf("已将「%s」原子升级至 v%s 并完成授权，原有配置、凭据与运行状态已保留。", updated.DisplayName, newVersion))
+				} else {
+					p.feedbackMsg.Set(fmt.Sprintf("已重新授权「%s」，制品校验已恢复正常。", updated.DisplayName))
+				}
+				p.Refresh(true)
+			})
+			p.parent.notifyAsyncWake()
+		}()
 		return
 	}
 
-	// Install mode
+	// Install mode: validate all form inputs synchronously on the UI thread before spawning background I/O.
 	strVals := make(map[string]string, len(rs.ConfigSpecs))
 	boolVals := make(map[string]bool, len(rs.ConfigSpecs))
 	for _, sp := range rs.ConfigSpecs {
@@ -1206,6 +1243,7 @@ func (p *pluginsController) ConfirmReview() {
 	}
 	cfgMap, err := parseDraftToConfigMap(rs.ConfigSpecs, strVals, boolVals, nil)
 	if err != nil {
+		p.reviewSubmitting.Store(false)
 		p.reviewError.Set(err.Error())
 		return
 	}
@@ -1236,6 +1274,7 @@ func (p *pluginsController) ConfirmReview() {
 	if preview.Manifest.Role == plugins.RoleSource && p.reviewRestoreMode.Peek() == "restore" {
 		restoreKey := strings.TrimSpace(p.reviewRestoreSourceKey.Peek())
 		if restoreKey == "" {
+			p.reviewSubmitting.Store(false)
 			p.reviewError.Set("请选择要恢复的历史来源")
 			return
 		}
@@ -1252,6 +1291,7 @@ func (p *pluginsController) ConfirmReview() {
 			rawAttempts := strings.TrimSpace(p.reviewTargetMaxAttempts.Peek())
 			parsed, convErr := strconv.Atoi(rawAttempts)
 			if convErr != nil || parsed < 1 {
+				p.reviewSubmitting.Store(false)
 				p.reviewError.Set("最大尝试次数必须为大于等于 1 的整数")
 				return
 			}
@@ -1264,23 +1304,45 @@ func (p *pluginsController) ConfirmReview() {
 		in.DestinationMetaJSON = metaBytes
 	}
 
-	inst, err := p.svc.InstallPlugin(ctx, in)
-	if err != nil {
-		p.reviewError.Set("安装插件失败：" + sanitizeUserVisibleSummary(err.Error()))
-		return
-	}
+	p.reviewBusy.Set(true)
+	p.parent.asyncInFlight.Add(1)
+	p.parent.bgWG.Add(1)
+	go func() {
+		defer p.parent.bgWG.Done()
+		ctx, cancel := context.WithTimeout(p.opCtx, manualSyncTimeout)
+		defer cancel()
+		inst, installErr := p.svc.InstallPlugin(ctx, in)
+		if p.closed.Load() || p.parent.closed.Load() {
+			p.reviewSubmitting.Store(false)
+			p.parent.finishAsyncOp()
+			return
+		}
+		p.parent.uiCtx.Post(func() {
+			defer p.parent.finishAsyncOp()
+			p.reviewSubmitting.Store(false)
+			p.reviewBusy.Set(false)
+			if p.closed.Load() || p.parent.closed.Load() {
+				return
+			}
+			if installErr != nil {
+				p.reviewError.Set("安装插件失败：" + sanitizeUserVisibleSummary(installErr.Error()))
+				return
+			}
 
-	// Immediately wipe write-only secret inputs and transient restore/review state (R4 / R6).
-	p.clearReviewTransientState()
-	p.showImportBar.Set(false)
-	p.importPathInput.Set("")
-	p.switchSelectedInstance(inst.InstanceID, true)
-	if in.RestoreSourceKey != "" {
-		p.feedbackMsg.Set(fmt.Sprintf("已授权安装插件「%s」并恢复历史来源。", inst.DisplayName))
-	} else {
-		p.feedbackMsg.Set(fmt.Sprintf("已授权并安装插件「%s」。", inst.DisplayName))
-	}
-	p.Refresh(true)
+			// Immediately wipe write-only secret inputs and transient restore/review state (R4 / R6).
+			p.clearReviewTransientState()
+			p.showImportBar.Set(false)
+			p.importPathInput.Set("")
+			p.switchSelectedInstance(inst.InstanceID, true)
+			if in.RestoreSourceKey != "" {
+				p.feedbackMsg.Set(fmt.Sprintf("已授权安装插件「%s」并恢复历史来源。", inst.DisplayName))
+			} else {
+				p.feedbackMsg.Set(fmt.Sprintf("已授权并安装插件「%s」。", inst.DisplayName))
+			}
+			p.Refresh(true)
+		})
+		p.parent.notifyAsyncWake()
+	}()
 }
 
 func (p *pluginsController) SaveSelectedConfig() {
@@ -1528,7 +1590,7 @@ func (p *pluginsController) TestConnection(inst domain.PluginInstance) {
 	p.parent.bgWG.Add(1)
 	go func() {
 		defer p.parent.bgWG.Done()
-		ctx, cancel := context.WithTimeout(p.opCtx, 30*time.Second)
+		ctx, cancel := context.WithTimeout(p.opCtx, manualSyncTimeout)
 		defer cancel()
 		res, err := p.svc.TestPluginConnection(ctx, instID)
 		if p.closed.Load() || p.parent.closed.Load() {

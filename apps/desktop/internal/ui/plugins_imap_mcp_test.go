@@ -117,7 +117,7 @@ func TestUIIMAPReviewBlockSourceMCPToggleAndDerivedEndpointRebind(t *testing.T) 
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// Verify installed and auto-excluded from MCP
 	list, err := svc.ListPlugins(ctx, domain.Ptr(domain.PluginKindSource))

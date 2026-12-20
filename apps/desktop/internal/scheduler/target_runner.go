@@ -719,14 +719,35 @@ func (r *TargetRunner) processClaimedDeliveryWithPreCtx(
 	}
 	defer releaseSB()
 	if gateErr != nil {
-		// R2-b & P1-14: If a concurrent upgrade, disable, pause, or graceful shutdown invalidated
-		// this pre-send run, release the unsent claim back to pending without marking failed/unknown
-		// or polluting instance error state.
+		// R2-b, P1-14, & P1-7: If a concurrent upgrade, disable, pause, graceful shutdown, or
+		// temporary secret backend unavailability (ErrRedactionUnavailable without approval error)
+		// prevented pre-send sandbox acquisition, release the unsent claim back to pending without
+		// settling to failed/unknown or polluting instance error state.
+		isTransientRedaction := errors.Is(gateErr, plugins.ErrRedactionUnavailable) &&
+			!errors.Is(gateErr, plugins.ErrApprovalRequired)
 		if errors.Is(gateErr, plugins.ErrRunExpired) ||
 			errors.Is(gateErr, plugins.ErrInstanceClosed) ||
-			errors.Is(gateErr, plugins.ErrInstanceDisabled) {
+			errors.Is(gateErr, plugins.ErrInstanceDisabled) ||
+			isTransientRedaction {
 			wake := errors.Is(gateErr, plugins.ErrRunExpired)
 			r.releaseUnsentClaim(del, claimID, wake)
+			if isTransientRedaction {
+				if inst.InstanceID != "" {
+					r.manager.recordRun(inst.InstanceID, RunRecord{
+						Timestamp:    r.manager.clock.Now().UTC(),
+						Hook:         "deliver",
+						Success:      false,
+						DeliveryID:   del.ID,
+						Outcome:      "released_pending",
+						ErrorSummary: safeRedactionUnavailableSummary,
+					})
+				}
+				retryDelay := r.defaultRetryDelay
+				if retryDelay <= 0 {
+					retryDelay = 5 * time.Second
+				}
+				return retryDelay
+			}
 			return 0
 		}
 		redactor, redactorErr := r.manager.buildInstanceRedactor(context.Background(), inst)
@@ -984,8 +1005,14 @@ func (r *TargetRunner) handleDeliverError(
 				}
 				return 0
 			}
-			reported, reportErr := r.submitReport(del, claimID, domain.DeliveryStatusUnknown, nil, errJSON)
-			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, domain.DeliveryStatusUnknown, reported, reportErr, false, duration, msg, redactor, nowISO)
+			// Provably pre-send (!mayHaveSent) network/timeout failures settle cleanly as failed
+			// instead of falsely escalating to manual-intervention unknown.
+			outcome := domain.DeliveryStatusUnknown
+			if !mayHaveSent {
+				outcome = domain.DeliveryStatusFailed
+			}
+			reported, reportErr := r.submitReport(del, claimID, outcome, nil, errJSON)
+			r.recordReportOutcome(inst.InstanceID, runGen, expect, del.ID, outcome, reported, reportErr, false, duration, msg, redactor, nowISO)
 			return 0
 		}
 	}

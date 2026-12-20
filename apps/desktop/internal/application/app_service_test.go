@@ -595,6 +595,10 @@ func TestAppServiceStartupLeaseRecoveryPowerResumeKeepRunningAndGracefulClose(t 
 	clock.Advance(12 * time.Second)
 	power.TriggerResume()
 
+	resumeDeadline := time.Now().Add(2 * time.Second)
+	for extraResumeCalls.Load() != 1 && time.Now().Before(resumeDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if extraResumeCalls.Load() != 1 {
 		t.Fatalf("expected healthy resume hook to run once despite panicking peer, got %d", extraResumeCalls.Load())
 	}

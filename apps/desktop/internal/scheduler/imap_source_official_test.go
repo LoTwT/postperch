@@ -710,10 +710,10 @@ func TestOfficialIMAPSourceSingleKindsAttachmentsHTMLSafetyAndAntiHijack(t *test
 	}
 	for _, wantSub := range []string{
 		"发件人",
-		"boss@company.example",
+		"Boss <boss@company.example>",
 		"抄送",
 		"Hello team",
-		"Q2\\_Spec.pdf",
+		"Q2_Spec.pdf",
 		"application/pdf",
 		"PostPerch 仅同步附件清单，不自动下载邮件附件",
 	} {
@@ -741,6 +741,95 @@ func TestOfficialIMAPSourceSingleKindsAttachmentsHTMLSafetyAndAntiHijack(t *test
 	// Verify ZERO \Seen flags modified on either remote mailbox
 	env.assertRemoteFlagsUnseen("INBOX", 4)
 	env.assertRemoteFlagsUnseen("Work", 1)
+}
+
+// TestOfficialIMAPSourceNarrowMarkdownEscapingP1_5 verifies P1-5:
+// URLs, sender addresses, attachment filenames, '_', '~', '(', ')', standalone '!', and leading
+// '-', '+', '=' remain verbatim for copy-paste readability, while Markdown image syntax and raw
+// HTML tags (<img ...>) are completely neutralized with zero external image nodes.
+func TestOfficialIMAPSourceNarrowMarkdownEscapingP1_5(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env := newOfficialIMAPTestEnv(t, "imap.p15-md.example", "bob@example.com", "pw-p15")
+
+	pdfB64 := base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\n1 0 obj<<>>endobj\n"))
+	rawMail := strings.Join([]string{
+		"Message-ID: <p15-narrow-md@example.com>",
+		"From: Alice <alice_dev@example.com>",
+		"To: Bob <bob@example.com>",
+		"Subject: Verify your account",
+		"Date: " + now.Add(-10*time.Minute).Format(time.RFC1123Z),
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/mixed; boundary="BOUND_P15"`,
+		"",
+		"--BOUND_P15",
+		`Content-Type: text/plain; charset="utf-8"`,
+		"",
+		"Click to verify: https://example.com/verify_email?token=a_b!",
+		"- first item",
+		"+ second item",
+		"= summary_line ~approx~ (ok)",
+		`Unsafe markdown: ![tracker](https://evil.example/p.gif) and \![tracker2](https://evil.example/p2.gif)`,
+		`Unsafe html: <img src="https://evil.example/pixel.gif" width="1"> and \<img src="https://evil.example/pixel2.gif">`,
+		"--BOUND_P15",
+		`Content-Type: application/pdf; name="invoice_2026 (1).pdf"`,
+		`Content-Disposition: attachment; filename="invoice_2026 (1).pdf"`,
+		"Content-Transfer-Encoding: base64",
+		"",
+		pdfB64,
+		"--BOUND_P15--",
+		"",
+	}, "\r\n")
+	env.appendMail("INBOX", rawMail, now.Add(-10*time.Minute))
+
+	inst := env.installOfficialIMAP(map[string]any{
+		"initial_lookback_days": 7,
+		"thread_grouping":       "single",
+	}, "")
+	sum, err := env.mgr.SyncNow(ctx, inst.InstanceID)
+	if err != nil || sum.Committed != 1 {
+		t.Fatalf("SyncNow: sum=%+v err=%v", sum, err)
+	}
+
+	msgs, err := env.st.MessageList(ctx, domain.MessageListInput{})
+	if err != nil || len(msgs.Messages) != 1 {
+		t.Fatalf("MessageList: len=%d err=%v", len(msgs.Messages), err)
+	}
+	content := msgs.Messages[0].Content
+
+	// Must preserve copyable URL, address, attachment filename, and prose punctuation verbatim.
+	for _, want := range []string{
+		"https://example.com/verify_email?token=a_b!",
+		"Alice <alice_dev@example.com>",
+		"invoice_2026 (1).pdf",
+		"- first item",
+		"+ second item",
+		"= summary_line ~approx~ (ok)",
+		`\!\[tracker](https://evil.example/p.gif)`,
+		`\\\!\[tracker2](https://evil.example/p2.gif)`,
+		`\<img src="https://evil.example/pixel.gif" width="1">`,
+		`\\\<img src="https://evil.example/pixel2.gif">`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("P1-5 content missing expected %q:\n%s", want, content)
+		}
+	}
+
+	// Must NOT contain over-escaped artifacts or unescaped image/HTML triggers.
+	for _, forbidden := range []string{
+		`verify\_email`,
+		`token=a\_b\!`,
+		`alice\_dev`,
+		`invoice\_2026`,
+		`\(1\)`,
+		`![tracker](`,
+		`![tracker2](`,
+		` <img `,
+	} {
+		if strings.Contains(content, forbidden) {
+			t.Fatalf("P1-5 content contains forbidden %q:\n%s", forbidden, content)
+		}
+	}
 }
 
 // TestOfficialIMAPSourceThreadModeThreeScenariosR6 tests all 3 mandatory R6 thread scenarios:
@@ -2095,7 +2184,7 @@ func TestOfficialIMAPSourceAuthFailureAntiRiskControlBackoff(t *testing.T) {
 		}
 		ss.mu.Lock()
 		preservedConsec := ss.slots[inst.InstanceID].consecutiveErrors
-		preservedClassErrs := ss.slots[inst.InstanceID].backoffClassErrors
+		preservedClassErrs := ss.slots[inst.InstanceID].classErrors[sourceBackoffIMAPAuthFailed]
 		ss.mu.Unlock()
 		if preservedConsec != 2 || preservedClassErrs != 2 {
 			t.Fatalf("fail-closed violation: in-memory backoff cleared on persist failure (consec=%d classErrs=%d)", preservedConsec, preservedClassErrs)
@@ -2151,7 +2240,7 @@ func TestOfficialIMAPSourceAuthFailureAntiRiskControlBackoff(t *testing.T) {
 		}
 		ss.mu.Lock()
 		pausedConsec := ss.slots[inst.InstanceID].consecutiveErrors
-		pausedClassErrs := ss.slots[inst.InstanceID].backoffClassErrors
+		pausedClassErrs := ss.slots[inst.InstanceID].classErrors[sourceBackoffIMAPAuthFailed]
 		ss.mu.Unlock()
 		if pausedConsec != 0 || pausedClassErrs != 0 {
 			t.Fatalf("expected paused SetPluginSecrets to clear in-memory counters, got consec=%d classErrs=%d", pausedConsec, pausedClassErrs)
@@ -2182,7 +2271,7 @@ func TestOfficialIMAPSourceAuthFailureAntiRiskControlBackoff(t *testing.T) {
 		}
 		ss.mu.Lock()
 		disabledConsec := ss.slots[inst.InstanceID].consecutiveErrors
-		disabledClassErrs := ss.slots[inst.InstanceID].backoffClassErrors
+		disabledClassErrs := ss.slots[inst.InstanceID].classErrors[sourceBackoffIMAPAuthFailed]
 		ss.mu.Unlock()
 		if disabledConsec != 0 || disabledClassErrs != 0 {
 			t.Fatalf("expected disabled SetPluginSecrets to clear in-memory counters, got consec=%d classErrs=%d", disabledConsec, disabledClassErrs)
@@ -2236,17 +2325,34 @@ func TestOfficialIMAPSourceAuthFailureAntiRiskControlBackoff(t *testing.T) {
 
 		resetBySuccess()
 
-		// Sequence B: AuthFail -> AuthFail -> EOF = 30m -> 6h -> 5s
+		// Sequence B: AuthFail(30m) -> AuthFail(6h) -> EOF (preserves unexpired ~6h auth backoff, NEVER shrinks to 5s) -> AuthFail(24h tier 3)
 		runStep("B1_Auth", nil, authErr, true, 30*time.Minute, 1)
 		runStep("B2_Auth", nil, authErr, true, 6*time.Hour, 2)
-		runStep("B3_EOF", eofErr, nil, false, 5*time.Second, 3)
+		env.dialErr.Store(&eofErr)
+		env.loginErr.Store(nil)
+		sumB3, errB3 := env.mgr.SyncNow(ctx, inst.InstanceID)
+		if errB3 == nil || errors.Is(errB3, plugins.ErrIMAPAuthFailed) {
+			t.Fatalf("B3_EOF: expected non-auth error, got %v", errB3)
+		}
+		if sumB3.ConsecutiveErrors != 3 || sumB3.NextDelay < 5*time.Hour+55*time.Minute || sumB3.NextDelay > 6*time.Hour {
+			t.Fatalf("B3_EOF: expected unexpired ~6h auth backoff preserved, got nextDelay=%v consec=%d", sumB3.NextDelay, sumB3.ConsecutiveErrors)
+		}
+		runStep("B4_Auth", nil, authErr, true, 24*time.Hour, 4)
 
 		resetBySuccess()
 
-		// Sequence C: AuthFail -> EOF -> AuthFail = 30m -> 5s -> 30m
+		// Sequence C: AuthFail(30m) -> EOF (preserves ~30m auth backoff) -> AuthFail(6h tier 2)
 		runStep("C1_Auth", nil, authErr, true, 30*time.Minute, 1)
-		runStep("C2_EOF", eofErr, nil, false, 5*time.Second, 2)
-		runStep("C3_Auth", nil, authErr, true, 30*time.Minute, 3)
+		env.dialErr.Store(&eofErr)
+		env.loginErr.Store(nil)
+		sumC2, errC2 := env.mgr.SyncNow(ctx, inst.InstanceID)
+		if errC2 == nil || errors.Is(errC2, plugins.ErrIMAPAuthFailed) {
+			t.Fatalf("C2_EOF: expected non-auth error, got %v", errC2)
+		}
+		if sumC2.ConsecutiveErrors != 2 || sumC2.NextDelay < 29*time.Minute || sumC2.NextDelay > 30*time.Minute {
+			t.Fatalf("C2_EOF: expected unexpired ~30m auth backoff preserved, got nextDelay=%v consec=%d", sumC2.NextDelay, sumC2.ConsecutiveErrors)
+		}
+		runStep("C3_Auth", nil, authErr, true, 6*time.Hour, 3)
 	})
 
 	t.Run("wire_lowercase_unavailable_and_mixedcase_serverbug_use_standard_backoff", func(t *testing.T) {

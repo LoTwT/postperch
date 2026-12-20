@@ -603,7 +603,7 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 							}
 							needsLoopback := m.Permissions.Network.AllowLoopbackConfig
 							isDisabled := func() bool {
-								return needsLoopback && !pc.reviewLoopbackConfirmed.Get()
+								return pc.reviewBusy.Get() || (needsLoopback && !pc.reviewLoopbackConfirmed.Get())
 							}
 							mygoui.Button(confirmText).
 								Label(confirmLabel).

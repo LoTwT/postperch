@@ -109,33 +109,56 @@ func (m *mcpSettingsController) validateHostAndPort() (string, int, error) {
 }
 
 func (m *mcpSettingsController) Enable() {
-	if m.opRunning.Load() {
+	if m.parent == nil || m.parent.closed.Load() || !m.opRunning.CompareAndSwap(false, true) {
 		return
 	}
 	m.errorMsg.Set("")
 	m.feedbackMsg.Set("")
 	host, port, err := m.validateHostAndPort()
 	if err != nil {
+		m.opRunning.Store(false)
 		m.errorMsg.Set(err.Error())
 		return
 	}
+	m.opInFlight.Set(true)
 	prev := m.svc.MCPStatus()
-	st, err := m.svc.EnableMCP(context.Background(), mcpserver.EnableOptions{
-		Host: host,
-		Port: port,
-	})
-	if err != nil {
-		m.errorMsg.Set("开启外部 MCP 失败：" + sanitizeUserVisibleSummary(err.Error()))
-		return
-	}
-	m.HideToken()
-	m.hostInput.Set(st.Host)
-	m.portInput.Set(strconv.Itoa(st.Port))
-	if prev.Enabled && prev.Endpoint == st.Endpoint && prev.Host == st.Host && prev.Port == st.Port {
-		m.feedbackMsg.Set("外部 MCP 服务已在当前地址运行，现有访问令牌保持不变。")
-		return
-	}
-	m.feedbackMsg.Set("外部 MCP 服务已开启，并生成了全新高熵访问令牌。")
+	m.parent.asyncInFlight.Add(1)
+	m.parent.bgWG.Add(1)
+	go func() {
+		defer m.parent.bgWG.Done()
+		ctx, cancel := context.WithTimeout(m.parent.bgCtx, 5*time.Second)
+		defer cancel()
+		st, enableErr := m.svc.EnableMCP(ctx, mcpserver.EnableOptions{
+			Host: host,
+			Port: port,
+		})
+		if m.parent.closed.Load() {
+			m.opRunning.Store(false)
+			m.parent.finishAsyncOp()
+			return
+		}
+		m.parent.uiCtx.Post(func() {
+			defer m.parent.finishAsyncOp()
+			m.opRunning.Store(false)
+			m.opInFlight.Set(false)
+			if m.parent.closed.Load() {
+				return
+			}
+			if enableErr != nil {
+				m.errorMsg.Set("开启外部 MCP 失败：" + sanitizeUserVisibleSummary(enableErr.Error()))
+				return
+			}
+			m.HideToken()
+			m.hostInput.Set(st.Host)
+			m.portInput.Set(strconv.Itoa(st.Port))
+			if prev.Enabled && prev.Endpoint == st.Endpoint && prev.Host == st.Host && prev.Port == st.Port {
+				m.feedbackMsg.Set("外部 MCP 服务已在当前地址运行，现有访问令牌保持不变。")
+				return
+			}
+			m.feedbackMsg.Set("外部 MCP 服务已开启，并生成了全新高熵访问令牌。")
+		})
+		m.parent.notifyAsyncWake()
+	}()
 }
 
 func (m *mcpSettingsController) Disable() {

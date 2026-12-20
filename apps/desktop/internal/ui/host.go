@@ -107,9 +107,10 @@ func StartHostWithOptions(svc *application.AppService, opts HostOptions) (*Host,
 			}
 			go func() {
 				defer h.syncingAll.Store(false)
-				ctx, cancel := context.WithTimeout(h.opCtx, trayActionTimeout)
-				defer cancel()
-				_ = svc.SyncAllEnabledSources(ctx)
+				// Pass h.opCtx without a shared outer timeout so SourceScheduler.SyncAllNow
+				// grants each source its own independent 65s timeout while still aborting
+				// immediately when the app quits (context.Canceled).
+				_ = svc.SyncAllEnabledSources(h.opCtx)
 			}()
 		},
 		ToggleSourcePaused: func(instanceID string, paused bool) {
@@ -151,7 +152,7 @@ func StartHostWithOptions(svc *application.AppService, opts HostOptions) (*Host,
 					delete(h.syncingSource, instanceID)
 					h.mu.Unlock()
 				}()
-				ctx, cancel := context.WithTimeout(h.opCtx, trayActionTimeout)
+				ctx, cancel := context.WithTimeout(h.opCtx, manualSyncTimeout)
 				defer cancel()
 				_, _ = svc.SyncPluginNow(ctx, instanceID)
 			}()
@@ -234,7 +235,10 @@ func StartHostWithOptions(svc *application.AppService, opts HostOptions) (*Host,
 		}
 	}))
 	h.addUnsub(svc.OnSecondInstance(func(_ []string, _ string) {
-		h.ShowMainWindow()
+		if h.quitting.Load() {
+			return
+		}
+		h.navigator.Post(h.ShowMainWindow)
 	}))
 	h.addUnsub(mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		h.quitting.Store(true)

@@ -359,12 +359,12 @@ func TestAuditPR2_P2_15_MCPNoOpCopyBoundedTitleCacheAndJumpNavigation(t *testing
 	// 1. Same-address EnableMCP no-op displays unchanged-token feedback instead of claiming a new token.
 	ctrl.NavigateToSection(SectionMCP)
 	ctrl.mcpSettings.Enable()
-	tt.Frame()
+	waitForInboxIdle(t, tt, view)
 	if !strings.Contains(ctrl.mcpSettings.feedbackMsg.Peek(), "全新高熵访问令牌") {
 		t.Fatalf("expected initial Enable feedback, got %q", ctrl.mcpSettings.feedbackMsg.Peek())
 	}
 	ctrl.mcpSettings.Enable()
-	tt.Frame()
+	waitForInboxIdle(t, tt, view)
 	if !strings.Contains(ctrl.mcpSettings.feedbackMsg.Peek(), "保持不变") {
 		t.Fatalf("P2-15: same-address Enable no-op should say token unchanged, got %q", ctrl.mcpSettings.feedbackMsg.Peek())
 	}
@@ -494,5 +494,43 @@ func TestAuditPR2_P1_17_LoadMoreRaceWithRetentionPruneCatchUp(t *testing.T) {
 	tt.Frame()
 	if got := len(ctrl.listState.Peek().entities); got != 0 {
 		t.Fatalf("P1-17: LoadMore racing with retention prune left %d stale archived items, want 0", got)
+	}
+}
+
+// TestHardeningPRB_P1_6_MCPEnableAsyncSingleFlightAndAntiReentry verifies P1-6:
+// mcpSettingsController.Enable runs asynchronously off the UI thread with single-flight
+// opRunning protection so rapid duplicate calls cannot re-enter EnableMCP concurrently.
+func TestHardeningPRB_P1_6_MCPEnableAsyncSingleFlightAndAntiReentry(t *testing.T) {
+	svc := newTestAppService(t, "0.0.1-dev.0")
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{}, 1280, 800)
+	ctrl := view.controller()
+	ctrl.NavigateToSection(SectionMCP)
+	tt.Frame()
+
+	// Fire multiple back-to-back Enable() calls on the UI thread before pumping frames.
+	// Only the first call may acquire opRunning and spawn an async op.
+	ctrl.mcpSettings.Enable()
+	if !ctrl.mcpSettings.opRunning.Load() || !ctrl.mcpSettings.opInFlight.Peek() {
+		t.Fatal("expected first Enable() to acquire opRunning and set opInFlight=true asynchronously")
+	}
+	inFlightAfterFirst := ctrl.asyncInFlight.Load()
+	ctrl.mcpSettings.Enable()
+	ctrl.mcpSettings.Enable()
+	ctrl.mcpSettings.ToggleEnabled()
+	if ctrl.asyncInFlight.Load() != inFlightAfterFirst {
+		t.Fatalf("re-entrant Enable/ToggleEnabled spawned duplicate async op: before=%d after=%d",
+			inFlightAfterFirst, ctrl.asyncInFlight.Load())
+	}
+
+	waitForInboxIdle(t, tt, view)
+	if ctrl.mcpSettings.opRunning.Load() || ctrl.mcpSettings.opInFlight.Peek() {
+		t.Fatal("expected opRunning/opInFlight cleared after async Enable completed")
+	}
+	st := svc.MCPStatus()
+	if !st.Enabled || st.Endpoint == "" {
+		t.Fatalf("expected MCP enabled after async Enable, got %+v", st)
+	}
+	if !strings.Contains(ctrl.mcpSettings.feedbackMsg.Peek(), "全新高熵访问令牌") {
+		t.Fatalf("unexpected feedback after async Enable: %q", ctrl.mcpSettings.feedbackMsg.Peek())
 	}
 }

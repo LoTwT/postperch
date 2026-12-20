@@ -2031,10 +2031,10 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 		}
 		snapG1, err := h.store.LookupEntitiesByBoundInstance(ctx, inst.InstanceID, []string{"github:7400:issue:1"}, nil)
 		if err != nil || snapG1["github:7400:issue:1"].State != "closed" || snapG1["github:7400:issue:1"].Seq != 1 {
-			t.Fatalf("org/g1 issue #1 must remain durably tracked past 3,000 entities without eviction, got snap=%+v err=%v", snapG1, err)
+			t.Fatalf("org/g1 issue #1 must remain durably tracked across multi-repo streams without eviction, got snap=%+v err=%v", snapG1, err)
 		}
 
-		// Unchanged rescan of all 3120 items (120 of which were evicted!) -> MUST commit 0 duplicates!
+		// Unchanged rescan of all 360 items across 4 repos x 3 streams -> MUST commit 0 duplicates!
 		rescanCommitted := 0
 		for round := 0; round < 10; round++ {
 			sumR, err := h.mgr.SyncNow(ctx, inst.InstanceID)
@@ -2047,7 +2047,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 			}
 		}
 		if rescanCommitted != 0 {
-			t.Fatalf("unchanged rescan after global 3000-cap eviction MUST commit 0 duplicates, got %d", rescanCommitted)
+			t.Fatalf("unchanged multi-repo rescan MUST commit 0 duplicates, got %d", rescanCommitted)
 		}
 
 		// Reopen evicted issue #1 in org/g1 at newer timestamp -> must commit cleanly!

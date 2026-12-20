@@ -550,7 +550,7 @@ func TestOfficialCatalogUIImportLiveDerivedPreviewAndUpgradeFlow(t *testing.T) {
 	if err := tt1.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装: %v", err)
 	}
-	tt1.Frame()
+	waitForInboxIdle(t, tt1, nil)
 
 	listV1, err := svcV1.ListPlugins(ctx, nil)
 	if err != nil || len(listV1) != 1 {
@@ -631,7 +631,7 @@ func TestOfficialCatalogUIImportLiveDerivedPreviewAndUpgradeFlow(t *testing.T) {
 	if err := tt2.Click("确认升级并授权"); err != nil {
 		t.Fatalf("click 确认升级并授权: %v", err)
 	}
-	tt2.Frame()
+	waitForInboxIdle(t, tt2, nil)
 
 	upgradedInst, err := svcV2.GetPlugin(ctx, instV1.InstanceID)
 	if err != nil {

@@ -297,7 +297,7 @@ func TestPluginEnumSegmentedSelectorInstallDetailUpgradeAndViewportFit(t *testin
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	list, err := svc.ListPlugins(ctx, nil)
 	if err != nil || len(list) != 1 {
@@ -406,7 +406,7 @@ func TestPluginEnumSegmentedSelectorInstallDetailUpgradeAndViewportFit(t *testin
 	if err := ttOld.Click("确认授权并安装"); err != nil {
 		t.Fatalf("confirm install v1.0.0: %v", err)
 	}
-	ttOld.Frame()
+	waitForInboxIdle(t, ttOld, nil)
 	if err := svcOld.Close(); err != nil {
 		t.Fatalf("svcOld.Close: %v", err)
 	}
@@ -433,7 +433,7 @@ func TestPluginEnumSegmentedSelectorInstallDetailUpgradeAndViewportFit(t *testin
 	if err := ttNew.Click("确认升级并授权"); err != nil {
 		t.Fatalf("click 确认升级并授权: %v", err)
 	}
-	ttNew.Frame()
+	waitForInboxIdle(t, ttNew, nil)
 
 	// After upgrade, detail form MUST display v1.2.0 enum labels & saving without editing persists schema defaults.
 	detailTexts := strings.Join(ttNew.Texts(), "\n")

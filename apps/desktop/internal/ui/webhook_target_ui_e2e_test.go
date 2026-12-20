@@ -213,7 +213,7 @@ func TestOfficialWebhookTargetDesktopUIEndToEnd(t *testing.T) {
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// Verify installed instance detail shows optional secret badges and sidebar now reveals 「交付记录」!
 	waitUntilUI(3*time.Second, func() bool {

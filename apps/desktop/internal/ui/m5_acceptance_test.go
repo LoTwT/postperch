@@ -561,7 +561,7 @@ func TestM5FullBaseEndToEndAcceptance(t *testing.T) {
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装(source): %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	if err := tt.Click("plugin-sync-now"); err != nil {
 		t.Fatalf("click plugin-sync-now: %v", err)
@@ -627,7 +627,7 @@ func TestM5FullBaseEndToEndAcceptance(t *testing.T) {
 	if err := tt.Click("mcp-toggle-btn"); err != nil {
 		t.Fatalf("click mcp-toggle-btn: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	mcpStatus := svc.MCPStatus()
 	if !mcpStatus.Enabled || mcpStatus.Endpoint == "" {
@@ -832,7 +832,7 @@ func TestM5FullBaseEndToEndAcceptance(t *testing.T) {
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装(target): %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	assertNoForbiddenInternalCopy(t, tt, webhookToken, hmacSecret)
 
 	// Navigate to "跟进中" (Agent-triaged message), open it, and dispatch via real Inbox Detail UI.
