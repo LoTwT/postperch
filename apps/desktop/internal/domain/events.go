@@ -72,6 +72,21 @@ func IsEntityEvent(t EventType) bool {
 	}
 }
 
+// InboxEventTypes returns the canonical list of event types that advance the
+// postperch://inbox watermark and trigger inbox resource update notifications.
+// It is the single source of truth aligned with IsInboxEvent.
+func InboxEventTypes() []EventType {
+	return []EventType{
+		EventMessageReceived,
+		EventMessageReadChanged,
+		EventMessageTriaged,
+		EventEntityObserved,
+		EventEntityTriaged,
+		EventEntityResurfaced,
+		EventEntityReadChanged,
+	}
+}
+
 // IsInboxEvent reports whether an event advances the postperch://inbox watermark and triggers
 // inbox resource update notifications.
 func IsInboxEvent(t EventType) bool {

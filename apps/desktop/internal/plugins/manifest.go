@@ -1431,7 +1431,8 @@ func UpdateApprovalDerivedTargets(
 // a plugin. It rejects if:
 //  1. the single-file artifact SHA-256 hash differs from approval;
 //  2. the manifest expands any permission (hosts, redirects, loopback, secrets, auth bindings, HMAC, derived keys);
-//  3. user config derives any host or loopback address not present in the approved snapshot.
+//  3. the normalized static manifest SHA-256 hash differs from approval.ManifestHash;
+//  4. user config derives any host or loopback address not present in the approved snapshot.
 func VerifyApproval(m *Manifest, artifactBytes []byte, config map[string]any, approval *ApprovalRecord) error {
 	if err := m.Validate(); err != nil {
 		return err
@@ -1440,6 +1441,7 @@ func VerifyApproval(m *Manifest, artifactBytes []byte, config map[string]any, ap
 		return ErrApprovalRequired
 	}
 	cp := *m
+	cp.KindLabels = maps.Clone(m.KindLabels)
 	cp.normalize()
 
 	if approval.PluginID != cp.ID {
@@ -1457,6 +1459,16 @@ func VerifyApproval(m *Manifest, artifactBytes []byte, config map[string]any, ap
 
 	if reason, expanded := checkPermissionsExpanded(approvedPerms, cp.Permissions); expanded {
 		return fmt.Errorf("%w: %w: %s", ErrApprovalRequired, ErrPermissionExpanded, reason)
+	}
+
+	if expectedManifestHash := strings.TrimSpace(approval.ManifestHash); expectedManifestHash != "" {
+		actualManifestHash, err := ComputeManifestHash(&cp)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(actualManifestHash, expectedManifestHash) {
+			return fmt.Errorf("%w: %w: static manifest changed (expected hash %s, got %s)", ErrApprovalRequired, ErrManifestHashMismatch, expectedManifestHash, actualManifestHash)
+		}
 	}
 
 	derivedHosts, derivedLoopbacks, err := DeriveNetworkTargetsFromConfig(&cp, config)

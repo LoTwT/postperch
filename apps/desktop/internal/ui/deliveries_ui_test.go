@@ -39,6 +39,9 @@ func newTestAppServiceAtDir(t *testing.T, dataDir string, clk domain.Clock) *app
 	if err != nil {
 		t.Fatalf("NewAppService(%s): %v", dataDir, err)
 	}
+	t.Cleanup(func() {
+		_ = svc.Close()
+	})
 	return svc
 }
 

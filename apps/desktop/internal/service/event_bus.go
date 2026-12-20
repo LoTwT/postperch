@@ -11,6 +11,10 @@ import (
 // transaction commits and releases its write lock.
 type ResourceUpdateListener func(uri string)
 
+// ResourceBatchUpdateListener receives a resource URI notification along with the committed
+// event batch that triggered it, or nil when triggered via non-persisted NotifyResourceURIs.
+type ResourceBatchUpdateListener func(uri string, events []domain.DomainEvent)
+
 // DomainEventListener receives a cloned batch of committed domain events after write lock release.
 type DomainEventListener func(events []domain.DomainEvent)
 
@@ -29,9 +33,10 @@ func WithPanicHandler(handler PanicHandler) EventBusOption {
 }
 
 type resourceListenerEntry struct {
-	id       uint64
-	async    bool
-	listener ResourceUpdateListener
+	id            uint64
+	async         bool
+	listener      ResourceUpdateListener
+	batchListener ResourceBatchUpdateListener
 }
 
 type eventListenerEntry struct {
@@ -79,21 +84,28 @@ func (b *ResourceEventBus) AttachStore(st *store.SQLiteStore) func() {
 
 // Subscribe registers a synchronous listener for a specific resource URI.
 func (b *ResourceEventBus) Subscribe(uri string, listener ResourceUpdateListener) func() {
-	return b.subscribeURI(uri, listener, false)
+	return b.subscribeURI(uri, listener, nil, false)
 }
 
 // SubscribeAsync registers an asynchronous listener for a specific resource URI.
 // Each notification runs in its own goroutine with independent recover() isolation.
 func (b *ResourceEventBus) SubscribeAsync(uri string, listener ResourceUpdateListener) func() {
-	return b.subscribeURI(uri, listener, true)
+	return b.subscribeURI(uri, listener, nil, true)
+}
+
+// SubscribeBatchAsync registers an asynchronous listener for a specific resource URI that
+// receives the committed event batch (or nil for explicit NotifyResourceURIs notifications).
+func (b *ResourceEventBus) SubscribeBatchAsync(uri string, listener ResourceBatchUpdateListener) func() {
+	return b.subscribeURI(uri, nil, listener, true)
 }
 
 func (b *ResourceEventBus) subscribeURI(
 	uri string,
 	listener ResourceUpdateListener,
+	batchListener ResourceBatchUpdateListener,
 	async bool,
 ) func() {
-	if uri == "" || listener == nil {
+	if uri == "" || (listener == nil && batchListener == nil) {
 		return func() {}
 	}
 	b.mu.Lock()
@@ -104,9 +116,10 @@ func (b *ResourceEventBus) subscribeURI(
 	b.nextID++
 	id := b.nextID
 	b.uriListeners[uri] = append(b.uriListeners[uri], resourceListenerEntry{
-		id:       id,
-		async:    async,
-		listener: listener,
+		id:            id,
+		async:         async,
+		listener:      listener,
+		batchListener: batchListener,
 	})
 	b.mu.Unlock()
 
@@ -225,6 +238,18 @@ func (b *ResourceEventBus) PublishEvents(events []domain.DomainEvent) {
 
 	for _, d := range dispatches {
 		for _, entry := range d.entries {
+			if entry.batchListener != nil {
+				cloned := cloneEvents(events)
+				if entry.async {
+					go func(fn ResourceBatchUpdateListener, targetURI string, batch []domain.DomainEvent, panicFn PanicHandler) {
+						defer b.doneAsyncInFlight()
+						invokeResourceBatchListenerSafe(fn, targetURI, batch, panicFn)
+					}(entry.batchListener, d.uri, cloned, onPanic)
+				} else {
+					invokeResourceBatchListenerSafe(entry.batchListener, d.uri, cloned, onPanic)
+				}
+				continue
+			}
 			if entry.async {
 				go func(fn ResourceUpdateListener, targetURI string, panicFn PanicHandler) {
 					defer b.doneAsyncInFlight()
@@ -303,6 +328,17 @@ func (b *ResourceEventBus) NotifyResourceURIs(uris ...string) {
 
 	for _, d := range dispatches {
 		for _, entry := range d.entries {
+			if entry.batchListener != nil {
+				if entry.async {
+					go func(fn ResourceBatchUpdateListener, targetURI string, panicFn PanicHandler) {
+						defer b.doneAsyncInFlight()
+						invokeResourceBatchListenerSafe(fn, targetURI, nil, panicFn)
+					}(entry.batchListener, d.uri, onPanic)
+				} else {
+					invokeResourceBatchListenerSafe(entry.batchListener, d.uri, nil, onPanic)
+				}
+				continue
+			}
 			if entry.async {
 				go func(fn ResourceUpdateListener, targetURI string, panicFn PanicHandler) {
 					defer b.doneAsyncInFlight()
@@ -390,6 +426,15 @@ func invokeResourceListenerSafe(listener ResourceUpdateListener, uri string, onP
 		}
 	}()
 	listener(uri)
+}
+
+func invokeResourceBatchListenerSafe(listener ResourceBatchUpdateListener, uri string, events []domain.DomainEvent, onPanic PanicHandler) {
+	defer func() {
+		if r := recover(); r != nil {
+			invokePanicHandlerSafe(onPanic, uri, r)
+		}
+	}()
+	listener(uri, events)
 }
 
 func invokeEventListenerSafe(listener DomainEventListener, events []domain.DomainEvent, onPanic PanicHandler) {

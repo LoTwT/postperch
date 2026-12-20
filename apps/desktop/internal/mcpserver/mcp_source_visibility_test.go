@@ -4,12 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
+	"github.com/LoTwT/postperch/apps/desktop/internal/service"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	_ "modernc.org/sqlite"
 )
@@ -470,5 +474,411 @@ func assertIndistinguishableNotFoundEnvelope(
 	normMissing := strings.ReplaceAll(string(rawMissing), missingID, "<ID>")
 	if normHidden != normMissing {
 		t.Fatalf("%s: hidden and non-existent error envelopes differ:\n hidden: %s\nmissing: %s", tool, normHidden, normMissing)
+	}
+}
+
+func readResourceWatermarkJSON(t *testing.T, session *mcp.ClientSession, uri string) resourceWatermarkPayload {
+	t.Helper()
+	res, err := session.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: uri})
+	if err != nil {
+		t.Fatalf("ReadResource(%s): %v", uri, err)
+	}
+	if len(res.Contents) != 1 {
+		t.Fatalf("ReadResource(%s) expected 1 content item, got %d", uri, len(res.Contents))
+	}
+	var payload resourceWatermarkPayload
+	if err := json.Unmarshal([]byte(res.Contents[0].Text), &payload); err != nil {
+		t.Fatalf("ReadResource(%s) unmarshal %q: %v", uri, res.Contents[0].Text, err)
+	}
+	if payload.URI != uri {
+		t.Fatalf("ReadResource(%s) returned uri=%q", uri, payload.URI)
+	}
+	return payload
+}
+
+// TestMCPResourceReadAndSubscriptionSourceVisibilityBoundary (P0-1):
+//   - Hidden IMAP source sync / read / triage MUST NOT advance resources/read(postperch://inbox)
+//     or resources/read(postperch://events), keeping them strictly consistent with event_list.latest_seq.
+//   - Subscribed external MCP sessions MUST receive 0 notifications/resources/updated for hidden
+//     source events, receive normal notifications for visible source events, and handle mixed
+//     visible+hidden batches properly with latest_seq pinned to the highest visible seq.
+//   - Reading mcp_excluded_source_keys failure MUST fail-closed (suppressing notifications).
+func TestMCPResourceReadAndSubscriptionSourceVisibilityBoundary(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	imapManifest := json.RawMessage(`{"schema_version":1,"id":"official.imap","name":"IMAP","version":"1.0.0","role":"source","entry_lang":"js","exports":["sync"],"permissions":{"secrets":["imap_password"],"imap":{"from_config_host_key":"imap_host","from_config_port_key":"imap_port","from_config_username_key":"imap_username","secret_ref":"imap_password","require_tls":true}}}`)
+	rssManifest := json.RawMessage(`{"schema_version":1,"id":"official.rss","name":"RSS","version":"1.0.0","role":"source","entry_lang":"js","exports":["sync"],"permissions":{"network":{"hosts":["feeds.example.com"]}}}`)
+	dummyApproval := json.RawMessage(`{"artifact_hash":"aaa","manifest_hash":"bbb"}`)
+
+	if _, err := h.store.PluginInstanceCreate(ctx, domain.PluginInstance{
+		InstanceID:           "hidden-imap",
+		PluginID:             "official.imap",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Private Mail",
+		ArtifactPath:         "/tmp/imap.ts",
+		ApprovedSHA256:       "aaa",
+		ApprovedManifestJSON: imapManifest,
+		ApprovalRecordJSON:   dummyApproval,
+		Enabled:              true,
+	}); err != nil {
+		t.Fatalf("create hidden-imap: %v", err)
+	}
+	if _, err := h.store.PluginInstanceCreate(ctx, domain.PluginInstance{
+		InstanceID:           "visible-rss",
+		PluginID:             "official.rss",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Public RSS",
+		ArtifactPath:         "/tmp/rss.ts",
+		ApprovedSHA256:       "bbb",
+		ApprovedManifestJSON: rssManifest,
+		ApprovalRecordJSON:   dummyApproval,
+		Enabled:              true,
+	}); err != nil {
+		t.Fatalf("create visible-rss: %v", err)
+	}
+
+	st, err := h.ctrl.Enable(ctx, EnableOptions{})
+	if err != nil {
+		t.Fatalf("Enable MCP: %v", err)
+	}
+	token, err := h.ctrl.Token()
+	if err != nil {
+		t.Fatalf("Token: %v", err)
+	}
+
+	var (
+		notifMu sync.Mutex
+		notifs  []string
+		notifCh = make(chan string, 32)
+	)
+	session, cleanupSession := connectGoMCPClient(t, st.Endpoint, token, func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+		notifMu.Lock()
+		notifs = append(notifs, req.Params.URI)
+		notifMu.Unlock()
+		notifCh <- req.Params.URI
+	})
+	defer cleanupSession()
+
+	if err := session.Subscribe(ctx, &mcp.SubscribeParams{URI: domain.ResourceURIInbox}); err != nil {
+		t.Fatalf("Subscribe(inbox): %v", err)
+	}
+	if err := session.Subscribe(ctx, &mcp.SubscribeParams{URI: domain.ResourceURIEvents}); err != nil {
+		t.Fatalf("Subscribe(events): %v", err)
+	}
+
+	// Verify initial watermarks are 0.
+	if wm := readResourceWatermarkJSON(t, session, domain.ResourceURIInbox); wm.LatestSeq != 0 {
+		t.Fatalf("initial inbox watermark = %d, want 0", wm.LatestSeq)
+	}
+	if wm := readResourceWatermarkJSON(t, session, domain.ResourceURIEvents); wm.LatestSeq != 0 {
+		t.Fatalf("initial events watermark = %d, want 0", wm.LatestSeq)
+	}
+
+	// 1. Hidden IMAP source sync + read + triage -> 0 notifications, resources/read stays 0, matches event_list.
+	imapObs, err := h.store.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     "hidden-imap",
+		EntityKey:     "imap:secret-1",
+		ObservedState: "received",
+		ObservedHash:  "h-secret-1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "ext-imap-secret-1",
+			Change:      domain.ObservationChangeCreated,
+			Kind:        "email",
+			Title:       "Private OTP",
+			Content:     "Secret 123456",
+			ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil {
+		t.Fatalf("observe hidden-imap: %v", err)
+	}
+	if _, err := h.store.EntitySetRead(ctx, domain.EntitySetReadInput{
+		EntityID: imapObs.Entity.ID,
+		Read:     true,
+	}); err != nil {
+		t.Fatalf("EntitySetRead hidden-imap: %v", err)
+	}
+	if _, err := h.store.EntityTriage(ctx, domain.EntityTriageInput{
+		EntityID:         imapObs.Entity.ID,
+		TriageStatus:     domain.TriageStatusArchived,
+		Actor:            domain.TriageActorHuman,
+		ExpectedRevision: imapObs.Entity.TriageRevision,
+		ExplicitStatus:   true,
+	}); err != nil {
+		t.Fatalf("EntityTriage hidden-imap: %v", err)
+	}
+
+	h.bus.Wait()
+	time.Sleep(80 * time.Millisecond)
+
+	notifMu.Lock()
+	hiddenNotifCount := len(notifs)
+	notifMu.Unlock()
+	if hiddenNotifCount != 0 {
+		t.Fatalf("expected 0 notifications for hidden IMAP sync/read/triage, got %d (%v)", hiddenNotifCount, notifs)
+	}
+
+	inboxWM := readResourceWatermarkJSON(t, session, domain.ResourceURIInbox)
+	eventsWM := readResourceWatermarkJSON(t, session, domain.ResourceURIEvents)
+	_, evPayload := callToolJSON(t, session, ToolEventList, map[string]any{"after_seq": 0})
+	evLatestSeq := int64(evPayload["latest_seq"].(float64))
+	if inboxWM.LatestSeq != 0 || eventsWM.LatestSeq != 0 || evLatestSeq != 0 {
+		t.Fatalf("hidden IMAP activity advanced watermarks: inbox=%d events=%d event_list=%d", inboxWM.LatestSeq, eventsWM.LatestSeq, evLatestSeq)
+	}
+
+	// 2. Visible RSS source event -> pushes BOTH postperch://inbox and postperch://events, advances resources/read.
+	rssObs, err := h.store.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     "visible-rss",
+		EntityKey:     "rss:pub-1",
+		ObservedState: "open",
+		ObservedHash:  "h-pub-1",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "ext-rss-pub-1",
+			Change:      domain.ObservationChangeCreated,
+			Kind:        "article",
+			Title:       "Public Article",
+			Content:     "Public body",
+			ContentType: domain.ContentTypePlain,
+		},
+	})
+	if err != nil {
+		t.Fatalf("observe visible-rss: %v", err)
+	}
+
+	gotURIs := map[string]bool{}
+	deadline := time.After(3 * time.Second)
+	for len(gotURIs) < 2 {
+		select {
+		case u := <-notifCh:
+			gotURIs[u] = true
+		case <-deadline:
+			t.Fatalf("timed out waiting for visible RSS resource notifications, got %v", gotURIs)
+		}
+	}
+	if !gotURIs[domain.ResourceURIInbox] || !gotURIs[domain.ResourceURIEvents] {
+		t.Fatalf("expected both inbox and events notifications for visible RSS, got %v", gotURIs)
+	}
+
+	_, evAfterRSS := callToolJSON(t, session, ToolEventList, map[string]any{"after_seq": 0})
+	rssLatestSeq := int64(evAfterRSS["latest_seq"].(float64))
+	if rssLatestSeq <= 0 {
+		t.Fatalf("expected positive rssLatestSeq, got %d", rssLatestSeq)
+	}
+	if wm := readResourceWatermarkJSON(t, session, domain.ResourceURIInbox); wm.LatestSeq != rssLatestSeq {
+		t.Fatalf("inbox watermark = %d, want %d", wm.LatestSeq, rssLatestSeq)
+	}
+	if wm := readResourceWatermarkJSON(t, session, domain.ResourceURIEvents); wm.LatestSeq != rssLatestSeq {
+		t.Fatalf("events watermark = %d, want %d", wm.LatestSeq, rssLatestSeq)
+	}
+
+	// 3. Another hidden IMAP event AFTER visible RSS -> 0 notifications, watermarks stay pinned at rssLatestSeq!
+	if _, err := h.store.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     "hidden-imap",
+		EntityKey:     "imap:secret-2",
+		ObservedState: "received",
+		ObservedHash:  "h-secret-2",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "ext-imap-secret-2",
+			Change:      domain.ObservationChangeCreated,
+			Kind:        "email",
+			Title:       "Private Statement",
+			Content:     "Secret statement",
+			ContentType: domain.ContentTypePlain,
+		},
+	}); err != nil {
+		t.Fatalf("observe second hidden-imap: %v", err)
+	}
+	h.bus.Wait()
+	time.Sleep(80 * time.Millisecond)
+	select {
+	case leaked := <-notifCh:
+		t.Fatalf("unexpected notification %q after second hidden IMAP event", leaked)
+	default:
+	}
+	if wm := readResourceWatermarkJSON(t, session, domain.ResourceURIInbox); wm.LatestSeq != rssLatestSeq {
+		t.Fatalf("inbox watermark drifted after hidden IMAP event: got %d, want %d", wm.LatestSeq, rssLatestSeq)
+	}
+	if wm := readResourceWatermarkJSON(t, session, domain.ResourceURIEvents); wm.LatestSeq != rssLatestSeq {
+		t.Fatalf("events watermark drifted after hidden IMAP event: got %d, want %d", wm.LatestSeq, rssLatestSeq)
+	}
+
+	// 4. Mixed batch (visible + hidden events in one batch) + highest visible seq check:
+	// Persist a visible RSS event then a hidden IMAP event, and also publish a mixed batch directly.
+	if _, err := h.store.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     "visible-rss",
+		EntityKey:     "rss:pub-2",
+		ObservedState: "open",
+		ObservedHash:  "h-pub-2",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "ext-rss-pub-2",
+			Change:      domain.ObservationChangeCreated,
+			Kind:        "article",
+			Title:       "Public Article 2",
+			Content:     "Public body 2",
+			ContentType: domain.ContentTypePlain,
+		},
+	}); err != nil {
+		t.Fatalf("observe visible-rss 2: %v", err)
+	}
+	// Drain notifications from rss:pub-2.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-notifCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out draining rss:pub-2 notifications")
+		}
+	}
+	_, evAfterRSS2 := callToolJSON(t, session, ToolEventList, map[string]any{"after_seq": 0})
+	rss2LatestSeq := int64(evAfterRSS2["latest_seq"].(float64))
+	if _, err := h.store.EntityObserve(ctx, domain.EntityObserveInput{
+		SourceKey:     "hidden-imap",
+		EntityKey:     "imap:secret-3",
+		ObservedState: "received",
+		ObservedHash:  "h-secret-3",
+		Emit: &domain.EntityObserveEmit{
+			ExternalID:  "ext-imap-secret-3",
+			Change:      domain.ObservationChangeCreated,
+			Kind:        "email",
+			Title:       "Private Secret 3",
+			Content:     "Secret 3",
+			ContentType: domain.ContentTypePlain,
+		},
+	}); err != nil {
+		t.Fatalf("observe hidden-imap 3: %v", err)
+	}
+	h.bus.Wait()
+	// Verify latest_seq equals the highest visible seq (rss2LatestSeq), NOT hidden-imap's higher seq.
+	if wm := readResourceWatermarkJSON(t, session, domain.ResourceURIInbox); wm.LatestSeq != rss2LatestSeq {
+		t.Fatalf("mixed history inbox watermark = %d, want highest visible %d", wm.LatestSeq, rss2LatestSeq)
+	}
+	if wm := readResourceWatermarkJSON(t, session, domain.ResourceURIEvents); wm.LatestSeq != rss2LatestSeq {
+		t.Fatalf("mixed history events watermark = %d, want highest visible %d", wm.LatestSeq, rss2LatestSeq)
+	}
+
+	// Publish a single mixed batch containing hidden-imap + visible-rss -> must notify BOTH URIs!
+	h.bus.PublishEvents([]domain.DomainEvent{
+		{Seq: 9001, Type: domain.EventEntityObserved, SourceID: "hidden-imap"},
+		{Seq: 9002, Type: domain.EventEntityObserved, SourceID: "visible-rss"},
+	})
+	mixedGot := map[string]bool{}
+	mixedDeadline := time.After(3 * time.Second)
+	for len(mixedGot) < 2 {
+		select {
+		case u := <-notifCh:
+			mixedGot[u] = true
+		case <-mixedDeadline:
+			t.Fatalf("timed out waiting for mixed-batch notifications, got %v", mixedGot)
+		}
+	}
+
+	// Publish a mixed-type batch: visible delivery.delivered + hidden entity.observed ->
+	// MUST notify postperch://events ONLY and MUST NOT notify postperch://inbox!
+	h.bus.PublishEvents([]domain.DomainEvent{
+		{Seq: 9003, Type: domain.EventDeliveryDelivered, SourceID: "visible-rss"},
+		{Seq: 9004, Type: domain.EventEntityObserved, SourceID: "hidden-imap"},
+	})
+	select {
+	case u := <-notifCh:
+		if u != domain.ResourceURIEvents {
+			t.Fatalf("expected postperch://events for visible delivery + hidden inbox batch, got %q", u)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for postperch://events on visible delivery event")
+	}
+	h.bus.Wait()
+	time.Sleep(80 * time.Millisecond)
+	select {
+	case leaked := <-notifCh:
+		t.Fatalf("hidden inbox event in mixed-type batch leaked notification %q", leaked)
+	default:
+	}
+
+	// 5. Non-persisted NotifyResourceURIs explicit refresh still reaches subscribed session.
+	h.bus.NotifyResourceURIs(domain.ResourceURIInbox)
+	select {
+	case u := <-notifCh:
+		if u != domain.ResourceURIInbox {
+			t.Fatalf("expected postperch://inbox from NotifyResourceURIs, got %q", u)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for explicit NotifyResourceURIs notification")
+	}
+
+	// 6. Fail-closed when reading mcp_excluded_source_keys fails (corrupt app_settings JSON in SQLite).
+	corruptExcludedSourcesForTest(t, h.dbPath)
+	if _, err := h.store.EntitySetRead(ctx, domain.EntitySetReadInput{
+		EntityID: rssObs.Entity.ID,
+		Read:     true,
+	}); err != nil {
+		t.Fatalf("EntitySetRead visible-rss under corrupt excluded setting: %v", err)
+	}
+	h.bus.Wait()
+	time.Sleep(80 * time.Millisecond)
+	select {
+	case leaked := <-notifCh:
+		t.Fatalf("expected fail-closed suppression when reading excluded sources fails, got notification %q", leaked)
+	default:
+	}
+}
+
+// TestSubscriptionRegistryFailClosedOnLookupError directly verifies subscriptionRegistry
+// suppresses notifications when excludedLookup returns an error or is nil.
+func TestSubscriptionRegistryFailClosedOnLookupError(t *testing.T) {
+	bus := service.NewResourceEventBus()
+	defer bus.Close()
+
+	var (
+		mu       sync.Mutex
+		notified []string
+	)
+	reg := newSubscriptionRegistry(
+		bus,
+		context.Background(),
+		func(context.Context) ([]string, error) {
+			return nil, errors.New("simulated sqlite read failure")
+		},
+		nil,
+		func(uri string) {
+			mu.Lock()
+			notified = append(notified, uri)
+			mu.Unlock()
+		},
+	)
+	defer reg.ClearAll()
+
+	if err := reg.Subscribe("sess-1", domain.ResourceURIInbox); err != nil {
+		t.Fatalf("Subscribe(inbox): %v", err)
+	}
+	if err := reg.Subscribe("sess-1", domain.ResourceURIEvents); err != nil {
+		t.Fatalf("Subscribe(events): %v", err)
+	}
+
+	bus.PublishEvents([]domain.DomainEvent{
+		{Seq: 1, Type: domain.EventEntityObserved, SourceID: "visible-rss"},
+	})
+	bus.Wait()
+
+	mu.Lock()
+	got := slices.Clone(notified)
+	mu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("expected fail-closed 0 notifications on lookup error, got %v", got)
+	}
+}
+
+func corruptExcludedSourcesForTest(t *testing.T, dbPath string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(
+		`INSERT INTO app_settings (key, value, updated_at) VALUES (?, '{not-valid-json', '2026-01-01T00:00:00.000Z')
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		domain.SettingKeyMCPExcludedSourceKeys,
+	); err != nil {
+		t.Fatalf("corrupt mcp_excluded_source_keys: %v", err)
 	}
 }

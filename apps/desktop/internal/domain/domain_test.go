@@ -293,6 +293,33 @@ func TestDeepJSONEqualAndAffectedResourceURIs(t *testing.T) {
 			t.Fatalf("AffectedResourceURIs[%d] = %q, want %q", i, uris[i], want[i])
 		}
 	}
+
+	inboxSet := make(map[domain.EventType]bool)
+	for _, et := range domain.InboxEventTypes() {
+		if !domain.IsInboxEvent(et) {
+			t.Fatalf("InboxEventTypes() contains non-inbox event type %q", et)
+		}
+		inboxSet[et] = true
+	}
+	allValid := []domain.EventType{
+		domain.EventMessageReceived,
+		domain.EventMessageReadChanged,
+		domain.EventMessageTriaged,
+		domain.EventEntityObserved,
+		domain.EventEntityTriaged,
+		domain.EventEntityResurfaced,
+		domain.EventEntityReadChanged,
+		domain.EventDeliveryPending,
+		domain.EventDeliveryClaimed,
+		domain.EventDeliveryDelivered,
+		domain.EventDeliveryFailed,
+		domain.EventDeliveryUnknown,
+	}
+	for _, et := range allValid {
+		if domain.IsInboxEvent(et) != inboxSet[et] {
+			t.Fatalf("InboxEventTypes() mismatch for %q: IsInboxEvent=%v inSet=%v", et, domain.IsInboxEvent(et), inboxSet[et])
+		}
+	}
 }
 
 func TestEvaluateRetryEligibilityMatrix(t *testing.T) {

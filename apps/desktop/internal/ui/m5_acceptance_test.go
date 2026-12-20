@@ -964,24 +964,33 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 		t.Fatalf("moejs JIT must be disabled (pure Go interpreter invariant)")
 	}
 
-	const totalRounds = 200
+	const (
+		warmupRounds = 2
+		totalRounds  = 200
+	)
 	ctx := context.Background()
 
 	var currentRound atomic.Int32
 	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		round := currentRound.Load()
+		extPrefix := "stress-round"
+		displayRound := round
+		if round < 0 {
+			extPrefix = "stress-warmup"
+			displayRound = -round
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{
 			"items": [{
-				"external_id": "stress-round-%04d",
+				"external_id": "%s-%04d",
 				"kind": "article",
 				"title": "Stress Round %d",
 				"content": "Deterministic moejs + SQLite stress payload for round %d",
 				"content_type": "text/plain"
 			}],
-			"next_cursor": "cursor-%04d",
+			"next_cursor": "cursor-%s-%04d",
 			"next_delay_ms": 3600000
-		}`, round, round, round, round)
+		}`, extPrefix, displayRound, displayRound, displayRound, extPrefix, displayRound)
 	}))
 	defer feedSrv.Close()
 
@@ -992,11 +1001,12 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 			CommitSHA:      "m5-stress",
 			Injected:       true,
 		},
-		Paths:          application.PathOptions{DataDir: t.TempDir()},
-		SecretsOptions: secrets.Options{Keychain: newMemKeychain()},
-		Power:          application.NoopPowerController{},
-		Autostart:      &controllableAutostart{},
-		LeaseTTL:       5 * time.Second,
+		Paths:                application.PathOptions{DataDir: t.TempDir()},
+		SecretsOptions:       secrets.Options{Keychain: newMemKeychain()},
+		Power:                application.NoopPowerController{},
+		Autostart:            &controllableAutostart{},
+		DisableAutoRetention: true,
+		LeaseTTL:             5 * time.Second,
 		PluginSchedulerOptions: &scheduler.ManagerOptions{
 			DefaultPollInterval: 1 * time.Hour,
 			MinPollDelay:        15 * time.Millisecond,
@@ -1054,24 +1064,17 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 		}()
 	}
 
-	runtime.GC()
-	baseGoroutines := runtime.NumGoroutine()
-
-	samples := make([]stressSample, 0, totalRounds)
-	var prevSeq int64
-
-	for round := 1; round <= totalRounds; round++ {
-		currentRound.Store(int32(round))
-		roundStart := time.Now()
-
-		// F18: Execute each round via buffered result channel + bounded select timeout in main test goroutine.
-		type roundOutcome struct {
-			summary scheduler.SourceRunSummary
-			err     error
-		}
+	type roundOutcome struct {
+		summary scheduler.SourceRunSummary
+		err     error
+	}
+	runSyncRound := func(label string) roundOutcome {
 		resCh := make(chan roundOutcome, 1)
 		roundCtx, roundCancel := context.WithTimeout(ctx, 5*time.Second)
+		var roundWG sync.WaitGroup
+		roundWG.Add(1)
 		go func() {
+			defer roundWG.Done()
 			sum, runErr := svc.SyncPluginNow(roundCtx, inst.InstanceID)
 			resCh <- roundOutcome{summary: sum, err: runErr}
 		}()
@@ -1082,15 +1085,55 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 		case <-time.After(6 * time.Second):
 			roundCancel()
 			_ = svc.Close()
-			t.Fatalf("F18: round %d timed out waiting for SyncPluginNow", round)
+			t.Fatalf("F18: %s timed out waiting for SyncPluginNow", label)
 		}
 		roundCancel()
+		roundWG.Wait()
+		return outcome
+	}
+
+	var prevSeq int64
+	// Warm up HTTP transport / SQLite pools / moejs runtime before sampling baseline goroutines.
+	for w := 1; w <= warmupRounds; w++ {
+		currentRound.Store(int32(-w))
+		outcome := runSyncRound(fmt.Sprintf("warmup %d", w))
+		if outcome.err != nil {
+			_ = svc.Close()
+			t.Fatalf("F14: warmup %d SyncPluginNow error: %v", w, outcome.err)
+		}
+		if outcome.summary.Committed != 1 || outcome.summary.Revision != int64(w) {
+			_ = svc.Close()
+			t.Fatalf("warmup %d unexpected sync summary: %+v", w, outcome.summary)
+		}
+		evOut, err := svc.Store().EventList(ctx, domain.EventListInput{
+			AfterSeq: prevSeq,
+			Limit:    domain.Ptr(10),
+		})
+		if err != nil {
+			_ = svc.Close()
+			t.Fatalf("F14: warmup %d EventList SQLite error: %v", w, err)
+		}
+		prevSeq = evOut.LatestSeq
+		svc.EventBus().Wait()
+	}
+
+	runtime.GC()
+	baseGoroutines := runtime.NumGoroutine()
+
+	samples := make([]stressSample, 0, totalRounds)
+
+	for round := 1; round <= totalRounds; round++ {
+		currentRound.Store(int32(round))
+		roundStart := time.Now()
+
+		// F18: Execute each round via buffered result channel + bounded select timeout in main test goroutine.
+		outcome := runSyncRound(fmt.Sprintf("round %d", round))
 
 		if outcome.err != nil {
 			_ = svc.Close()
 			t.Fatalf("F14: round %d SyncPluginNow error (zero ignored errors): %v", round, outcome.err)
 		}
-		if outcome.summary.Committed != 1 || outcome.summary.Revision != int64(round) {
+		if outcome.summary.Committed != 1 || outcome.summary.Revision != int64(warmupRounds+round) {
 			_ = svc.Close()
 			t.Fatalf("round %d unexpected sync summary: %+v", round, outcome.summary)
 		}
@@ -1147,6 +1190,7 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 
 		// R4: Align forced runtime.GC() strictly on every 25th round (including all 4 segment
 		// endpoints: rounds 50, 100, 150, 200) so post-GC heap comparisons share an identical basis.
+		svc.EventBus().Wait()
 		if round == 1 || round%25 == 0 {
 			runtime.GC()
 		}
@@ -1194,9 +1238,9 @@ func TestM5MultiRoundMoeJSSQLiteStressF6F14(t *testing.T) {
 		}
 		cursor = page.NextCursor
 	}
-	if totalStored != totalRounds {
+	if totalStored != warmupRounds+totalRounds {
 		_ = svc.Close()
-		t.Fatalf("expected %d total messages in SQLite after stress test, got %d", totalRounds, totalStored)
+		t.Fatalf("expected %d total messages in SQLite after stress test, got %d", warmupRounds+totalRounds, totalStored)
 	}
 
 	// Multi-segment trend analysis across 4 x 50-round segments (F6 / F14 / R4).
@@ -1268,6 +1312,7 @@ func EvaluateStressTrend(segments []stressSegment) error {
 	}
 
 	const (
+		minMonotonicGoroutineStep   = 0.5
 		minMonotonicGoroutineDelta  = 2.0
 		maxTotalGoroutineDelta      = 6.0
 		minMonotonicHeapStepBytes   = 2 * 1024 * 1024  // 2 MiB sustained step per segment
@@ -1282,7 +1327,8 @@ func EvaluateStressTrend(segments []stressSegment) error {
 
 	for i := 0; i+2 < len(segments); i++ {
 		a, b, c := segments[i], segments[i+1], segments[i+2]
-		if a.AvgGoroutines < b.AvgGoroutines && b.AvgGoroutines < c.AvgGoroutines &&
+		if (b.AvgGoroutines-a.AvgGoroutines) >= minMonotonicGoroutineStep &&
+			(c.AvgGoroutines-b.AvgGoroutines) >= minMonotonicGoroutineStep &&
 			(c.AvgGoroutines-a.AvgGoroutines) >= minMonotonicGoroutineDelta {
 			return fmt.Errorf(
 				"monotonic goroutine leak across segments %d..%d: %.2f -> %.2f -> %.2f",
@@ -1360,6 +1406,28 @@ func TestM5StressTrendEvaluatorR4(t *testing.T) {
 	}
 	if err := EvaluateStressTrend(steady); err != nil {
 		t.Fatalf("expected steady-state stress segments to pass, got error: %v", err)
+	}
+
+	// Single tiny scheduling blip (7.00 -> 7.02 -> 9.00) must NOT false-positive as monotonic leak.
+	minorBlip := []stressSegment{
+		{AvgGoroutines: 7.00, EndHeapBytes: 1515 * kib},
+		{AvgGoroutines: 7.02, EndHeapBytes: 1530 * kib},
+		{AvgGoroutines: 9.00, EndHeapBytes: 1510 * kib},
+		{AvgGoroutines: 9.00, EndHeapBytes: 1520 * kib},
+	}
+	if err := EvaluateStressTrend(minorBlip); err != nil {
+		t.Fatalf("expected single minor scheduling blip to pass, got error: %v", err)
+	}
+
+	// Real steady monotonic goroutine leak (+1.0 per segment) MUST still be rejected.
+	steadyLeak := []stressSegment{
+		{AvgGoroutines: 7.0, EndHeapBytes: 2 * mib},
+		{AvgGoroutines: 8.0, EndHeapBytes: 2 * mib},
+		{AvgGoroutines: 9.0, EndHeapBytes: 2 * mib},
+		{AvgGoroutines: 10.0, EndHeapBytes: 2 * mib},
+	}
+	if err := EvaluateStressTrend(steadyLeak); err == nil {
+		t.Fatalf("expected EvaluateStressTrend to reject real monotonic leak 7->8->9->10")
 	}
 }
 

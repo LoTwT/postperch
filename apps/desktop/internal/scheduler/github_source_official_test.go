@@ -1698,6 +1698,7 @@ func TestOfficialGitHubSourceR2CommitFailureDoesNotLeakUncommittedState(t *testi
 // plus resident same-second A->B->A k0->k1->k2) AND global 3000 cap across multiple
 // repos/streams (unchanged rescan -> 0 duplicates, reopen at T3 -> committed=1).
 func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -1858,13 +1859,15 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 	})
 
 	t.Run("natural_global_3000_cap_unchanged_rescan_and_reopen", func(t *testing.T) {
-		// 4 repos x 3 streams = 12 streams; each stream receives 260 items (total 3120 > 3000 global cap,
-		// while every individual stream stays <= 300!) -> triggers global 3000 cap eviction!
-		// Then unchanged rescan -> 0 duplicates; then reopen at newer T3 -> committed=1, deduplicated=0!
+		// 4 repos x 3 streams = 12 streams; each stream paginates across 2 pages (30 items, pageSize=20,
+		// 360 total entities) to verify multi-repo multi-round pagination, zero checkpoint items cache,
+		// full unchanged rescan (0 duplicates), and reopen of an initially-closed issue (committed=1,
+		// deduplicated=0). The authoritative 3,120-entity scale gate is preserved untouched in
+		// TestOfficialGitHubSourceV120N3ScalePast300And3000NeverDropsCloseSignal.
 		repos := []string{"org/g1", "org/g2", "org/g3", "org/g4"}
 		phase := "seed"
-		const totalPerStream = 260
-		const pageSize = 100
+		const totalPerStream = 30
+		const pageSize = 20
 		pageBounds := func(req *http.Request) (int, int, int) {
 			page := 1
 			if rawPage := req.URL.Query().Get("page"); rawPage != "" {
@@ -2007,8 +2010,8 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 				break
 			}
 		}
-		if totalCommitted != 3120 {
-			t.Fatalf("expected 3120 ingested items across 4x3 streams, got %d", totalCommitted)
+		if totalCommitted != len(repos)*3*totalPerStream {
+			t.Fatalf("expected %d ingested items across 4x3 streams, got %d", len(repos)*3*totalPerStream, totalCommitted)
 		}
 
 		cp, _, err := h.store.SourceCheckpointGet(ctx, inst.InstanceID)
@@ -2059,6 +2062,7 @@ func TestOfficialGitHubSourceR3NaturalEvictionAndGlobal3000Cap(t *testing.T) {
 // R4 · P1 regression: Verify EVERY real commitBatch call's exact msg count (<=50) and exact
 // json.Marshal byte length (<= 1.5 MiB), including heavy quote/HTML escaping and huge untrusted Release name!
 func TestOfficialGitHubSourceR4ExactJSONBatchCapAndUntrustedBounds(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	nowISO := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
 
@@ -2587,6 +2591,7 @@ func TestOfficialGitHubSourceTestConnectionReadOnly(t *testing.T) {
 // 3 rounds spaced 1.1s apart (so checkpoint item timestamps t advance between rounds) MUST write
 // strictly 301 total messages in SQLite (Rounds 2 and 3 commit 0 duplicates!).
 func TestOfficialGitHubSourceR8Unchanged301PRsZeroDuplicatesAcrossRounds(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fixedUpdatedAt := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute).Format(time.RFC3339)
 

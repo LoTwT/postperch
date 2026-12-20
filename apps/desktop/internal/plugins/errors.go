@@ -19,6 +19,7 @@ var (
 	ErrManifestInvalid            = errors.New("plugins: invalid manifest")
 	ErrApprovalRequired           = errors.New("plugins: user approval required")
 	ErrArtifactHashMismatch       = errors.New("plugins: artifact SHA-256 hash mismatch")
+	ErrManifestHashMismatch       = errors.New("plugins: manifest SHA-256 hash mismatch")
 	ErrPermissionExpanded         = errors.New("plugins: manifest permissions expanded")
 	ErrDerivedHostNotAuthorized   = errors.New("plugins: config-derived host not authorized")
 	ErrDerivedFingerprintMismatch = errors.New("plugins: derived targets fingerprint mismatch")

@@ -1036,3 +1036,121 @@ export function testConnection() {
 		t.Fatalf("expected KV value unchanged after testConnection, got found=%v val=%q err=%v", found, val, err)
 	}
 }
+
+// TestCompiledModuleCacheConcurrentLoadAndBound verifies that cached *moejs.Module instances
+// are safely reused across concurrent moejs.Runtime executions with zero data races and that
+// the cache enforces its bounded capacity.
+func TestCompiledModuleCacheConcurrentLoadAndBound(t *testing.T) {
+	src := `/* @postperch-manifest
+{"schema_version":1,"id":"postperch.cache-race","name":"CacheRace","version":"1.0.0","role":"source","entry_lang":"ts","permissions":{"network":{}}}
+*/
+let moduleLocalCounter: number = 0;
+export function compute(x: number): { sum: number; local: number } {
+  moduleLocalCounter += 1;
+  return { sum: x * 2 + 1, local: moduleLocalCounter };
+}
+`
+	m, err := ParseEmbeddedManifest([]byte(src))
+	if err != nil {
+		t.Fatalf("ParseEmbeddedManifest: %v", err)
+	}
+	approval, err := NewApprovalRecord(m, []byte(src), nil, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewApprovalRecord: %v", err)
+	}
+
+	// Build two sandboxes and verify they share the exact cached *moejs.Module pointer.
+	sb1, err := NewSandbox(SandboxOptions{
+		InstanceID: "cache-race-1",
+		Manifest:   m,
+		Source:     []byte(src),
+		Approval:   approval,
+	})
+	if err != nil {
+		t.Fatalf("NewSandbox 1: %v", err)
+	}
+	defer sb1.Close()
+
+	sb2, err := NewSandbox(SandboxOptions{
+		InstanceID: "cache-race-2",
+		Manifest:   m,
+		Source:     []byte(src),
+		Approval:   approval,
+	})
+	if err != nil {
+		t.Fatalf("NewSandbox 2: %v", err)
+	}
+	defer sb2.Close()
+
+	if sb1.module != sb2.module {
+		t.Fatalf("expected second NewSandbox to reuse cached *moejs.Module pointer")
+	}
+
+	// Execute 16 concurrent sandboxes sharing the cached *moejs.Module to verify race-free
+	// multi-runtime isolation (each runtime gets its own fresh moduleLocalCounter == 1).
+	const workers = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sb, err := NewSandbox(SandboxOptions{
+				InstanceID: fmt.Sprintf("cache-worker-%d", idx),
+				Manifest:   m,
+				Source:     []byte(src),
+				Approval:   approval,
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d NewSandbox: %w", idx, err)
+				return
+			}
+			defer sb.Close()
+			for round := 0; round < 3; round++ {
+				res, err := sb.Call(context.Background(), "compute", idx+round)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d round %d Call: %w", idx, round, err)
+					return
+				}
+				got, ok := res.(map[string]any)
+				if !ok {
+					errCh <- fmt.Errorf("worker %d unexpected result %T", idx, res)
+					return
+				}
+				wantSum := int64((idx+round)*2 + 1)
+				gotSum, okSum := got["sum"].(int64)
+				gotLocal, okLocal := got["local"].(int64)
+				if !okSum || !okLocal || gotSum != wantSum || gotLocal != 1 {
+					errCh <- fmt.Errorf("worker %d round %d got %#v, want sum=%d local=1", idx, round, got, wantSum)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Verify bounded LRU eviction on an isolated cache instance.
+	smallCache := newCompiledModuleCache(3)
+	for i := 0; i < 6; i++ {
+		modSrc := fmt.Sprintf("export function f() { return %d; }\n", i)
+		mod, err := compilePluginModule(fmt.Sprintf("m%d.ts", i), EntryLangTS, []byte(modSrc))
+		if err != nil {
+			t.Fatalf("compilePluginModule(%d): %v", i, err)
+		}
+		smallCache.put(compiledModuleCacheKey{
+			entryName:      fmt.Sprintf("m%d.ts", i),
+			entryLang:      EntryLangTS,
+			artifactSHA256: ComputeArtifactHash([]byte(modSrc)),
+		}, mod)
+	}
+	if got := smallCache.len(); got != 3 {
+		t.Fatalf("bounded cache len = %d, want 3", got)
+	}
+	if got := defaultCompiledModuleCache.len(); got > maxCompiledModuleCacheEntries {
+		t.Fatalf("default cache len = %d exceeds cap %d", got, maxCompiledModuleCacheEntries)
+	}
+}

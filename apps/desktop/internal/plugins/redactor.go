@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/MoeForge/moejs/engine"
@@ -432,24 +433,26 @@ func bytesEqualMode(a, b byte, foldASCII bool) bool {
 }
 
 // matchEncodedPatternMode matches pat against src starting at pos, allowing each byte of pat
-// to appear literally, as single percent-encoding (%XX, case-insensitive), or as double
-// percent-encoding (%25XX, case-insensitive). Also allows '+' for literal space 0x20.
-// When want == '%' and src[cur] == '%', backtracking with memoization handles secrets that
-// themselves contain literal "%25" sequences without exponential blowup.
+// to appear literally, as single percent-encoding (%XX, case-insensitive), as double
+// percent-encoding (%25XX, case-insensitive), as '+' for literal space 0x20, or as RFC 8259
+// JSON string escapes (\", \\, \/, \b, \f, \n, \r, \t, \uXXXX, and UTF-16 surrogate pairs).
+// When want == '%' and src[cur] == '%', or want == '\\' and src[cur] == '\\', backtracking
+// with memoization handles literal vs escaped ambiguity without exponential blowup.
 func matchEncodedPatternMode(src []byte, pos int, pat []byte, foldASCII bool) (int, bool) {
 	if len(pat) == 0 || pos >= len(src) {
 		return 0, false
 	}
 	// Fast reject on first byte.
 	first := src[pos]
-	if !bytesEqualMode(first, pat[0], foldASCII) && first != '%' && !(pat[0] == ' ' && first == '+') {
+	if !bytesEqualMode(first, pat[0], foldASCII) && first != '%' && first != '\\' && !(pat[0] == ' ' && first == '+') {
 		return 0, false
 	}
 	cur := pos
-	for pi, want := range pat {
+	for pi := 0; pi < len(pat); {
 		if cur >= len(src) {
 			return 0, false
 		}
+		want := pat[pi]
 		b := src[cur]
 		if b == '%' {
 			if want == '%' {
@@ -460,6 +463,7 @@ func matchEncodedPatternMode(src []byte, pos int, pat []byte, foldASCII bool) (i
 			if cur+4 < len(src) && src[cur+1] == '2' && src[cur+2] == '5' {
 				if decoded, ok := parseHexByte(src[cur+3], src[cur+4]); ok && bytesEqualMode(decoded, want, foldASCII) {
 					cur += 5
+					pi++
 					continue
 				}
 			}
@@ -467,16 +471,29 @@ func matchEncodedPatternMode(src []byte, pos int, pat []byte, foldASCII bool) (i
 			if cur+2 < len(src) {
 				if decoded, ok := parseHexByte(src[cur+1], src[cur+2]); ok && bytesEqualMode(decoded, want, foldASCII) {
 					cur += 3
+					pi++
 					continue
 				}
+			}
+		} else if b == '\\' {
+			if want == '\\' {
+				var failed map[uint64]struct{}
+				return matchEncodedBacktrack(src, cur, pat, pi, foldASCII, &failed)
+			}
+			if decodedBuf, n, consumed, ok := decodeJSONEscape(src, cur); ok && matchDecodedBytes(decodedBuf[:n], pat, pi, foldASCII) {
+				cur += consumed
+				pi += n
+				continue
 			}
 		}
 		if bytesEqualMode(b, want, foldASCII) {
 			cur++
+			pi++
 			continue
 		}
 		if want == ' ' && b == '+' {
 			cur++
+			pi++
 			continue
 		}
 		return 0, false
@@ -518,6 +535,28 @@ func matchEncodedBacktrack(src []byte, cur int, pat []byte, pi int, foldASCII bo
 			(*failed)[stateKey] = struct{}{}
 			return 0, false
 		}
+		if b == '\\' && want == '\\' {
+			stateKey := (uint64(pi) << 32) | uint64(cur)
+			if *failed != nil {
+				if _, seen := (*failed)[stateKey]; seen {
+					return 0, false
+				}
+			}
+			// Prefer longest JSON escape match (\u005c or \\) before literal \, backtracking on mismatch.
+			if decodedBuf, n, consumed, ok := decodeJSONEscape(src, cur); ok && n == 1 && decodedBuf[0] == '\\' {
+				if end, ok := matchEncodedBacktrack(src, cur+consumed, pat, pi+1, foldASCII, failed); ok {
+					return end, true
+				}
+			}
+			if end, ok := matchEncodedBacktrack(src, cur+1, pat, pi+1, foldASCII, failed); ok {
+				return end, true
+			}
+			if *failed == nil {
+				*failed = make(map[uint64]struct{})
+			}
+			(*failed)[stateKey] = struct{}{}
+			return 0, false
+		}
 		if b == '%' {
 			if cur+4 < len(src) && src[cur+1] == '2' && src[cur+2] == '5' {
 				if decoded, ok := parseHexByte(src[cur+3], src[cur+4]); ok && bytesEqualMode(decoded, want, foldASCII) {
@@ -533,6 +572,12 @@ func matchEncodedBacktrack(src []byte, cur int, pat []byte, pi int, foldASCII bo
 					continue
 				}
 			}
+		} else if b == '\\' {
+			if decodedBuf, n, consumed, ok := decodeJSONEscape(src, cur); ok && matchDecodedBytes(decodedBuf[:n], pat, pi, foldASCII) {
+				cur += consumed
+				pi += n
+				continue
+			}
 		}
 		if bytesEqualMode(b, want, foldASCII) || (want == ' ' && b == '+') {
 			cur++
@@ -542,6 +587,86 @@ func matchEncodedBacktrack(src []byte, cur int, pat []byte, pi int, foldASCII bo
 		return 0, false
 	}
 	return cur, true
+}
+
+// decodeJSONEscape decodes a single RFC 8259 JSON escape sequence starting at src[cur] ('\\')
+// into its UTF-8 byte sequence in buf[:n], returning (buf, n, consumed, true).
+func decodeJSONEscape(src []byte, cur int) (buf [4]byte, n int, consumed int, ok bool) {
+	if cur+1 >= len(src) || src[cur] != '\\' {
+		return buf, 0, 0, false
+	}
+	switch src[cur+1] {
+	case '"':
+		buf[0] = '"'
+		return buf, 1, 2, true
+	case '\\':
+		buf[0] = '\\'
+		return buf, 1, 2, true
+	case '/':
+		buf[0] = '/'
+		return buf, 1, 2, true
+	case 'b':
+		buf[0] = '\b'
+		return buf, 1, 2, true
+	case 'f':
+		buf[0] = '\f'
+		return buf, 1, 2, true
+	case 'n':
+		buf[0] = '\n'
+		return buf, 1, 2, true
+	case 'r':
+		buf[0] = '\r'
+		return buf, 1, 2, true
+	case 't':
+		buf[0] = '\t'
+		return buf, 1, 2, true
+	case 'u':
+		u1, ok1 := parseHexUint16(src, cur+2)
+		if !ok1 {
+			return buf, 0, 0, false
+		}
+		if u1 >= 0xD800 && u1 <= 0xDBFF {
+			if cur+11 < len(src) && src[cur+6] == '\\' && src[cur+7] == 'u' {
+				if u2, ok2 := parseHexUint16(src, cur+8); ok2 && u2 >= 0xDC00 && u2 <= 0xDFFF {
+					r := utf16.DecodeRune(rune(u1), rune(u2))
+					n = utf8.EncodeRune(buf[:], r)
+					return buf, n, 12, true
+				}
+			}
+			return buf, 0, 0, false
+		}
+		if u1 >= 0xDC00 && u1 <= 0xDFFF {
+			return buf, 0, 0, false
+		}
+		n = utf8.EncodeRune(buf[:], rune(u1))
+		return buf, n, 6, true
+	default:
+		return buf, 0, 0, false
+	}
+}
+
+func parseHexUint16(src []byte, pos int) (uint16, bool) {
+	if pos+3 >= len(src) {
+		return 0, false
+	}
+	hi, ok1 := parseHexByte(src[pos], src[pos+1])
+	lo, ok2 := parseHexByte(src[pos+2], src[pos+3])
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return (uint16(hi) << 8) | uint16(lo), true
+}
+
+func matchDecodedBytes(decoded []byte, pat []byte, pi int, foldASCII bool) bool {
+	if pi+len(decoded) > len(pat) {
+		return false
+	}
+	for k, db := range decoded {
+		if !bytesEqualMode(db, pat[pi+k], foldASCII) {
+			return false
+		}
+	}
+	return true
 }
 
 func parseHexByte(hi, lo byte) (byte, bool) {

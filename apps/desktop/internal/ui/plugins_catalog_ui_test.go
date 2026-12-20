@@ -173,6 +173,9 @@ func newCatalogUITestAppService(
 	if err != nil {
 		t.Fatalf("NewAppService: %v", err)
 	}
+	t.Cleanup(func() {
+		_ = svc.Close()
+	})
 	return svc
 }
 

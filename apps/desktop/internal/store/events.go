@@ -257,3 +257,75 @@ func (s *SQLiteStore) GetResourceWatermark(ctx context.Context, resourceKey stri
 	}
 	return latestSeq, nil
 }
+
+// GetMCPVisibleResourceWatermark returns the latest visible event sequence number for an
+// external MCP resource URI (postperch://events or postperch://inbox) inside a single read-only
+// snapshot transaction. When mcp_excluded_source_keys is empty it takes the resource_watermarks
+// fast path; otherwise it computes COALESCE(MAX(seq), 0) over non-excluded sources (and, for
+// postperch://inbox, restricted to domain.InboxEventTypes()).
+func (s *SQLiteStore) GetMCPVisibleResourceWatermark(ctx context.Context, resourceKey string) (int64, error) {
+	if resourceKey != domain.ResourceURIEvents && resourceKey != domain.ResourceURIInbox {
+		return 0, domain.InvalidArgument(fmt.Sprintf("unsupported MCP resource_key %q", resourceKey))
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var latestSeq int64
+	err := s.withReadTx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		excluded, err := readMCPExcludedSourceKeysTx(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if len(excluded) == 0 {
+			var watermark int64
+			err := conn.QueryRowContext(
+				ctx,
+				"SELECT latest_seq FROM resource_watermarks WHERE resource_key = ?",
+				resourceKey,
+			).Scan(&watermark)
+			if errors.Is(err, sql.ErrNoRows) {
+				latestSeq = 0
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("read resource watermark %q: %w", resourceKey, err)
+			}
+			latestSeq = watermark
+			return nil
+		}
+
+		if resourceKey == domain.ResourceURIEvents {
+			seq, err := readSnapshotVisibleLatestEventsSeq(ctx, conn, excluded)
+			if err != nil {
+				return err
+			}
+			latestSeq = seq
+			return nil
+		}
+
+		inboxTypes := domain.InboxEventTypes()
+		srcPlaceholders := make([]string, len(excluded))
+		args := make([]any, 0, len(excluded)+len(inboxTypes))
+		for i, srcID := range excluded {
+			srcPlaceholders[i] = "?"
+			args = append(args, srcID)
+		}
+		typePlaceholders := make([]string, len(inboxTypes))
+		for i, evType := range inboxTypes {
+			typePlaceholders[i] = "?"
+			args = append(args, string(evType))
+		}
+		query := "SELECT COALESCE(MAX(seq), 0) FROM events WHERE (source_id IS NULL OR source_id NOT IN (" +
+			strings.Join(srcPlaceholders, ", ") + ")) AND type IN (" +
+			strings.Join(typePlaceholders, ", ") + ")"
+		if err := conn.QueryRowContext(ctx, query, args...).Scan(&latestSeq); err != nil {
+			return fmt.Errorf("read visible max inbox event seq in snapshot: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return latestSeq, nil
+}

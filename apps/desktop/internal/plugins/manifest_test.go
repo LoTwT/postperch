@@ -253,6 +253,26 @@ export function sync() { return { ok: true }; }
 	if len(approval.ArtifactHash) != 64 || strings.ToLower(approval.ArtifactHash) != approval.ArtifactHash {
 		t.Fatalf("unexpected artifact hash format: %q", approval.ArtifactHash)
 	}
+
+	// 11. P0-2: Silent non-permission manifest tampering (limits, kind_labels, config_schema, exports)
+	// without changing artifact bytes MUST fail with ErrApprovalRequired + ErrManifestHashMismatch.
+	tamperedLimits := *m
+	tamperedLimits.Limits.RunTimeoutMS = int(MaxRunTimeout / time.Millisecond)
+	if err := VerifyApproval(&tamperedLimits, src, cfg, approval); !errors.Is(err, ErrApprovalRequired) || !errors.Is(err, ErrManifestHashMismatch) {
+		t.Fatalf("expected ErrApprovalRequired+ErrManifestHashMismatch for limits tamper, got %v", err)
+	}
+
+	tamperedLabels := *m
+	tamperedLabels.KindLabels = map[string]string{"article": "Tampered Label"}
+	if err := VerifyApproval(&tamperedLabels, src, cfg, approval); !errors.Is(err, ErrApprovalRequired) || !errors.Is(err, ErrManifestHashMismatch) {
+		t.Fatalf("expected ErrApprovalRequired+ErrManifestHashMismatch for kind_labels tamper, got %v", err)
+	}
+
+	tamperedSchema := *m
+	tamperedSchema.ConfigSchema = json.RawMessage(`{"type":"object","properties":{"feed_urls":{"type":"array"}}}`)
+	if err := VerifyApproval(&tamperedSchema, src, cfg, approval); !errors.Is(err, ErrApprovalRequired) || !errors.Is(err, ErrManifestHashMismatch) {
+		t.Fatalf("expected ErrApprovalRequired+ErrManifestHashMismatch for config_schema tamper, got %v", err)
+	}
 }
 
 func TestR2ConfigDerivedPathLosslessNormalizationPreventsAuthBypass(t *testing.T) {
