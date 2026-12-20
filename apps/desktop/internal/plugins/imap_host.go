@@ -83,6 +83,253 @@ type countingConn struct {
 	blockWrites         atomic.Bool
 	normalizeUntaggedID atomic.Bool
 	pending             []byte
+	idFilter            untaggedIDNormalizer
+}
+
+const maxUntaggedIDResponseBytes = 64 << 10
+
+type idNormState uint8
+
+const (
+	idNormLineStart idNormState = iota
+	idNormPassthrough
+	idNormInIDList
+	idNormInIDTail
+)
+
+type untaggedIDNormalizer struct {
+	state            idNormState
+	prefixBuf        [6]byte
+	prefixLen        int
+	idBytesConsumed  int
+	parenDepth       int
+	inQuote          bool
+	escaped          bool
+	inBrace          bool
+	braceDigits      [12]byte
+	braceLen         int
+	braceHasPlus     bool
+	expectLiteralLF  bool
+	pendingLitLen    int
+	literalRemaining int
+}
+
+const untaggedIDPrefix = "* ID ("
+
+func (f *untaggedIDNormalizer) resetLine() {
+	f.state = idNormLineStart
+	f.prefixLen = 0
+	f.idBytesConsumed = 0
+	f.parenDepth = 0
+	f.inQuote = false
+	f.escaped = false
+	f.inBrace = false
+	f.braceLen = 0
+	f.braceHasPlus = false
+	f.expectLiteralLF = false
+	f.pendingLitLen = 0
+	f.literalRemaining = 0
+}
+
+func (f *untaggedIDNormalizer) flushPendingPrefix(dst []byte) []byte {
+	if f.prefixLen > 0 {
+		dst = append(dst, f.prefixBuf[:f.prefixLen]...)
+		f.prefixLen = 0
+	}
+	return dst
+}
+
+func (f *untaggedIDNormalizer) trackBraceByte(b byte) (startedLiteral bool, litLen int, err error) {
+	if f.expectLiteralLF {
+		if b == '\r' {
+			return false, 0, nil
+		}
+		f.expectLiteralLF = false
+		if b == '\n' {
+			return true, f.pendingLitLen, nil
+		}
+		f.pendingLitLen = 0
+		return false, 0, nil
+	}
+	if f.inBrace {
+		if b >= '0' && b <= '9' && !f.braceHasPlus {
+			if f.braceLen < len(f.braceDigits) {
+				f.braceDigits[f.braceLen] = b
+				f.braceLen++
+			} else {
+				f.inBrace = false
+				f.braceLen = 0
+			}
+			return false, 0, nil
+		}
+		if b == '+' && f.braceLen > 0 && !f.braceHasPlus {
+			f.braceHasPlus = true
+			return false, 0, nil
+		}
+		if b == '}' && f.braceLen > 0 {
+			n := 0
+			for i := 0; i < f.braceLen; i++ {
+				n = n*10 + int(f.braceDigits[i]-'0')
+				if n > maxUntaggedIDResponseBytes {
+					if f.state == idNormInIDList {
+						return false, 0, fmt.Errorf("IMAP ID response literal exceeds %d bytes", maxUntaggedIDResponseBytes)
+					}
+					break
+				}
+			}
+			f.inBrace = false
+			f.braceLen = 0
+			f.braceHasPlus = false
+			f.pendingLitLen = n
+			f.expectLiteralLF = true
+			return false, 0, nil
+		}
+		f.inBrace = false
+		f.braceLen = 0
+		f.braceHasPlus = false
+		if b == '{' {
+			f.inBrace = true
+		}
+		return false, 0, nil
+	}
+	if b == '{' {
+		f.inBrace = true
+		f.braceLen = 0
+		f.braceHasPlus = false
+	}
+	return false, 0, nil
+}
+
+func asciiEqualFoldByte(a, b byte) bool {
+	if a == b {
+		return true
+	}
+	if a >= 'A' && a <= 'Z' {
+		a += 'a' - 'A'
+	}
+	if b >= 'A' && b <= 'Z' {
+		b += 'a' - 'A'
+	}
+	return a == b
+}
+
+func (f *untaggedIDNormalizer) process(chunk []byte) ([]byte, error) {
+	out := make([]byte, 0, len(chunk))
+	for _, b := range chunk {
+		switch f.state {
+		case idNormLineStart:
+			if asciiEqualFoldByte(b, untaggedIDPrefix[f.prefixLen]) {
+				f.prefixBuf[f.prefixLen] = b
+				f.prefixLen++
+				if f.prefixLen == len(untaggedIDPrefix) {
+					// Full "* ID (" prefix matched: consume the entire parenthesized list
+					// (respecting quoted strings, escapes, and RFC 3501 {N}\r\n literals).
+					f.prefixLen = 0
+					f.state = idNormInIDList
+					f.idBytesConsumed = len(untaggedIDPrefix)
+					f.parenDepth = 1
+					f.inQuote = false
+					f.escaped = false
+					f.inBrace = false
+					f.braceLen = 0
+					f.braceHasPlus = false
+					f.expectLiteralLF = false
+					f.pendingLitLen = 0
+					f.literalRemaining = 0
+				}
+				continue
+			}
+			// Prefix mismatch: flush buffered bytes and stream the rest of this line untouched.
+			out = f.flushPendingPrefix(out)
+			out = append(out, b)
+			if b != '\n' {
+				f.state = idNormPassthrough
+				f.inBrace = false
+				f.braceLen = 0
+				f.braceHasPlus = false
+				f.expectLiteralLF = false
+				f.pendingLitLen = 0
+				f.literalRemaining = 0
+				_, _, _ = f.trackBraceByte(b)
+			}
+
+		case idNormPassthrough:
+			out = append(out, b)
+			if f.literalRemaining > 0 {
+				f.literalRemaining--
+				continue
+			}
+			startedLit, litLen, _ := f.trackBraceByte(b)
+			if startedLit {
+				f.literalRemaining = litLen
+				continue
+			}
+			if b == '\n' {
+				f.resetLine()
+			}
+
+		case idNormInIDList:
+			f.idBytesConsumed++
+			if f.idBytesConsumed > maxUntaggedIDResponseBytes {
+				return nil, fmt.Errorf("IMAP ID response exceeds %d bytes", maxUntaggedIDResponseBytes)
+			}
+			if f.literalRemaining > 0 {
+				f.literalRemaining--
+				continue
+			}
+			if f.inQuote {
+				if f.escaped {
+					f.escaped = false
+					continue
+				}
+				if b == '\\' {
+					f.escaped = true
+					continue
+				}
+				if b == '"' {
+					f.inQuote = false
+					continue
+				}
+				if b == '\n' {
+					return nil, fmt.Errorf("IMAP ID response has unterminated quoted string")
+				}
+				continue
+			}
+			startedLit, litLen, err := f.trackBraceByte(b)
+			if err != nil {
+				return nil, err
+			}
+			if startedLit {
+				if f.idBytesConsumed+litLen > maxUntaggedIDResponseBytes {
+					return nil, fmt.Errorf("IMAP ID response literal exceeds %d bytes", maxUntaggedIDResponseBytes)
+				}
+				f.literalRemaining = litLen
+				continue
+			}
+			switch b {
+			case '"':
+				f.inQuote = true
+			case '(':
+				f.parenDepth++
+			case ')':
+				f.parenDepth--
+				if f.parenDepth == 0 {
+					f.state = idNormInIDTail
+				}
+			}
+
+		case idNormInIDTail:
+			f.idBytesConsumed++
+			if f.idBytesConsumed > maxUntaggedIDResponseBytes {
+				return nil, fmt.Errorf("IMAP ID response exceeds %d bytes", maxUntaggedIDResponseBytes)
+			}
+			if b == '\n' {
+				out = append(out, "* ID NIL\r\n"...)
+				f.resetLine()
+			}
+		}
+	}
+	return out, nil
 }
 
 func (c *countingConn) Read(p []byte) (int, error) {
@@ -91,86 +338,68 @@ func (c *countingConn) Read(p []byte) (int, error) {
 		c.pending = c.pending[n:]
 		return n, nil
 	}
-	if c.budget.exceeded.Load() {
-		c.forceCloseRaw()
-		return 0, fmt.Errorf("%w: exceeded %d bytes", ErrIMAPReadLimitExceeded, c.budget.limit)
+	if !c.normalizeUntaggedID.Load() && c.idFilter.prefixLen > 0 {
+		flushed := c.idFilter.flushPendingPrefix(nil)
+		c.idFilter.resetLine()
+		n := copy(p, flushed)
+		if n < len(flushed) {
+			c.pending = append(c.pending[:0], flushed[n:]...)
+		}
+		return n, nil
 	}
-	remaining := c.budget.limit - c.budget.used.Load()
-	if remaining <= 0 {
-		c.budget.exceeded.Store(true)
-		c.forceCloseRaw()
-		return 0, fmt.Errorf("%w: exceeded %d bytes", ErrIMAPReadLimitExceeded, c.budget.limit)
-	}
-	// Cap single read to remaining+1 so crossing the limit is detected immediately without over-reading.
-	if int64(len(p)) > remaining+1 {
-		p = p[:remaining+1]
-	}
-	n, err := c.Conn.Read(p)
-	if n > 0 {
-		total := c.budget.used.Add(int64(n))
-		if total > c.budget.limit {
+	for {
+		if c.budget.exceeded.Load() {
+			c.forceCloseRaw()
+			return 0, fmt.Errorf("%w: exceeded %d bytes", ErrIMAPReadLimitExceeded, c.budget.limit)
+		}
+		remaining := c.budget.limit - c.budget.used.Load()
+		if remaining <= 0 {
 			c.budget.exceeded.Store(true)
 			c.forceCloseRaw()
 			return 0, fmt.Errorf("%w: exceeded %d bytes", ErrIMAPReadLimitExceeded, c.budget.limit)
 		}
-		if c.normalizeUntaggedID.Load() {
-			rewritten, rErr := c.rewriteUntaggedIDChunk(p[:n])
-			if rErr != nil {
-				return 0, rErr
+		readBuf := p
+		// Cap single read to remaining+1 so crossing the limit is detected immediately without over-reading.
+		if int64(len(readBuf)) > remaining+1 {
+			readBuf = readBuf[:remaining+1]
+		}
+		n, err := c.Conn.Read(readBuf)
+		if n > 0 {
+			total := c.budget.used.Add(int64(n))
+			if total > c.budget.limit {
+				c.budget.exceeded.Store(true)
+				c.forceCloseRaw()
+				return 0, fmt.Errorf("%w: exceeded %d bytes", ErrIMAPReadLimitExceeded, c.budget.limit)
 			}
-			if rewritten != nil {
+			if c.normalizeUntaggedID.Load() || c.idFilter.state != idNormLineStart || c.idFilter.prefixLen > 0 {
+				rewritten, rErr := c.idFilter.process(readBuf[:n])
+				if rErr != nil {
+					return 0, rErr
+				}
+				if err != nil {
+					rewritten = c.idFilter.flushPendingPrefix(rewritten)
+					c.idFilter.resetLine()
+				}
+				if len(rewritten) == 0 && err == nil {
+					continue
+				}
 				copied := copy(p, rewritten)
 				if copied < len(rewritten) {
 					c.pending = append(c.pending[:0], rewritten[copied:]...)
 				}
 				return copied, err
 			}
-		}
-	}
-	return n, err
-}
-
-func (c *countingConn) rewriteUntaggedIDChunk(chunk []byte) ([]byte, error) {
-	const prefixLen = 6 // "* ID ("
-	if len(chunk) < prefixLen || !strings.EqualFold(string(chunk[:prefixLen]), "* ID (") {
-		return nil, nil
-	}
-	// Ensure we have consumed up to the end of the untagged "* ID (...)\r\n" line.
-	const maxIDLineBytes = 16 << 10
-	buf := append([]byte(nil), chunk...)
-	nlIdx := bytes.IndexByte(buf, '\n')
-	if nlIdx < 0 {
-		one := make([]byte, 1)
-		for len(buf) < maxIDLineBytes {
-			if c.budget.exceeded.Load() {
-				c.forceCloseRaw()
-				return nil, fmt.Errorf("%w: exceeded %d bytes", ErrIMAPReadLimitExceeded, c.budget.limit)
+		} else if err != nil && c.idFilter.prefixLen > 0 {
+			flushed := c.idFilter.flushPendingPrefix(nil)
+			c.idFilter.resetLine()
+			copied := copy(p, flushed)
+			if copied < len(flushed) {
+				c.pending = append(c.pending[:0], flushed[copied:]...)
 			}
-			rn, rErr := c.Conn.Read(one)
-			if rn > 0 {
-				if c.budget.used.Add(int64(rn)) > c.budget.limit {
-					c.budget.exceeded.Store(true)
-					c.forceCloseRaw()
-					return nil, fmt.Errorf("%w: exceeded %d bytes", ErrIMAPReadLimitExceeded, c.budget.limit)
-				}
-				buf = append(buf, one[0])
-				if one[0] == '\n' {
-					nlIdx = len(buf) - 1
-					break
-				}
-			}
-			if rErr != nil {
-				return nil, rErr
-			}
+			return copied, err
 		}
-		if nlIdx < 0 {
-			return nil, fmt.Errorf("IMAP ID response line exceeds %d bytes", maxIDLineBytes)
-		}
+		return n, err
 	}
-	out := make([]byte, 0, len("* ID NIL\r\n")+len(buf)-(nlIdx+1))
-	out = append(out, "* ID NIL\r\n"...)
-	out = append(out, buf[nlIdx+1:]...)
-	return out, nil
 }
 
 func (c *countingConn) Write(p []byte) (int, error) {
@@ -611,17 +840,197 @@ func (sess *imapRunSession) forceCloseTeardown() {
 func hostMIMEWordDecoder() *mime.WordDecoder {
 	return &mime.WordDecoder{
 		CharsetReader: func(charset string, input io.Reader) (io.Reader, error) {
+			// Strip RFC 2231 language suffix (e.g. "GBK*zh-CN" -> "GBK").
+			charset, _, _ = strings.Cut(strings.TrimSpace(charset), "*")
 			raw, err := readBounded(input, MaxIMAPTextPartBytes)
 			if err != nil {
 				return nil, err
 			}
-			decoded, err := decodeTextWithEncoding(raw, charset, MaxIMAPTextPartBytes)
+			decoded, err := decodeTextWithEncoding(raw, charset, MaxIMAPTextPartBytes*4)
 			if err != nil {
 				return bytes.NewReader(raw), nil
 			}
 			return strings.NewReader(decoded), nil
 		},
 	}
+}
+
+type parsedRFC2047Word struct {
+	start   int
+	end     int
+	charset string // RFC 2231 language suffix already stripped
+	enc     byte   // 'B' or 'Q' (uppercase)
+	payload string
+}
+
+func parseRFC2047WordAt(s string, start int) (parsedRFC2047Word, bool) {
+	if start+8 > len(s) || s[start] != '=' || s[start+1] != '?' {
+		return parsedRFC2047Word{}, false
+	}
+	csStart := start + 2
+	q1 := strings.IndexByte(s[csStart:], '?')
+	if q1 <= 0 {
+		return parsedRFC2047Word{}, false
+	}
+	q1 += csStart
+	rawCharset := s[csStart:q1]
+	if strings.ContainsAny(rawCharset, " \t\r\n") {
+		return parsedRFC2047Word{}, false
+	}
+	if q1+3 >= len(s) || s[q1+2] != '?' {
+		return parsedRFC2047Word{}, false
+	}
+	enc := s[q1+1]
+	switch enc {
+	case 'b', 'B':
+		enc = 'B'
+	case 'q', 'Q':
+		enc = 'Q'
+	default:
+		return parsedRFC2047Word{}, false
+	}
+	payStart := q1 + 3
+	endRel := strings.Index(s[payStart:], "?=")
+	if endRel < 0 {
+		return parsedRFC2047Word{}, false
+	}
+	payEnd := payStart + endRel
+	payload := s[payStart:payEnd]
+	if strings.ContainsAny(payload, " \t\r\n?") {
+		return parsedRFC2047Word{}, false
+	}
+	charset, _, _ := strings.Cut(rawCharset, "*")
+	if charset == "" {
+		return parsedRFC2047Word{}, false
+	}
+	return parsedRFC2047Word{
+		start:   start,
+		end:     payEnd + 2,
+		charset: charset,
+		enc:     enc,
+		payload: payload,
+	}, true
+}
+
+func isOnlyLinearWhitespace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func decodeBase64WordPayload(payload string) ([]byte, error) {
+	if payload == "" {
+		return nil, nil
+	}
+	if rem := len(payload) % 4; rem == 2 || rem == 3 {
+		if payload[len(payload)-1] != '=' {
+			payload += strings.Repeat("=", 4-rem)
+		}
+	}
+	return base64.StdEncoding.DecodeString(payload)
+}
+
+// mergeAdjacentRFC2047Words strips RFC 2231 language tags from encoded-word charsets and
+// merges consecutive RFC 2047 encoded words that share the same charset and encoding and are
+// separated only by linear whitespace, preventing multibyte GBK/GB18030/Shift_JIS/UTF-8
+// characters split across adjacent encoded-word boundaries from turning into U+FFFD.
+func mergeAdjacentRFC2047Words(s string) string {
+	if !strings.Contains(s, "=?") {
+		return s
+	}
+	var words []parsedRFC2047Word
+	for i := 0; i < len(s); {
+		rel := strings.Index(s[i:], "=?")
+		if rel < 0 {
+			break
+		}
+		pos := i + rel
+		if w, ok := parseRFC2047WordAt(s, pos); ok {
+			words = append(words, w)
+			i = w.end
+			continue
+		}
+		i = pos + 2
+	}
+	if len(words) == 0 {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	cursor := 0
+	for i := 0; i < len(words); {
+		j := i + 1
+		for j < len(words) {
+			between := s[words[j-1].end:words[j].start]
+			if !isOnlyLinearWhitespace(between) {
+				break
+			}
+			if !strings.EqualFold(words[i].charset, words[j].charset) || words[i].enc != words[j].enc {
+				break
+			}
+			j++
+		}
+		b.WriteString(s[cursor:words[i].start])
+		if j == i+1 {
+			// Single word: normalize charset (strip RFC 2231 *lang suffix).
+			w := words[i]
+			b.WriteString("=?")
+			b.WriteString(w.charset)
+			b.WriteByte('?')
+			b.WriteByte(w.enc)
+			b.WriteByte('?')
+			b.WriteString(w.payload)
+			b.WriteString("?=")
+		} else if words[i].enc == 'Q' {
+			b.WriteString("=?")
+			b.WriteString(words[i].charset)
+			b.WriteString("?Q?")
+			for k := i; k < j; k++ {
+				b.WriteString(words[k].payload)
+			}
+			b.WriteString("?=")
+		} else {
+			// Base64: decode each word's raw bytes, concatenate, and re-encode into one word
+			// so per-word '=' padding never corrupts the merged base64 stream.
+			var mergedRaw []byte
+			mergeOK := true
+			for k := i; k < j; k++ {
+				decBytes, err := decodeBase64WordPayload(words[k].payload)
+				if err != nil {
+					mergeOK = false
+					break
+				}
+				mergedRaw = append(mergedRaw, decBytes...)
+			}
+			if mergeOK {
+				b.WriteString("=?")
+				b.WriteString(words[i].charset)
+				b.WriteString("?B?")
+				b.WriteString(base64.StdEncoding.EncodeToString(mergedRaw))
+				b.WriteString("?=")
+			} else {
+				b.WriteString(s[words[i].start:words[j-1].end])
+			}
+		}
+		cursor = words[j-1].end
+		i = j
+	}
+	b.WriteString(s[cursor:])
+	return b.String()
+}
+
+func decodeRFC2047Header(dec *mime.WordDecoder, raw string) string {
+	normalized := mergeAdjacentRFC2047Words(raw)
+	if decoded, err := dec.DecodeHeader(normalized); err == nil {
+		return decoded
+	}
+	return normalized
 }
 
 func installHostIMAPAPI(rt *moejs.Runtime, realm *engine.Realm, hostObj *engine.Object, s *Sandbox, rs *runState) {
@@ -1528,9 +1937,7 @@ func decodeMIMEFilename(raw string) string {
 		return ""
 	}
 	dec := hostMIMEWordDecoder()
-	if decoded, err := dec.DecodeHeader(trimmed); err == nil {
-		trimmed = decoded
-	}
+	trimmed = decodeRFC2047Header(dec, trimmed)
 	// Strip CR/LF/NUL control characters.
 	cleaned := strings.Map(func(r rune) rune {
 		if r == 0 || r == '\r' || r == '\n' || unicode.IsControl(r) {
@@ -1757,7 +2164,7 @@ func executeIMAPFetchMessages(
 			}
 
 			decodedCTE, cteTrunc := decodeContentTransferEncoding(rawPart, selPart.encoding, MaxIMAPTextPartBytes)
-			textStr := decodeBodyCharset(decodedCTE, selPart.charset, MaxIMAPTextPartBytes)
+			textStr := decodeBodyCharset(decodedCTE, selPart.charset, MaxIMAPTextPartBytes*4)
 			if selPart.source == "html" {
 				textStr = extractPlainTextFromHTML(textStr)
 			}
@@ -1810,9 +2217,7 @@ func buildIMAPMessageSummaryMap(entry *imapStage1Message, redactor *Redactor) (m
 		if val == "" {
 			return ""
 		}
-		if decoded, err := wordDec.DecodeHeader(val); err == nil {
-			val = decoded
-		}
+		val = decodeRFC2047Header(wordDec, val)
 		val = sanitizeSingleLineHeader(val)
 		redacted := redactor.RedactString(val)
 		return truncateUTF8Plain(redacted, maxBytes)
@@ -1930,6 +2335,7 @@ func parseBoundedAddressList(raw string, dec *mime.WordDecoder, redactor *Redact
 	if trimmed == "" {
 		return []string{}
 	}
+	trimmed = mergeAdjacentRFC2047Words(trimmed)
 	parser := &mail.AddressParser{WordDecoder: dec}
 	addrs, err := parser.ParseList(trimmed)
 	if err == nil && len(addrs) > 0 {
@@ -1968,9 +2374,7 @@ func parseBoundedAddressList(raw string, dec *mime.WordDecoder, redactor *Redact
 		if s == "" {
 			continue
 		}
-		if decoded, dErr := dec.DecodeHeader(s); dErr == nil {
-			s = decoded
-		}
+		s = decodeRFC2047Header(dec, s)
 		s = sanitizeSingleLineHeader(s)
 		if s == "" {
 			continue
@@ -1982,6 +2386,12 @@ func parseBoundedAddressList(raw string, dec *mime.WordDecoder, redactor *Redact
 }
 
 func decodeContentTransferEncoding(raw []byte, encoding string, maxBytes int) ([]byte, bool) {
+	fallback := func() ([]byte, bool) {
+		if maxBytes > 0 && len(raw) > maxBytes {
+			return raw[:maxBytes], true
+		}
+		return raw, false
+	}
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "base64":
 		cleaned := make([]byte, 0, len(raw))
@@ -1990,24 +2400,35 @@ func decodeContentTransferEncoding(raw []byte, encoding string, maxBytes int) ([
 				cleaned = append(cleaned, b)
 			}
 		}
+		// Tolerate missing trailing '=' padding common in automated/transactional mails.
+		if len(cleaned) > 0 && cleaned[len(cleaned)-1] != '=' {
+			if rem := len(cleaned) % 4; rem == 2 || rem == 3 {
+				for i := 0; i < 4-rem; i++ {
+					cleaned = append(cleaned, '=')
+				}
+			}
+		}
 		dec := base64.NewDecoder(base64.StdEncoding, bytes.NewReader(cleaned))
 		out, truncated, err := readBoundedWithFlag(dec, maxBytes)
-		if err != nil && len(out) == 0 {
-			return raw, false
+		if err != nil {
+			if len(out) > 0 {
+				return out, truncated
+			}
+			return fallback()
 		}
 		return out, truncated
 	case "quoted-printable":
 		qp := quotedprintable.NewReader(bytes.NewReader(raw))
 		out, truncated, err := readBoundedWithFlag(qp, maxBytes)
-		if err != nil && len(out) == 0 {
-			return raw, false
+		if err != nil {
+			if len(out) > 0 {
+				return out, truncated
+			}
+			return fallback()
 		}
 		return out, truncated
 	default:
-		if len(raw) > maxBytes {
-			return raw[:maxBytes], true
-		}
-		return raw, false
+		return fallback()
 	}
 }
 
@@ -2015,6 +2436,10 @@ func decodeBodyCharset(raw []byte, charset string, maxBytes int) string {
 	if len(raw) == 0 {
 		return ""
 	}
+	if maxBytes <= 0 {
+		maxBytes = MaxIMAPTextPartBytes * 4
+	}
+	charset, _, _ = strings.Cut(strings.TrimSpace(charset), "*")
 	decoded, err := decodeTextWithEncoding(raw, charset, maxBytes)
 	if err != nil {
 		return string(bytes.ToValidUTF8(raw, []byte("\uFFFD")))
@@ -2172,13 +2597,17 @@ func readBoundedWithFlag(r io.Reader, maxBytes int) ([]byte, bool, error) {
 	}
 	lr := io.LimitReader(r, int64(maxBytes)+1)
 	data, err := io.ReadAll(lr)
+	truncated := len(data) > maxBytes
+	if truncated {
+		data = data[:maxBytes]
+	}
 	if err != nil {
+		if len(data) > 0 {
+			return data, truncated, err
+		}
 		return nil, false, err
 	}
-	if len(data) > maxBytes {
-		return data[:maxBytes], true, nil
-	}
-	return data, false, nil
+	return data, truncated, nil
 }
 
 func formatPartPath(part []int) string {

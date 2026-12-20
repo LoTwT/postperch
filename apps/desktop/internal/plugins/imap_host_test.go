@@ -30,6 +30,7 @@ import (
 	imap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // newTestIMAPCert generates an ephemeral self-signed TLS certificate valid for the given DNS hostnames.
@@ -1773,6 +1774,425 @@ func TestIMAPAuthWireLowercaseAndMixedCaseTransientCodesNotAuthFailed(t *testing
 			var imapErr *imap.Error
 			if !errors.As(callErr, &imapErr) || !strings.EqualFold(string(imapErr.Code), tc.wireCode) {
 				t.Fatalf("expected parsed *imap.Error with code %q, got imapErr=%+v (err=%v)", tc.wireCode, imapErr, callErr)
+			}
+		})
+	}
+}
+
+// --- PR-B Hardening Regressions (P0-4 & P1-4) ---
+
+func TestIMAPP04_MIMECorruptTailUnpaddedBase64AndQP(t *testing.T) {
+	// 1. Unit tests for decodeContentTransferEncoding:
+	plainText := "Verification code: 842910 — please confirm your email at https://example.com/verify_ok"
+	unpaddedB64 := base64.RawStdEncoding.EncodeToString([]byte(plainText))
+	if strings.HasSuffix(unpaddedB64, "=") {
+		t.Fatalf("expected RawStdEncoding without '=' padding, got %q", unpaddedB64)
+	}
+	gotB64, truncB64 := decodeContentTransferEncoding([]byte(unpaddedB64), "base64", MaxIMAPTextPartBytes)
+	if string(gotB64) != plainText || truncB64 {
+		t.Fatalf("unpadded base64 got (%q, trunc=%v), want (%q, false)", string(gotB64), truncB64, plainText)
+	}
+
+	// Base64 with trailing corrupt byte must keep decoded readable prefix (never dump raw base64).
+	corruptTailB64 := base64.StdEncoding.EncodeToString([]byte(plainText)) + "!!!"
+	gotCorruptB64, _ := decodeContentTransferEncoding([]byte(corruptTailB64), "base64", MaxIMAPTextPartBytes)
+	if !strings.Contains(string(gotCorruptB64), "Verification code: 842910") || strings.Contains(string(gotCorruptB64), unpaddedB64[:16]) {
+		t.Fatalf("corrupt-tail base64 leaked raw base64 or lost prefix: %q", string(gotCorruptB64))
+	}
+
+	// Quoted-printable with trailing dangling '=' flaw must keep decoded readable prefix.
+	qpWithTailFlaw := "Hello =E4=B8=AD=E6=96=87 body line=\r\ncontinued text="
+	gotQP, _ := decodeContentTransferEncoding([]byte(qpWithTailFlaw), "quoted-printable", MaxIMAPTextPartBytes)
+	if !strings.Contains(string(gotQP), "Hello 中文 body linecontinued text") {
+		t.Fatalf("QP with trailing '=' lost decoded prefix: %q", string(gotQP))
+	}
+
+	// Zero-byte fallback on completely invalid base64 still strictly bounds output to maxBytes.
+	bogus := bytes.Repeat([]byte("!"), 1024)
+	gotFallback, truncFallback := decodeContentTransferEncoding(bogus, "base64", 64)
+	if len(gotFallback) != 64 || !truncFallback {
+		t.Fatalf("zero-byte fallback must truncate to maxBytes=64, got len=%d trunc=%v", len(gotFallback), truncFallback)
+	}
+
+	// 2. End-to-end IMAP fetchMessages with unpadded Base64 and flawed-tail QP messages.
+	host := "imap.p04-mime.test"
+	h := startIMAPMemHarness(t, host, "alice@p04.test", "pw-p04")
+
+	rawB64Mail := "From: notify@example.com\r\n" +
+		"To: alice@p04.test\r\n" +
+		"Subject: Unpadded Base64 Mail\r\n" +
+		"Message-ID: <p04-b64@example.com>\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"Content-Transfer-Encoding: base64\r\n\r\n" +
+		unpaddedB64 + "\r\n"
+	uid1 := h.appendMessage(t, "INBOX", rawB64Mail, time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC))
+
+	rawQPMail := "From: notify@example.com\r\n" +
+		"To: alice@p04.test\r\n" +
+		"Subject: Flawed Tail QP Mail\r\n" +
+		"Message-ID: <p04-qp@example.com>\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"Content-Transfer-Encoding: quoted-printable\r\n\r\n" +
+		"Order =E7=A1=AE=E8=AE=A4=E7=A0=81 998877="
+	uid2 := h.appendMessage(t, "INBOX", rawQPMail, time.Date(2026, 2, 1, 10, 5, 0, 0, time.UTC))
+
+	js := `export function sync(ctx) { return host.imap.fetchMessages({ mailbox: "INBOX", uids: ctx.uids, max_body_bytes: 32768 }); }`
+	sb := buildTestIMAPSandbox(t, js, host, h.port, "alice@p04.test", "pw-p04", h.rootPool, h.addr, nil)
+	resRaw, err := sb.Call(context.Background(), "sync", map[string]any{"uids": []int{int(uid1), int(uid2)}})
+	if err != nil {
+		t.Fatalf("fetchMessages failed: %v", err)
+	}
+	msgs := mustJSONMap(t, resRaw)["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	b1 := msgs[0].(map[string]any)["body_text"].(string)
+	if b1 != plainText || strings.Contains(b1, unpaddedB64[:16]) {
+		t.Fatalf("m1 body = %q, want %q", b1, plainText)
+	}
+	b2 := msgs[1].(map[string]any)["body_text"].(string)
+	if !strings.Contains(b2, "Order 确认码 998877") {
+		t.Fatalf("m2 body = %q, want decoded Chinese QP text", b2)
+	}
+}
+
+func TestIMAPP04_Large400KiBGBKMailDecodesWithoutMojibake(t *testing.T) {
+	// Construct a ~400 KiB GBK payload (~204,800 Hanzi -> ~614 KiB UTF-8, > 512 KiB).
+	phraseUTF8 := "邮件通知正文测试" // 8 Hanzi = 16 GBK bytes, 24 UTF-8 bytes
+	phraseGBK, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte(phraseUTF8))
+	if err != nil {
+		t.Fatalf("encode GBK phrase: %v", err)
+	}
+	repeatCount := (400 * 1024) / len(phraseGBK)
+	gbkBody := bytes.Repeat(phraseGBK, repeatCount)
+	if len(gbkBody) < 390*1024 || len(gbkBody) > MaxIMAPTextPartBytes {
+		t.Fatalf("unexpected gbkBody size %d", len(gbkBody))
+	}
+
+	// Direct decodeBodyCharset check (no U+FFFD mojibake).
+	decoded := decodeBodyCharset(gbkBody, "GBK", MaxIMAPTextPartBytes*4)
+	if strings.ContainsRune(decoded, '\uFFFD') {
+		t.Fatalf("decodeBodyCharset produced U+FFFD mojibake for 400 KiB GBK body")
+	}
+	if !strings.HasPrefix(decoded, phraseUTF8) {
+		t.Fatalf("decodeBodyCharset prefix mismatch: got %q", decoded[:min(len(decoded), 64)])
+	}
+
+	// End-to-end IMAP fetchMessages with 400 KiB 8bit GBK email.
+	host := "imap.p04-gbk.test"
+	h := startIMAPMemHarness(t, host, "alice@gbk.test", "pw-gbk")
+	var rawBuf bytes.Buffer
+	rawBuf.WriteString("From: billing@example.cn\r\n")
+	rawBuf.WriteString("To: alice@gbk.test\r\n")
+	rawBuf.WriteString("Subject: Large GBK Mail\r\n")
+	rawBuf.WriteString("Message-ID: <p04-gbk-400k@example.cn>\r\n")
+	rawBuf.WriteString("MIME-Version: 1.0\r\n")
+	rawBuf.WriteString("Content-Type: text/plain; charset=gbk\r\n")
+	rawBuf.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
+	rawBuf.Write(gbkBody)
+	rawBuf.WriteString("\r\n")
+
+	uid := h.appendMessage(t, "INBOX", rawBuf.String(), time.Date(2026, 2, 1, 11, 0, 0, 0, time.UTC))
+
+	js := `export function sync(ctx) { return host.imap.fetchMessages({ mailbox: "INBOX", uids: ctx.uids, max_body_bytes: 4096 }); }`
+	sb := buildTestIMAPSandbox(t, js, host, h.port, "alice@gbk.test", "pw-gbk", h.rootPool, h.addr, nil)
+	resRaw, err := sb.Call(context.Background(), "sync", map[string]any{"uids": []int{int(uid)}})
+	if err != nil {
+		t.Fatalf("fetchMessages 400 KiB GBK failed: %v", err)
+	}
+	msgs := mustJSONMap(t, resRaw)["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(msgs))
+	}
+	m := msgs[0].(map[string]any)
+	body := m["body_text"].(string)
+	if strings.ContainsRune(body, '\uFFFD') {
+		t.Fatalf("400 KiB GBK mail body contains U+FFFD mojibake: %q", body[:min(len(body), 120)])
+	}
+	if !strings.HasPrefix(body, phraseUTF8) {
+		t.Fatalf("400 KiB GBK mail body missing Chinese content: %q", body[:min(len(body), 120)])
+	}
+	if len(body) > 4096 || m["body_truncated"] != true {
+		t.Fatalf("expected truncated <= 4096 bytes, got len=%d truncated=%v", len(body), m["body_truncated"])
+	}
+}
+
+func TestIMAPP04_RFC2047LanguageTagAndSplitGBKHeader(t *testing.T) {
+	// Encode "中文系统账单通知" in GBK, then intentionally split in the middle of a 2-byte GBK Hanzi!
+	wantSubject := "中文系统账单通知"
+	gbkBytes, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte(wantSubject))
+	if err != nil {
+		t.Fatalf("encode GBK subject: %v", err)
+	}
+	// Split at odd byte boundary (3 bytes + rest) so the 2nd Hanzi ("文") is split across words!
+	part1 := gbkBytes[:3]
+	part2 := gbkBytes[3:]
+
+	splitB64Header := fmt.Sprintf("=?GBK*zh-CN?B?%s?= \r\n\t=?GBK*zh-CN?B?%s?=",
+		base64.StdEncoding.EncodeToString(part1),
+		base64.StdEncoding.EncodeToString(part2),
+	)
+	dec := hostMIMEWordDecoder()
+	if got := decodeRFC2047Header(dec, splitB64Header); got != wantSubject {
+		t.Fatalf("split GBK*zh-CN B header = %q, want %q", got, wantSubject)
+	}
+
+	// Also verify Q-encoded split GBK Hanzi with RFC 2231 language suffix.
+	var q1, q2 strings.Builder
+	for _, b := range part1 {
+		fmt.Fprintf(&q1, "=%02X", b)
+	}
+	for _, b := range part2 {
+		fmt.Fprintf(&q2, "=%02X", b)
+	}
+	splitQHeader := fmt.Sprintf("=?gbk*zh-CN?Q?%s?= =?GBK*zh-CN?q?%s?=", q1.String(), q2.String())
+	if got := decodeRFC2047Header(dec, splitQHeader); got != wantSubject {
+		t.Fatalf("split GBK*zh-CN Q header = %q, want %q", got, wantSubject)
+	}
+
+	// End-to-end fetchMessages verification for RFC 2047 Subject & From display name.
+	host := "imap.p04-rfc2047.test"
+	h := startIMAPMemHarness(t, host, "alice@rfc2047.test", "pw-2047")
+	rawMail := fmt.Sprintf(
+		"From: %s <notify@example.cn>\r\n"+
+			"To: alice@rfc2047.test\r\n"+
+			"Subject: %s\r\n"+
+			"Message-ID: <p04-2047@example.cn>\r\n"+
+			"Content-Type: text/plain; charset=utf-8\r\n\r\n"+
+			"ok\r\n",
+		splitB64Header,
+		splitB64Header,
+	)
+	uid := h.appendMessage(t, "INBOX", rawMail, time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC))
+
+	js := `export function sync(ctx) { return host.imap.fetchMessages({ mailbox: "INBOX", uids: ctx.uids }); }`
+	sb := buildTestIMAPSandbox(t, js, host, h.port, "alice@rfc2047.test", "pw-2047", h.rootPool, h.addr, nil)
+	resRaw, err := sb.Call(context.Background(), "sync", map[string]any{"uids": []int{int(uid)}})
+	if err != nil {
+		t.Fatalf("fetchMessages RFC 2047 failed: %v", err)
+	}
+	m := mustJSONMap(t, resRaw)["messages"].([]any)[0].(map[string]any)
+	if m["subject"] != wantSubject {
+		t.Fatalf("decoded Subject = %q, want %q", m["subject"], wantSubject)
+	}
+	fromList := m["from"].([]any)
+	if len(fromList) != 1 || fromList[0].(string) != wantSubject+" <notify@example.cn>" {
+		t.Fatalf("decoded From = %#v, want [%q]", fromList, wantSubject+" <notify@example.cn>")
+	}
+}
+
+type oneByteReadConn struct {
+	net.Conn
+}
+
+func (c *oneByteReadConn) Read(p []byte) (int, error) {
+	if len(p) > 1 {
+		p = p[:1]
+	}
+	return c.Conn.Read(p)
+}
+
+func TestIMAPP14_UntaggedIDLineStateMachineMergedFragmentedAndLiteral(t *testing.T) {
+	cases := []struct {
+		name           string
+		fragmentOneBy1 bool
+		idWirePayload  func(tag string) string
+	}{
+		{
+			name: "merged_capability_and_id_in_single_packet",
+			idWirePayload: func(tag string) string {
+				return "* CAPABILITY IMAP4rev1 ID\r\n* ID (\"name\" \"Coremail\" \"version\" \"1.0\")\r\n" + tag + " OK ID completed\r\n"
+			},
+		},
+		{
+			name:           "one_byte_fragmented_with_escaped_quotes_and_parens",
+			fragmentOneBy1: true,
+			idWirePayload: func(tag string) string {
+				return "* CAPABILITY IMAP4rev1 ID\r\n* ID (\"name\" \"Core\\\"mail (v2)\" \"vendor\" \"Net)Ease\")\r\n" + tag + " OK ID completed\r\n"
+			},
+		},
+		{
+			name:           "rfc3501_literal_containing_closing_paren_and_crlf",
+			fragmentOneBy1: true,
+			idWirePayload: func(tag string) string {
+				lit := "Net)\r\nEase"
+				return fmt.Sprintf("* ID (\"name\" {%d}\r\n%s \"version\" \"2.0\")\r\n%s OK ID completed\r\n", len(lit), lit, tag)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			host := fmt.Sprintf("imap.%s.test", strings.ReplaceAll(tc.name, "_", "-"))
+			cert, pool := newTestIMAPCert(t, host)
+
+			rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			tlsLn := tls.NewListener(rawLn, &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			})
+			t.Cleanup(func() { _ = tlsLn.Close() })
+
+			go func() {
+				for {
+					c, aErr := tlsLn.Accept()
+					if aErr != nil {
+						return
+					}
+					go func(conn net.Conn) {
+						defer conn.Close()
+						_, _ = conn.Write([]byte("* OK IMAP4rev1 ready\r\n"))
+						br := bufio.NewReader(conn)
+						for {
+							rawLine, rErr := br.ReadString('\n')
+							if rErr != nil {
+								return
+							}
+							trimmed := strings.TrimRight(rawLine, "\r\n")
+							parts := strings.SplitN(trimmed, " ", 2)
+							if len(parts) < 2 {
+								continue
+							}
+							tag, cmd := parts[0], parts[1]
+							up := strings.ToUpper(cmd)
+							switch {
+							case strings.HasPrefix(up, "CAPABILITY"):
+								_, _ = conn.Write([]byte("* CAPABILITY IMAP4rev1 ID\r\n" + tag + " OK CAPABILITY\r\n"))
+							case strings.HasPrefix(up, "LOGIN "):
+								_, _ = conn.Write([]byte(tag + " OK LOGIN\r\n"))
+							case strings.HasPrefix(up, "ID "):
+								// Write the entire response in a single write (merged packet) or let client read 1-byte chunks.
+								_, _ = conn.Write([]byte(tc.idWirePayload(tag)))
+							case strings.HasPrefix(up, "EXAMINE "):
+								_, _ = conn.Write([]byte("* 0 EXISTS\r\n* OK [UIDVALIDITY 777] ok\r\n* OK [UIDNEXT 1] ok\r\n" + tag + " OK [READ-ONLY] EXAMINE\r\n"))
+							case strings.HasPrefix(up, "LOGOUT"):
+								_, _ = conn.Write([]byte("* BYE\r\n" + tag + " OK LOGOUT\r\n"))
+								return
+							default:
+								_, _ = conn.Write([]byte(tag + " BAD unexpected: " + cmd + "\r\n"))
+							}
+						}
+					}(c)
+				}
+			}()
+
+			addr := rawLn.Addr().String()
+			_, portStr, _ := net.SplitHostPort(addr)
+			var port int
+			_, _ = fmt.Sscanf(portStr, "%d", &port)
+
+			js := `export function sync() { return host.imap.poll({ mailbox: "INBOX" }); }`
+			sb := buildTestIMAPSandbox(t, js, host, port, "alice@example.com", "pw-id", pool, addr, func(o *SandboxOptions) {
+				if tc.fragmentOneBy1 {
+					origDial := o.RawDialContext
+					o.RawDialContext = func(ctx context.Context, network, a string) (net.Conn, error) {
+						c, dErr := origDial(ctx, network, a)
+						if dErr != nil {
+							return nil, dErr
+						}
+						return &oneByteReadConn{Conn: c}, nil
+					}
+				}
+			})
+
+			resRaw, callErr := sb.Call(context.Background(), "sync", map[string]any{})
+			if callErr != nil {
+				t.Fatalf("IMAP poll with %s failed: %v", tc.name, callErr)
+			}
+			resObj := mustJSONMap(t, resRaw)
+			if toInt64(resObj["uid_validity"]) != 777 {
+				t.Fatalf("expected uid_validity=777, got %#v", resObj)
+			}
+		})
+	}
+}
+
+func TestIMAPP14_SOCKS5HandshakeCancelWithinOneSecond(t *testing.T) {
+	// Local TCP proxy that accepts TCP connections and hangs forever during SOCKS5 handshake.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stalled socks5 proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	accepted := make(chan struct{}, 2)
+	var acceptedConns sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			acceptedConns.Lock()
+			conns = append(conns, c)
+			acceptedConns.Unlock()
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			// Intentionally never reply to SOCKS5 greeting -> simulate stalled proxy.
+		}
+	}()
+	t.Cleanup(func() {
+		acceptedConns.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		acceptedConns.Unlock()
+	})
+
+	for _, scheme := range []string{"socks5", "socks5h"} {
+		t.Run(scheme, func(t *testing.T) {
+			ep := &ApprovedIMAPEndpoint{
+				Host:      "imap.stalled-socks.example",
+				Port:      993,
+				SecretRef: "imap_password",
+			}
+			ng, err := NewNetworkGuard(NetworkPolicy{
+				InstanceID:                   "inst-stalled-socks",
+				ApprovedIMAPEndpoint:         ep,
+				IMAPCredentialBoundEndpoint:  ep.EndpointKey(),
+				IMAPCredentialBoundSecretRef: ep.SecretRef,
+				ProxyMode:                    domain.NetworkProxyModeManual,
+				ProxyURL:                     fmt.Sprintf("%s://%s", scheme, ln.Addr().String()),
+			})
+			if err != nil {
+				t.Fatalf("NewNetworkGuard: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			errCh := make(chan error, 1)
+			go func() {
+				_, dErr := ng.DialGuardedTLS(ctx, *ep)
+				errCh <- dErr
+			}()
+
+			select {
+			case <-accepted:
+			case <-time.After(2 * time.Second):
+				cancel()
+				t.Fatal("timed out waiting for proxy TCP accept")
+			}
+
+			cancelAt := time.Now()
+			cancel()
+			select {
+			case dialErr := <-errCh:
+				elapsed := time.Since(cancelAt)
+				if dialErr == nil {
+					t.Fatal("expected DialGuardedTLS to fail on canceled stalled SOCKS5 handshake")
+				}
+				if elapsed > time.Second {
+					t.Fatalf("SOCKS5 handshake cancel took %v (> 1s)", elapsed)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("DialGuardedTLS remained blocked > 2s after context cancellation during SOCKS5 handshake")
 			}
 		})
 	}

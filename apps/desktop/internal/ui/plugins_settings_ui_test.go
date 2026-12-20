@@ -290,7 +290,7 @@ func TestPR4cPluginsImportReviewSecretsConfigReauthorizeAndF7ZeroExecution(t *te
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// Verify Target installed AND write-only secrets NEVER echoed anywhere in UI!
 	if !tt.HasText("已配置") {
@@ -387,7 +387,7 @@ func TestPR4cPluginsImportReviewSecretsConfigReauthorizeAndF7ZeroExecution(t *te
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装 for source: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// Run TestConnection and SyncNow on Source.
 	if err := tt.Click("plugin-test-connection"); err != nil {
@@ -455,7 +455,7 @@ func TestPR4cPluginsImportReviewSecretsConfigReauthorizeAndF7ZeroExecution(t *te
 	if err := tt.Click("确认重新授权"); err != nil {
 		t.Fatalf("click 确认重新授权: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 	if !tt.HasText("制品校验已恢复正常") {
 		t.Fatalf("expected reauthorization success banner, texts: %v", tt.Texts())
 	}
@@ -572,7 +572,7 @@ export async function sync() { return { committed: 0 }; }
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	list, err := svc.ListPlugins(context.Background(), nil)
 	if err != nil || len(list) != 1 {
@@ -634,7 +634,7 @@ func TestPR4cExternalMCPSettingsFullLifecycleMaskCopyRotateAndRevoke(t *testing.
 	if err := tt.Click("mcp-toggle-btn"); err != nil {
 		t.Fatalf("click mcp-toggle-btn to enable: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	st := svc.MCPStatus()
 	if !st.Enabled || st.Endpoint == "" {
@@ -1365,7 +1365,7 @@ func TestPR4cR2AuthBindingsFullFiveTupleReviewAndReauthDiff(t *testing.T) {
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// 2. Modify ONLY AuthBindings (same version 1.0.0; only path_prefixes & query rules changed) on disk!
 	_ = writeCustomAuthBindingPlugin(t, dir, "probe-source.ts", "1.0.0", "/v2/admin", false, []string{"cursor", "limit"})
@@ -1587,7 +1587,7 @@ func TestPR4cR4InstallNewInstanceClearsAndIsolatesSecretDrafts(t *testing.T) {
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装 for B: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	// 3. Instance B is now selected; clicking "保存凭据" without typing MUST fail with "请输入「webhook_token」的新凭据值"
 	// proving Instance B's secret input is strictly empty (zero leakage of Instance A's draft!).

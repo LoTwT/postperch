@@ -10,7 +10,7 @@
 2. [Manifest Schema、生命周期 Hooks 与宿主 API 契约](#2-manifest-schema生命周期-hooks-与宿主-api-契约)
 3. [执行生命周期、可证伪超时与双轨内存护栏](#3-执行生命周期可证伪超时与双轨内存护栏)
 4. [安全网络、R2-a 受控解压、五元组凭据注入与全出口脱敏](#4-安全网络r2-a-受控解压五元组凭据注入与全出口脱敏)
-5. [Source / Target 宿主托管、三大真实插件映射与 Canary 隔离](#5-source--target-宿主托管三大真实插件映射与-canary-隔离)
+5. [Source / Target 宿主托管、四款官方插件映射与 Canary 隔离](#5-source--target-宿主托管四款官方插件映射与-canary-隔离)
 6. [历史发现追溯表（R1–R7、F1–F20 与规格修订项）](#6-历史发现追溯表r1r7f1f20-与规格修订项)
 
 ---
@@ -287,7 +287,7 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 
 ---
 
-## 5. Source / Target 宿主托管、三大真实插件映射与 Canary 隔离
+## 5. Source / Target 宿主托管、四款官方插件映射与 Canary 隔离
 
 ### 5.1 Source 调度与 Target Runner 宿主托管
 
@@ -302,7 +302,7 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
   - 与 [desktop.md 第 4.5 节](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b) 的 `R5-a`/`R5-b` 规则无缝协同：发送前检测到目标已软删或 `config_revision` 变更时**绝不发起出站请求**，并统一调用 `evaluateRetryEligibility` 依据数据库持久化的历史 `send_attempted` 结算（仅 `!send_attempted` 结算 `failed`；若前一次尝试已持久化 `send_attempted == true`——含 `delivery_id` 超时退回 `pending` 后再次领单前发生配置变更的跨重试场景——或发送中/崩溃后发生配置变更与删除，一律结算 `unknown`）；
   - 优雅退出时停止新领单，等待在途 `deliver` 在有界窗口内完成并提交回执后再关闭。
 
-### 5.2 三大真实插件契约映射矩阵（防 M6 返工硬约束）
+### 5.2 四款官方插件契约映射矩阵（防 M6 返工硬约束）
 
 底座契约（`PR-3a`/`PR-3b`）、阶段 B–C 扩展及邮件路线 1（`PR-1` / `PR-2`）已完整支撑全部四款官方业务插件（`github-source v1.2.0`、`imap-source v1.0.0`、`rss-source v1.0.0`、`webhook-target v1.0.0`）的业务与安全需求：
 
@@ -345,7 +345,7 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 | **`R2`（`R2-a`）** | 五元组精确凭据绑定（含精确路径、双流路径与已核验 `repo_id` 派生路径）；宿主统一受控解压（`DisableCompression: true`、压缩与解压双阶段硬上限含多成员 gzip 边界、检查全部 `Content-Encoding` 头拒未知/堆叠、`statusText` 脱敏） | [§4.3](#43-r2-a-宿主统一受控解压与双阶段硬字节上限r2-a--f20)、[§4.4](#44-五元组凭据注入与全出口统一脱敏r2--r2-b) | `PR-3a` | 单测覆盖合法元数据/双流/已核验 `repo_id` 注入与跨仓/相似前缀/未核验 `repo_id`/任一维失配拒注；`gzip`/`deflate` 解压后脱敏与 `statusText` 脱敏；多成员 gzip 炸弹返 `ErrResponseTooLarge`、多头/堆叠/`br` 返 `ErrUnsupportedEncoding` 且断言响应零暴露 JS、无后续请求、按可能已发送处理 |
 | **`R2`（`R2-b`）** | JS 内部非可逆 SHA-256 探针验密（防外层返回值脱敏掩盖入站泄漏）、SQLite 重读非空回执脱敏、无网络独立出口脱敏（含原文/混合 `%XX`/`%25XX`/Base64） | [§4.4](#44-五元组凭据注入与全出口统一脱敏r2--r2-b) | `PR-3a`、`PR-3b` | 宿主随机假密钥 + JS SHA-256 入站探针 + 无网络独立出口脱敏测试（覆盖日志、KV、消息、检查点、非空 SQLite 回执、同步/异步错误） |
 | **`R3`** | IP 级 SSRF 与分层重定向精确哨兵断言（`ErrSSRFBlocked` / `ErrDomainDenied` / `ErrRedirectBlocked`）、前置被拒目标零到达计数，以及合规条件请求 `304 Not Modified` 放行 | [§4.1](#41-dialcontext-ip-级-ssrf-防护受控代理与-tun-fake-ip-策略r3--m6-1d)、[§4.2](#42-分层重定向策略区分实际重定向与-304-not-modified) | `PR-3a` | 直连/DNS 重绑定（loopback/私网/metadata/CGNAT）、未声明域名、允许域名 302 跳至内网/未声明域名与带凭据 `301`/`302`/`307`/`308` 精确哨兵断言 + 被拒目标命中计数 `== 0`；带 `If-None-Match` 条件请求返回 `304` 放行且不跟随 `Location` |
-| **`R4`** | GitHub 形态探针直连真实 SQLite `CommitSourceBatch`（快照变化、中途故障回滚、重放与旧 revision 冲突拒绝） | [§2.3](#23-宿主注入-api-签名方向)、[§5.2](#52-三大真实插件契约映射矩阵防-m6-返工硬约束) | `PR-3b` | 真实 SQLite 集成测试：首轮故障回滚（0 行 0 事件）→ 重放成功 → 快照增量去重 → 旧 `expectedRevision` 返冲突 |
+| **`R4`** | GitHub 形态探针直连真实 SQLite `CommitSourceBatch`（快照变化、中途故障回滚、重放与旧 revision 冲突拒绝） | [§2.3](#23-宿主注入-api-签名方向)、[§5.2](#52-四款官方插件契约映射矩阵防-m6-返工硬约束) | `PR-3b` | 真实 SQLite 集成测试：首轮故障回滚（0 行 0 事件）→ 重放成功 → 快照增量去重 → 旧 `expectedRevision` 返冲突 |
 | **`R5`（`R5-a`）** | `target_configs` tombstone 软删 + 不可复用 `instance_id` + 事务内严格单调递增 `config_revision`（防删除同名重建改投新目的地） | [desktop.md §4.5](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b) | `PR-1b`、`PR-3b` | 单测覆盖复用/回退 `config_revision` 拒返冲突、向已软删目标建单返 `not_found`、删除并同名重建生成新 `instance_id` 且旧交付零命中新目的地 |
 | **`R5`（`R5-b`）** | 持久化单调「可能已发送」事实 `send_attempted`，统一 `DeliveryAbandon`/租约过期/发送前配置失配/重启恢复的重试资格（曾可能发出的交付在配置变更/缺失时一律结算 `unknown`） | [desktop.md §4.5](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b)、[§5.1](#51-source-调度与-target-runner-宿主托管) | `PR-1b`、`PR-3b` | 状态机全矩阵测试：`!send_attempted` 发送前配置失配结算 `failed`；**在原目标配置失配、变更或删除的前提下**，`send_attempted == true` 时无论处于跨重试发送前配置失配（首次发包超时退回 `pending` 后配置变更/软删，二次发送前零出站结算 `unknown`）、发送中失配、租约过期还是重启恢复均结算 `unknown` 且目标 B 零命中；当原目标配置仍匹配时，继续按统一重试矩阵执行（如 `delivery_id` 未达重试上限时租约过期退回 `pending`） |
 | **`R6`** | 写事务内先执行人工分拣保护再执行 `triage_revision` CAS；外部 MCP 强制 `actor="agent"` 且排除 `override_human`；严格区分 `preserve`/`clear`/`set` 三态补丁 | [desktop.md §4.4](desktop.md#44-实体分拣联动矩阵防绕过人工保护与三态字段补丁r6--阶段-b)、[desktop.md §5.3](desktop.md#53-外部-mcp-工具白名单与资源-uri-白名单) | `PR-1a`、`PR-2b`、`PR-4a` | 领域单测 + 真实 TS MCP Client 互操作测试 + UI 冲突覆盖二次 CAS 测试 |
@@ -359,7 +359,7 @@ M1 实测证实 `moejs` 存在两类内存超限路径，宿主必须双轨覆�
 | **`F2`** | 区分 `ui.Tester` 测试剪贴板与 macOS 系统剪贴板，M4/M5 完成实机系统剪贴板与真实中文 IME 点验 | [desktop.md §6.3](desktop.md#63-不可破坏的人机协作与输入交互不变量) | `PR-4a`、`PR-5` | `PR-4a` 测试注释明确口径；`PR-5` 实机验收记录中文 IME 选词上屏与跨应用 `Cmd+C/V` 点验结果 |
 | **`F3`** | 无损标签视觉辨识度（防 `\n` 替为 `↵` 与字面 `↵` 混淆、首尾空格不可见），提供精确原值查看/编辑并验证超长单标签与 `900px` 编辑态 | [desktop.md §6.3](desktop.md#63-不可破坏的人机协作与输入交互不变量) | `PR-4a` | UI 测试覆盖含 `\n`、`↵`、首尾空格、逗号、超长标签的原值无损展示/编辑及 `900px` 布局无溢出 |
 | **`F4`** | 长文末尾分拣操作可达性（提供快捷聚焦或可持续访问的分拣入口） | [desktop.md §6.3](desktop.md#63-不可破坏的人机协作与输入交互不变量) | `PR-4a` | UI 验证长文滚动顶部即可通过固定操作栏或快捷键直达分拣操作 |
-| **`F5`** | XML 性能计时口径与完整探针耗时区分，并对解析条目数、末尾条目与摘要哈希加显式断言 | [§5.2](#52-三大真实插件契约映射矩阵防-m6-返工硬约束) | `PR-3a` / M6 RSS | 基准测试单独记录纯 XML 解析毫秒数并校验完整条目计数、末尾条目字段与 SHA-256 摘要 |
+| **`F5`** | XML 性能计时口径与完整探针耗时区分，并对解析条目数、末尾条目与摘要哈希加显式断言 | [§5.2](#52-四款官方插件契约映射矩阵防-m6-返工硬约束) | `PR-3a` / M6 RSS | 基准测试单独记录纯 XML 解析毫秒数并校验完整条目计数、末尾条目字段与 SHA-256 摘要 |
 | **`F6`** | goroutine/资源回收断言须记录多轮运行后稳定趋势，不将宽容余量表述为严格零泄漏 | [§3.2](#32-统一任务上下文rungen-代次与可证伪超时语义)、[desktop.md §7.1](desktop.md#71-m1-多口径实测资源基线与阈值分级) | `PR-3a`、`PR-5` | 多轮（≥3 个采样段）超时/压测循环，记录各轮基线并断言无单调递增泄漏 |
 | **`F7`** | TS 与 Desktop 数据库不双向共写（用户拍板破坏性独立新 Schema，无旧 TS `v1` 导入） | [desktop.md §1.2](desktop.md#12-能力与行为对照表零假功能红线)、[desktop.md §4.1](desktop.md#41-破坏性独立-desktop-schemav5与有序迁移校验) | `PR-0`、`PR-1a`、`PR-2a` | 数据目录物理隔离校验，确认 Desktop 不读写旧 TS 数据库路径 |
 | **`F8`** | 租约过期状态机完整覆盖 `delivery_id` 按剩余尝试退回 `pending` vs `unknown`，以及 `delivery_report` 已接受终态的相同载荷重试与冲突载荷分支 | [desktop.md §4.3](desktop.md#43-规范化-json-深度等价比较归属纠偏)、[desktop.md §4.5](desktop.md#45-交付目标绑定与单调发送事实r5-a--r5-b) | `PR-1b` | 单元测试全分支覆盖（含大整数精度 `9007199254740992` vs `9007199254740993` 冲突校验） |

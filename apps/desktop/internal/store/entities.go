@@ -866,10 +866,25 @@ func (s *SQLiteStore) entityTriageTx(
 			}
 		}
 	} else {
-		actor := validated.Actor
-		nextTriagedBy = &actor
-		triagedAt := nowISO
-		nextTriagedAt = &triagedAt
+		if validated.TriageStatus == current.TriageStatus {
+			if !summaryChanged && !labelsChanged {
+				return current, false, nil
+			}
+			// Preserve human ownership when the human explicitly returned the entity to untriaged
+			// and the agent only enriches summary/labels without changing triage_status, so
+			// auto_archive_on_terminal continues to respect human protection.
+			if current.TriagedBy == nil || *current.TriagedBy != domain.TriageActorHuman {
+				actor := validated.Actor
+				nextTriagedBy = &actor
+				triagedAt := nowISO
+				nextTriagedAt = &triagedAt
+			}
+		} else {
+			actor := validated.Actor
+			nextTriagedBy = &actor
+			triagedAt := nowISO
+			nextTriagedAt = &triagedAt
+		}
 	}
 
 	if current.TriageStatus == validated.TriageStatus &&

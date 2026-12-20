@@ -152,6 +152,10 @@ type AppService struct {
 	secondInstanceSubs callbackList[SecondInstanceHandler]
 	retentionHooks     callbackList[func(domain.RetentionRunSummary)]
 
+	resumeMu     sync.Mutex
+	resumeClosed bool
+	resumeWG     sync.WaitGroup
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -839,12 +843,23 @@ func (a *AppService) OnSecondInstance(fn SecondInstanceHandler) func() {
 }
 
 func (a *AppService) handleResume() {
-	if a.leaseTimer != nil {
-		invokeSafe(a.leaseTimer.OnResume)
+	a.resumeMu.Lock()
+	if a.resumeClosed {
+		a.resumeMu.Unlock()
+		return
 	}
-	for _, fn := range a.resumeHooks.snapshot() {
-		invokeSafe(fn)
-	}
+	a.resumeWG.Add(1)
+	a.resumeMu.Unlock()
+
+	go func() {
+		defer a.resumeWG.Done()
+		if a.leaseTimer != nil {
+			invokeSafe(a.leaseTimer.OnResume)
+		}
+		for _, fn := range a.resumeHooks.snapshot() {
+			invokeSafe(fn)
+		}
+	}()
 }
 
 func (a *AppService) handleSecondInstance(args []string, workingDir string) {
@@ -872,6 +887,13 @@ func (a *AppService) Close() error {
 		a.secondInstanceSubs.clear()
 		a.retentionHooks.clear()
 
+		if a.unsubResume != nil {
+			a.unsubResume()
+		}
+		a.resumeMu.Lock()
+		a.resumeClosed = true
+		a.resumeMu.Unlock()
+
 		if len(shutdownHooks) > 0 {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownHookTTL)
 			for i := len(shutdownHooks) - 1; i >= 0; i-- {
@@ -881,6 +903,10 @@ func (a *AppService) Close() error {
 			cancel()
 		}
 
+		// Wait for any in-flight background OnResume goroutine after shutdown hooks have
+		// canceled plugin scheduler work, strictly before stopping leaseTimer or closing SQLite.
+		a.resumeWG.Wait()
+
 		if a.mcp != nil {
 			mcpShutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownHookTTL)
 			if err := a.mcp.Close(mcpShutdownCtx); err != nil {
@@ -889,9 +915,6 @@ func (a *AppService) Close() error {
 			cancel()
 		}
 
-		if a.unsubResume != nil {
-			a.unsubResume()
-		}
 		if a.unsubSecondInstance != nil {
 			a.unsubSecondInstance()
 		}

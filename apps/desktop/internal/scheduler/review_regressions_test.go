@@ -2084,7 +2084,17 @@ export async function deliver() { throw new Error("js target leaked %s"); }
 			if strings.Contains(string(gotDel.ErrorJSON), tgtSecret) {
 				t.Fatalf("R6 violation: secret leaked in deliveries.error_json: %s", string(gotDel.ErrorJSON))
 			}
-			if !strings.Contains(string(gotDel.ErrorJSON), safeRedactionUnavailableSummary) {
+			if failAtCall == 2 {
+				// Pre-sandbox ErrRedactionUnavailable releases unsent claim back to pending (P1-7)
+				// and records fixed safe summary in diagnostics with zero secret leakage.
+				if gotDel.Status != domain.DeliveryStatusPending || gotDel.AttemptCount != 0 {
+					t.Fatalf("expected pre-sandbox ErrRedactionUnavailable to release claim back to pending (0 attempts), got status=%q attempts=%d", gotDel.Status, gotDel.AttemptCount)
+				}
+				runs := mgr.GetDiagnostics(tgtInst.InstanceID).Runs
+				if len(runs) == 0 || !strings.Contains(runs[len(runs)-1].ErrorSummary, safeRedactionUnavailableSummary) {
+					t.Fatalf("expected fixed safe summary in target diagnostics for pre-sandbox ErrRedactionUnavailable, got %+v", runs)
+				}
+			} else if !strings.Contains(string(gotDel.ErrorJSON), safeRedactionUnavailableSummary) {
 				t.Fatalf("expected fixed safe summary in deliveries.error_json, got %s", string(gotDel.ErrorJSON))
 			}
 			reloadedTgt, err := mgr.GetPlugin(ctx, tgtInst.InstanceID)

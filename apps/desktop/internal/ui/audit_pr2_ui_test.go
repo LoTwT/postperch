@@ -3,15 +3,21 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/LoTwT/postperch/apps/desktop/internal/application"
+	"github.com/LoTwT/postperch/apps/desktop/internal/buildinfo"
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/mcpserver"
+	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	mygoui "github.com/egoist/mygo/ui"
 )
 
@@ -359,12 +365,12 @@ func TestAuditPR2_P2_15_MCPNoOpCopyBoundedTitleCacheAndJumpNavigation(t *testing
 	// 1. Same-address EnableMCP no-op displays unchanged-token feedback instead of claiming a new token.
 	ctrl.NavigateToSection(SectionMCP)
 	ctrl.mcpSettings.Enable()
-	tt.Frame()
+	waitForInboxIdle(t, tt, view)
 	if !strings.Contains(ctrl.mcpSettings.feedbackMsg.Peek(), "全新高熵访问令牌") {
 		t.Fatalf("expected initial Enable feedback, got %q", ctrl.mcpSettings.feedbackMsg.Peek())
 	}
 	ctrl.mcpSettings.Enable()
-	tt.Frame()
+	waitForInboxIdle(t, tt, view)
 	if !strings.Contains(ctrl.mcpSettings.feedbackMsg.Peek(), "保持不变") {
 		t.Fatalf("P2-15: same-address Enable no-op should say token unchanged, got %q", ctrl.mcpSettings.feedbackMsg.Peek())
 	}
@@ -495,4 +501,290 @@ func TestAuditPR2_P1_17_LoadMoreRaceWithRetentionPruneCatchUp(t *testing.T) {
 	if got := len(ctrl.listState.Peek().entities); got != 0 {
 		t.Fatalf("P1-17: LoadMore racing with retention prune left %d stale archived items, want 0", got)
 	}
+}
+
+// TestHardeningPRB_P1_6_MCPEnableAsyncSingleFlightAndAntiReentry verifies P1-6:
+// mcpSettingsController.Enable runs asynchronously off the UI thread with single-flight
+// opRunning protection so rapid duplicate calls cannot re-enter EnableMCP concurrently.
+func TestHardeningPRB_P1_6_MCPEnableAsyncSingleFlightAndAntiReentry(t *testing.T) {
+	svc := newTestAppService(t, "0.0.1-dev.0")
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{}, 1280, 800)
+	ctrl := view.controller()
+	ctrl.NavigateToSection(SectionMCP)
+	tt.Frame()
+
+	// Fire multiple back-to-back Enable() calls on the UI thread before pumping frames.
+	// Only the first call may acquire opRunning and spawn an async op.
+	ctrl.mcpSettings.Enable()
+	if !ctrl.mcpSettings.opRunning.Load() || !ctrl.mcpSettings.opInFlight.Peek() {
+		t.Fatal("expected first Enable() to acquire opRunning and set opInFlight=true asynchronously")
+	}
+	inFlightAfterFirst := ctrl.asyncInFlight.Load()
+	ctrl.mcpSettings.Enable()
+	ctrl.mcpSettings.Enable()
+	ctrl.mcpSettings.ToggleEnabled()
+	if ctrl.asyncInFlight.Load() != inFlightAfterFirst {
+		t.Fatalf("re-entrant Enable/ToggleEnabled spawned duplicate async op: before=%d after=%d",
+			inFlightAfterFirst, ctrl.asyncInFlight.Load())
+	}
+
+	waitForInboxIdle(t, tt, view)
+	if ctrl.mcpSettings.opRunning.Load() || ctrl.mcpSettings.opInFlight.Peek() {
+		t.Fatal("expected opRunning/opInFlight cleared after async Enable completed")
+	}
+	st := svc.MCPStatus()
+	if !st.Enabled || st.Endpoint == "" {
+		t.Fatalf("expected MCP enabled after async Enable, got %+v", st)
+	}
+	if !strings.Contains(ctrl.mcpSettings.feedbackMsg.Peek(), "全新高熵访问令牌") {
+		t.Fatalf("unexpected feedback after async Enable: %q", ctrl.mcpSettings.feedbackMsg.Peek())
+	}
+}
+
+type r2CountingKeychain struct {
+	stubKeychain
+	setCount atomic.Int64
+}
+
+func (k *r2CountingKeychain) Set(key string, value []byte) error {
+	k.setCount.Add(1)
+	return k.stubKeychain.Set(key, value)
+}
+
+// TestHardeningPRB_R2_AppServiceCloseBlocksEnableAndRotateMCP verifies R2 end-to-end:
+// After ctrl.Close() + svc.Close(), EnableMCP (with canceled or active ctx) and RotateMCPToken
+// fail immediately without writing to Keychain or starting a TCP listener.
+func TestHardeningPRB_R2_AppServiceCloseBlocksEnableAndRotateMCP(t *testing.T) {
+	kc := &r2CountingKeychain{}
+	svc, err := application.NewAppService(context.Background(), application.Options{
+		BuildInfo: &buildinfo.Info{
+			ProductVersion: "0.0.1-dev.0",
+			ShortVersion:   "0.0.1",
+			CommitSHA:      "test-sha",
+			Injected:       true,
+		},
+		Paths:          application.PathOptions{DataDir: t.TempDir()},
+		SecretsOptions: secrets.Options{Keychain: kc},
+		Power:          application.NoopPowerController{},
+		Autostart:      stubAutostart{},
+	})
+	if err != nil {
+		t.Fatalf("NewAppService: %v", err)
+	}
+
+	_, view := mountObservableMainView(t, svc, MainViewOptions{}, 1280, 800)
+	ctrl := view.controller()
+
+	// Shut down UI controller and AppService cleanly.
+	ctrl.Close()
+	if err := svc.Close(); err != nil {
+		t.Fatalf("svc.Close: %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := svc.EnableMCP(canceledCtx, mcpserver.EnableOptions{Host: mcpserver.DefaultHost, Port: 0}); err == nil {
+		t.Fatal("R2: expected EnableMCP(canceledCtx) after svc.Close to fail")
+	}
+	if _, err := svc.EnableMCP(context.Background(), mcpserver.EnableOptions{Host: mcpserver.DefaultHost, Port: 0}); !errors.Is(err, mcpserver.ErrControllerClosed) {
+		t.Fatalf("R2: expected EnableMCP after svc.Close to return ErrControllerClosed, got %v", err)
+	}
+	if _, err := svc.RotateMCPToken(canceledCtx); err == nil {
+		t.Fatal("R2: expected RotateMCPToken(canceledCtx) after svc.Close to fail")
+	}
+	if _, err := svc.RotateMCPToken(context.Background()); !errors.Is(err, mcpserver.ErrControllerClosed) {
+		t.Fatalf("R2: expected RotateMCPToken after svc.Close to return ErrControllerClosed, got %v", err)
+	}
+	if kc.setCount.Load() != 0 {
+		t.Fatalf("R2: closed AppService wrote %d Keychain entries, want 0", kc.setCount.Load())
+	}
+	if st := svc.MCPStatus(); st.Enabled || st.Port != 0 {
+		t.Fatalf("R2: closed AppService started MCP listener: %+v", st)
+	}
+}
+
+type r3BlockingKeychain struct {
+	stubKeychain
+	enteredSet chan struct{}
+	releaseSet chan struct{}
+	failErr    error
+	once       sync.Once
+}
+
+func (k *r3BlockingKeychain) Set(key string, value []byte) error {
+	k.once.Do(func() {
+		close(k.enteredSet)
+		<-k.releaseSet
+	})
+	if k.failErr != nil {
+		return k.failErr
+	}
+	return k.stubKeychain.Set(key, value)
+}
+
+// TestHardeningPRB_R3_ReviewModalBlocksEscapeAndReentryDuringAsyncSubmit verifies R3:
+//  1. Pressing KeyEscape during an in-flight async ConfirmReview cannot dismiss the modal.
+//  2. Opening another plugin preview (Plugin B / picker / official catalog) while Plugin A is
+//     actively submitting is blocked with zero cross-contamination.
+//  3. When async install fails, the modal remains open displaying the error; dismissing via
+//     KeyEscape once idle closes the modal and wipes all plaintext reviewSecretInputs.
+func TestHardeningPRB_R3_ReviewModalBlocksEscapeAndReentryDuringAsyncSubmit(t *testing.T) {
+	kc := &r3BlockingKeychain{
+		enteredSet: make(chan struct{}),
+		releaseSet: make(chan struct{}),
+		failErr:    errors.New("simulated keychain lock failure"),
+	}
+	svc, err := application.NewAppService(context.Background(), application.Options{
+		BuildInfo: &buildinfo.Info{
+			ProductVersion: "0.0.1-dev.0",
+			ShortVersion:   "0.0.1",
+			CommitSHA:      "test-sha",
+			Injected:       true,
+		},
+		Paths:          application.PathOptions{DataDir: t.TempDir()},
+		SecretsOptions: secrets.Options{Keychain: kc},
+		Power:          application.NoopPowerController{},
+		Autostart:      stubAutostart{},
+	})
+	if err != nil {
+		t.Fatalf("NewAppService: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := svc.Close(); err != nil {
+			t.Errorf("svc.Close: %v", err)
+		}
+	})
+
+	tmpDir := t.TempDir()
+	pluginA := filepath.Join(tmpDir, "plugin-a.js")
+	pluginB := filepath.Join(tmpDir, "plugin-b.js")
+	srcA := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "test.r3.plugin.a",
+  "name": "Plugin A",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "secrets": ["api_secret"],
+    "network": {}
+  }
+}
+*/
+export async function sync() { return { committed: 0 }; }
+`
+	srcB := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "test.r3.plugin.b",
+  "name": "Plugin B",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "secrets": ["other_secret"],
+    "network": {}
+  }
+}
+*/
+export async function sync() { return { committed: 0 }; }
+`
+	if err := os.WriteFile(pluginA, []byte(srcA), 0o600); err != nil {
+		t.Fatalf("write pluginA: %v", err)
+	}
+	if err := os.WriteFile(pluginB, []byte(srcB), 0o600); err != nil {
+		t.Fatalf("write pluginB: %v", err)
+	}
+
+	pickerCalled := atomic.Bool{}
+	tt, view := mountObservableMainView(t, svc, MainViewOptions{
+		PickPluginFile: func() (string, error) {
+			pickerCalled.Store(true)
+			return pluginB, nil
+		},
+	}, 1280, 800)
+	ctrl := view.controller()
+	ctrl.NavigateToSection(SectionPlugins)
+	tt.Frame()
+
+	// Open Plugin A preview and fill a plaintext secret.
+	ctrl.plugins.OpenInstallPreview(pluginA)
+	tt.Frame()
+	if !ctrl.plugins.reviewOpen.Peek() || ctrl.plugins.reviewState.Peek() == nil {
+		t.Fatal("expected Plugin A review modal open")
+	}
+	genA := ctrl.plugins.reviewState.Peek().Generation
+	ctrl.plugins.reviewSecretInputs["api_secret"].Set("top-secret-r3-plaintext")
+	tt.Frame()
+
+	// Start async ConfirmReview — blocks inside r3BlockingKeychain.Set.
+	ctrl.plugins.ConfirmReview()
+	select {
+	case <-kc.enteredSet:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async ConfirmReview to enter Keychain Set")
+	}
+
+	if !ctrl.plugins.reviewSubmitting.Load() {
+		t.Fatal("expected reviewSubmitting == true while install is in flight")
+	}
+
+	// Probe 1: KeyEscape MUST NOT dismiss the modal while submitting.
+	tt.Key(0, mygoui.KeyEscape)
+	tt.Frame()
+	if !ctrl.plugins.reviewOpen.Peek() {
+		t.Fatal("R3: KeyEscape dismissed review modal while ConfirmReview was actively submitting")
+	}
+
+	// Probe 2: Attempt to open Plugin B / file picker / official catalog / reauth MUST be blocked with zero cross-contamination.
+	ctrl.plugins.OpenInstallPreview(pluginB)
+	ctrl.plugins.PickAndPreviewPlugin()
+	ctrl.plugins.OpenOfficialCatalogImport("official.rss.source")
+	ctrl.plugins.OpenReauthorizePreview("some-other-inst")
+	tt.Frame()
+
+	if pickerCalled.Load() {
+		t.Fatal("R3: PickAndPreviewPlugin ran while ConfirmReview was submitting")
+	}
+	rs := ctrl.plugins.reviewState.Peek()
+	if rs == nil || rs.Generation != genA || rs.Preview.Manifest.ID != "test.r3.plugin.a" {
+		t.Fatalf("R3: review modal cross-contaminated while submitting: got %+v (want gen=%d pluginA)", rs, genA)
+	}
+
+	// Release Keychain Set with simulated failure and wait for async completion.
+	close(kc.releaseSet)
+	waitForInboxIdle(t, tt, view)
+	tt.Frame()
+
+	if ctrl.plugins.reviewSubmitting.Load() || ctrl.plugins.reviewBusy.Peek() {
+		t.Fatal("expected reviewSubmitting and reviewBusy cleared after failure")
+	}
+	if !ctrl.plugins.reviewOpen.Peek() {
+		t.Fatal("R3: review modal should remain open to show install error after failure")
+	}
+	if errTxt := ctrl.plugins.reviewError.Peek(); !strings.Contains(errTxt, "安装插件失败") {
+		t.Fatalf("R3: expected install failure message in reviewError, got %q", errTxt)
+	}
+
+	// Probe 3: Once idle, KeyEscape cleanly dismisses the modal AND wipes plaintext reviewSecretInputs.
+	secretSig := ctrl.plugins.reviewSecretInputs["api_secret"]
+	tt.Key(0, mygoui.KeyEscape)
+	tt.Frame()
+	if ctrl.plugins.reviewOpen.Peek() {
+		t.Fatal("expected KeyEscape to close idle review modal")
+	}
+	if ctrl.plugins.reviewState.Peek() != nil {
+		t.Fatal("expected reviewState cleared after idle KeyEscape dismissal")
+	}
+	if secretSig.Peek() != "" {
+		t.Fatalf("R3: plaintext secret leaked after KeyEscape dismissal: sig=%q", secretSig.Peek())
+	}
+	for k, sig := range ctrl.plugins.reviewSecretInputs {
+		if sig.Peek() != "" {
+			t.Fatalf("R3: reviewSecretInputs[%q] leaked plaintext %q after dismissal", k, sig.Peek())
+		}
+	}
+	assertReactiveHygiene(t, tt)
 }

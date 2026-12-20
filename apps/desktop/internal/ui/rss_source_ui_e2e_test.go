@@ -146,7 +146,7 @@ func TestOfficialRSSSourceDesktopUIEndToEnd(t *testing.T) {
 	if err := tt.Click("确认授权并安装"); err != nil {
 		t.Fatalf("click 确认授权并安装: %v", err)
 	}
-	tt.Frame()
+	waitForInboxIdle(t, tt, nil)
 
 	installed, err := svc.ListPlugins(ctx, nil)
 	if err != nil || len(installed) != 1 || installed[0].PluginID != "postperch.rss-source" {

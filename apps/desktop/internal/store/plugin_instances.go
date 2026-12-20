@@ -963,6 +963,7 @@ func (s *SQLiteStore) PluginInstanceUpdateConfigAndTargets(
 			     config_json = ?,
 			     status = ?,
 			     last_error_summary = ?,
+			     next_run_at = NULL,
 			     updated_at = ?
 			 WHERE instance_id = ?`,
 			in.ApprovedSHA256,
@@ -985,6 +986,7 @@ func (s *SQLiteStore) PluginInstanceUpdateConfigAndTargets(
 		updated.ConfigJSON = nextConfig
 		updated.Status = nextStatus
 		updated.LastErrorSummary = nextErrorSummary
+		updated.NextRunAt = nil
 		updated.UpdatedAt = nowISO
 		return nil
 	})
@@ -1059,6 +1061,7 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 			     approval_record_json = ?,
 			     status = ?,
 			     last_error_summary = NULL,
+			     next_run_at = NULL,
 			     updated_at = ?
 			 WHERE instance_id = ?`,
 			nextArtifactPath,
@@ -1121,6 +1124,7 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 		updated.ApprovalRecordJSON = append(json.RawMessage(nil), approvalRecordJSON...)
 		updated.Status = nextStatus
 		updated.LastErrorSummary = nil
+		updated.NextRunAt = nil
 		updated.UpdatedAt = nowISO
 		return nil
 	})

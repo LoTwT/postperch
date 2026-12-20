@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | **Desktop 产品版本（SemVer 2.0.0）** | `0.0.1-dev.0`（首发目标 `0.0.1`） | 以 [`apps/desktop/VERSION`](../apps/desktop/VERSION)（单行合法 SemVer 2.0.0，结尾换行）为全仓唯一权威产品版本源；[`apps/desktop/mygo.json`](../apps/desktop/mygo.json) 严禁自带 `version` 字段。 |
 | **历史开发里程碑** | `v0.1`、`v0.2`、`v0.3`、`v0.4` | 仅表示早期已退场 TypeScript 原型栈的功能演进阶段，**不是**已发布的 SemVer 产品版本或 Git Tag。对应历史规格（`docs/specs/postperch-v0.1.md`～`postperch-v0.4.md`）按原路径归档保留供追溯；后续新增规格统一使用功能名或里程碑编号（如 `docs/specs/<feature>.md`），不再使用伪发布号。 |
-| **契约与数据结构版本** | Desktop SQLite `PRAGMA user_version = 5`（`application_id = 0x50504431`）、Webhook 信封 `postperch.delivery.v1`、官方插件独立版本（`github-source v1.2.0`、`webhook-target v1.0.0`、`rss-source v1.0.0`）、MCP 协议版本、第三方依赖版本 | 各自遵循对应协议、存储或插件的兼容演进语义，**不随产品版本号联动修改**。 |
+| **契约与数据结构版本** | Desktop SQLite `PRAGMA user_version = 5`（`application_id = 0x50504431`）、Webhook 信封 `postperch.delivery.v1`、官方插件独立版本（`github-source v1.2.0`、`imap-source v1.0.0`、`rss-source v1.0.0`、`webhook-target v1.0.0`）、MCP 协议版本、第三方依赖版本 | 各自遵循对应协议、存储或插件的兼容演进语义，**不随产品版本号联动修改**。 |
 
 ---
 
@@ -36,8 +36,10 @@
 发布准备必须同时通过以下两个独立门禁（命令细则见 [开发与验证指南](development.md)）：
 
 1. **纯 Go 洁净门禁（`desktop-go-pure`，零 Node / 零 `node_modules`）**：
+   - `GOTOOLCHAIN=auto go mod verify`；
    - `gofmt -l .` 零差异；
    - `GOTOOLCHAIN=auto CGO_ENABLED=0 go vet ./...`；
+   - `GOTOOLCHAIN=auto CGO_ENABLED=0 go vet -tags postperch_dev ./...`；
    - `GOTOOLCHAIN=auto CGO_ENABLED=0 go tool mygo vet`；
    - `GOTOOLCHAIN=auto CGO_ENABLED=0 go test -count=1 ./...`；
    - `GOTOOLCHAIN=auto CGO_ENABLED=1 go test -race -p 2 -timeout 15m -count=1 ./...`；

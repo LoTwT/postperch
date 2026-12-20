@@ -1547,6 +1547,68 @@ func (g *NetworkGuard) DialGuardedTLS(ctx context.Context, endpoint ApprovedIMAP
 	}, nil
 }
 
+type socksHandshakeCancelDialer struct {
+	base    *net.Dialer
+	mu      sync.Mutex
+	conn    net.Conn
+	stopFn  func() bool
+	aborted bool
+}
+
+func (d *socksHandshakeCancelDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := d.base.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		d.mu.Lock()
+		d.aborted = true
+		d.mu.Unlock()
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	d.mu.Lock()
+	d.conn = conn
+	d.stopFn = stop
+	d.mu.Unlock()
+	if ctx.Err() != nil {
+		stop()
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
+	return conn, nil
+}
+
+func (d *socksHandshakeCancelDialer) Dial(network, addr string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, addr)
+}
+
+func (d *socksHandshakeCancelDialer) detachAndVerify(ctx context.Context) error {
+	d.mu.Lock()
+	stop := d.stopFn
+	conn := d.conn
+	d.stopFn = nil
+	d.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	d.mu.Lock()
+	aborted := d.aborted
+	d.mu.Unlock()
+	if aborted || ctx.Err() != nil {
+		if conn != nil {
+			_ = conn.SetDeadline(time.Now())
+			_ = conn.Close()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
+	}
+	return nil
+}
+
 func (g *NetworkGuard) dialViaTCPProxy(
 	ctx context.Context,
 	proxyURL *url.URL,
@@ -1574,14 +1636,30 @@ func (g *NetworkGuard) dialViaTCPProxy(
 				Password: pass,
 			}
 		}
-		socksDialer, err := proxy.SOCKS5("tcp", proxyAddr, auth, g.dialer)
+		handshakeDialer := &socksHandshakeCancelDialer{base: g.dialer}
+		socksDialer, err := proxy.SOCKS5("tcp", proxyAddr, auth, handshakeDialer)
 		if err != nil {
 			return nil, fmt.Errorf("configure SOCKS5 proxy: %w", err)
 		}
+		var conn net.Conn
 		if ctxDialer, ok := socksDialer.(proxy.ContextDialer); ok {
-			return ctxDialer.DialContext(ctx, "tcp", targetAddr)
+			conn, err = ctxDialer.DialContext(ctx, "tcp", targetAddr)
+		} else {
+			conn, err = socksDialer.Dial("tcp", targetAddr)
 		}
-		return socksDialer.Dial("tcp", targetAddr)
+		if detachErr := handshakeDialer.detachAndVerify(ctx); detachErr != nil {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if err != nil {
+				return nil, err
+			}
+			return nil, detachErr
+		}
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
 
 	case "http", "https":
 		baseConn, err := g.dialer.DialContext(ctx, "tcp", proxyAddr)

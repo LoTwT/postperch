@@ -1553,17 +1553,21 @@ function findAllChildrenNS(node: XmlNode, nsUri: string, localName: string): Xml
   return out;
 }
 
-function collectRawText(node: XmlNode): string {
-  let out = "";
+function collectRawTextInto(node: XmlNode, parts: string[]): void {
   for (let i = 0; i < node.children.length; i++) {
     const c = node.children[i];
     if (typeof c === "string") {
-      out += c;
+      parts.push(c);
     } else {
-      out += collectRawText(c);
+      collectRawTextInto(c, parts);
     }
   }
-  return out;
+}
+
+function collectRawText(node: XmlNode): string {
+  const parts: string[] = [];
+  collectRawTextInto(node, parts);
+  return parts.join("");
 }
 
 // --- Safe Linear HTML / XHTML to Markdown & Plain-Text Extraction ---
@@ -2382,6 +2386,7 @@ const KNOWN_TITLE_HTML_TAGS: Record<string, boolean> = {
 function containsLikelyHtmlMarkup(raw: string): boolean {
   if (raw.indexOf("<") === -1) return false;
   const lower = raw.toLowerCase();
+  const noCloseTag: Record<string, boolean> = Object.create(null);
   let pos = 0;
   while (pos < lower.length) {
     const lt = lower.indexOf("<", pos);
@@ -2404,9 +2409,13 @@ function containsLikelyHtmlMarkup(raw: string): boolean {
       return true;
     }
     if (hasOwn(KNOWN_TITLE_HTML_TAGS, tag)) {
+      if (noCloseTag[tag]) {
+        continue;
+      }
       if (lower.indexOf("</" + tag, gt + 1) !== -1) {
         return true;
       }
+      noCloseTag[tag] = true;
     }
   }
   return false;

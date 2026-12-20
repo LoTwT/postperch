@@ -19,12 +19,13 @@ import (
 )
 
 const (
-	DefaultSourcePollInterval = 5 * time.Minute
-	DefaultSourceMinDelay     = 1 * time.Second
-	DefaultSourceMaxDelay     = 24 * time.Hour
-	DefaultSourceInitBackoff  = 5 * time.Second
-	DefaultSourceMaxBackoff   = 30 * time.Minute
-	DefaultResumeJitterMax    = 5 * time.Second
+	DefaultSourcePollInterval      = 5 * time.Minute
+	DefaultSourceMinDelay          = 1 * time.Second
+	DefaultSourceMaxDelay          = 24 * time.Hour
+	DefaultSourceInitBackoff       = 5 * time.Second
+	DefaultSourceMaxBackoff        = 30 * time.Minute
+	DefaultResumeJitterMax         = 5 * time.Second
+	DefaultSourceManualSyncTimeout = 65 * time.Second
 
 	// Anti-risk-control backoff ladder for IMAP authentication failures (30m -> 6h -> 24h)
 	// and pre-dial credential endpoint mismatch (30m starting backoff) to avoid rapid retries
@@ -37,15 +38,16 @@ const (
 
 // SourceSchedulerOptions configures SourceScheduler timings and dependencies.
 type SourceSchedulerOptions struct {
-	Clock               domain.Clock
-	TimerScheduler      service.TimerScheduler
-	DefaultPollInterval time.Duration
-	MinPollDelay        time.Duration
-	MaxPollDelay        time.Duration
-	InitialBackoff      time.Duration
-	MaxBackoff          time.Duration
-	ResumeJitterMax     time.Duration
-	RandInt63n          func(n int64) int64
+	Clock                  domain.Clock
+	TimerScheduler         service.TimerScheduler
+	DefaultPollInterval    time.Duration
+	MinPollDelay           time.Duration
+	MaxPollDelay           time.Duration
+	InitialBackoff         time.Duration
+	MaxBackoff             time.Duration
+	ResumeJitterMax        time.Duration
+	PerInstanceSyncTimeout time.Duration
+	RandInt63n             func(n int64) int64
 }
 
 // SourceRunSummary reports the result of a single Source plugin sync execution.
@@ -56,6 +58,7 @@ type SourceRunSummary struct {
 	ObservedUpdated   int           `json:"observed_updated,omitempty"`
 	Revision          int64         `json:"revision"`
 	NextDelay         time.Duration `json:"next_delay"`
+	RateLimited       bool          `json:"rate_limited,omitempty"`
 	ConsecutiveErrors int           `json:"consecutive_errors"`
 	RawResult         any           `json:"-"`
 }
@@ -66,6 +69,7 @@ const (
 	sourceBackoffNormal sourceBackoffClass = iota
 	sourceBackoffIMAPAuthFailed
 	sourceBackoffIMAPEndpointMismatch
+	sourceBackoffClassCount
 )
 
 func classifySourceErrorBackoff(callErr error) sourceBackoffClass {
@@ -80,28 +84,52 @@ func classifySourceErrorBackoff(callErr error) sourceBackoffClass {
 }
 
 type sourceSlot struct {
-	runMu              sync.Mutex
-	timer              service.TimerHandle
-	timerGen           uint64
-	consecutiveErrors  int
-	backoffClass       sourceBackoffClass
-	backoffClassErrors int
-	scheduled          bool
+	runMu             sync.Mutex
+	timer             service.TimerHandle
+	timerGen          uint64
+	consecutiveErrors int
+	classErrors       [sourceBackoffClassCount]int
+	classUntil        [sourceBackoffClassCount]time.Time
+	rateLimitUntil    time.Time
+	scheduled         bool
+}
+
+func (slot *sourceSlot) clearBackoffState() {
+	slot.consecutiveErrors = 0
+	slot.classErrors = [sourceBackoffClassCount]int{}
+	slot.classUntil = [sourceBackoffClassCount]time.Time{}
+	slot.rateLimitUntil = time.Time{}
+}
+
+func (slot *sourceSlot) hasBackoffOrRateLimitState() bool {
+	if slot == nil {
+		return false
+	}
+	if slot.consecutiveErrors > 0 || !slot.rateLimitUntil.IsZero() {
+		return true
+	}
+	for c := sourceBackoffClass(0); c < sourceBackoffClassCount; c++ {
+		if slot.classErrors[c] > 0 || !slot.classUntil[c].IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 // SourceScheduler manages independent per-instance timers, anti-overlap mutexes,
 // dynamic next_delay_ms/retry_after_ms clamping, exponential backoff, and Power.OnResume jitter.
 type SourceScheduler struct {
-	manager        *Manager
-	clock          domain.Clock
-	timerScheduler service.TimerScheduler
-	defaultPoll    time.Duration
-	minDelay       time.Duration
-	maxDelay       time.Duration
-	initBackoff    time.Duration
-	maxBackoff     time.Duration
-	resumeJitter   time.Duration
-	randInt63n     func(n int64) int64
+	manager                *Manager
+	clock                  domain.Clock
+	timerScheduler         service.TimerScheduler
+	defaultPoll            time.Duration
+	minDelay               time.Duration
+	maxDelay               time.Duration
+	initBackoff            time.Duration
+	maxBackoff             time.Duration
+	resumeJitter           time.Duration
+	perInstanceSyncTimeout time.Duration
+	randInt63n             func(n int64) int64
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
@@ -173,6 +201,10 @@ func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceSchedu
 	if resumeJitter <= 0 {
 		resumeJitter = DefaultResumeJitterMax
 	}
+	perInstanceSyncTimeout := opts.PerInstanceSyncTimeout
+	if perInstanceSyncTimeout <= 0 {
+		perInstanceSyncTimeout = DefaultSourceManualSyncTimeout
+	}
 	randFn := opts.RandInt63n
 	if randFn == nil {
 		randFn = cryptoRandInt63n
@@ -181,22 +213,23 @@ func newSourceScheduler(mgr *Manager, opts SourceSchedulerOptions) *SourceSchedu
 	ctx, cancel := context.WithCancel(context.Background())
 	dbCtx, dbCancel := context.WithCancel(context.Background())
 	return &SourceScheduler{
-		manager:        mgr,
-		clock:          clk,
-		timerScheduler: ts,
-		defaultPoll:    defaultPoll,
-		minDelay:       minDelay,
-		maxDelay:       maxDelay,
-		initBackoff:    initBackoff,
-		maxBackoff:     maxBackoff,
-		resumeJitter:   resumeJitter,
-		randInt63n:     randFn,
-		runCtx:         ctx,
-		runCancel:      cancel,
-		dbCtx:          dbCtx,
-		dbCancel:       dbCancel,
-		slots:          make(map[string]*sourceSlot),
-		runningTokens:  make(map[string]uint64),
+		manager:                mgr,
+		clock:                  clk,
+		timerScheduler:         ts,
+		defaultPoll:            defaultPoll,
+		minDelay:               minDelay,
+		maxDelay:               maxDelay,
+		initBackoff:            initBackoff,
+		maxBackoff:             maxBackoff,
+		resumeJitter:           resumeJitter,
+		perInstanceSyncTimeout: perInstanceSyncTimeout,
+		randInt63n:             randFn,
+		runCtx:                 ctx,
+		runCancel:              cancel,
+		dbCtx:                  dbCtx,
+		dbCancel:               dbCancel,
+		slots:                  make(map[string]*sourceSlot),
+		runningTokens:          make(map[string]uint64),
 	}
 }
 
@@ -298,22 +331,60 @@ func (s *SourceScheduler) scheduleInstanceIfEligibleLocked(instanceID string) {
 		latest.Status == domain.PluginStatusReapprovalRequired {
 		return
 	}
-	delay := s.computeAutoArmDelay(latest, s.clock.Now(), s.defaultPoll)
-	s.scheduleInstanceWithDelay(latest.InstanceID, delay)
+	s.mu.Lock()
+	if !s.started || s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	slot := s.getOrCreateSlotLocked(latest.InstanceID)
+	slot.scheduled = true
+	delay := s.computeAutoArmDelayLocked(latest, slot, s.clock.Now(), s.defaultPoll)
+	s.armSlotLocked(latest.InstanceID, slot, delay, "scheduled")
+	s.mu.Unlock()
 }
 
-func (s *SourceScheduler) computeAutoArmDelay(inst domain.PluginInstance, now time.Time, fallback time.Duration) time.Duration {
-	if inst.Status == domain.PluginStatusError && inst.NextRunAt != nil {
+func (s *SourceScheduler) computeAutoArmDelayLocked(
+	inst domain.PluginInstance,
+	slot *sourceSlot,
+	now time.Time,
+	fallback time.Duration,
+) time.Duration {
+	delay := fallback
+	if slot != nil {
+		for c := sourceBackoffClass(0); c < sourceBackoffClassCount; c++ {
+			if slot.classUntil[c].After(now) {
+				if rem := slot.classUntil[c].Sub(now); rem > delay {
+					delay = clampDelay(rem, s.minDelay, s.maxDelay)
+				}
+			}
+		}
+		if slot.rateLimitUntil.After(now) {
+			if rem := slot.rateLimitUntil.Sub(now); rem > delay {
+				delay = clampDelay(rem, s.minDelay, s.maxDelay)
+			}
+		}
+	}
+	if inst.NextRunAt != nil {
 		raw := strings.TrimSpace(*inst.NextRunAt)
 		if raw != "" {
 			if nextRunAt, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-				if remaining := nextRunAt.Sub(now); remaining > fallback {
-					return clampDelay(remaining, s.minDelay, s.maxDelay)
+				remaining := nextRunAt.Sub(now)
+				switch inst.Status {
+				case domain.PluginStatusError:
+					if remaining > delay {
+						delay = clampDelay(remaining, s.minDelay, s.maxDelay)
+					}
+				case domain.PluginStatusIdle:
+					// Respect persisted graceful rate-limit windows (next_run_at far beyond defaultPoll)
+					// across cold restarts and Power.OnResume, without blocking normal poll resume wakeups.
+					if remaining > s.defaultPoll && remaining > delay {
+						delay = clampDelay(remaining, s.minDelay, s.maxDelay)
+					}
 				}
 			}
 		}
 	}
-	return fallback
+	return delay
 }
 
 // ScheduleInstance ensures an independent timer is armed for instanceID.
@@ -334,8 +405,30 @@ func (s *SourceScheduler) scheduleInstanceWithDelay(instanceID string, delay tim
 }
 
 // EnsureScheduled ensures an enabled Source instance has a timer armed without duplicating or
-// unnecessarily resetting an already-armed timer (N3). No-op before Start() or after Stop().
+// unnecessarily resetting an already-armed timer (N3). When arming a missing timer, it always
+// respects unexpired in-memory error/rate-limit backoff and persisted next_run_at via
+// computeAutoArmDelayLocked rather than resetting to defaultPoll. No-op before Start() or after Stop().
 func (s *SourceScheduler) EnsureScheduled(instanceID string) {
+	s.mu.Lock()
+	if !s.started || s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	if slot, ok := s.slots[instanceID]; ok && slot.timer != nil {
+		slot.scheduled = true
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	var latest domain.PluginInstance
+	if getCtx, releaseDB, ok := s.enterStoreAccess(s.runCtx, 2*time.Second); ok {
+		if fetched, err := s.manager.store.PluginInstanceGet(getCtx, instanceID); err == nil {
+			latest = fetched
+		}
+		releaseDB()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.started || s.stopped {
@@ -346,7 +439,129 @@ func (s *SourceScheduler) EnsureScheduled(instanceID string) {
 	if slot.timer != nil {
 		return
 	}
-	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
+	delay := s.computeAutoArmDelayLocked(latest, slot, s.clock.Now(), s.defaultPoll)
+	s.armSlotLocked(instanceID, slot, delay, "scheduled")
+}
+
+// preserveBackoffLocked preserves any unexpired in-memory error/rate-limit backoff or prior
+// persisted next_run_at across UpdatePluginConfig / ReauthorizePlugin when backoff must NOT
+// be reset (e.g., IMAP !IsIMAPCredentialBound()). It synchronizes SQLite status/next_run_at
+// with the remaining backoff window so cold restarts and memory timers agree 100%.
+// Caller must already hold m.lockInstanceLifecycle(savedInst.InstanceID).
+func (s *SourceScheduler) preserveBackoffLocked(
+	ctx context.Context,
+	priorInst domain.PluginInstance,
+	savedInst domain.PluginInstance,
+	forceArm bool,
+) (bool, error) {
+	if savedInst.Kind != domain.PluginKindSource {
+		return false, nil
+	}
+	if !savedInst.Enabled || savedInst.Paused || savedInst.Status == domain.PluginStatusReapprovalRequired {
+		return false, nil
+	}
+
+	now := s.clock.Now()
+	var (
+		preservedDelay    time.Duration
+		hasUnexpiredError bool
+	)
+
+	s.mu.Lock()
+	slot := s.slots[savedInst.InstanceID]
+	if slot != nil {
+		for c := sourceBackoffClass(0); c < sourceBackoffClassCount; c++ {
+			if slot.classUntil[c].After(now) {
+				hasUnexpiredError = true
+				if rem := slot.classUntil[c].Sub(now); rem > preservedDelay {
+					preservedDelay = rem
+				}
+			}
+		}
+		if slot.rateLimitUntil.After(now) {
+			if rem := slot.rateLimitUntil.Sub(now); rem > preservedDelay {
+				preservedDelay = rem
+			}
+		}
+	}
+	schedulerActive := s.started && !s.stopped
+	s.mu.Unlock()
+
+	if priorInst.NextRunAt != nil {
+		if raw := strings.TrimSpace(*priorInst.NextRunAt); raw != "" {
+			if parsedNext, err := time.Parse(time.RFC3339Nano, raw); err == nil && parsedNext.After(now) {
+				rem := parsedNext.Sub(now)
+				switch priorInst.Status {
+				case domain.PluginStatusError:
+					hasUnexpiredError = true
+					if rem > preservedDelay {
+						preservedDelay = rem
+					}
+				case domain.PluginStatusIdle:
+					if rem > s.defaultPoll && rem > preservedDelay {
+						preservedDelay = rem
+					}
+				}
+			}
+		}
+	}
+
+	if preservedDelay <= 0 {
+		if forceArm {
+			s.scheduleInstanceIfEligibleLocked(savedInst.InstanceID)
+		} else {
+			s.EnsureScheduled(savedInst.InstanceID)
+		}
+		return false, nil
+	}
+
+	clamped := clampDelay(preservedDelay, s.minDelay, s.maxDelay)
+	nextISO := domain.FormatUTC(now.Add(clamped))
+	nextStatus := domain.PluginStatusIdle
+	var errSummaryPtr *string
+	if hasUnexpiredError {
+		nextStatus = domain.PluginStatusError
+		if priorInst.LastErrorSummary != nil && strings.TrimSpace(*priorInst.LastErrorSummary) != "" {
+			cp := *priorInst.LastErrorSummary
+			errSummaryPtr = &cp
+		} else {
+			fallback := "IMAP 凭据端点尚未重新绑定，继续保留原有退避窗口"
+			errSummaryPtr = &fallback
+		}
+	}
+
+	expect := approvalExpectationFromInstance(savedInst)
+	persistCtx, releasePersist, ok := s.enterStoreAccess(ctx, 2*time.Second)
+	if !ok {
+		return false, plugins.ErrInstanceClosed
+	}
+	_, matched, persistErr := s.manager.store.PluginInstanceRecordRunStateIfMatching(
+		persistCtx,
+		savedInst.InstanceID,
+		expect,
+		nextStatus,
+		nil,
+		errSummaryPtr,
+		&nextISO,
+	)
+	releasePersist()
+	if persistErr != nil {
+		return false, persistErr
+	}
+	if !matched {
+		return false, plugins.ErrRunExpired
+	}
+
+	if schedulerActive {
+		s.mu.Lock()
+		if s.started && !s.stopped {
+			curSlot := s.getOrCreateSlotLocked(savedInst.InstanceID)
+			curSlot.scheduled = true
+			s.armSlotLocked(savedInst.InstanceID, curSlot, clamped, "scheduled")
+		}
+		s.mu.Unlock()
+	}
+	return true, nil
 }
 
 // ResetErrorBackoff clears accumulated error backoff under the per-instance lifecycle lock,
@@ -361,6 +576,14 @@ func (s *SourceScheduler) ResetErrorBackoff(ctx context.Context, instanceID stri
 // resetErrorBackoffLocked implements ResetErrorBackoff while the caller already holds
 // m.lockInstanceLifecycle(instanceID).
 func (s *SourceScheduler) resetErrorBackoffLocked(ctx context.Context, instanceID string) error {
+	return s.resetErrorBackoffWithPriorLocked(ctx, instanceID, false)
+}
+
+func (s *SourceScheduler) resetErrorBackoffWithPriorLocked(
+	ctx context.Context,
+	instanceID string,
+	hadPriorBackoff bool,
+) error {
 	getCtx, releaseGet, ok := s.enterStoreAccess(ctx, 2*time.Second)
 	if !ok {
 		return plugins.ErrInstanceClosed
@@ -379,21 +602,29 @@ func (s *SourceScheduler) resetErrorBackoffLocked(ctx context.Context, instanceI
 	if !latest.Enabled || latest.Paused || latest.Status == domain.PluginStatusReapprovalRequired {
 		s.mu.Lock()
 		if slot, ok := s.slots[instanceID]; ok {
-			slot.consecutiveErrors = 0
-			slot.backoffClass = sourceBackoffNormal
-			slot.backoffClassErrors = 0
+			slot.clearBackoffState()
 		}
 		s.mu.Unlock()
 		return nil
 	}
 
+	now := s.clock.Now()
 	s.mu.Lock()
 	slot := s.slots[instanceID]
-	hasMemErrors := slot != nil && (slot.consecutiveErrors > 0 || slot.backoffClassErrors > 0)
+	hasMemState := slot.hasBackoffOrRateLimitState()
 	schedulerActive := s.started && !s.stopped
 	s.mu.Unlock()
 
-	if !hasMemErrors && latest.Status != domain.PluginStatusError {
+	hasStaleNextRun := false
+	if latest.NextRunAt != nil {
+		if raw := strings.TrimSpace(*latest.NextRunAt); raw != "" {
+			if parsedNext, parseErr := time.Parse(time.RFC3339Nano, raw); parseErr == nil && parsedNext.After(now.Add(s.defaultPoll)) {
+				hasStaleNextRun = true
+			}
+		}
+	}
+
+	if !hasMemState && latest.Status != domain.PluginStatusError && !hasStaleNextRun && !hadPriorBackoff {
 		return nil
 	}
 
@@ -403,7 +634,7 @@ func (s *SourceScheduler) resetErrorBackoffLocked(ctx context.Context, instanceI
 	}
 	var nextRunPtr *string
 	if schedulerActive {
-		nextISO := domain.FormatUTC(s.clock.Now().Add(s.defaultPoll))
+		nextISO := domain.FormatUTC(now.Add(s.defaultPoll))
 		nextRunPtr = &nextISO
 	}
 	expect := store.PluginApprovalExpectation{
@@ -439,9 +670,7 @@ func (s *SourceScheduler) resetErrorBackoffLocked(ctx context.Context, instanceI
 
 	s.mu.Lock()
 	if curSlot := s.slots[instanceID]; curSlot != nil {
-		curSlot.consecutiveErrors = 0
-		curSlot.backoffClass = sourceBackoffNormal
-		curSlot.backoffClassErrors = 0
+		curSlot.clearBackoffState()
 		if s.started && !s.stopped {
 			curSlot.scheduled = true
 			s.armSlotLocked(instanceID, curSlot, s.defaultPoll, "scheduled")
@@ -546,7 +775,7 @@ func (s *SourceScheduler) rearmInstanceOnResumeLocked(instanceID string) {
 	slot := s.getOrCreateSlotLocked(latest.InstanceID)
 	slot.scheduled = true
 	jitter := s.computeResumeJitter()
-	delay := s.computeAutoArmDelay(latest, s.clock.Now(), jitter)
+	delay := s.computeAutoArmDelayLocked(latest, slot, s.clock.Now(), jitter)
 	s.armSlotLocked(latest.InstanceID, slot, delay, "resume")
 }
 
@@ -610,7 +839,25 @@ func (s *SourceScheduler) SyncAllNow(ctx context.Context) map[string]error {
 		if !inst.Enabled || inst.Paused || inst.Status == domain.PluginStatusReapprovalRequired {
 			continue
 		}
-		if _, runErr := s.SyncNow(ctx, inst.InstanceID); runErr != nil {
+		if errors.Is(ctx.Err(), context.Canceled) || s.runCtx.Err() != nil {
+			break
+		}
+		perTimeout := s.perInstanceSyncTimeout
+		if perTimeout <= 0 {
+			perTimeout = DefaultSourceManualSyncTimeout
+		}
+		instBaseCtx, cancelInstBase := context.WithCancel(context.WithoutCancel(ctx))
+		stopParentCancel := context.AfterFunc(ctx, func() {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				cancelInstBase()
+			}
+		})
+		instCtx, cancelInstTimeout := context.WithTimeout(instBaseCtx, perTimeout)
+		_, runErr := s.SyncNow(instCtx, inst.InstanceID)
+		cancelInstTimeout()
+		stopParentCancel()
+		cancelInstBase()
+		if runErr != nil {
 			errs[inst.InstanceID] = runErr
 		}
 	}
@@ -687,6 +934,7 @@ func (s *SourceScheduler) executeLockedWithCaller(
 		ctx = s.runCtx
 	}
 
+	precheckStart := time.Now()
 	inst, sb, runGen, expect, releaseSB, err := s.manager.acquireVerifiedSandboxWithMeta(ctx, instanceID, 0)
 	defer releaseSB()
 	if err != nil {
@@ -697,16 +945,32 @@ func (s *SourceScheduler) executeLockedWithCaller(
 			s.rearmAfterRunExpired(instanceID, slot)
 			return SourceRunSummary{InstanceID: instanceID}, err
 		}
+		if s.runCtx.Err() != nil {
+			return SourceRunSummary{InstanceID: instanceID}, plugins.ErrInstanceClosed
+		}
+		if trigger == "manual" && callerCtx != nil && errors.Is(callerCtx.Err(), context.Canceled) {
+			s.rearmAfterRunExpired(instanceID, slot)
+			return SourceRunSummary{InstanceID: instanceID}, context.Canceled
+		}
 		// Approval/hash verification failures already atomically unscheduled under lifecycleMu
 		// when still current (R2). Only unschedule here for disabled/closed/deleted instances.
 		if errors.Is(err, plugins.ErrInstanceDisabled) ||
 			errors.Is(err, plugins.ErrInstanceClosed) ||
 			domain.IsErrorCode(err, domain.ErrCodeNotFound) {
 			s.UnscheduleInstance(instanceID)
+			return SourceRunSummary{InstanceID: instanceID}, err
 		}
-		return SourceRunSummary{InstanceID: instanceID}, err
+		if errors.Is(err, plugins.ErrApprovalRequired) {
+			return SourceRunSummary{InstanceID: instanceID}, err
+		}
+		// P0-3: Non-terminal transient pre-check failure (e.g. Keychain locked after wake
+		// returning ErrRedactionUnavailable, or transient storage busy). Never leave an active
+		// slot dangling with slot.scheduled == true && slot.timer == nil: record diagnostics,
+		// advance error backoff, persist error state when current, and re-arm the backoff timer.
+		return s.handlePrecheckTransientError(instanceID, slot, inst, runGen, trigger, precheckStart, err)
 	}
 	if inst.Kind != domain.PluginKindSource {
+		s.UnscheduleInstance(instanceID)
 		return SourceRunSummary{InstanceID: instanceID}, fmt.Errorf("%w: instance %q is not a source plugin", plugins.ErrUnsupportedRoleCapability, instanceID)
 	}
 	if trigger != "manual" && inst.Paused {
@@ -841,7 +1105,18 @@ func (s *SourceScheduler) executeLockedWithCaller(
 	// the timer under lifecycleMu + runGen + DB snapshot match. If superseded (e.g. SetPluginSecrets /
 	// DeletePluginSecret), reclaim our own "running" status without touching timers or newer runs.
 	// P2-13: Record finishedISO as last_run_at uniformly across success and error paths.
-	if !s.commitSourceSuccessIfCurrent(inst.InstanceID, slot, runGen, runToken, expect, finishedISO, finishedAt, summary.NextDelay) {
+	effectiveDelay, committed := s.commitSourceSuccessIfCurrent(
+		inst.InstanceID,
+		slot,
+		runGen,
+		runToken,
+		expect,
+		finishedISO,
+		finishedAt,
+		summary.NextDelay,
+		summary.RateLimited,
+	)
+	if !committed {
 		if hook := s.beforeReleaseExpiredRunning; hook != nil {
 			hook(inst.Clone(), runToken)
 		}
@@ -849,6 +1124,7 @@ func (s *SourceScheduler) executeLockedWithCaller(
 		s.rearmAfterRunExpired(inst.InstanceID, slot)
 		return SourceRunSummary{InstanceID: inst.InstanceID}, plugins.ErrRunExpired
 	}
+	summary.NextDelay = effectiveDelay
 
 	s.manager.recordRun(inst.InstanceID, RunRecord{
 		Timestamp:    finishedAt.UTC(),
@@ -954,6 +1230,130 @@ func (s *SourceScheduler) markSourceRunningIfCurrent(
 	return s.setActiveRunningToken(instanceID), true
 }
 
+func (s *SourceScheduler) computeEffectiveErrorBackoffLocked(
+	slot *sourceSlot,
+	errClass sourceBackoffClass,
+	now time.Time,
+) (consecErrs int, classErrs int, classBackoff time.Duration, effectiveBackoff time.Duration) {
+	consecErrs = slot.consecutiveErrors + 1
+	classErrs = slot.classErrors[errClass] + 1
+	classBackoff = s.computeErrorBackoff(errClass, classErrs)
+	effectiveBackoff = classBackoff
+
+	for c := sourceBackoffClass(0); c < sourceBackoffClassCount; c++ {
+		if c == errClass {
+			continue
+		}
+		if slot.classUntil[c].After(now) {
+			if rem := slot.classUntil[c].Sub(now); rem > effectiveBackoff {
+				effectiveBackoff = rem
+			}
+		}
+	}
+	if slot.rateLimitUntil.After(now) {
+		if rem := slot.rateLimitUntil.Sub(now); rem > effectiveBackoff {
+			effectiveBackoff = rem
+		}
+	}
+	effectiveBackoff = clampDelay(effectiveBackoff, s.minDelay, s.maxDelay)
+	return consecErrs, classErrs, classBackoff, effectiveBackoff
+}
+
+func (s *SourceScheduler) handlePrecheckTransientError(
+	instanceID string,
+	slot *sourceSlot,
+	inst domain.PluginInstance,
+	runGen uint64,
+	trigger string,
+	startTime time.Time,
+	preErr error,
+) (SourceRunSummary, error) {
+	duration := time.Since(startTime)
+	finishedAt := s.clock.Now()
+	finishedISO := domain.FormatUTC(finishedAt)
+	redactedErr := safeRedactSummary(nil, nil, preErr, maxErrorSummaryBytes)
+	errClass := classifySourceErrorBackoff(preErr)
+
+	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
+
+	if runGen != 0 && !s.manager.isInstanceGenCurrent(instanceID, runGen) {
+		unlockLifecycle()
+		s.rearmAfterRunExpired(instanceID, slot)
+		return SourceRunSummary{InstanceID: instanceID}, plugins.ErrRunExpired
+	}
+
+	s.mu.Lock()
+	consecErrs, classErrs, classBackoff, backoff := s.computeEffectiveErrorBackoffLocked(slot, errClass, finishedAt)
+	s.mu.Unlock()
+
+	shouldRearm := s.isActive()
+	if inst.InstanceID != "" && inst.ApprovedSHA256 != "" {
+		expect := approvalExpectationFromInstance(inst)
+		if getCtx, releaseGet, ok := s.enterStoreAccess(nil, 2*time.Second); ok {
+			latest, latestErr := s.manager.store.PluginInstanceGet(getCtx, instanceID)
+			releaseGet()
+			if latestErr == nil {
+				if !instanceMatchesExpectation(latest, expect) {
+					unlockLifecycle()
+					s.rearmAfterRunExpired(instanceID, slot)
+					return SourceRunSummary{InstanceID: instanceID}, plugins.ErrRunExpired
+				}
+				if !latest.Enabled || latest.Paused || latest.Status == domain.PluginStatusReapprovalRequired {
+					shouldRearm = false
+				}
+				var nextRunPtr *string
+				if shouldRearm {
+					nextISO := domain.FormatUTC(finishedAt.Add(backoff))
+					nextRunPtr = &nextISO
+				}
+				if persistCtx, releasePersist, ok := s.enterStoreAccess(nil, 2*time.Second); ok {
+					_, matched, persistErr := s.manager.store.PluginInstanceRecordRunStateIfMatching(
+						persistCtx,
+						instanceID,
+						expect,
+						domain.PluginStatusError,
+						&finishedISO,
+						&redactedErr,
+						nextRunPtr,
+					)
+					releasePersist()
+					if persistErr == nil && !matched {
+						unlockLifecycle()
+						s.rearmAfterRunExpired(instanceID, slot)
+						return SourceRunSummary{InstanceID: instanceID}, plugins.ErrRunExpired
+					}
+				}
+			}
+		}
+	}
+
+	s.mu.Lock()
+	slot.consecutiveErrors = consecErrs
+	slot.classErrors[errClass] = classErrs
+	slot.classUntil[errClass] = finishedAt.Add(classBackoff)
+	s.mu.Unlock()
+	if shouldRearm {
+		s.rearmIfActive(instanceID, slot, backoff)
+	} else {
+		s.UnscheduleInstance(instanceID)
+	}
+	unlockLifecycle()
+
+	s.manager.recordRun(instanceID, RunRecord{
+		Timestamp:    finishedAt.UTC(),
+		Hook:         "sync",
+		Trigger:      trigger,
+		Success:      false,
+		Duration:     duration,
+		ErrorSummary: redactedErr,
+	})
+	return SourceRunSummary{
+		InstanceID:        instanceID,
+		NextDelay:         backoff,
+		ConsecutiveErrors: consecErrs,
+	}, preErr
+}
+
 func (s *SourceScheduler) commitSourceErrorIfCurrent(
 	instanceID string,
 	slot *sourceSlot,
@@ -984,13 +1384,8 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 
 	errClass := classifySourceErrorBackoff(callErr)
 	s.mu.Lock()
-	consecErrs := slot.consecutiveErrors + 1
-	classErrs := 1
-	if slot.backoffClassErrors > 0 && slot.backoffClass == errClass {
-		classErrs = slot.backoffClassErrors + 1
-	}
+	consecErrs, classErrs, classBackoff, backoff := s.computeEffectiveErrorBackoffLocked(slot, errClass, finishedAt)
 	s.mu.Unlock()
-	backoff := s.computeErrorBackoff(errClass, classErrs)
 
 	var nextRunPtr *string
 	shouldRearm := latest.Enabled && !latest.Paused && latest.Status != domain.PluginStatusReapprovalRequired && s.isActive()
@@ -1020,8 +1415,8 @@ func (s *SourceScheduler) commitSourceErrorIfCurrent(
 	s.clearActiveRunningTokenIfMatch(instanceID, runToken)
 	s.mu.Lock()
 	slot.consecutiveErrors = consecErrs
-	slot.backoffClass = errClass
-	slot.backoffClassErrors = classErrs
+	slot.classErrors[errClass] = classErrs
+	slot.classUntil[errClass] = finishedAt.Add(classBackoff)
 	s.mu.Unlock()
 	if shouldRearm {
 		s.rearmIfActive(instanceID, slot, backoff)
@@ -1040,22 +1435,37 @@ func (s *SourceScheduler) commitSourceSuccessIfCurrent(
 	nowISO string,
 	finishedAt time.Time,
 	nextDelay time.Duration,
-) bool {
+	rateLimited bool,
+) (time.Duration, bool) {
 	unlockLifecycle := s.manager.lockInstanceLifecycle(instanceID)
 	defer unlockLifecycle()
 
 	if !s.manager.isInstanceGenCurrent(instanceID, runGen) {
-		return false
+		return 0, false
 	}
 
 	getCtx, releaseGet, ok := s.enterStoreAccess(nil, 2*time.Second)
 	if !ok {
-		return false
+		return 0, false
 	}
 	latest, latestErr := s.manager.store.PluginInstanceGet(getCtx, instanceID)
 	releaseGet()
 	if latestErr != nil || !instanceMatchesExpectation(latest, expect) {
-		return false
+		return 0, false
+	}
+
+	effectiveDelay := nextDelay
+	if rateLimited {
+		s.mu.Lock()
+		for c := sourceBackoffClass(0); c < sourceBackoffClassCount; c++ {
+			if slot.classUntil[c].After(finishedAt) {
+				if rem := slot.classUntil[c].Sub(finishedAt); rem > effectiveDelay {
+					effectiveDelay = rem
+				}
+			}
+		}
+		s.mu.Unlock()
+		effectiveDelay = clampDelay(effectiveDelay, s.minDelay, s.maxDelay)
 	}
 
 	status := domain.PluginStatusIdle
@@ -1068,14 +1478,14 @@ func (s *SourceScheduler) commitSourceSuccessIfCurrent(
 	} else if latest.Status == domain.PluginStatusReapprovalRequired {
 		status = domain.PluginStatusReapprovalRequired
 	} else if s.isActive() {
-		nextISO := domain.FormatUTC(finishedAt.Add(nextDelay))
+		nextISO := domain.FormatUTC(finishedAt.Add(effectiveDelay))
 		nextRunPtr = &nextISO
 		shouldRearm = true
 	}
 
 	persistCtx, releasePersist, ok := s.enterStoreAccess(nil, 2*time.Second)
 	if !ok {
-		return false
+		return 0, false
 	}
 	_, matched, err := s.manager.store.PluginInstanceRecordRunStateIfMatching(
 		persistCtx,
@@ -1088,19 +1498,21 @@ func (s *SourceScheduler) commitSourceSuccessIfCurrent(
 	)
 	releasePersist()
 	if err != nil || !matched {
-		return false
+		return 0, false
 	}
 
 	s.clearActiveRunningTokenIfMatch(instanceID, runToken)
 	s.mu.Lock()
-	slot.consecutiveErrors = 0
-	slot.backoffClass = sourceBackoffNormal
-	slot.backoffClassErrors = 0
+	if rateLimited {
+		slot.rateLimitUntil = finishedAt.Add(effectiveDelay)
+	} else {
+		slot.clearBackoffState()
+	}
 	s.mu.Unlock()
 	if shouldRearm {
-		s.rearmIfActive(instanceID, slot, nextDelay)
+		s.rearmIfActive(instanceID, slot, effectiveDelay)
 	}
-	return true
+	return effectiveDelay, true
 }
 
 func instanceMatchesExpectation(inst domain.PluginInstance, expect store.PluginApprovalExpectation) bool {
@@ -1129,8 +1541,22 @@ func (s *SourceScheduler) rearmAfterRunExpired(instanceID string, slot *sourceSl
 	}
 	latest, err := s.manager.store.PluginInstanceGet(lookupCtx, instanceID)
 	releaseDB()
-	if err != nil ||
-		latest.Kind != domain.PluginKindSource ||
+	if err != nil {
+		if domain.IsErrorCode(err, domain.ErrCodeNotFound) {
+			s.UnscheduleInstance(instanceID)
+			return
+		}
+		// Transient store read error: do NOT unschedule active slot; re-arm using
+		// in-memory backoff/rate-limit deadlines if timer is missing.
+		s.mu.Lock()
+		if s.started && !s.stopped && s.slots[instanceID] == slot && slot.scheduled && slot.timer == nil {
+			delay := s.computeAutoArmDelayLocked(domain.PluginInstance{}, slot, s.clock.Now(), s.defaultPoll)
+			s.armSlotLocked(instanceID, slot, delay, "scheduled")
+		}
+		s.mu.Unlock()
+		return
+	}
+	if latest.Kind != domain.PluginKindSource ||
 		!latest.Enabled ||
 		latest.Paused ||
 		latest.Status == domain.PluginStatusReapprovalRequired {
@@ -1143,7 +1569,8 @@ func (s *SourceScheduler) rearmAfterRunExpired(instanceID string, slot *sourceSl
 	if !s.started || s.stopped || s.slots[instanceID] != slot || !slot.scheduled || slot.timer != nil {
 		return
 	}
-	s.armSlotLocked(instanceID, slot, s.defaultPoll, "scheduled")
+	delay := s.computeAutoArmDelayLocked(latest, slot, s.clock.Now(), s.defaultPoll)
+	s.armSlotLocked(instanceID, slot, delay, "scheduled")
 }
 
 func (s *SourceScheduler) rearmIfActive(instanceID string, slot *sourceSlot, delay time.Duration) {
@@ -1225,6 +1652,11 @@ func parseSyncResult(instanceID string, raw any, defaultPoll, minDelay, maxDelay
 
 	nextDelayMs := extractNumber(m["next_delay_ms"])
 	retryAfterMs := extractNumber(m["retry_after_ms"])
+	rateLimited, _ := m["rate_limited"].(bool)
+	if retryAfterMs > 0 {
+		rateLimited = true
+	}
+	summary.RateLimited = rateLimited
 
 	chosenMs := 0.0
 	if retryAfterMs > 0 && nextDelayMs > 0 {
