@@ -22,6 +22,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// ErrControllerClosed is returned when Enable or RotateToken is called after Controller.Close.
+var ErrControllerClosed = errors.New("mcpserver: controller is closed")
+
 const (
 	defaultNotifyTimeout       = 5 * time.Second
 	defaultSSEDrainTimeout     = 2 * time.Second
@@ -79,6 +82,7 @@ type Controller struct {
 	lifecycleMu sync.Mutex
 
 	mu           sync.Mutex
+	closed       bool
 	enabled      bool
 	host         string
 	port         int
@@ -144,6 +148,13 @@ func NewController(opts ControllerOptions) *Controller {
 	}
 }
 
+func (c *Controller) isClosed() bool {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	return closed
+}
+
 // Enable starts the loopback-only Streamable HTTP MCP server.
 // Every disabled -> enabled transition (and listener reconfiguration) generates a fresh
 // >= 256-bit random Bearer token and persists it via internal/secrets so tokens from
@@ -155,6 +166,12 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 	if c.secrets == nil {
 		return Status{}, domain.InvalidArgument("mcpserver: secrets store is required")
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return Status{}, ctx.Err()
+	}
+	if c.isClosed() {
+		return Status{}, ErrControllerClosed
+	}
 
 	cfg, err := normalizeEnableOptions(opts)
 	if err != nil {
@@ -164,6 +181,16 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 	c.lifecycleMu.Lock()
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.lifecycleMu.Unlock()
+		return Status{}, ErrControllerClosed
+	}
+	if ctx != nil && ctx.Err() != nil {
+		c.mu.Unlock()
+		c.lifecycleMu.Unlock()
+		return Status{}, ctx.Err()
+	}
 	wasEnabled := c.enabled
 	sameConfig := wasEnabled && c.host == cfg.canonicalHost && c.path == cfg.path && (cfg.port == 0 || cfg.port == c.port)
 	if sameConfig {
@@ -182,6 +209,11 @@ func (c *Controller) Enable(ctx context.Context, opts EnableOptions) (Status, er
 			c.lifecycleMu.Unlock()
 			c.notifyStatus(disabledStatus)
 			return Status{}, err
+		}
+		if ctx != nil && ctx.Err() != nil {
+			c.lifecycleMu.Unlock()
+			c.notifyStatus(disabledStatus)
+			return Status{}, ctx.Err()
 		}
 	}
 
@@ -397,9 +429,19 @@ func (c *Controller) disableAndReportLocked(_ context.Context) (Status, bool, er
 	return status, wasEnabled || hadToken, errors.Join(errs...)
 }
 
-// Close gracefully disables the MCP server and cleans up all connections and subscriptions.
+// Close gracefully disables the MCP server, permanently seals it against future Enable/RotateToken
+// calls, and cleans up all connections and subscriptions.
 func (c *Controller) Close(ctx context.Context) error {
-	err := c.Disable(ctx)
+	c.lifecycleMu.Lock()
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	status, changed, err := c.disableAndReportLocked(ctx)
+	c.lifecycleMu.Unlock()
+
+	if changed {
+		c.notifyStatus(status)
+	}
 	c.cleanupWG.Wait()
 	return err
 }
@@ -411,10 +453,26 @@ func (c *Controller) RotateToken(ctx context.Context) (string, error) {
 	if c.secrets == nil {
 		return "", domain.InvalidArgument("mcpserver: secrets store is required")
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if c.isClosed() {
+		return "", ErrControllerClosed
+	}
 
 	c.lifecycleMu.Lock()
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.lifecycleMu.Unlock()
+		return "", ErrControllerClosed
+	}
+	if ctx != nil && ctx.Err() != nil {
+		c.mu.Unlock()
+		c.lifecycleMu.Unlock()
+		return "", ctx.Err()
+	}
 	enabled := c.enabled
 	startEpoch := c.epochCounter
 	c.mu.Unlock()

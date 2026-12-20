@@ -140,10 +140,10 @@ func (m *mcpSettingsController) Enable() {
 		m.parent.uiCtx.Post(func() {
 			defer m.parent.finishAsyncOp()
 			m.opRunning.Store(false)
-			m.opInFlight.Set(false)
 			if m.parent.closed.Load() {
 				return
 			}
+			m.opInFlight.Set(false)
 			if enableErr != nil {
 				m.errorMsg.Set("开启外部 MCP 失败：" + sanitizeUserVisibleSummary(enableErr.Error()))
 				return
@@ -183,10 +183,10 @@ func (m *mcpSettingsController) Disable() {
 		m.parent.uiCtx.Post(func() {
 			defer m.parent.finishAsyncOp()
 			m.opRunning.Store(false)
-			m.opInFlight.Set(false)
 			if m.parent.closed.Load() {
 				return
 			}
+			m.opInFlight.Set(false)
 			if err != nil {
 				m.errorMsg.Set("关闭外部 MCP 失败：" + sanitizeUserVisibleSummary(err.Error()))
 				return
@@ -247,10 +247,10 @@ func (m *mcpSettingsController) ConfirmRotateToken() {
 		m.parent.uiCtx.Post(func() {
 			defer m.parent.finishAsyncOp()
 			m.opRunning.Store(false)
-			m.opInFlight.Set(false)
 			if m.parent.closed.Load() {
 				return
 			}
+			m.opInFlight.Set(false)
 			if err != nil {
 				m.errorMsg.Set("轮换令牌失败：" + sanitizeUserVisibleSummary(err.Error()))
 				return

@@ -583,6 +583,23 @@ func (r *TargetRunner) drainTarget(w *targetWorker) {
 		)
 		if gateErr != nil {
 			preRelease()
+			if errors.Is(gateErr, plugins.ErrRedactionUnavailable) && !errors.Is(gateErr, plugins.ErrApprovalRequired) {
+				r.manager.recordRun(inst.InstanceID, RunRecord{
+					Timestamp:    r.manager.clock.Now().UTC(),
+					Hook:         "deliver",
+					Success:      false,
+					Outcome:      "precheck_deferred",
+					ErrorSummary: safeRedactionUnavailableSummary,
+				})
+				retryDelay := r.defaultRetryDelay
+				if retryDelay <= 0 {
+					retryDelay = 5 * time.Second
+				}
+				w.mu.Lock()
+				w.retryNotBefore = time.Now().Add(retryDelay)
+				w.mu.Unlock()
+				continue
+			}
 			return
 		}
 		if !preInst.Enabled || preInst.Paused || preInst.Status == domain.PluginStatusReapprovalRequired {

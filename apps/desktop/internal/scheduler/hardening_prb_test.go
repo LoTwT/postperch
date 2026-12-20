@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,8 +18,10 @@ import (
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
 	"github.com/LoTwT/postperch/apps/desktop/internal/plugins"
+	"github.com/LoTwT/postperch/apps/desktop/internal/secrets"
 	"github.com/LoTwT/postperch/apps/desktop/internal/service"
 	"github.com/LoTwT/postperch/apps/desktop/internal/store"
+	"github.com/LoTwT/postperch/apps/desktop/plugins/official"
 )
 
 // controllableTimerScheduler captures armed timers and lets tests fire them deterministically.
@@ -884,17 +888,583 @@ func TestHardeningPRB_P1_7_RSSUnclosedTitleTagsLinearPerformance(t *testing.T) {
 	}
 }
 
-// TestHardeningPRB_PR_A_F2_SafeRedactErrorPreservesManifestHashMismatch verifies PR-A F2:
-// safeRedactError retains plugins.ErrManifestHashMismatch when secret backend is unavailable.
+// TestHardeningPRB_PR_A_F2_SafeRedactErrorPreservesManifestHashMismatch verifies PR-A F2 & PR-B F2:
+// safeRedactError retains ErrManifestHashMismatch, ErrDerivedFingerprintMismatch, and
+// ErrDerivedHostNotAuthorized when secret backend is unavailable.
 func TestHardeningPRB_PR_A_F2_SafeRedactErrorPreservesManifestHashMismatch(t *testing.T) {
-	orig := fmt.Errorf("%w: %w: secret-should-never-appear", plugins.ErrApprovalRequired, plugins.ErrManifestHashMismatch)
-	redacted := safeRedactError(nil, ErrRedactionUnavailable, orig)
-	if !errors.Is(redacted, ErrRedactionUnavailable) ||
-		!errors.Is(redacted, plugins.ErrApprovalRequired) ||
-		!errors.Is(redacted, plugins.ErrManifestHashMismatch) {
-		t.Fatalf("expected safeRedactError to preserve ErrRedactionUnavailable + ErrApprovalRequired + ErrManifestHashMismatch, got %v", redacted)
+	for _, sentinel := range []error{
+		plugins.ErrManifestHashMismatch,
+		plugins.ErrDerivedFingerprintMismatch,
+		plugins.ErrDerivedHostNotAuthorized,
+	} {
+		orig := fmt.Errorf("%w: %w: secret-should-never-appear", plugins.ErrApprovalRequired, sentinel)
+		redacted := safeRedactError(nil, ErrRedactionUnavailable, orig)
+		if !errors.Is(redacted, ErrRedactionUnavailable) ||
+			!errors.Is(redacted, plugins.ErrApprovalRequired) ||
+			!errors.Is(redacted, sentinel) {
+			t.Fatalf("expected safeRedactError to preserve ErrRedactionUnavailable + ErrApprovalRequired + %v, got %v", sentinel, redacted)
+		}
+		if strings.Contains(redacted.Error(), "secret-should-never-appear") {
+			t.Fatalf("safeRedactError leaked untrusted error text: %q", redacted.Error())
+		}
 	}
-	if strings.Contains(redacted.Error(), "secret-should-never-appear") {
-		t.Fatalf("safeRedactError leaked untrusted error text: %q", redacted.Error())
+}
+
+// TestHardeningPRB_R1_IMAPUnboundBackoffPreservedAcrossConfigReauthInFlightAndRestart verifies
+// all 4 Phoenix R1 probe scenarios:
+//  1. Auth x2 (6h) -> UpdatePluginConfig changes imap_host (no password, !IsIMAPCredentialBound())
+//     -> SQLite status=error + next_run_at≈+6h preserved, memory timer≈6h;
+//  2. Cold restart mgr2.Start() after scenario 1 -> still arms ~6h (never 5m);
+//  3. In-flight sync (slot.timer == nil) -> UpdatePluginConfig changes imap_host (no password)
+//     -> neither EnsureScheduled nor rearmAfterRunExpired ever resets timer to 5m;
+//  4. Auth x2 (6h) -> reapproval_required (NextRunAt == nil) -> ReauthorizePlugin with
+//     !IsIMAPCredentialBound() -> memory timer & SQLite next_run_at both retain ~6h.
+func TestHardeningPRB_R1_IMAPUnboundBackoffPreservedAcrossConfigReauthInFlightAndRestart(t *testing.T) {
+	ctx := context.Background()
+
+	// Scenarios 1, 2, & 3: UpdatePluginConfig changing imap_host (idle + in-flight) + cold restart.
+	t.Run("update_config_unbound_preserves_6h_in_db_memory_inflight_and_restart", func(t *testing.T) {
+		env := newOfficialIMAPTestEnv(t, "imap.r1-hosta.example", "alice@example.com", "real-pw")
+		artPath, err := env.mgr.MaterializeOfficialPlugin("postperch.imap-source")
+		if err != nil {
+			t.Fatalf("MaterializeOfficialPlugin: %v", err)
+		}
+		prev, err := env.mgr.PreviewArtifact(artPath, "")
+		if err != nil {
+			t.Fatalf("PreviewArtifact: %v", err)
+		}
+		inst, err := env.mgr.InstallPlugin(ctx, InstallPluginInput{
+			DisplayName:            "R1 Unbound IMAP",
+			ArtifactPath:           prev.ArtifactPath,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+			Config: map[string]any{
+				"imap_host": env.host,
+				"imap_port": env.port,
+				"username":  env.username,
+			},
+			Secrets: map[string]string{"imap_password": "wrong-pw"},
+			Enabled: domain.Ptr(true),
+			Paused:  false,
+		})
+		if err != nil {
+			t.Fatalf("InstallPlugin: %v", err)
+		}
+
+		// Reach 2nd auth failure -> 6h backoff in both SQLite and memory.
+		for attempt := 1; attempt <= 2; attempt++ {
+			if _, syncErr := env.mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(syncErr, plugins.ErrIMAPAuthFailed) {
+				t.Fatalf("attempt %d expected ErrIMAPAuthFailed, got %v", attempt, syncErr)
+			}
+		}
+
+		// Scenario 1: Change imap_host without saving new password (!IsIMAPCredentialBound()).
+		cfgHostB := map[string]any{
+			"imap_host": "imap.r1-hostb.example",
+			"imap_port": env.port,
+			"username":  env.username,
+		}
+		derivedB, err := plugins.PreviewDerivedTargets(&prev.Manifest, cfgHostB)
+		if err != nil {
+			t.Fatalf("PreviewDerivedTargets B: %v", err)
+		}
+		beforeUpd := len(env.timers.snapshot())
+		nowBefore := time.Now().UTC()
+		updatedB, err := env.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+			InstanceID:                 inst.InstanceID,
+			Config:                     cfgHostB,
+			ApproveDerivedHosts:        true,
+			ExpectedDerivedFingerprint: derivedB.Fingerprint,
+		})
+		if err != nil {
+			t.Fatalf("UpdatePluginConfig(hostB): %v", err)
+		}
+		if updatedB.Status != domain.PluginStatusError || updatedB.NextRunAt == nil {
+			t.Fatalf("R1: expected persisted status=error + next_run_at≈+6h, got %+v", updatedB)
+		}
+		parsedNext, err := time.Parse(time.RFC3339Nano, *updatedB.NextRunAt)
+		if err != nil {
+			t.Fatalf("parse next_run_at: %v", err)
+		}
+		if delta := parsedNext.Sub(nowBefore); delta < 5*time.Hour+55*time.Minute || delta > 6*time.Hour+5*time.Second {
+			t.Fatalf("R1: SQLite next_run_at delta = %v, want ≈ 6h", delta)
+		}
+		armedB := env.timers.snapshot()[beforeUpd:]
+		if len(armedB) == 0 || armedB[len(armedB)-1] < 5*time.Hour+55*time.Minute {
+			t.Fatalf("R1: UpdatePluginConfig(!IsIMAPCredentialBound) armed %v, want ≈ 6h", armedB)
+		}
+
+		// Scenario 2: Cold restart mgr2.Start() MUST read SQLite and arm ~6h (NEVER 5m).
+		restartTimers := &recordingTimerScheduler{}
+		mgr2 := NewManager(ManagerOptions{
+			Store:           env.st,
+			EventBus:        env.bus,
+			Secrets:         env.secStore,
+			TimerScheduler:  restartTimers,
+			CatalogRootDir:  env.catalogDir,
+			OfficialCatalog: official.OfficialCatalog(),
+			TLSRootCAs:      env.rootPool.RootCAs,
+		})
+		if err := mgr2.Start(ctx); err != nil {
+			t.Fatalf("mgr2.Start: %v", err)
+		}
+		defer mgr2.Close(ctx)
+		startArmed := restartTimers.snapshot()
+		if len(startArmed) == 0 || startArmed[len(startArmed)-1] < 5*time.Hour+55*time.Minute {
+			t.Fatalf("R1: cold restart Start() armed %v, want ≈ 6h", startArmed)
+		}
+
+		// Scenario 3: In-flight sync (slot.timer == nil) + UpdatePluginConfig changing imap_host
+		// -> neither EnsureScheduled nor rearmAfterRunExpired may ever arm 5m!
+		ss := env.mgr.SourceScheduler()
+		ss.mu.Lock()
+		slot := ss.slots[inst.InstanceID]
+		ss.stopSlotTimerLocked(slot) // simulate timer just fired -> slot.timer == nil while sync runs
+		ss.mu.Unlock()
+
+		enteredVerify := make(chan struct{}, 1)
+		releaseVerify := make(chan struct{})
+		env.mgr.beforeVerifyReadArtifact = func(domain.PluginInstance) {
+			select {
+			case enteredVerify <- struct{}{}:
+			default:
+			}
+			<-releaseVerify
+		}
+		syncDone := make(chan error, 1)
+		go func() {
+			_, sErr := env.mgr.SyncNow(ctx, inst.InstanceID)
+			syncDone <- sErr
+		}()
+		select {
+		case <-enteredVerify:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for in-flight sync to enter verify")
+		}
+
+		cfgHostC := map[string]any{
+			"imap_host": "imap.r1-hostc.example",
+			"imap_port": env.port,
+			"username":  env.username,
+		}
+		derivedC, err := plugins.PreviewDerivedTargets(&prev.Manifest, cfgHostC)
+		if err != nil {
+			t.Fatalf("PreviewDerivedTargets C: %v", err)
+		}
+		beforeInFlightUpd := len(env.timers.snapshot())
+		if _, err := env.mgr.UpdatePluginConfig(ctx, UpdatePluginConfigInput{
+			InstanceID:                 inst.InstanceID,
+			Config:                     cfgHostC,
+			ApproveDerivedHosts:        true,
+			ExpectedDerivedFingerprint: derivedC.Fingerprint,
+		}); err != nil {
+			t.Fatalf("UpdatePluginConfig(hostC while in-flight): %v", err)
+		}
+		env.mgr.beforeVerifyReadArtifact = nil
+		close(releaseVerify)
+		select {
+		case <-syncDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for in-flight sync exit")
+		}
+
+		inFlightArmed := env.timers.snapshot()[beforeInFlightUpd:]
+		if len(inFlightArmed) == 0 {
+			t.Fatal("R1: expected timer armed after in-flight UpdatePluginConfig")
+		}
+		for _, d := range inFlightArmed {
+			if d < 5*time.Hour+55*time.Minute {
+				t.Fatalf("R1: in-flight UpdatePluginConfig / rearmAfterRunExpired shortened 6h backoff to %v (all=%v)", d, inFlightArmed)
+			}
+		}
+	})
+
+	// Scenario 4: Auth x2 (6h) -> reapproval_required (NextRunAt == nil) -> ReauthorizePlugin with
+	// !IsIMAPCredentialBound() (secret_ref changed) -> preserves ~6h in memory AND SQLite!
+	t.Run("reauthorize_after_reapproval_unbound_preserves_6h_in_memory_and_db", func(t *testing.T) {
+		host := "imap.r1-reauth.example"
+		cert, pool := newSchedulerTestCert(t, host)
+		addr, port := startSchedulerIMAPServer(t, cert, "alice@example.com", "real-pw")
+
+		dir := t.TempDir()
+		artPath := writeIMAPTestArtifact(t, dir, "imap-reauth.js", "imap_password", `
+export function sync() {
+	host.imap.poll({ mailbox: "INBOX" });
+	return { committed: 0 };
+}
+`)
+		st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "r1-reauth.sqlite")})
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		bus := service.NewResourceEventBus()
+		detach := bus.AttachStore(st)
+		timers := &recordingTimerScheduler{}
+		secStore := newMemSecretsStore()
+
+		mgr := NewManager(ManagerOptions{
+			Store:          st,
+			EventBus:       bus,
+			Secrets:        secStore,
+			TimerScheduler: timers,
+			TLSRootCAs:     pool,
+			Resolver: staticIMAPResolver{
+				host: {{IP: net.ParseIP("93.184.216.34")}},
+			},
+			RawDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
+			},
+			NetworkSettings: &domain.NetworkSettings{
+				ProxyMode:      domain.NetworkProxyModeDirect,
+				AllowTUNFakeIP: false,
+			},
+		})
+		if err := mgr.Start(ctx); err != nil {
+			t.Fatalf("mgr.Start: %v", err)
+		}
+		t.Cleanup(func() {
+			mgr.Close(ctx)
+			detach()
+			bus.Wait()
+			_ = st.Close()
+		})
+
+		prev1, err := mgr.PreviewArtifact(artPath, "")
+		if err != nil {
+			t.Fatalf("PreviewArtifact v1: %v", err)
+		}
+		inst, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+			DisplayName:            "R1 Reauth IMAP",
+			ArtifactPath:           prev1.ArtifactPath,
+			ExpectedArtifactSHA256: prev1.ArtifactSHA256,
+			ExpectedManifestHash:   prev1.ManifestHash,
+			Config: map[string]any{
+				"imap_host":     host,
+				"imap_port":     port,
+				"imap_username": "alice@example.com",
+			},
+			Secrets: map[string]string{"imap_password": "wrong-pw"},
+			Enabled: domain.Ptr(true),
+			Paused:  false,
+		})
+		if err != nil {
+			t.Fatalf("InstallPlugin: %v", err)
+		}
+
+		// 2 auth failures -> 6h backoff in memory & SQLite.
+		for attempt := 1; attempt <= 2; attempt++ {
+			if _, syncErr := mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(syncErr, plugins.ErrIMAPAuthFailed) {
+				t.Fatalf("attempt %d expected ErrIMAPAuthFailed, got %v", attempt, syncErr)
+			}
+		}
+
+		// Tamper artifact on disk changing secret_ref -> enters reapproval_required (NextRunAt == nil).
+		_ = writeIMAPTestArtifact(t, dir, "imap-reauth.js", "imap_password_v2", `
+export function sync() {
+	host.imap.poll({ mailbox: "INBOX" });
+	return { committed: 0 };
+}
+`)
+		if _, syncErr := mgr.SyncNow(ctx, inst.InstanceID); !errors.Is(syncErr, plugins.ErrApprovalRequired) {
+			t.Fatalf("expected ErrApprovalRequired on tampered artifact, got %v", syncErr)
+		}
+		reappInst, err := mgr.GetPlugin(ctx, inst.InstanceID)
+		if err != nil || reappInst.Status != domain.PluginStatusReapprovalRequired || reappInst.NextRunAt != nil {
+			t.Fatalf("expected reapproval_required with NextRunAt=nil, got %+v (err=%v)", reappInst, err)
+		}
+
+		// ReauthorizePlugin with changed secret_ref -> !approval.IsIMAPCredentialBound()!
+		// Must preserve in-memory 6h backoff into BOTH memory timer AND SQLite next_run_at!
+		prev2, err := mgr.PreviewArtifact(artPath, "")
+		if err != nil {
+			t.Fatalf("PreviewArtifact v2: %v", err)
+		}
+		beforeReauth := len(timers.snapshot())
+		nowBefore := time.Now().UTC()
+		saved, err := mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+			InstanceID:             inst.InstanceID,
+			ExpectedArtifactSHA256: prev2.ArtifactSHA256,
+			ExpectedManifestHash:   prev2.ManifestHash,
+		})
+		if err != nil {
+			t.Fatalf("ReauthorizePlugin: %v", err)
+		}
+		reauthArmed := timers.snapshot()[beforeReauth:]
+		if len(reauthArmed) == 0 || reauthArmed[len(reauthArmed)-1] < 5*time.Hour+55*time.Minute {
+			t.Fatalf("R1: ReauthorizePlugin(!IsIMAPCredentialBound) armed %v, want ≈ 6h", reauthArmed)
+		}
+		if saved.Status != domain.PluginStatusError || saved.NextRunAt == nil {
+			t.Fatalf("R1: ReauthorizePlugin did not preserve error/next_run_at in SQLite: %+v", saved)
+		}
+		parsedNext, err := time.Parse(time.RFC3339Nano, *saved.NextRunAt)
+		if err != nil {
+			t.Fatalf("parse next_run_at: %v", err)
+		}
+		if delta := parsedNext.Sub(nowBefore); delta < 5*time.Hour+55*time.Minute || delta > 6*time.Hour+5*time.Second {
+			t.Fatalf("R1: ReauthorizePlugin SQLite next_run_at delta = %v, want ≈ 6h", delta)
+		}
+
+		// Cold restart confirms SQLite persistence matches memory timer (~6h).
+		restartTimers := &recordingTimerScheduler{}
+		mgr2 := NewManager(ManagerOptions{
+			Store:          st,
+			EventBus:       bus,
+			Secrets:        secStore,
+			TimerScheduler: restartTimers,
+			TLSRootCAs:     pool,
+		})
+		if err := mgr2.Start(ctx); err != nil {
+			t.Fatalf("mgr2.Start: %v", err)
+		}
+		defer mgr2.Close(ctx)
+		if startArmed := restartTimers.snapshot(); len(startArmed) == 0 || startArmed[len(startArmed)-1] < 5*time.Hour+55*time.Minute {
+			t.Fatalf("R1: cold restart after ReauthorizePlugin armed %v, want ≈ 6h", startArmed)
+		}
+	})
+}
+
+// TestHardeningPRB_R3_ManagerCloseDrainsPhase1InstallWithoutClosedDBOrOrphanSecrets verifies R3 ③:
+// When InstallPlugin is paused at Phase 1 (after DB reservation & Keychain write, before Phase 2
+// activation), Manager.Close() waits for InstallPlugin to roll back cleanly before sealing store
+// access and returning, leaving zero closed-DB errors, zero placeholder rows, and zero orphan secrets.
+func TestHardeningPRB_R3_ManagerCloseDrainsPhase1InstallWithoutClosedDBOrOrphanSecrets(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Options{DBPath: filepath.Join(t.TempDir(), "r3-close.sqlite")})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	secStore := newMemSecretsStore()
+
+	mgr := NewManager(ManagerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  secStore,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+
+	srcPath := writeAuditPluginFile(t, "r3-phase1-src.ts", `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.r3-phase1",
+  "name": "R3 Phase1 Source",
+  "version": "1.0.0",
+  "role": "source",
+  "entry": "r3-phase1-src.ts",
+  "permissions": { "secrets": ["api_key"] },
+  "config_schema": { "type": "object", "properties": {} }
+}
+*/
+export async function sync() { return { committed: 0 }; }
+`)
+	prev, err := mgr.PreviewArtifact(srcPath, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+
+	inPhase1 := make(chan struct{}, 1)
+	releasePhase1 := make(chan struct{})
+	mgr.beforeInstallActivate = func(string) {
+		select {
+		case inPhase1 <- struct{}{}:
+		default:
+		}
+		<-releasePhase1
+	}
+
+	installErrCh := make(chan error, 1)
+	go func() {
+		_, iErr := mgr.InstallPlugin(ctx, InstallPluginInput{
+			InstanceID:             "r3-close-inst",
+			DisplayName:            "R3 Close Test",
+			ArtifactPath:           prev.ArtifactPath,
+			ExpectedArtifactSHA256: prev.ArtifactSHA256,
+			ExpectedManifestHash:   prev.ManifestHash,
+			Secrets:                map[string]string{"api_key": "secret-must-be-rolled-back"},
+		})
+		installErrCh <- iErr
+	}()
+
+	select {
+	case <-inPhase1:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for InstallPlugin to reach Phase 1")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		mgr.Close(closeCtx)
+		close(closeDone)
+	}()
+
+	// Manager.Close() MUST NOT return while InstallPlugin is still in Phase 1!
+	select {
+	case <-closeDone:
+		t.Fatal("R3: Manager.Close() returned before in-flight Phase-1 InstallPlugin rolled back!")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releasePhase1)
+
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Manager.Close() after Phase-1 release")
+	}
+	installErr := <-installErrCh
+	if installErr == nil {
+		t.Fatal("expected InstallPlugin canceled/closed during Manager.Close")
+	}
+	if strings.Contains(strings.ToLower(installErr.Error()), "database is closed") {
+		t.Fatalf("R3: InstallPlugin hit closed SQLite during shutdown rollback: %v", installErr)
+	}
+
+	// Verify ZERO placeholder row in SQLite and ZERO orphan Keychain secret BEFORE closing st!
+	if _, getErr := st.PluginInstanceGet(ctx, "r3-close-inst"); !domain.IsErrorCode(getErr, domain.ErrCodeNotFound) {
+		t.Fatalf("R3: expected reserved placeholder rolled back, got err=%v", getErr)
+	}
+	if _, secErr := secStore.Get(pluginSecretKey("r3-close-inst", "api_key")); !errors.Is(secErr, secrets.ErrSecretNotFound) {
+		t.Fatalf("R3: orphan Keychain secret remained after shutdown rollback: err=%v", secErr)
+	}
+
+	detach()
+	bus.Wait()
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+}
+
+// TestHardeningPRB_F1_TargetRunnerPreClaimRedactionUnavailableAutoRecovers verifies F1:
+// When TargetRunner's pre-claim acquireVerifiedSandboxWithMeta hits transient ErrRedactionUnavailable
+// (Keychain locked), it records a redacted diagnostic, backs off without failing/claiming the delivery,
+// and automatically delivers once Keychain unlocks.
+func TestHardeningPRB_F1_TargetRunnerPreClaimRedactionUnavailableAutoRecovers(t *testing.T) {
+	ctx := context.Background()
+	var hits atomic.Int32
+	secStore := &faultSecretsStore{base: newMemSecretsStore()}
+
+	st, err := store.Open(ctx, store.Options{
+		DBPath:   filepath.Join(t.TempDir(), "f1-preclaim.sqlite"),
+		LeaseTTL: 4 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	bus := service.NewResourceEventBus()
+	detach := bus.AttachStore(st)
+	mgr := NewManager(ManagerOptions{
+		Store:            st,
+		EventBus:         bus,
+		Secrets:          secStore,
+		LeaseTTL:         4 * time.Second,
+		TargetRetryDelay: 30 * time.Millisecond,
+		BaseTransport: whRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return makeWHResp(req, 200, `{"ok":true}`, nil), nil
+		}),
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("mgr.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		mgr.Close(ctx)
+		detach()
+		bus.Wait()
+		_ = st.Close()
+	})
+
+	tgtSrc := `/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.f1-preclaim-target",
+  "name": "F1 PreClaim Target",
+  "version": "1.0.0",
+  "role": "target",
+  "entry": "f1-target.ts",
+  "permissions": {
+    "secrets": ["bearer_token"],
+    "network": { "hosts": ["hooks.example.com"] }
+  },
+  "config_schema": { "type": "object", "properties": {} }
+}
+*/
+export async function deliver(delivery) {
+  await host.http.request({ method: "POST", url: "https://hooks.example.com/send", body: delivery.delivery_id });
+  return { outcome: "delivered" };
+}
+`
+	tgtPath := writeAuditPluginFile(t, "f1-target.ts", tgtSrc)
+	prev, err := mgr.PreviewArtifact(tgtPath, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact: %v", err)
+	}
+	inst, err := mgr.InstallPlugin(ctx, InstallPluginInput{
+		DisplayName:            "F1 Target",
+		ArtifactPath:           prev.ArtifactPath,
+		ExpectedArtifactSHA256: prev.ArtifactSHA256,
+		ExpectedManifestHash:   prev.ManifestHash,
+		Secrets:                map[string]string{"bearer_token": "tok-f1-secret"},
+		TargetID:               "tgt-f1-preclaim",
+		TargetIdempotency:      domain.TargetIdempotencyUnknown,
+		TargetMaxAttempts:      1,
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin: %v", err)
+	}
+
+	// Lock Keychain BEFORE creating delivery so drainTarget hits ErrRedactionUnavailable pre-claim.
+	secStore.SetFailErr(errors.New("keychain locked"))
+
+	msgOut, err := st.MessageCreate(ctx, domain.MessageCreateInput{
+		SourceID: "src-f1", ExternalID: "ext-f1", Kind: "note",
+		Title: "F1", Content: "Body", ContentType: domain.ContentTypePlain,
+	})
+	if err != nil {
+		t.Fatalf("MessageCreate: %v", err)
+	}
+	delOut, err := st.DeliveryCreate(ctx, domain.DeliveryCreateInput{
+		MessageID: msgOut.Message.ID, TargetID: "tgt-f1-preclaim", RequestID: "req-f1",
+	})
+	if err != nil {
+		t.Fatalf("DeliveryCreate: %v", err)
+	}
+
+	// Wait until drainTarget records the pre-claim safe redacted diagnostic.
+	diagDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(diagDeadline) {
+		runs := mgr.GetDiagnostics(inst.InstanceID).Runs
+		if len(runs) > 0 && strings.Contains(runs[len(runs)-1].ErrorSummary, safeRedactionUnavailableSummary) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	runs := mgr.GetDiagnostics(inst.InstanceID).Runs
+	if len(runs) == 0 || !strings.Contains(runs[len(runs)-1].ErrorSummary, safeRedactionUnavailableSummary) {
+		t.Fatalf("F1: expected pre-claim ErrRedactionUnavailable diagnostic, got %+v", runs)
+	}
+	// Delivery must remain pending with 0 attempts while Keychain is locked.
+	midDel, err := st.DeliveryGet(ctx, delOut.Delivery.ID)
+	if err != nil || midDel.Status != domain.DeliveryStatusPending || midDel.AttemptCount != 0 {
+		t.Fatalf("F1: expected delivery pending with 0 attempts while Keychain locked, got status=%q attempts=%d err=%v", midDel.Status, midDel.AttemptCount, err)
+	}
+
+	// Unlock Keychain -> worker automatically recovers after TargetRetryDelay without manual WakeTarget!
+	secStore.SetFailErr(nil)
+	deliverDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deliverDeadline) {
+		got, gErr := st.DeliveryGet(ctx, delOut.Delivery.ID)
+		if gErr == nil && got.Status == domain.DeliveryStatusDelivered {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	finalDel, err := st.DeliveryGet(ctx, delOut.Delivery.ID)
+	if err != nil || finalDel.Status != domain.DeliveryStatusDelivered || hits.Load() != 1 {
+		t.Fatalf("F1: expected auto-recovery delivery after Keychain unlock, got status=%q hits=%d err=%v", finalDel.Status, hits.Load(), err)
 	}
 }

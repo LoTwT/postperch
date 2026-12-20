@@ -712,6 +712,9 @@ func (p *pluginsController) recomputeDerivedDiff(
 // PickAndPreviewPlugin opens the native file dialog (or injectable PickPluginFile hook in tests)
 // and immediately runs zero-execution PreviewArtifact to show the Static Permission Review dialog.
 func (p *pluginsController) PickAndPreviewPlugin() {
+	if p.reviewSubmitting.Load() {
+		return
+	}
 	p.errorMsg.Set("")
 	p.feedbackMsg.Set("")
 	if p.opts.PickPluginFile != nil {
@@ -768,6 +771,9 @@ func (p *pluginsController) PickAndPreviewPlugin() {
 // content-addressed catalog store and opens the exact same zero-privilege static permission
 // review modal as local single-file imports.
 func (p *pluginsController) OpenOfficialCatalogImport(pluginID string) {
+	if p.reviewSubmitting.Load() {
+		return
+	}
 	p.errorMsg.Set("")
 	p.feedbackMsg.Set("")
 
@@ -782,6 +788,9 @@ func (p *pluginsController) OpenOfficialCatalogImport(pluginID string) {
 // OpenOfficialUpgradePreview materializes the latest official catalog version for an installed
 // instance and opens the full old-vs-new permission diff & upgrade review modal.
 func (p *pluginsController) OpenOfficialUpgradePreview(inst domain.PluginInstance) {
+	if p.reviewSubmitting.Load() {
+		return
+	}
 	p.errorMsg.Set("")
 	p.feedbackMsg.Set("")
 
@@ -795,6 +804,9 @@ func (p *pluginsController) OpenOfficialUpgradePreview(inst domain.PluginInstanc
 
 // OpenInstallPreview runs zero-execution static PreviewArtifact and opens the permission review modal.
 func (p *pluginsController) OpenInstallPreview(artifactPath string) {
+	if p.reviewSubmitting.Load() {
+		return
+	}
 	p.errorMsg.Set("")
 	p.feedbackMsg.Set("")
 	trimmed := strings.TrimSpace(artifactPath)
@@ -1045,6 +1057,9 @@ func (p *pluginsController) recomputeReviewDerivedTargets() {
 // instance (or against an optional newArtifactPath for official catalog upgrades), computes
 // permission/hash/limit diffs, and opens the re-authorization modal.
 func (p *pluginsController) OpenReauthorizePreview(instanceID string, newArtifactPath ...string) {
+	if p.reviewSubmitting.Load() {
+		return
+	}
 	p.errorMsg.Set("")
 	p.feedbackMsg.Set("")
 
@@ -1201,11 +1216,14 @@ func (p *pluginsController) ConfirmReview() {
 			p.parent.uiCtx.Post(func() {
 				defer p.parent.finishAsyncOp()
 				p.reviewSubmitting.Store(false)
-				p.reviewBusy.Set(false)
 				if p.closed.Load() || p.parent.closed.Load() {
 					return
 				}
+				p.reviewBusy.Set(false)
 				if err != nil {
+					if p.reviewState.Peek() != nil && !p.reviewOpen.Peek() {
+						p.reviewOpen.Set(true)
+					}
 					if isUpgrade {
 						p.reviewError.Set("升级授权失败：" + sanitizeUserVisibleSummary(err.Error()))
 					} else {
@@ -1320,11 +1338,14 @@ func (p *pluginsController) ConfirmReview() {
 		p.parent.uiCtx.Post(func() {
 			defer p.parent.finishAsyncOp()
 			p.reviewSubmitting.Store(false)
-			p.reviewBusy.Set(false)
 			if p.closed.Load() || p.parent.closed.Load() {
 				return
 			}
+			p.reviewBusy.Set(false)
 			if installErr != nil {
+				if p.reviewState.Peek() != nil && !p.reviewOpen.Peek() {
+					p.reviewOpen.Set(true)
+				}
 				p.reviewError.Set("安装插件失败：" + sanitizeUserVisibleSummary(installErr.Error()))
 				return
 			}

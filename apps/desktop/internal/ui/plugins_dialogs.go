@@ -46,6 +46,23 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 		return s.Px(b)
 	}
 
+	// R3: Guard reviewOpen against Escape / backdrop dismissal while ConfirmReview is actively
+	// submitting in the background, and wipe transient review secrets whenever dismissed while idle.
+	mygoui.Watch(
+		func() bool { return pc.reviewOpen.Get() },
+		func(open, prev bool) {
+			if !open && prev {
+				if pc.reviewSubmitting.Load() {
+					pc.reviewOpen.Set(true)
+					return
+				}
+				if pc.reviewState.Peek() != nil {
+					pc.clearReviewTransientState()
+				}
+			}
+		},
+	)
+
 	mygoui.DialogBase(pc.reviewOpen, func(backdrop, panel mygoui.Element) {
 		backdrop.Style(
 			s.Align(s.Center),
@@ -575,8 +592,10 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 						})
 
 						mygoui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+							cancelDisabled := func() bool { return pc.reviewBusy.Get() }
 							mygoui.Button("取消").
 								Label("取消插件授权").
+								Disabled(cancelDisabled).
 								Style(
 									s.FontSize(13),
 									s.FontWeight(s.Medium),
@@ -587,6 +606,7 @@ func renderPluginReviewDialog(ctrl *inboxController) {
 									s.BorderWidth(1),
 									s.BorderColor(paperSky.BorderDefault),
 									s.Hover(s.Background(paperSky.SurfaceSubtle)),
+									s.When(cancelDisabled, disabledActionButtonStyle()),
 								).
 								OnClick(pc.CancelReview)
 

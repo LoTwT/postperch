@@ -34,7 +34,7 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 go tool mygo vet
 GOTOOLCHAIN=auto go mod verify
 GOTOOLCHAIN=auto CGO_ENABLED=0 go test -count=1 ./...
 GOTOOLCHAIN=auto CGO_ENABLED=1 go test -race -p 2 -timeout 15m -count=1 ./...
-GOTOOLCHAIN=auto CGO_ENABLED=0 go test -tags postperch_dev -count=1 ./internal/buildinfo ./internal/secrets ./internal/application
+GOTOOLCHAIN=auto CGO_ENABLED=0 go test -tags postperch_dev -count=1 ./internal/ui ./cmd/postperch ./internal/buildinfo ./internal/secrets ./internal/application
 ./scripts/build-macos.sh --print-version
 
 # 2. 独立 TS MCP SDK 互操作强门禁（缺失 node/SDK 时硬失败，绝不假绿）

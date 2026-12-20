@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -627,5 +629,94 @@ func TestAuditPR2_R5b_StatusCallbackReentrantCloseDoesNotDeadlock(t *testing.T) 
 	}
 	if _, err := sec.Get(DefaultSecretKey); err != secrets.ErrSecretNotFound {
 		t.Fatalf("R5-b: expected persisted token deleted, got err=%v", err)
+	}
+}
+
+type countingSecretsStore struct {
+	base     secrets.SecretsStore
+	setCalls atomic.Int32
+}
+
+func (s *countingSecretsStore) Get(key string) ([]byte, error) { return s.base.Get(key) }
+func (s *countingSecretsStore) Set(key string, value []byte) error {
+	s.setCalls.Add(1)
+	return s.base.Set(key, value)
+}
+func (s *countingSecretsStore) Delete(key string) error { return s.base.Delete(key) }
+func (s *countingSecretsStore) Mode() secrets.Mode      { return s.base.Mode() }
+
+// TestHardeningPRB_R2_ClosedControllerAndCanceledContextRefuseEnableAndRotate verifies R2:
+//  1. Canceled ctx on Enable / RotateToken fails immediately with context.Canceled, zero Keychain
+//     writes, and zero TCP listeners bound.
+//  2. After Close(), Enable (with canceled or active ctx) and RotateToken fail immediately with
+//     ErrControllerClosed / context.Canceled, zero Keychain writes, and zero TCP listeners bound.
+func TestHardeningPRB_R2_ClosedControllerAndCanceledContextRefuseEnableAndRotate(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Options{DBPath: ":memory:"})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := service.NewResourceEventBus()
+	defer bus.Close()
+	sec := &countingSecretsStore{base: newAuditTestSecrets(t)}
+
+	ctrl := NewController(ControllerOptions{
+		Store:    st,
+		EventBus: bus,
+		Secrets:  sec,
+	})
+
+	// 1. Pre-canceled context on open controller must fail immediately without touching Keychain or binding TCP.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ctrl.Enable(canceledCtx, EnableOptions{Host: "127.0.0.1"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Enable(canceledCtx) err = %v, want context.Canceled", err)
+	}
+	if sec.setCalls.Load() != 0 {
+		t.Fatalf("Enable(canceledCtx) wrote Keychain %d times, want 0", sec.setCalls.Load())
+	}
+	if stNow := ctrl.Status(); stNow.Enabled || stNow.Port != 0 || stNow.Endpoint != "" {
+		t.Fatalf("Enable(canceledCtx) started server: %+v", stNow)
+	}
+
+	// Enable once legitimately, then verify RotateToken(canceledCtx) refuses without Keychain writes.
+	if _, err := ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1"}); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	setsAfterEnable := sec.setCalls.Load()
+	if _, err := ctrl.RotateToken(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RotateToken(canceledCtx) err = %v, want context.Canceled", err)
+	}
+	if sec.setCalls.Load() != setsAfterEnable {
+		t.Fatalf("RotateToken(canceledCtx) wrote Keychain unexpectedly")
+	}
+
+	// 2. Close() permanently seals controller: subsequent Enable / RotateToken MUST fail with zero side effects.
+	if err := ctrl.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	setsAfterClose := sec.setCalls.Load()
+
+	if _, err := ctrl.Enable(canceledCtx, EnableOptions{Host: "127.0.0.1"}); err == nil {
+		t.Fatal("Enable(canceledCtx) after Close() must fail")
+	}
+	if _, err := ctrl.Enable(ctx, EnableOptions{Host: "127.0.0.1"}); !errors.Is(err, ErrControllerClosed) {
+		t.Fatalf("Enable(ctx) after Close() err = %v, want ErrControllerClosed", err)
+	}
+	if _, err := ctrl.RotateToken(canceledCtx); err == nil {
+		t.Fatal("RotateToken(canceledCtx) after Close() must fail")
+	}
+	if _, err := ctrl.RotateToken(ctx); !errors.Is(err, ErrControllerClosed) {
+		t.Fatalf("RotateToken(ctx) after Close() err = %v, want ErrControllerClosed", err)
+	}
+	if sec.setCalls.Load() != setsAfterClose {
+		t.Fatalf("Enable/RotateToken after Close() wrote Keychain %d extra times", sec.setCalls.Load()-setsAfterClose)
+	}
+	if stFinal := ctrl.Status(); stFinal.Enabled || stFinal.Port != 0 || stFinal.Endpoint != "" || stFinal.HasToken {
+		t.Fatalf("controller became active after Close(): %+v", stFinal)
+	}
+	if _, err := sec.Get(DefaultSecretKey); err != secrets.ErrSecretNotFound {
+		t.Fatalf("expected no persisted MCP token after Close(), got err=%v", err)
 	}
 }
