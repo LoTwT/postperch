@@ -771,7 +771,11 @@ func (c *Controller) newEpochStateLocked(epochNum uint64, token string) *epochSt
 	}
 
 	var mcpServer *mcp.Server
-	es.subs = newSubscriptionRegistry(c.eventBus, func(uri string) {
+	var excludedLookup func(context.Context) ([]string, error)
+	if c.store != nil {
+		excludedLookup = c.store.GetMCPExcludedSourceKeys
+	}
+	es.subs = newSubscriptionRegistry(c.eventBus, es.ctx, excludedLookup, c.logger, func(uri string) {
 		if es.ctx.Err() != nil || mcpServer == nil {
 			return
 		}

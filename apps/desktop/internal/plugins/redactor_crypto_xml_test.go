@@ -1554,3 +1554,74 @@ export function req(urlStr) {
 		}
 	}
 }
+
+// TestRedactorJSONEscapeScanningAndUnicodeSurrogates (P1-1):
+// Verifies RedactBytes matches JSON-escaped secrets (PHP \/, Go json.Marshal \u0026/\u003c/\u003e,
+// mixed-case \u002F, escaped quotes/backslashes/control chars, mixed escaped+raw, BMP \uXXXX,
+// and UTF-16 surrogate pairs) without corrupting unrelated JSON or triggering backtracking blowup.
+func TestRedactorJSONEscapeScanningAndUnicodeSurrogates(t *testing.T) {
+	t.Parallel()
+
+	secret := "tok/a&b<c>d\"e\\f\tg"
+	unicodeSecret := "秘/密&🔑<>"
+	redactor := NewRedactor(secret, unicodeSecret)
+
+	// 1. Go json.Marshal style (\u0026, \u003c, \u003e, \", \\, \t)
+	goJSON, err := json.Marshal(map[string]string{"echo": secret})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	redactedGo := string(redactor.RedactBytes(goJSON))
+	if redactedGo != `{"echo":"[REDACTED]"}` {
+		t.Fatalf("Go json.Marshal redaction = %q, want %q", redactedGo, `{"echo":"[REDACTED]"}`)
+	}
+
+	// 2. PHP json_encode style (\/)
+	phpJSON := []byte(`{"echo":"tok\/a&b<c>d\"e\\f\tg"}`)
+	if got := string(redactor.RedactBytes(phpJSON)); got != `{"echo":"[REDACTED]"}` {
+		t.Fatalf("PHP \\/ redaction = %q, want %q", got, `{"echo":"[REDACTED]"}`)
+	}
+
+	// 3. Mixed-case \u002F + partial escapes + raw chars
+	mixedJSON := []byte(`{"echo":"tok\u002Fa\u0026b\u003Cc\u003ed\"e\u005Cf\u0009g"}`)
+	if got := string(redactor.RedactBytes(mixedJSON)); got != `{"echo":"[REDACTED]"}` {
+		t.Fatalf("mixed-case \\uXXXX redaction = %q, want %q", got, `{"echo":"[REDACTED]"}`)
+	}
+
+	// 4. Secret starting with escaped char (fast-reject must not skip leading '\')
+	leadSlashRedactor := NewRedactor("/lead/secret&val")
+	if got := string(leadSlashRedactor.RedactBytes([]byte(`{"k":"\/lead\u002Fsecret\u0026val"}`))); got != `{"k":"[REDACTED]"}` {
+		t.Fatalf("leading-escape redaction = %q, want %q", got, `{"k":"[REDACTED]"}`)
+	}
+
+	// 5. BMP \uXXXX + UTF-16 surrogate pair (\uD83D\uDD11 == 🔑)
+	unicodeJSON := []byte(`{"u":"\u79d8\/\u5bc6\u0026\uD83D\uDD11\u003c\u003E"}`)
+	if got := string(redactor.RedactBytes(unicodeJSON)); got != `{"u":"[REDACTED]"}` {
+		t.Fatalf("BMP + surrogate pair redaction = %q, want %q", got, `{"u":"[REDACTED]"}`)
+	}
+
+	// 6. Ordinary JSON without secrets MUST remain completely untouched.
+	benign := []byte(`{"url":"https:\/\/example.com\/search?a=1\u0026b=\u003cok\u003e","emoji":"\uD83D\uDD11","quote":"a\"b\\c\nd"}`)
+	gotBenign := redactor.RedactBytes(benign)
+	if string(gotBenign) != string(benign) {
+		t.Fatalf("benign JSON was unexpectedly mutated:\n got: %s\nwant: %s", string(gotBenign), string(benign))
+	}
+
+	// 7. Pathological repeated backslashes must complete in bounded linear/memoized time (anti-ReDoS).
+	bsSecret := strings.Repeat(`\`, 24) + "END"
+	bsRedactor := NewRedactor(bsSecret)
+	hostile := []byte(strings.Repeat(`\\`, 200) + "NOT_END")
+	start := time.Now()
+	gotHostile := bsRedactor.RedactBytes(hostile)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("backslash backtracking took too long: %v", elapsed)
+	}
+	if string(gotHostile) != string(hostile) {
+		t.Fatalf("non-matching hostile backslash input should remain unchanged")
+	}
+	// Matching repeated backslashes encoded in JSON should still redact cleanly.
+	matchedHostile := []byte(`{"k":"` + strings.Repeat(`\\`, 24) + `END"}`)
+	if got := string(bsRedactor.RedactBytes(matchedHostile)); got != `{"k":"[REDACTED]"}` {
+		t.Fatalf("repeated backslash JSON match = %q, want %q", got, `{"k":"[REDACTED]"}`)
+	}
+}

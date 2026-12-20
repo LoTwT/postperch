@@ -28,7 +28,7 @@ func registerWhitelistedResources(server *mcp.Server, st *store.SQLiteStore, log
 		if !isWhitelistedResourceURI(uri) {
 			return nil, mcp.ResourceNotFoundError(uri)
 		}
-		latestSeq, err := st.GetResourceWatermark(ctx, uri)
+		latestSeq, err := st.GetMCPVisibleResourceWatermark(ctx, uri)
 		if err != nil {
 			var domErr *domain.Error
 			if errors.As(err, &domErr) {
@@ -85,23 +85,92 @@ func registerWhitelistedResources(server *mcp.Server, st *store.SQLiteStore, log
 //   - Unsubscribing, closing a session, abnormal SSE disconnect, token rotation, or server disable
 //     immediately releases all unused EventBus handles with zero leaks.
 type subscriptionRegistry struct {
-	mu          sync.Mutex
-	closed      bool
-	eventBus    *service.ResourceEventBus
-	onUpdate    func(uri string)
-	sessionSubs map[string]map[string]struct{} // sessionID -> set[uri]
-	uriSessions map[string]map[string]struct{} // uri -> set[sessionID]
-	uriUnsubs   map[string]func()              // uri -> ResourceEventBus unsubscribe
+	mu             sync.Mutex
+	closed         bool
+	eventBus       *service.ResourceEventBus
+	notifyCtx      context.Context
+	excludedLookup func(context.Context) ([]string, error)
+	logger         *slog.Logger
+	onUpdate       func(uri string)
+	sessionSubs    map[string]map[string]struct{} // sessionID -> set[uri]
+	uriSessions    map[string]map[string]struct{} // uri -> set[sessionID]
+	uriUnsubs      map[string]func()              // uri -> ResourceEventBus unsubscribe
 }
 
-func newSubscriptionRegistry(eventBus *service.ResourceEventBus, onUpdate func(uri string)) *subscriptionRegistry {
-	return &subscriptionRegistry{
-		eventBus:    eventBus,
-		onUpdate:    onUpdate,
-		sessionSubs: make(map[string]map[string]struct{}),
-		uriSessions: make(map[string]map[string]struct{}),
-		uriUnsubs:   make(map[string]func()),
+func newSubscriptionRegistry(
+	eventBus *service.ResourceEventBus,
+	notifyCtx context.Context,
+	excludedLookup func(context.Context) ([]string, error),
+	logger *slog.Logger,
+	onUpdate func(uri string),
+) *subscriptionRegistry {
+	if notifyCtx == nil {
+		notifyCtx = context.Background()
 	}
+	return &subscriptionRegistry{
+		eventBus:       eventBus,
+		notifyCtx:      notifyCtx,
+		excludedLookup: excludedLookup,
+		logger:         logger,
+		onUpdate:       onUpdate,
+		sessionSubs:    make(map[string]map[string]struct{}),
+		uriSessions:    make(map[string]map[string]struct{}),
+		uriUnsubs:      make(map[string]func()),
+	}
+}
+
+func (r *subscriptionRegistry) handleBusUpdate(uri string, events []domain.DomainEvent) {
+	if r.onUpdate == nil || r.notifyCtx.Err() != nil {
+		return
+	}
+	// Non-persisted NotifyResourceURIs explicit refresh passes nil/empty events.
+	if len(events) == 0 {
+		r.onUpdate(uri)
+		return
+	}
+	if r.excludedLookup == nil {
+		// Fail-closed when exclusion lookup is unavailable.
+		return
+	}
+	lookupCtx, cancel := context.WithTimeout(r.notifyCtx, defaultNotifyTimeout)
+	excluded, err := r.excludedLookup(lookupCtx)
+	cancel()
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Warn("mcpserver resource update suppressed: failed to read excluded sources", "uri", uri, "error", err)
+		}
+		return
+	}
+	if !hasVisibleEventForResource(uri, events, excluded) {
+		return
+	}
+	r.onUpdate(uri)
+}
+
+func hasVisibleEventForResource(uri string, events []domain.DomainEvent, excludedSourceKeys []string) bool {
+	var excludedSet map[string]struct{}
+	if len(excludedSourceKeys) > 0 {
+		excludedSet = make(map[string]struct{}, len(excludedSourceKeys))
+		for _, k := range excludedSourceKeys {
+			excludedSet[k] = struct{}{}
+		}
+	}
+	for _, ev := range events {
+		if excludedSet != nil && ev.SourceID != "" {
+			if _, hidden := excludedSet[ev.SourceID]; hidden {
+				continue
+			}
+		}
+		switch uri {
+		case domain.ResourceURIInbox:
+			if domain.IsInboxEvent(ev.Type) {
+				return true
+			}
+		case domain.ResourceURIEvents:
+			return true
+		}
+	}
+	return false
 }
 
 func (r *subscriptionRegistry) Subscribe(sessionID, uri string) error {
@@ -136,7 +205,7 @@ func (r *subscriptionRegistry) Subscribe(sessionID, uri string) error {
 	sessions[sessionID] = struct{}{}
 
 	if _, attached := r.uriUnsubs[uri]; !attached && r.eventBus != nil {
-		r.uriUnsubs[uri] = r.eventBus.SubscribeAsync(uri, r.onUpdate)
+		r.uriUnsubs[uri] = r.eventBus.SubscribeBatchAsync(uri, r.handleBusUpdate)
 	}
 	return nil
 }

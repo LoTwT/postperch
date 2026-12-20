@@ -1368,6 +1368,7 @@ func TestOfficialIMAPSourceMultiMailboxResumableInitR1(t *testing.T) {
 // locked init_cutoff_utc so the resumed run still filters out UID 51 (25h old, outside 1-day lookback)
 // while importing UID 52 (1h old), resulting in exact 51 persisted messages (R2).
 func TestOfficialIMAPSourceRealSoftTimeoutResumableInitCutoffR2(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	env := newOfficialIMAPTestEnv(t, "imap.r2-soft.example", "u@example.com", "pw-r2")

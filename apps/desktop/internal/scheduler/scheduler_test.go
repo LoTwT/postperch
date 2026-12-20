@@ -356,6 +356,110 @@ func TestArtifactTamperGateRejectsAndReauthorizationRestores(t *testing.T) {
 	}
 }
 
+// TestCompanionManifestTamperWithoutArtifactChangeRequiresReapproval (P0-2):
+// Dropping or editing a companion <stem>.manifest.json on disk without touching the .ts artifact
+// (e.g. raising limits.run_timeout_ms or changing kind_labels/config_schema) MUST immediately fail
+// runtime VerifyApproval with ErrApprovalRequired + ErrManifestHashMismatch, send 0 HTTP hits,
+// mark the instance reapproval_required, and only recover after explicit ReauthorizePlugin.
+func TestCompanionManifestTamperWithoutArtifactChangeRequiresReapproval(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"external_id":"cm-1","kind":"article","title":"Companion OK","content":"Body","content_type":"text/plain"}]}`))
+	}))
+	defer srv.Close()
+
+	rawCanary, err := os.ReadFile(canaryPath(t, "canary-source.ts"))
+	if err != nil {
+		t.Fatalf("read canary-source.ts: %v", err)
+	}
+	dir := t.TempDir()
+	pluginFile := filepath.Join(dir, "canary-source.ts")
+	companionManifestFile := filepath.Join(dir, "canary-source.manifest.json")
+	if err := os.WriteFile(pluginFile, rawCanary, 0o600); err != nil {
+		t.Fatalf("write temp canary-source.ts: %v", err)
+	}
+
+	h := newTestHarness(t, nil)
+	ctx := context.Background()
+
+	inst := mustPreviewAndInstall(t, h.mgr, InstallPluginInput{
+		InstanceID:   "src-companion-tamper",
+		ArtifactPath: pluginFile,
+		Config:       map[string]any{"feed_url": srv.URL + "/feed"},
+	})
+
+	// Initial sync without companion manifest succeeds.
+	if sum, err := h.mgr.SyncNow(ctx, inst.InstanceID); err != nil || sum.Committed != 1 || hits.Load() != 1 {
+		t.Fatalf("initial SyncNow failed: sum=%+v hits=%d err=%v", sum, hits.Load(), err)
+	}
+
+	// Parse approved manifest and drop a tampered companion <stem>.manifest.json WITHOUT touching .ts:
+	// raise run_timeout_ms to host max and modify kind_labels while keeping permissions identical.
+	var tamperedManifest plugins.Manifest
+	if err := json.Unmarshal(inst.ApprovedManifestJSON, &tamperedManifest); err != nil {
+		t.Fatalf("unmarshal ApprovedManifestJSON: %v", err)
+	}
+	tamperedManifest.Limits.RunTimeoutMS = int(plugins.MaxRunTimeout / time.Millisecond)
+	tamperedManifest.KindLabels = map[string]string{"article": "Tampered Article Label"}
+	tamperedRaw, err := json.MarshalIndent(tamperedManifest, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal tampered companion manifest: %v", err)
+	}
+	if err := os.WriteFile(companionManifestFile, tamperedRaw, 0o600); err != nil {
+		t.Fatalf("write companion manifest: %v", err)
+	}
+
+	// SyncNow MUST reject with ErrApprovalRequired + ErrManifestHashMismatch and issue 0 HTTP requests.
+	_, err = h.mgr.SyncNow(ctx, inst.InstanceID)
+	if !errors.Is(err, plugins.ErrApprovalRequired) || !errors.Is(err, plugins.ErrManifestHashMismatch) {
+		t.Fatalf("expected ErrApprovalRequired + ErrManifestHashMismatch on companion manifest tamper, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("tampered companion manifest must not execute HTTP requests; hits=%d", hits.Load())
+	}
+
+	reloaded, err := h.mgr.GetPlugin(ctx, inst.InstanceID)
+	if err != nil {
+		t.Fatalf("GetPlugin: %v", err)
+	}
+	if reloaded.Status != domain.PluginStatusReapprovalRequired {
+		t.Fatalf("status = %q, want reapproval_required", reloaded.Status)
+	}
+
+	// TestPluginConnection MUST ALSO reject with ErrApprovalRequired + ErrManifestHashMismatch.
+	if _, err := h.mgr.TestPluginConnection(ctx, inst.InstanceID); !errors.Is(err, plugins.ErrApprovalRequired) || !errors.Is(err, plugins.ErrManifestHashMismatch) {
+		t.Fatalf("expected TestPluginConnection ErrApprovalRequired+ErrManifestHashMismatch, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("tampered testConnection must not issue HTTP requests; hits=%d", hits.Load())
+	}
+
+	// Explicit ReauthorizePlugin with newly previewed manifest hash restores normal operation.
+	rePreview, err := h.mgr.PreviewArtifact(pluginFile, "")
+	if err != nil {
+		t.Fatalf("PreviewArtifact(companion): %v", err)
+	}
+	reapproved, err := h.mgr.ReauthorizePlugin(ctx, ReauthorizePluginInput{
+		InstanceID:             inst.InstanceID,
+		ExpectedArtifactSHA256: rePreview.ArtifactSHA256,
+		ExpectedManifestHash:   rePreview.ManifestHash,
+	})
+	if err != nil {
+		t.Fatalf("ReauthorizePlugin: %v", err)
+	}
+	if reapproved.Status != domain.PluginStatusIdle {
+		t.Fatalf("expected idle after reauthorization, got %q", reapproved.Status)
+	}
+	if _, err := h.mgr.SyncNow(ctx, inst.InstanceID); err != nil {
+		t.Fatalf("SyncNow after reauthorization: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 hits after reauthorization, got %d", hits.Load())
+	}
+}
+
 func TestCommitBatchCASRollbackSourceIsolationAndReadOnlyTestConnection(t *testing.T) {
 	pluginFile := filepath.Join(t.TempDir(), "cas-and-isolation.ts")
 	src := `/* @postperch-manifest

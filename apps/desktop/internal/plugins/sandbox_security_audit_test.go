@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -1066,4 +1067,130 @@ export function validOpts() {
 			t.Fatalf("NewSandbox error missing [REDACTED]: %q", err.Error())
 		}
 	})
+}
+
+// TestP11InboundJSONEscapedSecretEchoRedactedEndToEnd verifies end-to-end via webapi.fetch
+// and JS JSON.parse + host.crypto.sha256 that secrets containing '/', '&', '<', '>' echoed
+// back in HTTP JSON responses with PHP '\/', Go '\u0026'/'\u003c'/'\u003e', mixed-case '\u002F',
+// and partial escaped+unescaped forms are completely redacted before entering moejs.
+func TestP11InboundJSONEscapedSecretEchoRedactedEndToEnd(t *testing.T) {
+	secret := "sec/part&amp<tag>end"
+	secretHash := sha256Hex(secret)
+	redactedHash := sha256Hex(RedactedPlaceholder)
+
+	goEscapedSecret, err := json.Marshal(secret)
+	if err != nil {
+		t.Fatalf("json.Marshal(secret): %v", err)
+	}
+	phpEscapedSecret := `"sec\/part&amp<tag>end"`
+	mixedCaseEscapedSecret := `"sec\u002Fpart\u0026amp\u003Ctag\u003eend"`
+	partialMixedSecret := `"sec\/part\u0026amp<tag\u003Eend"`
+	responseBody := fmt.Sprintf(
+		`{"go_marshal":%s,"php_slash":%s,"mixed_case":%s,"partial_mixed":%s,"benign":"https:\/\/example.com\/a\u0026b=\u003cok\u003e"}`,
+		string(goEscapedSecret),
+		phpEscapedSecret,
+		mixedCaseEscapedSecret,
+		partialMixedSecret,
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+secret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(responseBody))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	// JS contains ZERO occurrences of the secret and verifies via one-way SHA-256 after JSON.parse.
+	src := fmt.Sprintf(`/* @postperch-manifest
+{
+  "schema_version": 1,
+  "id": "postperch.p11-json-escape-probe",
+  "name": "P1-1 JSON Escape Probe",
+  "version": "1.0.0",
+  "role": "source",
+  "entry_lang": "js",
+  "permissions": {
+    "network": {
+      "derive_hosts_from_config": ["base"],
+      "allow_loopback_config": true
+    },
+    "secrets": ["api_token"],
+    "auth_bindings": [
+      {
+        "secret_ref": "api_token",
+        "scheme": "http",
+        "host": %q,
+        "port": %q,
+        "methods": ["GET"],
+        "exact_paths": ["/echo-json"],
+        "header_name": "Authorization",
+        "header_template": "Bearer {{secret}}"
+      }
+    ]
+  }
+}
+*/
+export async function probe(baseUrl, secretHash, redactedHash) {
+  const resp = await fetch(baseUrl + "/echo-json");
+  if (!resp.ok) {
+    throw new Error("HTTP_" + resp.status);
+  }
+  const raw = await resp.text();
+  const parsed = JSON.parse(raw);
+  for (const key of ["go_marshal", "php_slash", "mixed_case", "partial_mixed"]) {
+    const val = parsed[key];
+    const h = host.crypto.sha256(val);
+    if (h === secretHash) {
+      throw new Error("JSON_ESCAPE_LEAK:" + key);
+    }
+    if (h !== redactedHash) {
+      throw new Error("UNEXPECTED_VALUE:" + key + ":" + val);
+    }
+  }
+  if (parsed.benign !== "https://example.com/a&b=<ok>") {
+    throw new Error("BENIGN_CORRUPTED:" + parsed.benign);
+  }
+  return { ok: true };
+}
+`, u.Hostname(), u.Port())
+
+	m, err := ParseEmbeddedManifest([]byte(src))
+	if err != nil {
+		t.Fatalf("ParseEmbeddedManifest: %v", err)
+	}
+	cfg := map[string]any{"base": srv.URL}
+	approval, err := NewApprovalRecord(m, []byte(src), cfg, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewApprovalRecord: %v", err)
+	}
+	sb, err := NewSandbox(SandboxOptions{
+		InstanceID:     "p11-json-escape-inst",
+		Manifest:       m,
+		Source:         []byte(src),
+		Approval:       approval,
+		Config:         cfg,
+		SecretProvider: MapSecretProvider{"api_token": secret},
+	})
+	if err != nil {
+		t.Fatalf("NewSandbox: %v", err)
+	}
+	defer sb.Close()
+
+	res, err := sb.Call(context.Background(), "probe", srv.URL, secretHash, redactedHash)
+	if err != nil {
+		t.Fatalf("probe failed: %v", err)
+	}
+	outMap, ok := res.(map[string]any)
+	if !ok || outMap["ok"] != true {
+		t.Fatalf("unexpected probe result: %#v", res)
+	}
 }

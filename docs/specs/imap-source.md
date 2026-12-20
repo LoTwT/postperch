@@ -360,9 +360,9 @@
 
 1. **本地正文持久化告知**：已同步邮件正文默认永久保存在本地 SQLite 中（不自动删除）；用户可在「设置 → 通用 → 数据保留与存储清理」按需开启归档/已忽略实体超期自动清理。
 2. **默认不对本地 MCP 暴露（零内容与独立活动水位泄露）**：
-   - 首次绑定声明 `permissions.imap != nil` 的新 `source_key` 时，宿主在事务内将其原子加入 `app_settings` 的 `mcp_excluded_source_keys`（零 Schema v5 变更）；
+   - 首次绑定声明 `permissions.imap != nil` 的新 `source_key`、重装恢复已卸载（`tombstoned`）IMAP 来源，或既有非 IMAP 来源经升级重授权首次新增声明 `permissions.imap` 时，宿主在事务内将其原子加入 `app_settings` 的 `mcp_excluded_source_keys`（零 Schema v5 变更）；
    - 卸载实例后来源进入 `tombstoned` 状态时**保留**其排除记录，防止历史邮件在卸载后意外暴露给外部 AI 客户端；
-   - 外部 MCP 拦截与诚实边界与 [desktop.md §5.4](desktop.md#54-来源级-mcp-可见性开关pr-1-已落地) 保持完全一致：`entity_list` / `entity_get` / `entity_triage` / `message_get` 对被排除来源返回空列表或与不存在完全一致的 `not_found`，不泄露任何正文、实体、消息或存在性；`event_list` 绝不返回隐藏来源事件载荷，且仅隐藏来源活动时 `events`、`latest_seq`、`next_after_seq` 均无变化，同时诚实保留单表全局 `seq` 跳号与正数 `after_seq` 落入全局清理窗口时的 `pruned_through_seq` 兼容语义；
+   - 外部 MCP 拦截与诚实边界与 [desktop.md §5.4](desktop.md#54-来源级-mcp-可见性开关pr-1-已落地) 保持完全一致：`entity_list` / `entity_get` / `entity_triage` / `message_get` 对被排除来源返回空列表或与不存在完全一致的 `not_found`，不泄露任何正文、实体、消息或存在性；`event_list` 与 2 个资源（`resources/read` 的 `postperch://inbox`、`postperch://events`）及 SSE 订阅推送（`notifications/resources/updated`，读排除集失败时 fail-closed 不推送）均严格按 `mcp_excluded_source_keys` 过滤——仅隐藏来源同步/分拣/已读时 `events`、`latest_seq`、`next_after_seq` 与 2 个资源的 `latest_seq` 均无变化且产生 0 次订阅推送，同时诚实保留单表全局 `seq` 跳号与正数 `after_seq` 落入全局清理窗口时的 `pruned_through_seq` 兼容语义；
    - 用户可在插件详情页通过「允许本地 MCP（AI 客户端）检索此来源内容」开关按需显式放开或重新隐藏。
 3. **安装 / 重授权权限预览块**：
    - 当 Manifest 声明 `permissions.imap` 时，权限审查弹窗新增「只读 IMAP 邮箱接入」区块，清晰展示：目标服务器域名、端口、仅只读协议承诺（`EXAMINE` + `BODY.PEEK`，不标记已读/不删改）、已同步正文默认本地永久保存提示，以及默认不向本地 MCP 暴露提示。

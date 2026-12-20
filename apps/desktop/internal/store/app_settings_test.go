@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/LoTwT/postperch/apps/desktop/internal/domain"
@@ -147,5 +149,123 @@ func TestValidateManualProxyURLIncompleteInputsNoPanic(t *testing.T) {
 		}); !domain.IsErrorCode(err, domain.ErrCodeInvalidArgument) {
 			t.Errorf("SetNetworkSettings(%q) = %v, want ErrCodeInvalidArgument", raw, err)
 		}
+	}
+}
+
+// TestIMAPRestoreAndUpgradeReauthDefaultMCPExclusion (P1-2):
+//  1. Restoring a tombstoned IMAP source that had MCP explicitly enabled before uninstall
+//     MUST atomically restore it to default hidden in mcp_excluded_source_keys.
+//  2. Upgrading/reauthorizing a non-IMAP source plugin to newly declare permissions.imap
+//     MUST atomically add its bound active source_key to mcp_excluded_source_keys.
+//  3. Ordinary upgrade/reauthorization of an already-IMAP source plugin MUST NOT overwrite
+//     a user's explicit opt-in MCP visibility preference.
+func TestIMAPRestoreAndUpgradeReauthDefaultMCPExclusion(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := Open(ctx, Options{DBPath: filepath.Join(t.TempDir(), "p1_2.sqlite")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	imapManifestV1 := json.RawMessage(`{"schema_version":1,"id":"official.imap","name":"IMAP","version":"1.0.0","role":"source","entry_lang":"ts","exports":["sync"],"permissions":{"secrets":["imap_password"],"imap":{"from_config_host_key":"imap_host","from_config_port_key":"imap_port","from_config_username_key":"imap_username","secret_ref":"imap_password","require_tls":true}}}`)
+	imapManifestV2 := json.RawMessage(`{"schema_version":1,"id":"official.imap","name":"IMAP","version":"1.1.0","role":"source","entry_lang":"ts","exports":["sync"],"permissions":{"secrets":["imap_password"],"imap":{"from_config_host_key":"imap_host","from_config_port_key":"imap_port","from_config_username_key":"imap_username","secret_ref":"imap_password","require_tls":true}}}`)
+	nonIMAPManifest := json.RawMessage(`{"schema_version":1,"id":"custom.hybrid","name":"Hybrid","version":"1.0.0","role":"source","entry_lang":"ts","exports":["sync"],"permissions":{"network":{"hosts":["feeds.example.com"]}}}`)
+	hybridIMAPManifest := json.RawMessage(`{"schema_version":1,"id":"custom.hybrid","name":"Hybrid","version":"2.0.0","role":"source","entry_lang":"ts","exports":["sync"],"permissions":{"network":{"hosts":["feeds.example.com"]},"secrets":["imap_password"],"imap":{"from_config_host_key":"imap_host","from_config_port_key":"imap_port","from_config_username_key":"imap_username","secret_ref":"imap_password","require_tls":true}}}`)
+	dummyApproval := json.RawMessage(`{"artifact_hash":"aaa","manifest_hash":"bbb"}`)
+
+	// Scenario 1: IMAP source enable MCP -> uninstall (tombstoned) -> reinstall restoring source_key -> hidden again!
+	_, tok1, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+		InstanceID:           "imap-inst-1",
+		PluginID:             "official.imap",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Work Inbox",
+		ArtifactPath:         "/tmp/imap.ts",
+		ApprovedSHA256:       "sha-v1",
+		ApprovedManifestJSON: imapManifestV1,
+		ApprovalRecordJSON:   dummyApproval,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ReserveInstall imap-inst-1: %v", err)
+	}
+	if _, _, err := st.PluginInstanceActivateWithSourceAndTarget(ctx, "imap-inst-1", tok1, true, false, "", nil); err != nil {
+		t.Fatalf("Activate imap-inst-1: %v", err)
+	}
+	excluded, err := st.GetMCPExcludedSourceKeys(ctx)
+	if err != nil || !slices.Contains(excluded, "imap-inst-1") {
+		t.Fatalf("expected new imap-inst-1 excluded, got %v (err=%v)", excluded, err)
+	}
+
+	// User explicitly exposes imap-inst-1 to MCP, then uninstalls it.
+	if _, err := st.SetSourceMCPExcluded(ctx, "imap-inst-1", false); err != nil {
+		t.Fatalf("SetSourceMCPExcluded(false): %v", err)
+	}
+	if err := st.PluginInstanceDelete(ctx, "imap-inst-1"); err != nil {
+		t.Fatalf("PluginInstanceDelete(imap-inst-1): %v", err)
+	}
+
+	// Reinstall as imap-inst-2 restoring tombstoned source_key "imap-inst-1".
+	_, tok2, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+		InstanceID:           "imap-inst-2",
+		PluginID:             "official.imap",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Work Inbox Restored",
+		ArtifactPath:         "/tmp/imap.ts",
+		ApprovedSHA256:       "sha-v1",
+		ApprovedManifestJSON: imapManifestV1,
+		ApprovalRecordJSON:   dummyApproval,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ReserveInstall imap-inst-2: %v", err)
+	}
+	if _, _, err := st.PluginInstanceActivateWithSourceAndTarget(ctx, "imap-inst-2", tok2, true, false, "imap-inst-1", nil); err != nil {
+		t.Fatalf("Activate restore imap-inst-1: %v", err)
+	}
+	excluded, err = st.GetMCPExcludedSourceKeys(ctx)
+	if err != nil || !slices.Contains(excluded, "imap-inst-1") {
+		t.Fatalf("restoring tombstoned IMAP source must re-exclude source_key imap-inst-1, got %v (err=%v)", excluded, err)
+	}
+
+	// Scenario 3: Already-IMAP source explicitly allowed by user -> ordinary IMAP upgrade MUST preserve preference.
+	if _, err := st.SetSourceMCPExcluded(ctx, "imap-inst-1", false); err != nil {
+		t.Fatalf("SetSourceMCPExcluded(imap-inst-1, false): %v", err)
+	}
+	if _, err := st.PluginInstanceUpdateApproval(ctx, "imap-inst-2", "sha-v2", imapManifestV2, dummyApproval, ""); err != nil {
+		t.Fatalf("PluginInstanceUpdateApproval ordinary IMAP upgrade: %v", err)
+	}
+	excluded, err = st.GetMCPExcludedSourceKeys(ctx)
+	if err != nil || slices.Contains(excluded, "imap-inst-1") {
+		t.Fatalf("ordinary IMAP upgrade must NOT overwrite user's explicit MCP visibility opt-in, got %v (err=%v)", excluded, err)
+	}
+
+	// Scenario 2: Non-IMAP source (visible by default) -> upgrade reauth adding permissions.imap -> auto-excluded!
+	_, tokH, err := st.PluginInstanceReserveInstall(ctx, domain.PluginInstance{
+		InstanceID:           "hybrid-inst-1",
+		PluginID:             "custom.hybrid",
+		Kind:                 domain.PluginKindSource,
+		DisplayName:          "Hybrid Source",
+		ArtifactPath:         "/tmp/hybrid.ts",
+		ApprovedSHA256:       "sha-h1",
+		ApprovedManifestJSON: nonIMAPManifest,
+		ApprovalRecordJSON:   dummyApproval,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ReserveInstall hybrid-inst-1: %v", err)
+	}
+	if _, _, err := st.PluginInstanceActivateWithSourceAndTarget(ctx, "hybrid-inst-1", tokH, true, false, "", nil); err != nil {
+		t.Fatalf("Activate hybrid-inst-1: %v", err)
+	}
+	excluded, err = st.GetMCPExcludedSourceKeys(ctx)
+	if err != nil || slices.Contains(excluded, "hybrid-inst-1") {
+		t.Fatalf("non-IMAP source should be visible initially, got %v (err=%v)", excluded, err)
+	}
+
+	if _, err := st.PluginInstanceUpdateApproval(ctx, "hybrid-inst-1", "sha-h2", hybridIMAPManifest, dummyApproval, ""); err != nil {
+		t.Fatalf("PluginInstanceUpdateApproval adding permissions.imap: %v", err)
+	}
+	excluded, err = st.GetMCPExcludedSourceKeys(ctx)
+	if err != nil || !slices.Contains(excluded, "hybrid-inst-1") {
+		t.Fatalf("upgrade reauth introducing permissions.imap must auto-exclude hybrid-inst-1, got %v (err=%v)", excluded, err)
 	}
 }

@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"container/list"
 	"context"
 	"crypto/x509"
 	"errors"
@@ -21,6 +22,111 @@ import (
 	"github.com/MoeForge/moejs/eventloop"
 	"github.com/MoeForge/moejs/webapi"
 )
+
+const maxCompiledModuleCacheEntries = 32
+
+type compiledModuleCacheKey struct {
+	entryName      string
+	entryLang      EntryLang
+	artifactSHA256 string
+}
+
+type compiledModuleCacheEntry struct {
+	key compiledModuleCacheKey
+	mod *moejs.Module
+}
+
+// compiledModuleCache is a bounded concurrency-safe LRU cache for immutable *moejs.Module
+// instances. Verified against moejs@v0.2.0-alpha.3: Module is immutable and explicitly safe
+// for concurrent Runtime.Load across goroutines (lazy fields use atomic.Pointer; bytecode.Function
+// is immutable with per-realm inline caches in engine side tables).
+type compiledModuleCache struct {
+	mu    sync.Mutex
+	limit int
+	order *list.List
+	items map[compiledModuleCacheKey]*list.Element
+}
+
+func newCompiledModuleCache(limit int) *compiledModuleCache {
+	if limit < 1 {
+		limit = maxCompiledModuleCacheEntries
+	}
+	return &compiledModuleCache{
+		limit: limit,
+		order: list.New(),
+		items: make(map[compiledModuleCacheKey]*list.Element, limit),
+	}
+}
+
+func (c *compiledModuleCache) get(key compiledModuleCacheKey) (*moejs.Module, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.items[key]; ok {
+		c.order.MoveToFront(elem)
+		return elem.Value.(*compiledModuleCacheEntry).mod, true
+	}
+	return nil, false
+}
+
+func (c *compiledModuleCache) put(key compiledModuleCacheKey, mod *moejs.Module) {
+	if mod == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.items[key]; ok {
+		elem.Value.(*compiledModuleCacheEntry).mod = mod
+		c.order.MoveToFront(elem)
+		return
+	}
+	elem := c.order.PushFront(&compiledModuleCacheEntry{key: key, mod: mod})
+	c.items[key] = elem
+	for c.order.Len() > c.limit {
+		oldest := c.order.Back()
+		if oldest == nil {
+			break
+		}
+		c.order.Remove(oldest)
+		delete(c.items, oldest.Value.(*compiledModuleCacheEntry).key)
+	}
+}
+
+func (c *compiledModuleCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.order.Len()
+}
+
+var defaultCompiledModuleCache = newCompiledModuleCache(maxCompiledModuleCacheEntries)
+
+func compilePluginModule(entryName string, entryLang EntryLang, source []byte) (*moejs.Module, error) {
+	key := compiledModuleCacheKey{
+		entryName:      entryName,
+		entryLang:      entryLang,
+		artifactSHA256: ComputeArtifactHash(source),
+	}
+	if cached, ok := defaultCompiledModuleCache.get(key); ok {
+		return cached, nil
+	}
+	var (
+		mod *moejs.Module
+		err error
+	)
+	switch entryLang {
+	case EntryLangTS:
+		mod, err = moejs.CompileTS(entryName, string(source))
+	default:
+		mod, err = moejs.Compile(entryName, string(source))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if reqs := mod.Requests(); len(reqs) > 0 {
+		return nil, fmt.Errorf("%w: module imports %v", ErrDynamicImportDisallowed, reqs)
+	}
+	defaultCompiledModuleCache.put(key, mod)
+	return mod, nil
+}
 
 // SandboxOptions configures a single isolated plugin instance sandbox.
 type SandboxOptions struct {
@@ -122,21 +228,9 @@ func NewSandbox(opts SandboxOptions) (*Sandbox, error) {
 		}
 	}
 
-	var (
-		mod *moejs.Module
-		err error
-	)
-	switch manifestCopy.EntryLang {
-	case EntryLangTS:
-		mod, err = moejs.CompileTS(entryName, string(opts.Source))
-	default:
-		mod, err = moejs.Compile(entryName, string(opts.Source))
-	}
+	mod, err := compilePluginModule(entryName, manifestCopy.EntryLang, opts.Source)
 	if err != nil {
 		return nil, err
-	}
-	if reqs := mod.Requests(); len(reqs) > 0 {
-		return nil, fmt.Errorf("%w: module imports %v", ErrDynamicImportDisallowed, reqs)
 	}
 
 	redactor := opts.Redactor

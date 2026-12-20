@@ -266,6 +266,11 @@ func (s *SQLiteStore) PluginInstanceActivateWithSourceAndTarget(
 						),
 					)
 				}
+				if manifestDeclaresIMAP(cur.ApprovedManifestJSON) {
+					if err := addMCPExcludedSourceKeyTx(ctx, wtx.conn, trimmedRestoreKey, nowISO); err != nil {
+						return fmt.Errorf("exclude restored imap source %q from mcp: %w", trimmedRestoreKey, err)
+					}
+				}
 			} else {
 				if _, err := wtx.conn.ExecContext(
 					ctx,
@@ -1066,6 +1071,28 @@ func (s *SQLiteStore) PluginInstanceUpdateApproval(
 		)
 		if err != nil {
 			return fmt.Errorf("update plugin instance approval %q: %w", instanceID, err)
+		}
+
+		// When a source plugin upgrade/reauthorization newly introduces permissions.imap,
+		// default its bound active source_key to hidden from external MCP in the same tx.
+		// Preserve user preferences if the previously approved manifest already declared IMAP.
+		if cur.Kind == domain.PluginKindSource &&
+			!manifestDeclaresIMAP(cur.ApprovedManifestJSON) &&
+			manifestDeclaresIMAP(approvedManifestJSON) {
+			var boundSourceKey string
+			srcErr := wtx.conn.QueryRowContext(
+				ctx,
+				`SELECT source_key FROM sources WHERE bound_instance_id = ? AND status = 'active'`,
+				instanceID,
+			).Scan(&boundSourceKey)
+			if srcErr != nil && !errors.Is(srcErr, sql.ErrNoRows) {
+				return fmt.Errorf("resolve active source for imap mcp exclusion %q: %w", instanceID, srcErr)
+			}
+			if srcErr == nil && boundSourceKey != "" {
+				if err := addMCPExcludedSourceKeyTx(ctx, wtx.conn, boundSourceKey, nowISO); err != nil {
+					return fmt.Errorf("exclude newly imap-enabled source %q from mcp: %w", boundSourceKey, err)
+				}
+			}
 		}
 
 		// Atomically consolidate any B1-era legacy msg:% transition entities for github-source

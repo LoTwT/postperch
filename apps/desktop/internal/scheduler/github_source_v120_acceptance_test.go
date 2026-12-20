@@ -174,6 +174,7 @@ func TestOfficialGitHubSourceV120N2SilentCloseThenReopenRevives(t *testing.T) {
 //   - Multi-repo/multi-stream > 3,000 entities (3,120 entities across 4 repos x 3 streams) -> closing
 //     earliest #1 in repo 1 accurately emits terminal, while checkpoint contains ZERO items cache!
 func TestOfficialGitHubSourceV120N3ScalePast300And3000NeverDropsCloseSignal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 

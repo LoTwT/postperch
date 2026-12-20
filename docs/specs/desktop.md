@@ -304,8 +304,8 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
 1. **持久化存储（零 Schema v5 变更）**：
    - 在既有 `app_settings` 表新增键 `domain.SettingKeyMCPExcludedSourceKeys = "mcp_excluded_source_keys"`，值为确定性排序去重的 JSON 字符串数组（`[]string`，保存所有禁止向外部 MCP 暴露的 `source_key`）；
    - 提供 `SQLiteStore.GetMCPExcludedSourceKeys(ctx)` 与 `SetSourceMCPExcluded(ctx, sourceKey, excluded)`；
-   - **IMAP 来源默认隐藏与卸载保底**：在 `PluginSourceBind` / 首次绑定声明 `permissions.imap != nil` 的新 `source_key` 且尚未记录显式偏好时，同事务将其原子加入 `mcp_excluded_source_keys`（默认对外部 MCP 隐藏；GitHub / RSS 等非 IMAP 来源默认保持可见）；卸载实例后来源转为 `tombstoned` 时**保留**其排除记录，确保历史邮件绝不会在卸载后突然泄漏给 MCP。
-2. **全部 5 个外部 MCP 工具统一拦截与 `event_list` 精确水位/游标语义**：
+   - **IMAP 来源默认隐藏、重装恢复与卸载保底**：首次绑定声明 `permissions.imap != nil` 的新 `source_key`、重装恢复已卸载（`tombstoned`）IMAP 来源，或既有非 IMAP 来源经升级重授权首次新增声明 `permissions.imap` 时，宿主在同一写事务内将其 `source_key` 原子加入 `mcp_excluded_source_keys`（默认对外部 MCP 隐藏；GitHub / RSS 等非 IMAP 来源默认保持可见；已声明 `permissions.imap` 的来源仅普通升级重授权时不覆盖用户后续手动开启的可见偏好）；卸载实例后来源转为 `tombstoned` 时**保留**其排除记录，确保历史邮件绝不会在卸载后突然泄漏给 MCP。
+2. **全部 5 个外部 MCP 工具、2 个资源（`resources/read`）与 SSE 订阅推送统一拦截**：
    - **`entity_list`**：通过内部非 JSON 导出字段 `EntityListInput.ExcludeSourceKeys`（`json:"-"`）在 SQL 层过滤，即便外部调用方显式指定被隐藏的 `source_key` 也仅返回空列表；
    - **`entity_get`**：查询实体后若 `Entity.SourceKey` 位于排除集合内，直接返回 `domain.NotFound("entity not found")`；
    - **`entity_triage`**：在写事务内及校验前核对实体 `source_key`，若位于排除集合内直接返回 `domain.NotFound("entity not found")` 且零写入；
@@ -320,9 +320,11 @@ M1 实测确认：签名打包 `.app` 重启读写 macOS Keychain 耗时仅 `9�
          - `after_seq == 0` → `pruned_through_seq = 0`、`gap_detected = false`（不暴露隐藏来源曾被清理）；
          - `0 < after_seq < global_pruned_through_seq` → `pruned_through_seq = global_pruned_through_seq`、`gap_detected = true`（确保旧游标不静默丢失清理缺口告警，并维持 `after_seq < pruned_through_seq` 不变量）；
          - `after_seq > 0 && after_seq >= global_pruned_through_seq` → `pruned_through_seq = 0`、`gap_detected = false`。
+   - **`resources/read`（`postperch://events` 与 `postperch://inbox`）**：通过 `GetMCPVisibleResourceWatermark` 在单只读快照事务内读取 `mcp_excluded_source_keys`；排除集为空时走 `resource_watermarks` 快路径，非空时按 `(source_id IS NULL OR source_id NOT IN (...))` 计算可见 `COALESCE(MAX(seq), 0)`（对 `postperch://inbox` 额外限定 `domain.InboxEventTypes()` 集合），确保隐藏来源的同步、已读与分拣绝不推高外部资源水位且与 `event_list.latest_seq` 严格一致；
+   - **SSE 资源订阅推送（`notifications/resources/updated`）**：按已提交的 `DomainEvent` 批次过滤，推送前读取 `mcp_excluded_source_keys`（读失败时 **fail-closed 抑制推送**），仅当批次中至少包含一条非排除来源的对应资源事件（`postperch://inbox` 须为非排除来源的 Inbox 事件，`postperch://events` 须为非排除来源的任意事件）时才向已订阅会话推送；同时保留无事件的显式刷新通路（`NotifyResourceURIs`）。
    - **隐私承诺与诚实边界**：
      - **`entity_list` / `entity_get` / `entity_triage` / `message_get`**：对被排除来源返回空列表或与不存在完全一致的 `not_found`，不泄露任何正文、实体、消息或存在性；
-     - **`event_list`**：隐藏来源事件载荷绝不返回，且仅隐藏来源活动时 `events`、`latest_seq`、`next_after_seq` 均无变化；同时由于 `events` 共用单表自增主键 `seq`，当可见来源与隐藏来源事件交错产生时，可见事件保留原 `seq` 不重编号（与既有按 `source_id`/`types` 过滤一致），且正数 `after_seq` 落入全局清理窗口时保留表级 `pruned_through_seq` 兼容语义，不宣称消除表级全局 `seq` 跳号或正数游标落入全局清理窗口时的兼容语义。
+     - **`event_list` / `resources/read` / `notifications/resources/updated`**：隐藏来源事件载荷绝不返回，仅隐藏来源活动时 `events`、`latest_seq`、`next_after_seq`、2 个 Resource 的 `latest_seq` 均无变化且产生 0 次 `notifications/resources/updated` 推送；同时由于 `events` 共用单表自增主键 `seq`，当可见来源与隐藏来源事件交错产生时，可见事件保留原 `seq` 不重编号（与既有按 `source_id`/`types` 过滤一致），且正数 `after_seq` 落入全局清理窗口时保留表级 `pruned_through_seq` 兼容语义，不宣称消除表级全局 `seq` 跳号或正数游标落入全局清理窗口时的兼容语义。
 3. **UI 显式控制与权限预览**：
    - 在「设置与管理 → 插件管理」的插件详情页（所有 Source 插件通用）提供显式开关：**「允许本地 MCP（AI 客户端）检索此来源内容」**（GitHub / RSS 默认开启，IMAP 邮件来源默认关闭，用户可随时切换）；
    - 安装或重授权声明 `permissions.imap` 的插件时，权限审查弹窗新增「只读 IMAP 邮箱接入」块，明示目标服务器、端口、仅只读（`EXAMINE` + `BODY.PEEK`）、已同步邮件正文默认永久保存在本地 SQLite（可在数据保留设置中按需开启归档清理）及默认不向本地 MCP 暴露（可在插件详情页按需放开）。
